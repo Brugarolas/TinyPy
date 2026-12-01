@@ -249,8 +249,13 @@ static bool build_liveness(JitLirFunction* lir, Liveness* live) {
             const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
             for(uint32_t i = 0; i < inst->uses.count; i++) {
                 add_block_use(lir, use, def, uses[i]);
-                if(operand_allocatable(lir, uses[i]))
+                if(operand_allocatable(lir, uses[i])) {
                     c11__at(JitVReg, &lir->vregs, uses[i].as.vreg)->spill_weight += weight;
+                    /* Re-spilling a reload/store temporary cannot reduce the
+                     * pressure at its instruction. Prefer an original value. */
+                    if(inst->op == JIT_LIR_SPILL_STORE)
+                        c11__at(JitVReg, &lir->vregs, uses[i].as.vreg)->spill_weight += 1.0e12;
+                }
             }
             BlockUseCtx state_ctx = {use, def};
             visit_state_operands(lir, inst->state, state_block_use, &state_ctx);
@@ -269,8 +274,11 @@ static bool build_liveness(JitLirFunction* lir, Liveness* live) {
             }
             for(uint32_t i = 0; i < inst->defs.count; i++) {
                 add_block_def(lir, def, defs[i]);
-                if(operand_allocatable(lir, defs[i]))
+                if(operand_allocatable(lir, defs[i])) {
                     c11__at(JitVReg, &lir->vregs, defs[i].as.vreg)->spill_weight += weight * 0.5;
+                    if(inst->op == JIT_LIR_SPILL_LOAD)
+                        c11__at(JitVReg, &lir->vregs, defs[i].as.vreg)->spill_weight += 1.0e12;
+                }
             }
         }
     }

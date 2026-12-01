@@ -6,10 +6,10 @@
   "scripts": {
     "build:node": "node build/tinypy.build.ts",
     "build:bun": "bun build/tinypy.build.ts",
-    "build:tinypy": "bun run build/tinypy.build.ts --release --compiler mingw",
-    "build:tinypy:regvm": "bun run build/tinypy.build.ts --release --compiler mingw --interpreter regvm",
+    "build:tinypy": "bun run build/tinypy.build.ts --release --compiler mingw --jit on",
+    "build:tinypy:regvm": "bun run build/tinypy.build.ts --release --compiler mingw --interpreter regvm --jit on",
     "build:tinypy:stack": "bun run build/tinypy.build.ts --release --compiler mingw --interpreter stack",
-    "build:tinypy:lto": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --interpreter regvm",
+    "build:tinypy:lto": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --interpreter regvm --jit on",
     "build:tinypy:pgo": "bun run build/tinypy.build.ts --release --lto full --pgo-train --compiler mingw --interpreter regvm",
     "doctor": "bun run build/tinypy.build.ts --doctor",
     "typecheck": "tsc --noEmit",

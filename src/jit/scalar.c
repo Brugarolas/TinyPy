@@ -140,11 +140,10 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
             if(target != -1) merge(states, reached, nr, len, pc, target, state);
         }
     }
-    free(states);
-    if(!calls || !returns) return NULL;
+    if(!calls || !returns) { free(states); return NULL; }
 
     struct sljit_compiler* c = sljit_create_compiler(NULL);
-    if(c == NULL) return NULL;
+    if(c == NULL) { free(states); return NULL; }
     struct sljit_label* labels[SCALAR_CODE] = {0};
     struct sljit_jump* jumps[SCALAR_CODE * 3 + 1];
     int targets[SCALAR_CODE * 3 + 1], count = 0;
@@ -160,6 +159,8 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
     }
     for(int pc = 0; pc < len; pc++) {
         labels[pc] = sljit_emit_label(c);
+        /* Payload words and unreachable paths need labels, but no machine code. */
+        if(!reached[pc]) continue;
         if(!supported[pc]) { BRANCH(sljit_emit_jump(c, SLJIT_JUMP), -1); continue; }
         RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         RegOpcode op = RBC_OP(inst);
@@ -178,8 +179,11 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
             case RBC_LOAD_NIL:
             case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
             case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
-                sljit_emit_op1(c, SLJIT_MOV, LOCAL(a), SLJIT_IMM, 0); break;
-            case RBC_MOVE: sljit_emit_op1(c, SLJIT_MOV, LOCAL(a), LOCAL(b)); break;
+                break; /* SELF/NIL are proven symbolic values, never runtime operands. */
+            case RBC_MOVE:
+                if(states[pc * nr + b] == INTEGER || states[pc * nr + b] == BOOLEAN)
+                    sljit_emit_op1(c, SLJIT_MOV, LOCAL(a), LOCAL(b));
+                break;
             case RBC_LOAD_I16:
                 sljit_emit_op1(c, SLJIT_MOV, LOCAL(a), SLJIT_IMM, (int16_t)RBC_BX(inst)); break;
             case RBC_LOAD_BOOL:
@@ -203,7 +207,11 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
                                       op == RBC_CMP_I8_BRANCH ? (sljit_sw)(int8_t)b :
                                                                (sljit_sw)(b * sizeof(py_i64))),
                        pc + 1 + RBC_SBX(ext));
-                BRANCH(sljit_emit_jump(c, SLJIT_JUMP), pc + 2 + RBC_A(ext));
+                const int next = pc + 2 + RBC_A(ext);
+                bool fallthrough = true;
+                for(int skipped = pc + 1; skipped < next; skipped++)
+                    if(reached[skipped]) fallthrough = false;
+                if(!fallthrough) BRANCH(sljit_emit_jump(c, SLJIT_JUMP), next);
                 break;
             }
             case RBC_JUMP: BRANCH(sljit_emit_jump(c, SLJIT_JUMP), pc + RBC_SBX(inst)); break;
@@ -242,6 +250,7 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
         }
     }
     sljit_free_compiler(c);
+    free(states);
     return result;
 }
 

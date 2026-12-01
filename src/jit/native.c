@@ -7,7 +7,7 @@
  * operates directly on the frame's RegVM registers (py_TValue array in S0), so
  * the interpreter and native code always share one precise state:
  *
- *  - straight-line integer arithmetic/comparisons form LIR "islands" that are
+ *  - straight-line numeric arithmetic/comparisons form LIR "islands" that are
  *    register-allocated with the graph-coloring allocator; every result is
  *    written back immediately (SYNC_STATE), so any guard can resume RegVM at
  *    the failing bytecode without reconstructing anything;
@@ -76,6 +76,8 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_LIR_MAX_ISLAND 64
 #define TINYJIT_LIR_GPRS 8
 #define TINYJIT_LIR_RESERVED_GPRS 2
+#define TINYJIT_LIR_FPRS 6
+#define TINYJIT_LIR_RESERVED_FPRS 2
 #define TINYJIT_RESUME_BASE 8192
 #define TINYJIT_ERROR_BASE 16384
 #define TINYJIT_RETURN_NONE 256
@@ -84,6 +86,8 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_FUTILE_LIMIT 32
 #define TINYJIT_CACHE_LIMIT_BYTES ((size_t)32 * 1024 * 1024)
 #define TINYJIT_MAX_INLINED 16
+#define RUN_FIELD(field) ((sljit_sw)offsetof(TinyJitRun, field))
+#define RUN_MASK(index) (RUN_FIELD(masks) + (sljit_sw)(index) * (sljit_sw)sizeof(sljit_sw))
 
 /*
  * Per-entry state shared with native code through SLJIT_S1. The inline caches
@@ -208,7 +212,7 @@ typedef struct TinyJitEmitter {
     const bool* entry;   /* block starts (branch targets, loop headers) */
 } TinyJitEmitter;
 
-/* Each island is a straight-line integer region with its own SSA LIR and RA. */
+/* Each island is a straight-line numeric region with its own SSA LIR and RA. */
 typedef struct TinyJitIsland {
     int first_pc;
     int last_pc;
@@ -353,6 +357,7 @@ typedef enum TinyJitSiteKind {
     TINYJIT_SITE_EXIT = 0, /* side exit to the interpreter */
     TINYJIT_SITE_NATIVE,   /* emitted directly (cached ops: IC fast path + helper slow path) */
     TINYJIT_SITE_ISLAND,   /* part of an integer LIR island */
+    TINYJIT_SITE_FLOAT_ISLAND, /* guarded numeric inputs, F64 arithmetic */
     TINYJIT_SITE_HELPER,   /* RegVM helper call, staying in native code */
     TINYJIT_SITE_VIRTUAL,  /* scalar-replaced allocation or one of its uses */
 } TinyJitSiteKind;
@@ -364,8 +369,8 @@ static uint16_t site_cache_index(const RegCode* code, int pc) {
 
 /*
  * The interpreter's quickening and type profile tell us what this site really
- * sees. Compiling an int guard that the profile says will fail just converts
- * every execution into a deoptimization, so such sites stay interpreted.
+ * sees. Sites with float feedback get F64 islands; other non-int sites use
+ * helpers rather than int guards that would deoptimize on every execution.
  */
 static bool profile_expects_int(const RegCode* code, int pc, RegOpcode op) {
     if((op >= RBC_ADD_NUM && op <= RBC_MUL_NUM) || (op >= RBC_CMP_LT_NUM && op <= RBC_CMP_GE_NUM))
@@ -378,6 +383,30 @@ static bool profile_expects_int(const RegCode* code, int pc, RegOpcode op) {
     return pair == int_pair || confidence < 0x8000u;
 }
 
+static JitLirOpcode float_binary_lir(RegOpcode op) {
+    switch(op) {
+        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: case RBC_ADD_I8: return JIT_LIR_ADD_F64;
+        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: case RBC_SUB_I8: return JIT_LIR_SUB_F64;
+        case RBC_MUL: case RBC_MUL_INT: case RBC_MUL_NUM: case RBC_MUL_I8: return JIT_LIR_MUL_F64;
+        case RBC_TRUEDIV: return JIT_LIR_DIV_F64;
+        default: return is_compare(op) ? JIT_LIR_CMP_F64 : JIT_LIR__COUNT;
+    }
+}
+
+/* Specialize only observed exact numeric types; bool/subclasses use Python dispatch. */
+static bool profile_float_inputs(const RegCode* code, int pc, RegOpcode op, py_Type types[2]) {
+    if(float_binary_lir(op) == JIT_LIR__COUNT) return false;
+    const RegProfileSite* site = RegProfile__site(code, pc);
+    uint32_t pair = 0;
+    if(site == NULL || site->types.first_count == 0 ||
+       RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u) return false;
+    types[0] = (py_Type)(pair & 0xFFFFu);
+    types[1] = (py_Type)(pair >> 16);
+    return (types[0] == tp_float || types[0] == tp_int) &&
+           (types[1] == tp_float || types[1] == tp_int) &&
+           (types[0] == tp_float || types[1] == tp_float || op == RBC_TRUEDIV);
+}
+
 /* A cache the interpreter has allocated and that mostly hits. */
 static bool profile_cache_usable(const RegCode* code, int pc) {
     if(site_cache_index(code, pc) == REG_IC_NONE) return false;
@@ -386,6 +415,9 @@ static bool profile_cache_usable(const RegCode* code, int pc) {
 }
 
 static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) {
+    py_Type numeric_types[2];
+    if(profile_float_inputs(code, pc, op, numeric_types)) return TINYJIT_SITE_FLOAT_ISLAND;
+    if(op == RBC_TRUEDIV) return TINYJIT_SITE_HELPER;
     if(op == RBC_LOAD_SUBSCR || op == RBC_STORE_SUBSCR) return TINYJIT_SITE_NATIVE;
     if(is_island_op(op)) {
         /* Other operand types run the interpreter's generic operation in place. */
@@ -446,6 +478,19 @@ static sljit_s32 compare_condition(RegOpcode op) {
     }
 }
 
+/* Explicit ordered conditions preserve NaN semantics, including negated branches. */
+static sljit_s32 float_compare_condition(RegOpcode op) {
+    switch(compare_condition(op)) {
+        case SLJIT_SIG_LESS: return SLJIT_ORDERED_LESS;
+        case SLJIT_SIG_LESS_EQUAL: return SLJIT_ORDERED_LESS_EQUAL;
+        case SLJIT_EQUAL: return SLJIT_ORDERED_EQUAL;
+        case SLJIT_NOT_EQUAL: return SLJIT_UNORDERED_OR_NOT_EQUAL;
+        case SLJIT_SIG_GREATER: return SLJIT_ORDERED_GREATER;
+        case SLJIT_SIG_GREATER_EQUAL: return SLJIT_ORDERED_GREATER_EQUAL;
+        default: return -1;
+    }
+}
+
 static sljit_s32 invert_condition(sljit_s32 condition) {
     switch(condition) {
         case SLJIT_EQUAL: return SLJIT_NOT_EQUAL;
@@ -476,6 +521,10 @@ static RegOpcode compare_from_code(unsigned code) {
 
 /* A hardware register has no stable meaning until after jit_regalloc_apply(). */
 static sljit_s32 lir_phys_reg(JitLirOperand operand) {
+    if(operand.kind == JIT_LIR_OPERAND_PREG &&
+       operand.as.preg.bank == JIT_PHYS_FPR_SCRATCH &&
+       operand.as.preg.index >= TINYJIT_LIR_RESERVED_FPRS &&
+       operand.as.preg.index < TINYJIT_LIR_FPRS) return SLJIT_FR(operand.as.preg.index);
     if(operand.kind != JIT_LIR_OPERAND_PREG ||
        operand.as.preg.bank != JIT_PHYS_GPR_SCRATCH ||
        operand.as.preg.index < TINYJIT_LIR_RESERVED_GPRS ||
@@ -601,7 +650,7 @@ static void emit_check_bound(TinyJitEmitter* out, unsigned reg, int pc) {
 /* ------------------------------------------------------------------------ */
 
 /*
- * Model the unboxed dataflow of an integer island in LIR. Every result is
+ * Model the unboxed dataflow of a numeric island in LIR. Every result is
  * written back immediately, so an overflow/type exit can resume RegVM with
  * precisely the state before the failing bytecode. SSA values are also kept
  * available for later instructions within this island: coloring can eliminate
@@ -629,8 +678,35 @@ static bool island_const_divisor(const RegCode* code, const bool* entry, int fir
     return true;
 }
 
+/* Value numbering is local to an island: no calls, stores through aliases or merges. */
+typedef struct TinyJitExpression {
+    JitLirOpcode op;
+    uint32_t aux;
+    JitLirOperand inputs[2];
+    JitLirOperand output;
+} TinyJitExpression;
+
+static bool same_island_value(JitLirOperand a, JitLirOperand b) {
+    if(a.kind != b.kind) return false;
+    if(a.kind == JIT_LIR_OPERAND_VREG) return a.as.vreg == b.as.vreg;
+    if(a.kind == JIT_LIR_OPERAND_IMM_I64) return a.as.i64 == b.as.i64;
+    return false;
+}
+
+static bool int_identity(JitLirOpcode op, JitLirOperand rhs) {
+    if(rhs.kind != JIT_LIR_OPERAND_IMM_I64) return false;
+    switch(op) {
+        case JIT_LIR_ADD_I64: case JIT_LIR_SUB_I64: case JIT_LIR_OR_I64:
+        case JIT_LIR_XOR_I64: case JIT_LIR_SHL_I64: case JIT_LIR_SHR_I64:
+            return rhs.as.i64 == 0;
+        case JIT_LIR_MUL_I64: return rhs.as.i64 == 1;
+        case JIT_LIR_AND_I64: return rhs.as.i64 == -1;
+        default: return false;
+    }
+}
+
 static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const bool* entry,
-                             int first, int last) {
+                             int first, int last, bool floating) {
     island->first_pc = first;
     island->last_pc = last;
     jit_lir_init(&island->lir, (uint32_t)sizeof(py_TValue), 16u);
@@ -638,8 +714,13 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
     const JitLirBlockId block = jit_lir_add_block(lir, JIT_INVALID_BLOCK, 1u,
                                                    JIT_LIR_BLOCK_ENTRY);
     lir->entry_block = block;
-    const JitTypeInfo type = jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+    const JitTypeInfo type = floating ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
+                                      : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+    const JitVRegClass bank = floating ? JIT_VREG_FPR : JIT_VREG_GPR;
     JitLirOperand cache[TINYJIT_MAX_REGS];
+    py_Type cache_types[TINYJIT_MAX_REGS] = {0};
+    TinyJitExpression expressions[TINYJIT_LIR_MAX_ISLAND];
+    int expression_count = 0;
     for(unsigned i = 0; i < TINYJIT_MAX_REGS; ++i) cache[i] = jit_lir_none();
 
     for(int pc = first; pc < last; ++pc) {
@@ -648,11 +729,28 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
         const unsigned dst = RBC_A(word);
         const unsigned lhs = RBC_B(word);
         const unsigned rhs = RBC_C(word);
+        const JitSourceLocation source = {pc, -1};
+        const JitImmediate zero = {0};
+        if(op == RBC_NOP) continue;
+        if(op == RBC_MOVE) {
+            if(dst >= code->nregs || lhs >= code->nregs ||
+               cache[lhs].kind == JIT_LIR_OPERAND_NONE) return false;
+            /* Store the cached scalar directly when its representation matches.
+             * A converted int still needs its original exact payload copied. */
+            JitImmediate from = {.i64 = (int64_t)lhs};
+            const uint32_t sync_kind = floating ? (cache_types[lhs] == tp_float ? 2u : 3u) : 0u;
+            jit_lir_emit(lir, block, JIT_LIR_SYNC_STATE, NULL, 0, &cache[lhs], 1,
+                         from, dst, sync_kind, 0, 0, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
+                         JIT_INVALID_LIR_STATE, source);
+            cache[dst] = cache[lhs];
+            cache_types[dst] = cache_types[lhs];
+            continue;
+        }
+        py_Type input_types[2] = {tp_int, tp_int};
+        if(floating && !profile_float_inputs(code, pc, op, input_types)) return false;
         int64_t divisor = 0;
         const bool const_divisor = island_const_divisor(code, entry, first, pc, op, rhs, &divisor);
         const bool immediate = is_arith_i8(op) || is_compare_i8(op) || const_divisor;
-        const JitSourceLocation source = {pc, -1};
-        const JitImmediate zero = {0};
         JitLirOperand inputs[2];
         const unsigned regs[2] = {lhs, rhs};
 
@@ -660,12 +758,13 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
            (!immediate && rhs >= code->nregs)) return false;
         for(int i = 0; i < (immediate ? 1 : 2); ++i) {
             const unsigned index = regs[i];
-            if(cache[index].kind == JIT_LIR_OPERAND_NONE) {
-                JitVRegId id = jit_lir_new_vreg(lir, JIT_VREG_GPR, type,
+            if(cache[index].kind == JIT_LIR_OPERAND_NONE || cache_types[index] != input_types[i]) {
+                JitVRegId id = jit_lir_new_vreg(lir, bank, type,
                                                  JIT_INVALID_VALUE);
                 cache[index] = jit_lir_vreg(id, type);
+                cache_types[index] = input_types[i];
                 jit_lir_emit(lir, block, JIT_LIR_INPUT, &cache[index], 1,
-                             NULL, 0, zero, index, 0, 0, 0,
+                             NULL, 0, zero, index, (uint32_t)input_types[i], 0, 0,
                              JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
                              JIT_INVALID_LIR_STATE, source);
             }
@@ -673,22 +772,38 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
         }
         if(immediate) inputs[1] = jit_lir_imm_i64(const_divisor ? divisor : (int8_t)rhs, type);
 
-        JitVRegId id = jit_lir_new_vreg(lir, JIT_VREG_GPR, type,
-                                         JIT_INVALID_VALUE);
-        JitLirOperand output = jit_lir_vreg(id, type);
-        const JitLirOpcode lir_op = is_compare(op) ? JIT_LIR_CMP_I64 : int_binary_lir(op);
+        const JitLirOpcode lir_op = floating ? float_binary_lir(op)
+                                    : is_compare(op) ? JIT_LIR_CMP_I64 : int_binary_lir(op);
         if(lir_op == JIT_LIR__COUNT) return false;
-        jit_lir_emit(lir, block, lir_op, &output, 1, inputs, 2,
-                     zero, (uint32_t)op, 0, 0, 0,
-                     JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
-                     JIT_INVALID_LIR_STATE, source);
+        JitLirOperand output = jit_lir_none();
+        if(!floating && int_identity(lir_op, inputs[1])) output = inputs[0];
+        for(int i = 0; output.kind == JIT_LIR_OPERAND_NONE && i < expression_count; i++) {
+            const TinyJitExpression* expr = &expressions[i];
+            if(expr->op == lir_op && (!is_compare(op) || expr->aux == (uint32_t)op) &&
+               same_island_value(expr->inputs[0], inputs[0]) &&
+               same_island_value(expr->inputs[1], inputs[1])) output = expr->output;
+        }
+        if(output.kind == JIT_LIR_OPERAND_NONE) {
+            const JitTypeInfo result_type = is_compare(op)
+                                               ? jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL) : type;
+            JitVRegId id = jit_lir_new_vreg(lir, is_compare(op) ? JIT_VREG_GPR : bank,
+                                          result_type, JIT_INVALID_VALUE);
+            output = jit_lir_vreg(id, result_type);
+            jit_lir_emit(lir, block, lir_op, &output, 1, inputs, 2,
+                         zero, (uint32_t)op, 0, 0, 0,
+                         JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
+                         JIT_INVALID_LIR_STATE, source);
+            expressions[expression_count++] = (TinyJitExpression){
+                lir_op, (uint32_t)op, {inputs[0], inputs[1]}, output};
+        }
 
-        /* aux: RegVM destination; aux2: 0 => int, 1 => bool. */
+        /* aux: RegVM destination; aux2: 0 => int, 1 => bool, 2 => float. */
         jit_lir_emit(lir, block, JIT_LIR_SYNC_STATE, NULL, 0, &output, 1,
-                     zero, dst, lir_op == JIT_LIR_CMP_I64 ? 1u : 0u, 0, 0,
+                     zero, dst, is_compare(op) ? 1u : floating ? 2u : 0u, 0, 0,
                      JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
                      JIT_INVALID_LIR_STATE, source);
-        cache[dst] = lir_op == JIT_LIR_CMP_I64 ? jit_lir_none() : output;
+        cache[dst] = is_compare(op) ? jit_lir_none() : output;
+        cache_types[dst] = floating ? tp_float : tp_int;
     }
     const JitImmediate zero = {0};
     jit_lir_emit(lir, block, JIT_LIR_RETURN, NULL, 0, NULL, 0,
@@ -697,14 +812,18 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
                  JIT_INVALID_LIR_STATE, (JitSourceLocation){last - 1, -1});
 
     char error[256];
-    if(!jit_lir_verify(lir, error, sizeof(error))) return false;
+    if(!jit_lir_verify(lir, error, sizeof(error))) {
+        jit_trace(NULL, "island pc=%d verification failed: %s", first, error);
+        return false;
+    }
     JitGraphColorConfig config;
     jit_graph_color_config_init(&config);
     config.gpr_scratch_count = TINYJIT_LIR_GPRS;
     config.reserved_gpr_scratch = TINYJIT_LIR_RESERVED_GPRS; /* R0/R1: emitter temporaries */
     config.gpr_saved_count = 3;
     config.reserved_gpr_saved = 3; /* S0-S2 hold registers, run state, entry PC. */
-    config.fpr_scratch_count = 0;
+    config.fpr_scratch_count = TINYJIT_LIR_FPRS;
+    config.reserved_fpr_scratch = TINYJIT_LIR_RESERVED_FPRS;
     config.fpr_saved_count = 0;
     config.tvalue_size = (uint32_t)sizeof(py_TValue);
     config.tvalue_alignment = (uint32_t)_Alignof(py_TValue);
@@ -722,7 +841,11 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
         applied = jit_regalloc_apply(lir, &result, error, sizeof(error));
     }
     jit_regalloc_result_destroy(&result);
-    return allocated && applied && jit_lir_verify(lir, error, sizeof(error));
+    if(!allocated || !applied || !jit_lir_verify(lir, error, sizeof(error))) {
+        jit_trace(NULL, "island pc=%d register allocation failed: %s", first, error);
+        return false;
+    }
+    return true;
 }
 
 static void free_lir_islands(TinyJitIsland* islands, int count) {
@@ -785,17 +908,34 @@ static bool prepare_lir_islands(const RegCode* code, const bool* entry, const ui
             pc += 2; /* never treat the payload word as an instruction */
             continue;
         }
-        if(kind[pc] != TINYJIT_SITE_ISLAND) {
+        if(kind[pc] != TINYJIT_SITE_ISLAND && kind[pc] != TINYJIT_SITE_FLOAT_ISLAND) {
             pc++;
             continue;
         }
         int first = pc;
+        bool numeric[TINYJIT_MAX_REGS] = {false};
         do {
+            const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
+            const RegOpcode current = RBC_OP(word);
+            if(current == RBC_MOVE) {
+                numeric[RBC_A(word)] = numeric[RBC_B(word)];
+            } else if(current != RBC_NOP) {
+                numeric[RBC_B(word)] = true;
+                int64_t divisor;
+                if(!is_arith_i8(current) && !is_compare_i8(current) &&
+                   !island_const_divisor(code, entry, first, pc, current, RBC_C(word), &divisor))
+                    numeric[RBC_C(word)] = true;
+                numeric[RBC_A(word)] = !is_compare(current);
+            }
             pc++;
-        } while(pc < length && pc - first < TINYJIT_LIR_MAX_ISLAND && !entry[pc] &&
-                kind[pc] == TINYJIT_SITE_ISLAND);
+            if(pc >= length || pc - first >= TINYJIT_LIR_MAX_ISLAND || entry[pc]) break;
+            const RegBytecode next = c11__getitem(RegBytecode, &code->code, pc);
+            if(kind[pc] != kind[first] && RBC_OP(next) != RBC_NOP &&
+               !(RBC_OP(next) == RBC_MOVE && numeric[RBC_B(next)])) break;
+        } while(true);
         TinyJitIsland* island = &islands[count];
-        if(!build_lir_island(island, code, entry, first, pc)) {
+        if(!build_lir_island(island, code, entry, first, pc,
+                             kind[first] == TINYJIT_SITE_FLOAT_ISLAND)) {
             free_lir_islands(islands, count + 1);
             return false;
         }
@@ -1005,6 +1145,17 @@ static bool emit_lir_int_binary(TinyJitEmitter* out, const JitLirFunction* lir,
     }
 }
 
+/* A scalar store kills a virtual alias only after its guards have succeeded. */
+static void emit_scalar_alias_clear(TinyJitEmitter* out, unsigned dst) {
+    for(int i = 0; i < out->ea->virtual_count; i++) {
+        const int bit = out->ea->virtuals[i].reg_bit[dst];
+        if(bit < 0) continue;
+        sljit_emit_op2(out->compiler, SLJIT_AND, SLJIT_MEM1(SLJIT_S1), RUN_MASK(i),
+                       SLJIT_MEM1(SLJIT_S1), RUN_MASK(i),
+                       SLJIT_IMM, (sljit_sw)~(UINT64_C(1) << bit));
+    }
+}
+
 static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
     const JitLirFunction* lir = &island->lir;
     const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, 0);
@@ -1031,16 +1182,25 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
             sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0,
                            SLJIT_MEM1(SLJIT_S0), field_offset(inst->aux, offsetof(py_TValue, type)));
             remember(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
-                                         SLJIT_IMM, tp_int), pc, true);
-            sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_S0),
-                           field_offset(inst->aux, offsetof(py_TValue, _i64)));
+                                         SLJIT_IMM, inst->aux2), pc, true);
+            if(defs[0].as.preg.bank == JIT_PHYS_FPR_SCRATCH) {
+                sljit_emit_fop1(c, inst->aux2 == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64,
+                                dst, 0, SLJIT_MEM1(SLJIT_S0),
+                                field_offset(inst->aux, offsetof(py_TValue, _f64)));
+            } else {
+                sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_S0),
+                               field_offset(inst->aux, offsetof(py_TValue, _i64)));
+            }
         } else if(inst->op == JIT_LIR_SPILL_LOAD) {
             if(inst->defs.count != 1 || inst->uses.count != 1) return false;
             sljit_s32 src;
             sljit_sw srcw;
             const sljit_s32 dst = lir_phys_reg(defs[0]);
             if(dst < 0 || !lir_source(lir, uses[0], &src, &srcw)) return false;
-            sljit_emit_op1(c, SLJIT_MOV, dst, 0, src, srcw);
+            if(defs[0].as.preg.bank == JIT_PHYS_FPR_SCRATCH)
+                sljit_emit_fop1(c, SLJIT_MOV_F64, dst, 0, src, srcw);
+            else
+                sljit_emit_op1(c, SLJIT_MOV, dst, 0, src, srcw);
         } else if(inst->op == JIT_LIR_SPILL_STORE) {
             if(inst->defs.count != 0 || inst->uses.count != 2 ||
                uses[0].kind != JIT_LIR_OPERAND_STACK_SLOT) return false;
@@ -1049,18 +1209,28 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
             if(!lir_source(lir, uses[1], &src, &srcw)) return false;
             const JitStackSlot* slot = c11__at(JitStackSlot, &lir->stack_slots,
                                                 uses[0].as.stack_slot);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), slot->offset,
-                           src, srcw);
-        } else if(inst->op == JIT_LIR_CMP_I64) {
+            if(uses[1].kind == JIT_LIR_OPERAND_PREG && uses[1].as.preg.bank == JIT_PHYS_FPR_SCRATCH)
+                sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_SP), slot->offset, src, srcw);
+            else
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), slot->offset, src, srcw);
+        } else if(inst->op == JIT_LIR_CMP_I64 || inst->op == JIT_LIR_CMP_F64) {
             if(inst->defs.count != 1 || inst->uses.count != 2) return false;
             const sljit_s32 dst = lir_phys_reg(defs[0]);
             sljit_s32 lhs, rhs;
             sljit_sw lhsw, rhsw;
             if(dst < 0 || !lir_source(lir, uses[0], &lhs, &lhsw) ||
                !lir_source(lir, uses[1], &rhs, &rhsw)) return false;
-            sljit_s32 cond = compare_condition((RegOpcode)inst->aux);
+            const bool floating = inst->op == JIT_LIR_CMP_F64;
+            if(floating && rhs == SLJIT_IMM) {
+                sljit_emit_fset64(c, SLJIT_FR0, (sljit_f64)rhsw);
+                rhs = SLJIT_FR0;
+                rhsw = 0;
+            }
+            sljit_s32 cond = floating ? float_compare_condition((RegOpcode)inst->aux)
+                                      : compare_condition((RegOpcode)inst->aux);
             if(cond < 0) return false;
-            struct sljit_jump* yes = sljit_emit_cmp(c, cond, lhs, lhsw, rhs, rhsw);
+            struct sljit_jump* yes = floating ? sljit_emit_fcmp(c, cond, lhs, lhsw, rhs, rhsw)
+                                              : sljit_emit_cmp(c, cond, lhs, lhsw, rhs, rhsw);
             sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_IMM, 0);
             struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
             struct sljit_label* yes_label = sljit_emit_label(c);
@@ -1072,15 +1242,51 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
             sljit_set_label(done, end_label);
         } else if(inst->op == JIT_LIR_SYNC_STATE) {
             if(inst->defs.count != 0 || inst->uses.count != 1 ||
-               inst->aux >= TINYJIT_MAX_REGS || inst->aux2 > 1u) return false;
+               inst->aux >= TINYJIT_MAX_REGS || inst->aux2 > 3u) return false;
+            emit_scalar_alias_clear(out, inst->aux);
+            if(inst->aux2 == 3u) {
+                emit_copy_value(c, inst->aux, (unsigned)inst->imm.i64);
+                continue;
+            }
             sljit_s32 src;
             sljit_sw srcw;
             if(!lir_source(lir, uses[0], &src, &srcw)) return false;
-            if(inst->aux2) {
+            if(inst->aux2 == 2u) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(inst->aux, 0),
+                               SLJIT_IMM, scalar_header_word(tp_float));
+                sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
+                                field_offset(inst->aux, offsetof(py_TValue, _f64)), src, srcw);
+            } else if(inst->aux2) {
                 emit_store_bool(c, inst->aux, src, srcw);
             } else {
                 emit_store_int(c, inst->aux, src, srcw);
             }
+        } else if(inst->op >= JIT_LIR_ADD_F64 && inst->op <= JIT_LIR_DIV_F64) {
+            if(inst->defs.count != 1 || inst->uses.count != 2) return false;
+            const sljit_s32 dst = lir_phys_reg(defs[0]);
+            sljit_s32 lhs, rhs;
+            sljit_sw lhsw, rhsw;
+            if(dst < 0 || !lir_source(lir, uses[0], &lhs, &lhsw) ||
+               !lir_source(lir, uses[1], &rhs, &rhsw)) return false;
+            if(rhs == SLJIT_IMM) {
+                sljit_emit_fset64(c, SLJIT_FR0, (sljit_f64)rhsw);
+                rhs = SLJIT_FR0;
+                rhsw = 0;
+            }
+            sljit_s32 operation;
+            switch(inst->op) {
+                case JIT_LIR_ADD_F64: operation = SLJIT_ADD_F64; break;
+                case JIT_LIR_SUB_F64: operation = SLJIT_SUB_F64; break;
+                case JIT_LIR_MUL_F64: operation = SLJIT_MUL_F64; break;
+                default:
+                    operation = SLJIT_DIV_F64;
+                    /* Both signed zeros raise in Python; NaN must remain unordered. */
+                    sljit_emit_fset64(c, SLJIT_FR1, 0.0);
+                    remember(out, sljit_emit_fcmp(c, SLJIT_ORDERED_EQUAL,
+                                                  rhs, rhsw, SLJIT_FR1, 0), pc, true);
+                    break;
+            }
+            sljit_emit_fop2(c, operation, dst, 0, lhs, lhsw, rhs, rhsw);
         } else if(!emit_lir_int_binary(out, lir, inst, pc)) {
             return false;
         }
@@ -1190,6 +1396,29 @@ static void emit_truthy_input(TinyJitEmitter* out, unsigned reg, int pc) {
     sljit_set_label(join_generic, done);
 }
 
+/* Load either an exact int or float as F64; return the jump to generic dispatch. */
+static struct sljit_jump* emit_number_input(TinyJitEmitter* out, unsigned reg, sljit_s32 dst) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(reg, offsetof(py_TValue, type)));
+    struct sljit_jump* floating = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_float);
+    struct sljit_jump* generic = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
+    sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, dst, 0, SLJIT_MEM1(SLJIT_S0),
+                    field_offset(reg, offsetof(py_TValue, _i64)));
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* load_float = sljit_emit_label(c);
+    sljit_emit_fop1(c, SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_S0),
+                    field_offset(reg, offsetof(py_TValue, _f64)));
+    struct sljit_label* after = sljit_emit_label(c);
+    if(floating == NULL || generic == NULL || done == NULL || load_float == NULL || after == NULL) {
+        out->failed = true;
+        return NULL;
+    }
+    sljit_set_label(floating, load_float);
+    sljit_set_label(done, after);
+    return generic;
+}
+
 static void emit_cmp_branch(TinyJitEmitter* out, RegOpcode op,
                             RegBytecode inst, RegBytecode ext, int pc) {
     struct sljit_compiler* c = out->compiler;
@@ -1202,8 +1431,8 @@ static void emit_cmp_branch(TinyJitEmitter* out, RegOpcode op,
                                ? condition : invert_condition(condition);
     const int target = pc + 1 + RBC_SBX(ext);
     const int other = pc + 2 + RBC_A(ext);
-    /* Ints compare inline; other operands (None, objects, floats, strings) go
-     * through the interpreter's comparison without leaving native code. */
+    /* Ints compare without conversion. Mixed/float pairs have a second native
+     * path; other operands use the interpreter's comparison in place. */
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(a, offsetof(py_TValue, type)));
     struct sljit_jump* slow_a = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
@@ -1228,6 +1457,29 @@ static void emit_cmp_branch(TinyJitEmitter* out, RegOpcode op,
     }
     sljit_set_label(slow_a, slow);
     if(slow_b != NULL) sljit_set_label(slow_b, slow);
+    /* The integer path above preserves all 64 bits. Only mixed/float pairs
+     * reach here, matching the interpreter's conversion semantics. */
+    struct sljit_jump* generic_a = emit_number_input(out, a, SLJIT_FR0);
+    struct sljit_jump* generic_b = NULL;
+    if(imm) sljit_emit_fset64(c, SLJIT_FR1, (sljit_f64)(int8_t)b);
+    else generic_b = emit_number_input(out, b, SLJIT_FR1);
+    const sljit_s32 float_condition = float_compare_condition(compare_from_code(mode));
+    const sljit_s32 float_test = (mode & REG_CMP_BRANCH_TRUE) != 0
+                                    ? float_condition : (float_condition ^ 1);
+    struct sljit_jump* float_skip = sljit_emit_fcmp(c, float_test ^ 1,
+                                                   SLJIT_FR0, 0, SLJIT_FR1, 0);
+    emit_branch(out, pc, target);
+    struct sljit_label* float_other = sljit_emit_label(c);
+    emit_branch(out, pc, other);
+    struct sljit_label* generic = sljit_emit_label(c);
+    if(out->failed || float_condition < 0 || float_skip == NULL || float_other == NULL ||
+       generic == NULL || generic_a == NULL || (!imm && generic_b == NULL)) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(float_skip, float_other);
+    sljit_set_label(generic_a, generic);
+    if(generic_b != NULL) sljit_set_label(generic_b, generic);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
@@ -1306,7 +1558,6 @@ static void emit_range_iteration(TinyJitEmitter* out, RegBytecode inst, int pc) 
 /* ------------------------------------------------------------------------ */
 
 #define IC_FIELD(field) ((sljit_sw)offsetof(RegInlineCache, field))
-#define RUN_FIELD(field) ((sljit_sw)offsetof(TinyJitRun, field))
 
 /* A failed IC guard runs the interpreter's implementation and stays native. */
 static void ic_miss(TinyJitEmitter* out, struct sljit_jump* jump, int pc) {
@@ -1593,6 +1844,7 @@ static sljit_sw SLJIT_FUNC tinyjit_helper_step(TinyJitRun* run, sljit_sw pc, Reg
 
 static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
                             int32_t start_pc, RegJitExit* exit, void* userdata);
+static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv);
 
 /* The common Python -> Python native call avoids the interpreter call-cache,
  * shadow-frame allocator and dispatch setup. The callee still has a complete
@@ -1610,7 +1862,20 @@ static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStep
 #if PK_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
-       ) return tinyjit_helper_step(run, pc, step);
+       ) {
+        /* native_construct validates the live class, __new__/__init__, hooks,
+         * tracing and stack budgets before allocating anything. Keep this
+         * dispatch off the common Python-function path. */
+        if(RBC_C(inst) == 0 && callbase->type == tp_type && py_isnil(callbase + 1) &&
+           native_construct(vm, py_totype(callbase), RBC_B(inst), callbase + 2)) {
+            *callbase = vm->last_retval;
+            run->caches = (RegInlineCache*)run->code->inline_caches.data;
+            run->type_version = vm->type_version;
+            run->helper_calls++;
+            return 1;
+        }
+        return tinyjit_helper_step(run, pc, step);
+    }
     Function* fn = py_touserdata(callbase);
     FuncDecl* decl = fn->decl;
     RegCode* code = decl->regcode;
@@ -1703,11 +1968,70 @@ static bool trivial_callee_result(FuncDecl* decl, py_TValue* out) {
 
 static void emit_helper_call(TinyJitEmitter* out, int pc);
 
+enum { INLINE_UNKNOWN, INLINE_ARGUMENT, INLINE_INTEGER, INLINE_RESULT };
+typedef struct TinyInlineValue {
+    int kind;
+    int argument;
+    py_i64 integer;
+} TinyInlineValue;
+
+typedef struct TinyInlinePlan {
+    TinyInlineValue result;
+    TinyInlineValue lhs, rhs;
+    sljit_s32 operation;
+} TinyInlinePlan;
+
+/* A bounded, effect-free leaf: argument forwarding or one integer operation.
+ * Symbolically follow moves so call-window temporaries do not hide the body.
+ * Speculation never writes the caller's result until all guards have passed. */
+static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
+    RegCode* rc = RegVM__ensure_code(decl);
+    if(rc == NULL || rc->code.length > 32 || rc->nregs > TINYJIT_MAX_REGS) return false;
+    TinyInlineValue values[TINYJIT_MAX_REGS] = {0};
+    for(int i = 0; i < decl->args.length; i++)
+        values[i] = (TinyInlineValue){INLINE_ARGUMENT, i, 0};
+    memset(plan, 0, sizeof(*plan));
+    for(int pc = 0; pc < rc->code.length; pc++) {
+        const RegBytecode inst = c11__getitem(RegBytecode, &rc->code, pc);
+        const RegOpcode op = RBC_OP(inst);
+        const unsigned a = RBC_A(inst), b = RBC_B(inst), d = RBC_C(inst);
+        switch(op) {
+            case RBC_NOP: break;
+            case RBC_CHECK_BOUND: if(values[a].kind == INLINE_UNKNOWN) return false; break;
+            case RBC_MOVE: values[a] = values[b]; break;
+            case RBC_LOAD_I16: values[a] = (TinyInlineValue){INLINE_INTEGER, 0, RBC_SBX(inst)}; break;
+            case RBC_LOAD_CONST: {
+                const py_TValue* value = c11__at(py_TValue, &decl->code.consts, RBC_BX(inst));
+                if(value->type != tp_int) return false;
+                values[a] = (TinyInlineValue){INLINE_INTEGER, 0, value->_i64};
+                break;
+            }
+            case RBC_RETURN:
+                plan->result = values[a];
+                return plan->result.kind != INLINE_UNKNOWN &&
+                       (plan->operation == 0 || plan->result.kind == INLINE_RESULT);
+            default: {
+                const JitLirOpcode arith = int_binary_lir(op);
+                if(plan->operation != 0 || (arith != JIT_LIR_ADD_I64 &&
+                   arith != JIT_LIR_SUB_I64 && arith != JIT_LIR_MUL_I64)) return false;
+                plan->lhs = values[b];
+                plan->rhs = is_arith_i8(op) ? (TinyInlineValue){INLINE_INTEGER, 0, (int8_t)d} : values[d];
+                if(plan->lhs.kind == INLINE_UNKNOWN || plan->rhs.kind == INLINE_UNKNOWN) return false;
+                plan->operation = arith == JIT_LIR_ADD_I64 ? SLJIT_ADD
+                                      : arith == JIT_LIR_SUB_I64 ? SLJIT_SUB : SLJIT_MUL;
+                values[a] = (TinyInlineValue){INLINE_RESULT, 0, 0};
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 /*
  * CALL[_IC] A, B, 0 whose call cache names a plain Python function with a
  * trivial body: when R[A] is still a function of that exact FuncDecl (retained
  * by the compiled code, so the identity cannot be recycled), with the cached
- * arity and no tracer, write the constant result. Anything else runs the
+ * arity and no tracer, emit the constant or bounded pure leaf body. Anything else runs the
  * ordinary call helper. Returns false when the site does not qualify.
  */
 static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
@@ -1730,10 +2054,13 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     else if(decl->args.length == (int)argc + 1) bound = true;
     else return false;
     py_TValue result;
-    if(!trivial_callee_result(decl, &result)) return false;
+    const bool constant = trivial_callee_result(decl, &result);
+    TinyInlinePlan plan;
+    if(!constant && !inline_leaf_plan(decl, &plan)) return false;
 
     struct sljit_compiler* c = out->compiler;
-    struct sljit_jump* fail[5];
+    struct sljit_jump* fail[12];
+    int fail_count = 5;
     const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(a, offsetof(py_TValue, type)));
@@ -1752,10 +2079,52 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
     fail[4] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                              (sljit_sw)offsetof(VM, trace_info.func), SLJIT_IMM, 0);
-    emit_template(c, a, &result);
+    if(!constant) {
+        /* Preserve CALL's GC safepoint, including Python debug callbacks. */
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
+        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0);
+        /* Inlining must still respect the call's recursion/value-stack limits. */
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
+        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
+                       (code->nregs + (bound ? 1 : 2) + decl->regcode->nregs) * sizeof(py_TValue));
+        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
+                                           SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end));
+#if PK_ENABLE_WATCHDOG
+        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                           offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0);
+#endif
+        const unsigned base = a + (bound ? 1 : 2);
+        if(plan.operation != 0) {
+            const TinyInlineValue inputs[2] = {plan.lhs, plan.rhs};
+            for(int i = 0; i < 2; i++) {
+                if(inputs[i].kind == INLINE_ARGUMENT) {
+                    const unsigned reg = base + inputs[i].argument;
+                    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0),
+                                   field_offset(reg, offsetof(py_TValue, type)));
+                    fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, tp_int);
+                    emit_load_int(c, reg, SLJIT_R(i));
+                } else {
+                    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R(i), 0, SLJIT_IMM, inputs[i].integer);
+                }
+            }
+            sljit_emit_op2(c, plan.operation | SLJIT_SET_OVERFLOW, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+            fail[fail_count++] = sljit_emit_jump(c, SLJIT_OVERFLOW);
+            emit_store_int(c, a, SLJIT_R0, 0);
+        } else if(plan.result.kind == INLINE_ARGUMENT) {
+            emit_copy_value(c, a, base + plan.result.argument);
+        } else {
+            emit_store_int(c, a, SLJIT_IMM, plan.result.integer);
+        }
+    } else {
+        emit_template(c, a, &result);
+    }
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* slow = sljit_emit_label(c);
-    for(int i = 0; i < 5; i++) {
+    for(int i = 0; i < fail_count; i++) {
         if(fail[i] == NULL) {
             out->failed = true;
             return true;
@@ -1793,6 +2162,52 @@ static void emit_iter_helper(TinyJitEmitter* out, RegBytecode inst, int pc) {
                     pc, TINYJIT_TARGET_ERROR);
     emit_conditionally_branch(out, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2,
                               pc, pc + RBC_SBX(inst));
+}
+
+/* Exact sequence iterators hold their owner in slot 0. Reload list data and
+ * length on every step: Python code in the body may resize or clear the list. */
+static void emit_sequence_iteration(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned a = RBC_A(inst);
+    const bool list = RBC_OP(inst) == RBC_FOR_LIST;
+    const sljit_sw ud = offsetof(PyObject, flex) + sizeof(py_TValue);
+    const sljit_sw index = ud + (list ? offsetof(list_iterator, index) : offsetof(tuple_iterator, index));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(a, offsetof(py_TValue, type)));
+    struct sljit_jump* wrong_type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
+                                                   SLJIT_IMM, list ? tp_list_iterator : tp_tuple_iterator);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(a, offsetof(py_TValue, _obj)));
+    struct sljit_jump* wrong_slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32,
+                                                    SLJIT_MEM1(SLJIT_R0), offsetof(PyObject, slots),
+                                                    SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), index);
+    if(list) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), ud + offsetof(list_iterator, vec));
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), offsetof(List, length));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), offsetof(List, data));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R0), ud + offsetof(tuple_iterator, length));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), ud + offsetof(tuple_iterator, p));
+    }
+    emit_conditionally_branch(out, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R3, 0,
+                              pc, pc + RBC_SBX(inst));
+    sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), index, SLJIT_R1, 0, SLJIT_IMM, 1);
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
+    emit_load_value(c, a + 1, SLJIT_R2, 0);
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(wrong_type == NULL || wrong_slots == NULL || done == NULL || slow == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(wrong_type, slow);
+    sljit_set_label(wrong_slots, slow);
+    emit_iter_helper(out, inst, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_iter_unpack_step(TinyJitRun* run, sljit_sw pc) {
@@ -1913,7 +2328,6 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
 /* the unoptimized state.                                                    */
 /* ------------------------------------------------------------------------ */
 
-#define RUN_MASK(index) (RUN_FIELD(masks) + (sljit_sw)(index) * (sljit_sw)sizeof(sljit_sw))
 
 /* Create virtual `index` for real into every register that names it. */
 static void materialize_virtual(TinyJitRun* run, int index) {
@@ -2230,19 +2644,7 @@ static bool emit_instructions(TinyJitEmitter* out,
     for(int pc = 0; pc < code->code.length; pc++) {
         if(island_index < island_count && islands[island_index].first_pc == pc) {
             const TinyJitIsland* island = &islands[island_index];
-            /*
-             * Registers an island overwrites stop naming virtual objects at its
-             * start: island instructions only do integer arithmetic, so nothing
-             * between there and the write can observe them.
-             */
-            struct sljit_label* head = NULL;
-            if(out->ea->virtual_count > 0) {
-                head = sljit_emit_label(c);
-                if(head == NULL) return false;
-                emit_alias_clears(out, island->first_pc, island->last_pc);
-            }
             if(!emit_lir_island(out, island)) return false;
-            if(head != NULL) out->blocks[island->first_pc] = head;
             pc = island->last_pc - 1;
             island_index++;
             continue;
@@ -2275,7 +2677,7 @@ static bool emit_instructions(TinyJitEmitter* out,
             continue;
         }
         /* Every island site belongs to an island; reaching one here is a bug. */
-        if(out->kind[pc] == TINYJIT_SITE_ISLAND) return false;
+        if(out->kind[pc] == TINYJIT_SITE_ISLAND || out->kind[pc] == TINYJIT_SITE_FLOAT_ISLAND) return false;
         if(out->kind[pc] == TINYJIT_SITE_HELPER) {
             if((op == RBC_CALL || op == RBC_CALL_IC) && emit_trivial_call(out, inst, pc)) {
                 if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
@@ -2291,7 +2693,8 @@ static bool emit_instructions(TinyJitEmitter* out,
                 pc++;
                 continue;
             }
-            if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
+            if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) emit_sequence_iteration(out, inst, pc);
+            else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
             else emit_helper_call(out, pc);
             if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
             continue;
@@ -2439,6 +2842,7 @@ static void jit_trace_dump(const FuncDecl* decl, const RegCode* code, const uint
         const char* how = site != NULL && site->action == JIT_EA_BUILD ? "  <virtual: allocation removed>"
                           : kind[pc] == TINYJIT_SITE_VIRTUAL ? "  <virtual: scalar use>"
                           : kind[pc] == TINYJIT_SITE_ISLAND ? "  <island>"
+                          : kind[pc] == TINYJIT_SITE_FLOAT_ISLAND ? "  <float island>"
                           : kind[pc] == TINYJIT_SITE_EXIT  ? "  <side exit>"
                           : kind[pc] == TINYJIT_SITE_HELPER ? "  <helper call>"
                           : is_cached_op(op)               ? "  <shared IC + helper slow path>"
@@ -2495,7 +2899,8 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         kind[pc] = (uint8_t)classify_site(code, pc, op);
         if(kind[pc] == TINYJIT_SITE_EXIT) {
             side_exit_sites++;
-        } else if(is_native_work(op) || is_cached_op(op) || is_helper_op(op)) {
+        } else if(is_native_work(op) || is_cached_op(op) || is_helper_op(op) ||
+                  kind[pc] == TINYJIT_SITE_FLOAT_ISLAND || kind[pc] == TINYJIT_SITE_HELPER) {
             /* A helper call keeps the rest of the function native. */
             has_native_work = true;
             if(kind[pc] == TINYJIT_SITE_HELPER) {
@@ -2625,7 +3030,8 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
      * saved registers: S0 = RegVM registers, S1 = TinyJitRun*, S2 = entry PC.
      */
     sljit_emit_enter(out.compiler, 0, SLJIT_ARGS3(W, P, P, W),
-                     TINYJIT_LIR_GPRS, 3, (sljit_s32)max_stack_bytes);
+                     TINYJIT_LIR_GPRS | SLJIT_ENTER_FLOAT(TINYJIT_LIR_FPRS),
+                     3, (sljit_s32)max_stack_bytes);
     if(sljit_get_compiler_error(out.compiler) != SLJIT_SUCCESS) goto failure;
     /* Function entry uses PC 0; loop JIT requests enter at a hot loop header. */
     for(int pc = 0; pc < code->code.length; pc++) {

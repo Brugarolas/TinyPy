@@ -1127,7 +1127,7 @@ static bool reg_binary(VM* self,
         }
     }
 
-    if((op == RBC_ADD || op == RBC_SUB || op == RBC_MUL ||
+    if((op == RBC_ADD || op == RBC_SUB || op == RBC_MUL || op == RBC_TRUEDIV ||
         (op >= RBC_CMP_LT && op <= RBC_CMP_GE)) &&
        reg_isnum(lhs) && reg_isnum(rhs)) {
         py_f64 a = reg_tof64(lhs);
@@ -1136,6 +1136,10 @@ static bool reg_binary(VM* self,
             case RBC_ADD: py_newfloat(out, a + b); return true;
             case RBC_SUB: py_newfloat(out, a - b); return true;
             case RBC_MUL: py_newfloat(out, a * b); return true;
+            case RBC_TRUEDIV:
+                if(b == 0.0) break; /* Preserve the ordinary exception and source location. */
+                py_newfloat(out, a / b);
+                return true;
             case RBC_CMP_LT: py_newbool(out, a < b); return true;
             case RBC_CMP_LE: py_newbool(out, a <= b); return true;
             case RBC_CMP_EQ: py_newbool(out, a == b); return true;

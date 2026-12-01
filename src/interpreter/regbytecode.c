@@ -1487,6 +1487,32 @@ static void optimize_superinstructions(RegCode* code) {
 
     RegBytecode* words = (RegBytecode*)code->code.data;
 
+    /* Forward single-use temporary copies into their immediate consumer.
+     * Work backwards to collapse MOVE chains. Locals remain materialized for
+     * inspection, and neither branch targets nor helper calls are crossed.
+     * Temp registers are block-local (the same rule as the immediate fold).
+     */
+    for(int32_t pc = code->code.length - 2; pc >= 0; pc--) {
+        const RegBytecode move = words[pc];
+        if(RBC_OP(move) != RBC_MOVE || RBC_A(move) < code->temp_base) continue;
+        int32_t next = pc + 1;
+        while(next < code->code.length && !target[next] && RBC_OP(words[next]) == RBC_NOP) next++;
+        if(next >= code->code.length || target[next]) continue;
+        const RegBytecode use = words[next];
+        const RegOpcode op = RBC_OP(use);
+        const bool binary = op >= RBC_ADD && op <= RBC_CMP_GE;
+        if(!binary && op != RBC_MOVE) continue;
+        const uint8_t tmp = RBC_A(move), src = RBC_B(move);
+        uint8_t b = RBC_B(use), c = RBC_C(use);
+        if(b != tmp && (!binary || c != tmp)) continue;
+        if(temp_has_later_block_use(code, target, next + 1, tmp)) continue;
+        if(b == tmp) b = src;
+        if(binary && c == tmp) c = src;
+        words[next] = RBC_ABC(op, RBC_A(use), b, c);
+        words[pc] = RBC_ABC(RBC_NOP, 0, 0, 0);
+        code->superinstruction_count++;
+    }
+
     /* Fold a temporary small-int load into the immediately consuming operation. */
     for(int32_t pc = 0; pc + 1 < code->code.length; pc++) {
         RegBytecode load = words[pc];

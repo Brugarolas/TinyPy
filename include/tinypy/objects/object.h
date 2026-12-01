@@ -43,11 +43,21 @@ int PyObject__namespace_length(PyObject* self);
 
 void PyObject__dtor(PyObject* self);
 
+/* Exact immutable byte/string payloads cannot contain Python references.
+ * Keep tracking flags unchanged: gc.track() and objects with C-API slots retain
+ * their existing behavior. Subclasses may have attributes and are never skipped.
+ */
+static inline bool PyObject__gc_has_children(const PyObject* self) {
+    return self->slots != 0 || (self->type != tp_str && self->type != tp_bytes);
+}
+
 #define pk__mark_value(val)                                                                        \
     if((val)->is_ptr) {                                                                            \
         PyObject* obj = (val)->_obj;                                                               \
         if(!(obj->gc_marked & 0b01)) {                                                             \
             obj->gc_marked |= 0b01;                                                                \
-            if(!(obj->gc_marked & 0b10)) { c11_vector__push(PyObject*, p_stack, obj); }            \
+            if(!(obj->gc_marked & 0b10) && PyObject__gc_has_children(obj)) {                       \
+                c11_vector__push(PyObject*, p_stack, obj);                                        \
+            }                                                                                    \
         }                                                                                          \
     }

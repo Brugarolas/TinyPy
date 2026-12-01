@@ -119,19 +119,6 @@ void ShapeStorage__delete(ShapeStorage* self) {
     if(self != NULL && !self->is_inline) py_free(self);
 }
 
-Shape* ShapeStorage__shape(const ShapeStorage* self) {
-    return self != NULL ? self->shape : NULL;
-}
-
-uint16_t ShapeStorage__slot_count(const ShapeStorage* self) {
-    return self != NULL && self->shape != NULL ? self->shape->slot_count : 0;
-}
-
-py_Ref ShapeStorage__slot(ShapeStorage* self, uint16_t slot) {
-    if(self == NULL || self->shape == NULL || slot >= self->shape->slot_count) return NULL;
-    return &self->values[slot];
-}
-
 py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name) {
     if(self == NULL) return NULL;
     int slot = Shape__lookup(self->shape, name);

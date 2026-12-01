@@ -756,14 +756,14 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
             PyObject* obj = c11__getitem(PyObject*, &self->small_objects.old_objects, i);
             assert(obj->type != 0 && (obj->gc_marked & PK_GC_OLD));
             obj->gc_marked |= PK_GC_MARKED;
-            if(!(obj->gc_marked & PK_GC_UNTRACKED))
+            if(!(obj->gc_marked & PK_GC_UNTRACKED) && PyObject__gc_has_children(obj))
                 c11_vector__push(PyObject*, p_stack, obj);
         }
         for(int i = 0; i < self->large_objects.length; i++) {
             PyObject* obj = c11__getitem(PyObject*, &self->large_objects, i);
             if(!(obj->gc_marked & PK_GC_OLD)) continue;
             obj->gc_marked |= PK_GC_MARKED;
-            if(!(obj->gc_marked & PK_GC_UNTRACKED))
+            if(!(obj->gc_marked & PK_GC_UNTRACKED) && PyObject__gc_has_children(obj))
                 c11_vector__push(PyObject*, p_stack, obj);
         }
     }
@@ -835,8 +835,8 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
             uint16_t count = ShapeStorage__slot_count(storage);
             work += count;
             for(uint16_t i = 0; i < count; i++) {
-                py_Ref value = ShapeStorage__slot(storage, i);
-                if(value != NULL && !py_isnil(value)) pk__mark_value(value);
+                py_Ref value = &storage->values[i];
+                pk__mark_value(value);
             }
         }
 

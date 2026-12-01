@@ -73,9 +73,16 @@ ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root);
 ShapeStorage* ShapeObject__storage(PyObject* object);
 ShapeStorage** ShapeObject__storage_ref(PyObject* object);
 void ShapeStorage__delete(ShapeStorage* self);
-Shape* ShapeStorage__shape(const ShapeStorage* self);
-uint16_t ShapeStorage__slot_count(const ShapeStorage* self);
-py_Ref ShapeStorage__slot(ShapeStorage* self, uint16_t slot);
+static inline Shape* ShapeStorage__shape(const ShapeStorage* self) {
+    return self != NULL ? self->shape : NULL;
+}
+static inline uint16_t ShapeStorage__slot_count(const ShapeStorage* self) {
+    return self != NULL && self->shape != NULL ? self->shape->slot_count : 0;
+}
+static inline py_Ref ShapeStorage__slot(ShapeStorage* self, uint16_t slot) {
+    if(self == NULL || self->shape == NULL || slot >= self->shape->slot_count) return NULL;
+    return &self->values[slot];
+}
 py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name);
 void ShapeStorage__set(ShapeArena* arena, ShapeStorage** self, py_Name name, py_Ref value);
 bool ShapeStorage__del(ShapeStorage* self, py_Name name);

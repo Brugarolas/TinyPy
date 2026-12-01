@@ -8,7 +8,7 @@ This is the JIT that actually runs today. Build it with `--jit on` (requires `--
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
 ```
 
-Pipeline: `RegVM register bytecode -> integer LIR islands -> graph coloring -> SLJIT`.
+Pipeline: `RegVM register bytecode -> numeric LIR islands -> graph coloring -> SLJIT`.
 
 The optional scalar-recursion entry (`src/jit/scalar.c`) performs forward type
 dataflow on acyclic bytecode paths and emits direct native self calls with
@@ -30,6 +30,15 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   `INT64_MIN` operands deopt), `& | ^ << >>` (shift counts outside `[0, 63]` deopt), all int comparisons
   and fused compare-branches, int/bool truthiness branches, `for ... in range(...)` (iterates the
   `RangeIterator` in place), constants, moves, `CHECK_BOUND`, returns and `not` on int/bool.
+- **Sequence iteration**: exact list/tuple iterators advance directly in native code. Lists reload their
+  backing buffer and length on every step, preserving mutations and reallocations in the loop body.
+  Other iterator types use the shared helper; loop polling remains active.
+- **Floating point**: profiled exact int/float pairs compile `+ - * /` and comparisons to F64 LIR,
+  with integer conversion, FPR graph coloring and spill loads/stores. Guards preserve generic operators
+  and result types; division by either signed zero resumes at the original instruction. Comparisons
+  use explicit ordered/unordered conditions, including fused branches, to preserve NaN semantics.
+  Integer-only comparisons retain their full 64-bit precision. No floating-point reassociation or
+  algebraic identities are applied.
 - **List accesses**: `LOAD_SUBSCR` / `STORE_SUBSCR` use exact-list and integer
   guards, negative-index normalization and bounds checks. Canonical builtin
   methods and `type_version` are checked; custom methods, slices and errors go
@@ -49,6 +58,10 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   exit (`REG_JIT_EXIT_ERROR`) and unwinds exactly like the interpreter's `REG_FAIL`, with the same traceback.
   After a helper call the per-entry state the callee may have changed (inline cache array, `type_version`) is
   refreshed.
+- **Pure leaf inlining**: simple positional calls can inline argument forwarding or one integer
+  addition, subtraction or multiplication, including bound methods. Exact declaration, arity, argument
+  types, overflow, tracing/watchdog, GC safepoint and recursion/value-stack guards retain the ordinary
+  call path when required. The callee declaration remains alive for the lifetime of the compiled caller.
 - **Shared inline caches**: `LOAD_GLOBAL`, `LOAD_NONLOCAL` (closure-free functions), `LOAD_ATTR` (shape slot),
   `STORE_ATTR` (shape slot / transition) and `LOAD_METHOD` (bound method; shaped objects at the shape verified
   not to shadow it) have a native fast path that reads the RegVM's own `RegInlineCache` for the site. A failed
@@ -77,8 +90,9 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   `tests/jit/escape_semantics.py` and `tests/jit/escape_paths.py` cover deopts mid-lifetime, introspection,
   identity, field writes then materialization, class changes, `len` shadowing, path-dependent aliases,
   loop-carried values, GC of slots held only by the save area and genuine escapes.
-- **Side exits**: every remaining opcode (dicts, floats, iteration over lists, ...) returns to the interpreter at that
-  PC. The interpreter executes it and re-enters native code at the next hot loop header. Entries that return 32
+- **Side exits**: unsupported opcodes return to the interpreter at that PC. Supported generic arithmetic,
+  container operations and remaining iterator types use RegVM helpers while staying in native code. After a side exit the
+  interpreter executes the instruction and re-enters native code at the next hot loop header. Entries that return 32
   times in a row without completing a backedge, a helper call or a return are disabled for that PC.
 - **Polling**: native loops return to the interpreter every 4096 backedges (`TINYJIT_LOOP_FUEL`).
 - **Call fast path in the RegVM**: a `PY_SIMPLE` call cache hit pushes the callee frame and, when the callee is
@@ -90,8 +104,8 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   `exec()`) is freed. Code that is still executing further up the C stack (`TinyJitCode::active`) is never
   recompiled away or evicted.
 - **Shared profiling**: the RegVM collects per-op feedback only while a function is still cold (it stops once
-  the function is compiled). The JIT uses it: int sites whose profile/quickening says "float" and caches that
-  mostly miss stay interpreted instead of compiling guards that always fail. Entries the JIT gives up on are
+  the function is compiled). The JIT uses it to select integer/F64 islands or generic helpers; caches that
+  mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
 ## Object shapes
@@ -135,12 +149,12 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 
 Not done yet (in priority order):
 
-1. Float arithmetic in islands (needs FPR allocation; the allocator already models FPR banks).
-2. General inlining or a native calling convention for small object methods.
-   Scalar self-recursion and field-only constructors now bypass most call setup,
-   but ordinary calls still initialize a rooted register window and Python frame.
+1. Extend float coverage beyond `+ - * /` and comparisons (floor division, modulo, negation).
+2. Extend inlining beyond pure leaf functions to larger bodies and object field accesses.
+   Scalar self-recursion, field-only constructors and small pure leaves bypass most call setup,
+   but remaining calls still initialize a rooted register window and Python frame.
 3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
-   iteration over lists/dicts, generic binary operators); they no longer side-exit, but still pay a call.
+   iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
 4. Partial escape analysis: today an object that escapes on any path stays a real allocation everywhere;
    materializing it only at the escaping instruction would keep the other paths allocation-free. Also
    item stores on virtual lists (`xs[0] = v`) and field additions/deletions on virtual objects.
@@ -148,7 +162,185 @@ Not done yet (in priority order):
    RegVM -> MIR frontend (`include/tinypy/jit/reg_frontend.h`) is built and tested but not used for code
    generation: `JitState.locals` represents all RegVM registers and `bytecode_ip` values are RegVM PCs.
 6. Module-level statements outside loops still run in the stack interpreter (loops are outlined, see below).
-7. Copy propagation for the register bytecode (call windows are filled through MOVE chains).
+7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
+   contain MOVE chains that cross helper boundaries.
+
+## Optimization round 4 (2026-12-02): calls and sequence iteration
+
+This round starts from the completed round 3 executable, preserved as
+`tmp/perf/optimization-round4/tinypy-before.exe`. The public C-API is unchanged.
+
+- **Pure leaf calls.** The native call emitter symbolically follows argument moves and integer
+  constants through small straight-line callees (at most 32 bytecodes). Argument forwarding or a single
+  integer `+`, `-` or `*` is emitted in the caller, including bound methods. Guards cover the retained
+  declaration, call shape, tracing/watchdog, exact integer operands, overflow, the GC safepoint and
+  recursion/value-stack budgets. Failure takes the original call without committing the result. Larger
+  bodies, field accesses, branches and side effects keep the existing call path.
+- **List/tuple iteration.** Monomorphic exact iterator sites advance the index and copy the element
+  directly. Each list step reloads its live length and storage, so extending, reallocating or clearing
+  the list remains observable. Type changes fall back to the shared iterator helper. The iterator's
+  owner remains rooted, and existing loop-fuel polling and fused unpack helpers remain in place.
+- **Constructors.** Native class calls dispatch directly to the existing guarded field-only constructor
+  plan. The GC safepoint precedes class inspection, so Python debug callbacks can mutate class state
+  safely. The additional dispatch is confined to the non-function call branch.
+
+`benchmarks/leaf_calls.py` and `benchmarks/sequence_iteration.py` are new targeted workloads. All
+previous benchmark scripts are unchanged. The new regression scripts cover polymorphism, custom
+operators, overflow, method rebinding, instance overrides, recursion limits, GC callbacks and argument
+roots, list reallocation/clearing, iterator type changes and early exits.
+
+Validation: all 115 Python scripts pass with release JIT, debug JIT, release RegVM without JIT and
+release stack interpreter. The added GC-safepoint checks also pass in all four configurations, and the
+RegVM-to-MIR C test passes. Both new regression scripts also run on CPython (TinyPy-specific GC callback
+checks are conditional).
+
+### Round 4 measurements
+
+Windows 11 x64, GCC 16.2.0; release + mimalloc + RegVM + JIT, no LTO/PGO. Median of seven serial fresh
+processes per engine, rotating engine order, **including startup and JIT compilation**. Negative changes
+mean less elapsed time. This compares against the previous optimized TinyPy, not CPython.
+Raw samples, stdout and executable fingerprints are in
+[`tools/perf-results/2026-12-02-round4.json`](tools/perf-results/2026-12-02-round4.json).
+
+| Benchmark | Before (s) | After (s) | Change |
+| --- | ---: | ---: | ---: |
+| dict_0 | 0.131484 | 0.135476 | +3.0% |
+| dict_1 | 0.242166 | 0.193502 | -20.1% |
+| dumps_loads_json | 0.428281 | 0.422072 | -1.4% |
+| dumps_loads_pkl | 0.159536 | 0.159890 | +0.2% |
+| fib | 0.059563 | 0.058585 | -1.6% |
+| float_arithmetic | 0.021361 | 0.021104 | -1.2% |
+| float_branches | 0.014386 | 0.014432 | +0.3% |
+| function_0 | 0.150799 | 0.154438 | +2.4% |
+| function_1 | 0.198605 | 0.195168 | -1.7% |
+| gc_live_heap | 0.207260 | 0.203143 | -2.0% |
+| ldtk_json | 0.055377 | 0.055302 | -0.1% |
+| leaf_calls (new) | 0.137425 | 0.031088 | -77.4% |
+| loop_0 | 0.025700 | 0.025556 | -0.6% |
+| loop_0_if | 0.035963 | 0.035103 | -2.4% |
+| loop_1 | 0.044359 | 0.044784 | +1.0% |
+| loop_2 | 0.047358 | 0.046588 | -1.6% |
+| loop_3 | 0.135688 | 0.135994 | +0.2% |
+| loop_4 | 0.135995 | 0.135922 | -0.1% |
+| numeric_redundancy | 0.015995 | 0.016060 | +0.4% |
+| primes | 1.031434 | 1.037200 | +0.6% |
+| recursive | 0.009088 | 0.008683 | -4.5% |
+| sequence_iteration (new) | 0.062124 | 0.026763 | -56.9% |
+| simple | 0.021216 | 0.021669 | +2.1% |
+| sort | 0.031900 | 0.031159 | -2.3% |
+| sum | 0.007917 | 0.007887 | -0.4% |
+| vec | 0.963250 | 0.911499 | -5.4% |
+
+Excluding startup, the printed workload medians are 0.129503 -> 0.022780 seconds for leaf calls
+(5.69x), 0.053784 -> 0.018529 seconds for sequence iteration (2.90x), and 0.954078 -> 0.903521 seconds
+for `vec` (5.3% less time). The targeted workloads demonstrate the changed paths; they do not imply
+the same speedup for arbitrary programs. Small changes in the remaining benchmarks require caution.
+
+A separate nine-trial confirmation of seven workloads retained the main gains: `dict_1` -17.4%,
+`vec` -4.5%, leaf calls -76.8% and sequence iteration -57.5%. The initially slower `function_0` and
+`primes` changed to -0.6% and -1.2%; `dict_0` remained slightly slower (+1.0%). Accordingly, no broad
+speedup or improvement in every benchmark is claimed. The confirmation samples are in
+[`tools/perf-results/2026-12-02-round4-confirmation.json`](tools/perf-results/2026-12-02-round4-confirmation.json).
+
+Reproduce after preserving the previous executable:
+
+```powershell
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round4/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round4.json
+```
+
+## Optimization round 3 (2026-12-02): numeric code and GC
+
+This round compares against the unmodified executable built from `9b1c966`, using the same release,
+MinGW GCC 16.2.0, mimalloc and JIT configuration. The public C-API remains available.
+
+- **F64 native execution.** Arithmetic and comparisons use the existing LIR allocator's FPR bank,
+  including mixed integer/float inputs, immediate operands and spills. Fused comparisons also have a
+  numeric native path. Exact type guards retain the generic Python fallback; signed zero, NaN and
+  division errors are covered by regression tests.
+- **Copy propagation and local value numbering.** The RegVM preparation pass forwards single-use
+  temporary copies into their immediate consumers without crossing branch targets or helper calls.
+  Numeric JIT islands now span scalar moves and NOPs, preserving cached SSA values across assignments.
+  They reuse identical scalar expressions and eliminate integer identities such as `x + 0` and
+  `x * 1`. Frame values are still synchronized at each bytecode; overwritten virtual-object aliases
+  are cleared only after the operation's guards succeed. Generic operators remain effectful.
+- **Spill convergence.** The graph-coloring allocator penalizes spilling the short-lived temporaries
+  created by spill rewriting. Repeatedly spilling those temporaries did not reduce pressure and could
+  exhaust all eight rewrite rounds. Both floating-point pressure tests now compile and execute native
+  code with spills instead of silently remaining interpreted.
+- **Scalar recursion.** Proven symbolic SELF/NIL values no longer generate memory stores or copies.
+  Unreachable payload words generate no instructions, allowing compare branches to fall through when
+  the intervening bytecodes are unreachable. Recursion budgets, overflow fallback and binding guards
+  remain in place; no memoization or change to the recursive algorithm is involved.
+- **Interpreter and attributes.** Exact numeric true division has a direct RegVM path. Small internal
+  shape accessors are inline, removing repeated C calls in attribute access and tracing.
+- **GC.** Exact strings/bytes with no reference slots are marked but never put on the tracing worklist.
+  Shaped objects' fields are scanned directly after validating their slot count. Subclasses, C-API
+  reference slots, user tracking flags and old-to-young edges retain their existing handling.
+
+The original 20 benchmark scripts are unchanged. Four additional workloads cover float arithmetic,
+float branches, repeated integer expressions and repeated collections over a live heap. The comparison
+tool supports `--all`, explicit wall/workload timing and executable SHA-256 fingerprints. Timed processes
+run serially, rotating engine order between trials.
+
+Validation: 113 Python test scripts pass in release JIT, debug JIT, release RegVM without JIT and release
+stack-interpreter configurations. The RegVM-to-MIR C test passes. The allocator stress test covers both
+GPR/FPR banks, with and without a call across live values, and compiles with `-Wall -Wextra -Werror`.
+`tests/jit/float_arithmetic.py`, `tests/jit/numeric_optimizations.py` and
+`tests/713_gc_leaf_payloads.py` cover the new paths; JIT traces were checked to confirm native compilation
+of the pressure tests, not just correct interpreter fallback.
+
+### Round 3 measurements
+
+Windows 11 x64, GCC 16.2.0, CPython 3.15.2; release + mimalloc + RegVM + JIT, no LTO/PGO.
+Median of seven fresh processes per engine, **including startup and JIT compilation**. Negative changes
+mean less elapsed time. The raw samples, stdout, executable paths and SHA-256 fingerprints are in
+[`tools/perf-results/2026-12-02.json`](tools/perf-results/2026-12-02.json).
+
+| Benchmark | Before (s) | After (s) | Change | CPython (s) |
+| --- | ---: | ---: | ---: | ---: |
+| dict_0 | 0.137088 | 0.136055 | -0.8% | 0.210615 |
+| dict_1 | 0.242445 | 0.236901 | -2.3% | 0.319095 |
+| dumps_loads_json | 0.440575 | 0.428777 | -2.7% | 0.616252 |
+| dumps_loads_pkl | 0.163920 | 0.162254 | -1.0% | 0.211999 |
+| fib | 0.078370 | 0.059882 | -23.6% | 0.868895 |
+| float_arithmetic (new) | 0.106229 | 0.021060 | -80.2% | 0.108107 |
+| float_branches (new) | 0.042155 | 0.015876 | -62.3% | 0.096328 |
+| function_0 | 0.152801 | 0.152696 | -0.1% | 0.693897 |
+| function_1 | 0.203264 | 0.201928 | -0.7% | 0.723553 |
+| gc_live_heap (new) | 0.235220 | 0.209163 | -11.1% | 0.229388 |
+| ldtk_json | 0.055911 | 0.056263 | +0.6% | 0.119902 |
+| loop_0 | 0.027415 | 0.026635 | -2.8% | 0.133678 |
+| loop_0_if | 0.036236 | 0.035642 | -1.6% | 0.205456 |
+| loop_1 | 0.045866 | 0.045656 | -0.5% | 0.260197 |
+| loop_2 | 0.047898 | 0.047068 | -1.7% | 0.287637 |
+| loop_3 | 0.140596 | 0.139453 | -0.8% | 1.094768 |
+| loop_4 | 0.139950 | 0.139513 | -0.3% | 0.158351 |
+| numeric_redundancy (new) | 0.021200 | 0.016662 | -21.4% | 0.176436 |
+| primes | 1.089660 | 1.053143 | -3.4% | 1.301547 |
+| recursive | 0.008630 | 0.008347 | -3.3% | 0.020093 |
+| simple | 0.022371 | 0.022203 | -0.7% | 0.100364 |
+| sort | 0.033311 | 0.032326 | -3.0% | 0.094288 |
+| sum | 0.008349 | 0.008264 | -1.0% | 0.019269 |
+| vec | 0.989973 | 0.990468 | +0.05% | 1.403111 |
+
+The original suite is mostly unchanged within a few percent, apart from Fibonacci. Small differences
+such as `ldtk_json` and `vec` should not be read as established improvements or regressions. The four
+new scripts exercise the changed paths and were run unmodified on all three engines. Their printed
+workload timings, which exclude process startup, show 7.28x for float arithmetic, 4.68x for float branches,
+1.47x for repeated integer expressions and 1.13x for the GC workload against the original TinyPy.
+Fibonacci's workload timing improves by 1.35x. These results do not imply the same gain on other workloads.
+
+Reproduce the build and comparison from the repository root (the `before` executable is the preserved
+pre-change build; when repeating this experiment elsewhere, save it before rebuilding):
+
+```powershell
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-dec01/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --all --timing wall --repeat 7 --output tmp/perf/comparison.json
+```
+
+The optimized CLI is `build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe`. Select `--jit on`
+explicitly when rebuilding: the build system's default remains `--jit off`.
 
 ## Optimization round 2 (2026-11-20): every benchmark faster than CPython
 

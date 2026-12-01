@@ -1,0 +1,939 @@
+{
+  "engines": {
+    "before": "C:\\Users\\Andre\\Documents\\GitHub\\TinyPy\\tmp\\perf\\optimization-round4\\tinypy-before.exe",
+    "after": "C:\\Users\\Andre\\Documents\\GitHub\\TinyPy\\build-ts-mimalloc-jit\\release-mingw-x64\\bin\\tinypy.exe"
+  },
+  "timing": "wall",
+  "sha256": {
+    "before": "6f32449e87c41dc190a70a663af2a3695801696971d522a41196821fba96a309",
+    "after": "5cc9a1ccdbdb3ab63bda9c11de3b0b7d0b434c7e0960efac4b3cfb194d997c35"
+  },
+  "platform": "Windows-11-10.0.26200-SP0",
+  "python": "3.15.2",
+  "samples": {
+    "dict_0": {
+      "before": [
+        {
+          "seconds": 0.13914070000009815,
+          "wall_seconds": 0.13914070000009815,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13433519999989585,
+          "wall_seconds": 0.13433519999989585,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13948439999967377,
+          "wall_seconds": 0.13948439999967377,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1355852000001505,
+          "wall_seconds": 0.1355852000001505,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1332617999996728,
+          "wall_seconds": 0.1332617999996728,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13321829999995316,
+          "wall_seconds": 0.13321829999995316,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13432590000002165,
+          "wall_seconds": 0.13432590000002165,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1318593000000874,
+          "wall_seconds": 0.1318593000000874,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13504850000026636,
+          "wall_seconds": 0.13504850000026636,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.14216179999993983,
+          "wall_seconds": 0.14216179999993983,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13976300000012998,
+          "wall_seconds": 0.13976300000012998,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1341707999999926,
+          "wall_seconds": 0.1341707999999926,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13823730000012802,
+          "wall_seconds": 0.13823730000012802,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13377549999995608,
+          "wall_seconds": 0.13377549999995608,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13248079999993934,
+          "wall_seconds": 0.13248079999993934,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1357054000000062,
+          "wall_seconds": 0.1357054000000062,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13438469999982772,
+          "wall_seconds": 0.13438469999982772,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13872240000000602,
+          "wall_seconds": 0.13872240000000602,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "function_0": {
+      "before": [
+        {
+          "seconds": 0.1575272000000041,
+          "wall_seconds": 0.1575272000000041,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.14936379999971905,
+          "wall_seconds": 0.14936379999971905,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15405009999994945,
+          "wall_seconds": 0.15405009999994945,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15141610000000583,
+          "wall_seconds": 0.15141610000000583,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15138789999991786,
+          "wall_seconds": 0.15138789999991786,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1505713999999898,
+          "wall_seconds": 0.1505713999999898,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15119480000021213,
+          "wall_seconds": 0.15119480000021213,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.14971779999996215,
+          "wall_seconds": 0.14971779999996215,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1508908999999221,
+          "wall_seconds": 0.1508908999999221,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.16114900000002308,
+          "wall_seconds": 0.16114900000002308,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1514879999999721,
+          "wall_seconds": 0.1514879999999721,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1494318000000021,
+          "wall_seconds": 0.1494318000000021,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15390660000002754,
+          "wall_seconds": 0.15390660000002754,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15012120000028517,
+          "wall_seconds": 0.15012120000028517,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15020359999971333,
+          "wall_seconds": 0.15020359999971333,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15026020000004792,
+          "wall_seconds": 0.15026020000004792,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.14991440000039802,
+          "wall_seconds": 0.14991440000039802,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.15328309999995327,
+          "wall_seconds": 0.15328309999995327,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "primes": {
+      "before": [
+        {
+          "seconds": 1.0539754999999786,
+          "wall_seconds": 1.0539754999999786,
+          "metric": "wall",
+          "stdout": "Time = 1.013402 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0126743999999235,
+          "wall_seconds": 1.0126743999999235,
+          "metric": "wall",
+          "stdout": "Time = 0.970534 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0119797000002109,
+          "wall_seconds": 1.0119797000002109,
+          "metric": "wall",
+          "stdout": "Time = 0.973431 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.014485600000171,
+          "wall_seconds": 1.014485600000171,
+          "metric": "wall",
+          "stdout": "Time = 0.975651 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.011688800000229,
+          "wall_seconds": 1.011688800000229,
+          "metric": "wall",
+          "stdout": "Time = 0.972500 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0330153999998402,
+          "wall_seconds": 1.0330153999998402,
+          "metric": "wall",
+          "stdout": "Time = 0.992747 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0276358000000982,
+          "wall_seconds": 1.0276358000000982,
+          "metric": "wall",
+          "stdout": "Time = 0.988320 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0688652000003458,
+          "wall_seconds": 1.0688652000003458,
+          "metric": "wall",
+          "stdout": "Time = 1.029844 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0350774999997157,
+          "wall_seconds": 1.0350774999997157,
+          "metric": "wall",
+          "stdout": "Time = 0.996012 s\n",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 1.0334408999997322,
+          "wall_seconds": 1.0334408999997322,
+          "metric": "wall",
+          "stdout": "Time = 0.992573 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.01528959999996,
+          "wall_seconds": 1.01528959999996,
+          "metric": "wall",
+          "stdout": "Time = 0.976325 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0169749000001502,
+          "wall_seconds": 1.0169749000001502,
+          "metric": "wall",
+          "stdout": "Time = 0.977147 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0231802999996944,
+          "wall_seconds": 1.0231802999996944,
+          "metric": "wall",
+          "stdout": "Time = 0.984067 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0155919999997423,
+          "wall_seconds": 1.0155919999997423,
+          "metric": "wall",
+          "stdout": "Time = 0.977036 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.013034300000072,
+          "wall_seconds": 1.013034300000072,
+          "metric": "wall",
+          "stdout": "Time = 0.974146 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.015269999999873,
+          "wall_seconds": 1.015269999999873,
+          "metric": "wall",
+          "stdout": "Time = 0.977218 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0059113000002071,
+          "wall_seconds": 1.0059113000002071,
+          "metric": "wall",
+          "stdout": "Time = 0.967467 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0316367000000355,
+          "wall_seconds": 1.0316367000000355,
+          "metric": "wall",
+          "stdout": "Time = 0.990643 s\n",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "dict_1": {
+      "before": [
+        {
+          "seconds": 0.23424900000009075,
+          "wall_seconds": 0.23424900000009075,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.22961519999989832,
+          "wall_seconds": 0.22961519999989832,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.23066960000005565,
+          "wall_seconds": 0.23066960000005565,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.231428699999924,
+          "wall_seconds": 0.231428699999924,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.23268599999983053,
+          "wall_seconds": 0.23268599999983053,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.23557430000028035,
+          "wall_seconds": 0.23557430000028035,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.24013109999987137,
+          "wall_seconds": 0.24013109999987137,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.24170199999980468,
+          "wall_seconds": 0.24170199999980468,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.23559049999994386,
+          "wall_seconds": 0.23559049999994386,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.1923811999999998,
+          "wall_seconds": 0.1923811999999998,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.19680389999984982,
+          "wall_seconds": 0.19680389999984982,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.19103210000002946,
+          "wall_seconds": 0.19103210000002946,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1897649000002275,
+          "wall_seconds": 0.1897649000002275,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.19220469999982015,
+          "wall_seconds": 0.19220469999982015,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.19600290000016685,
+          "wall_seconds": 0.19600290000016685,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1934481000002961,
+          "wall_seconds": 0.1934481000002961,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.19429140000011103,
+          "wall_seconds": 0.19429140000011103,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.20034510000004957,
+          "wall_seconds": 0.20034510000004957,
+          "metric": "wall",
+          "stdout": "",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "vec": {
+      "before": [
+        {
+          "seconds": 0.9597105000002557,
+          "wall_seconds": 0.9597105000002557,
+          "metric": "wall",
+          "stdout": "Time = 0.950022 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9870355000002746,
+          "wall_seconds": 0.9870355000002746,
+          "metric": "wall",
+          "stdout": "Time = 0.977973 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9840715999998793,
+          "wall_seconds": 0.9840715999998793,
+          "metric": "wall",
+          "stdout": "Time = 0.974316 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9636109000002762,
+          "wall_seconds": 0.9636109000002762,
+          "metric": "wall",
+          "stdout": "Time = 0.955152 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9735184999999547,
+          "wall_seconds": 0.9735184999999547,
+          "metric": "wall",
+          "stdout": "Time = 0.965063 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9608831999998984,
+          "wall_seconds": 0.9608831999998984,
+          "metric": "wall",
+          "stdout": "Time = 0.952495 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.951503600000251,
+          "wall_seconds": 0.951503600000251,
+          "metric": "wall",
+          "stdout": "Time = 0.942723 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 1.0016900999999052,
+          "wall_seconds": 1.0016900999999052,
+          "metric": "wall",
+          "stdout": "Time = 0.992320 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9607574999999997,
+          "wall_seconds": 0.9607574999999997,
+          "metric": "wall",
+          "stdout": "Time = 0.951363 s\n",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.9090940999999475,
+          "wall_seconds": 0.9090940999999475,
+          "metric": "wall",
+          "stdout": "Time = 0.899059 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9248707000001559,
+          "wall_seconds": 0.9248707000001559,
+          "metric": "wall",
+          "stdout": "Time = 0.916493 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9053839000002881,
+          "wall_seconds": 0.9053839000002881,
+          "metric": "wall",
+          "stdout": "Time = 0.896358 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9352463000000171,
+          "wall_seconds": 0.9352463000000171,
+          "metric": "wall",
+          "stdout": "Time = 0.926710 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9300882000002275,
+          "wall_seconds": 0.9300882000002275,
+          "metric": "wall",
+          "stdout": "Time = 0.920706 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9025541999999405,
+          "wall_seconds": 0.9025541999999405,
+          "metric": "wall",
+          "stdout": "Time = 0.894276 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.8985462999999072,
+          "wall_seconds": 0.8985462999999072,
+          "metric": "wall",
+          "stdout": "Time = 0.889885 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9292519999999058,
+          "wall_seconds": 0.9292519999999058,
+          "metric": "wall",
+          "stdout": "Time = 0.920364 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.9203237000001536,
+          "wall_seconds": 0.9203237000001536,
+          "metric": "wall",
+          "stdout": "Time = 0.911497 s\n",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "leaf_calls": {
+      "before": [
+        {
+          "seconds": 0.131562699999904,
+          "wall_seconds": 0.131562699999904,
+          "metric": "wall",
+          "stdout": "Time = 0.121026 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.1351596999998037,
+          "wall_seconds": 0.1351596999998037,
+          "metric": "wall",
+          "stdout": "Time = 0.127427 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13178149999976085,
+          "wall_seconds": 0.13178149999976085,
+          "metric": "wall",
+          "stdout": "Time = 0.123021 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.12827240000024176,
+          "wall_seconds": 0.12827240000024176,
+          "metric": "wall",
+          "stdout": "Time = 0.119860 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13412640000024112,
+          "wall_seconds": 0.13412640000024112,
+          "metric": "wall",
+          "stdout": "Time = 0.125725 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.131905000000188,
+          "wall_seconds": 0.131905000000188,
+          "metric": "wall",
+          "stdout": "Time = 0.124324 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.14050120000001698,
+          "wall_seconds": 0.14050120000001698,
+          "metric": "wall",
+          "stdout": "Time = 0.132057 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13227229999984047,
+          "wall_seconds": 0.13227229999984047,
+          "metric": "wall",
+          "stdout": "Time = 0.122900 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.13258270000005723,
+          "wall_seconds": 0.13258270000005723,
+          "metric": "wall",
+          "stdout": "Time = 0.123886 s\n",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.03148860000010245,
+          "wall_seconds": 0.03148860000010245,
+          "metric": "wall",
+          "stdout": "Time = 0.022630 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.030454100000042672,
+          "wall_seconds": 0.030454100000042672,
+          "metric": "wall",
+          "stdout": "Time = 0.022459 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.030868400000144902,
+          "wall_seconds": 0.030868400000144902,
+          "metric": "wall",
+          "stdout": "Time = 0.022505 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.030325300000185962,
+          "wall_seconds": 0.030325300000185962,
+          "metric": "wall",
+          "stdout": "Time = 0.022252 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.030878699999902892,
+          "wall_seconds": 0.030878699999902892,
+          "metric": "wall",
+          "stdout": "Time = 0.023148 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.029551099999935104,
+          "wall_seconds": 0.029551099999935104,
+          "metric": "wall",
+          "stdout": "Time = 0.021710 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.03074049999986528,
+          "wall_seconds": 0.03074049999986528,
+          "metric": "wall",
+          "stdout": "Time = 0.022778 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.032291299999997136,
+          "wall_seconds": 0.032291299999997136,
+          "metric": "wall",
+          "stdout": "Time = 0.022462 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.03054919999976846,
+          "wall_seconds": 0.03054919999976846,
+          "metric": "wall",
+          "stdout": "Time = 0.022485 s\n",
+          "stderr": "\n"
+        }
+      ]
+    },
+    "sequence_iteration": {
+      "before": [
+        {
+          "seconds": 0.06272439999975177,
+          "wall_seconds": 0.06272439999975177,
+          "metric": "wall",
+          "stdout": "Time = 0.052672 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06355329999996684,
+          "wall_seconds": 0.06355329999996684,
+          "metric": "wall",
+          "stdout": "Time = 0.054310 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.0626139000000876,
+          "wall_seconds": 0.0626139000000876,
+          "metric": "wall",
+          "stdout": "Time = 0.054012 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06100770000011835,
+          "wall_seconds": 0.06100770000011835,
+          "metric": "wall",
+          "stdout": "Time = 0.053028 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06100980000019263,
+          "wall_seconds": 0.06100980000019263,
+          "metric": "wall",
+          "stdout": "Time = 0.053084 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06350549999979194,
+          "wall_seconds": 0.06350549999979194,
+          "metric": "wall",
+          "stdout": "Time = 0.055387 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06170830000019123,
+          "wall_seconds": 0.06170830000019123,
+          "metric": "wall",
+          "stdout": "Time = 0.053385 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06351489999997284,
+          "wall_seconds": 0.06351489999997284,
+          "metric": "wall",
+          "stdout": "Time = 0.055028 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.06264740000005986,
+          "wall_seconds": 0.06264740000005986,
+          "metric": "wall",
+          "stdout": "Time = 0.054249 s\n",
+          "stderr": "\n"
+        }
+      ],
+      "after": [
+        {
+          "seconds": 0.027990699999918434,
+          "wall_seconds": 0.027990699999918434,
+          "metric": "wall",
+          "stdout": "Time = 0.018644 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.02744920000031925,
+          "wall_seconds": 0.02744920000031925,
+          "metric": "wall",
+          "stdout": "Time = 0.018796 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.02707600000030652,
+          "wall_seconds": 0.02707600000030652,
+          "metric": "wall",
+          "stdout": "Time = 0.018741 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.026230800000121235,
+          "wall_seconds": 0.026230800000121235,
+          "metric": "wall",
+          "stdout": "Time = 0.017786 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.0265718000000561,
+          "wall_seconds": 0.0265718000000561,
+          "metric": "wall",
+          "stdout": "Time = 0.018340 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.026602899999943475,
+          "wall_seconds": 0.026602899999943475,
+          "metric": "wall",
+          "stdout": "Time = 0.018358 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.026171599999997852,
+          "wall_seconds": 0.026171599999997852,
+          "metric": "wall",
+          "stdout": "Time = 0.018148 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.027048699999795645,
+          "wall_seconds": 0.027048699999795645,
+          "metric": "wall",
+          "stdout": "Time = 0.018368 s\n",
+          "stderr": "\n"
+        },
+        {
+          "seconds": 0.02638379999962126,
+          "wall_seconds": 0.02638379999962126,
+          "metric": "wall",
+          "stdout": "Time = 0.018103 s\n",
+          "stderr": "\n"
+        }
+      ]
+    }
+  }
+}
