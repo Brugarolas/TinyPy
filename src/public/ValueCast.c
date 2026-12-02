@@ -4,14 +4,14 @@
 #include "tinypy/objects/object.h"
 #include "tinypy/interpreter/vm.h"
 
-py_i64 py_toint(py_Ref self) {
+py_i64 (py_toint)(py_Ref self) {
     assert(self->type == tp_int);
     return self->_i64;
 }
 
 void* py_totrivial(py_Ref self) { return &self->_chars; }
 
-double py_tofloat(py_Ref self) {
+double (py_tofloat)(py_Ref self) {
     assert(self->type == tp_float);
     return self->_f64;
 }
@@ -40,7 +40,7 @@ bool py_castint(py_Ref self, int64_t* out) {
     return TypeError("expected 'int', got '%t'", self->type);
 }
 
-bool py_tobool(py_Ref self) {
+bool (py_tobool)(py_Ref self) {
     assert(self->type == tp_bool);
     return self->_bool;
 }
@@ -51,7 +51,7 @@ py_Type py_totype(py_Ref self) {
     return ud->index;
 }
 
-void* py_touserdata(py_Ref self) {
+void* (py_touserdata)(py_Ref self) {
     assert(self && self->is_ptr);
     return PyObject__userdata(self->_obj);
 }
@@ -64,7 +64,7 @@ const char* py_tostrn(py_Ref self, int* size) {
     return ud->data;
 }
 
-c11_sv py_tosv(py_Ref self) {
+c11_sv (py_tosv)(py_Ref self) {
     c11_string* ud = pk_tostr(self);
     return c11_string__sv(ud);
 }

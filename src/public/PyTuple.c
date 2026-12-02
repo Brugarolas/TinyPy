@@ -89,7 +89,7 @@ static bool tuple__new__(int argc, py_Ref argv) {
     return TypeError("tuple() takes at most 1 argument");
 }
 
-static bool tuple__getitem__(int argc, py_Ref argv) {
+bool pk_tuple__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     int length = py_tuple_len(argv);
     py_Ref _1 = py_arg(1);
@@ -198,7 +198,7 @@ py_Type pk_tuple__register() {
     py_bindmagic(type, __len__, tuple__len__);
     py_bindmagic(type, __repr__, tuple__repr__);
     py_bindmagic(type, __new__, tuple__new__);
-    py_bindmagic(type, __getitem__, tuple__getitem__);
+    py_bindmagic(type, __getitem__, pk_tuple__getitem__);
     py_bindmagic(type, __eq__, tuple__eq__);
     py_bindmagic(type, __ne__, tuple__ne__);
     py_bindmagic(type, __lt__, tuple__lt__);

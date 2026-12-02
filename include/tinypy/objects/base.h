@@ -3,6 +3,7 @@
 #include "tinypy/tinypy.h"
 
 #include <string.h>
+#include <assert.h>
 
 typedef struct PyObject PyObject;
 typedef struct VM VM;
@@ -29,6 +30,26 @@ typedef struct py_TValue {
         char _chars[16];
     };
 } py_TValue;
+
+/* Internal translation units know TValue's layout. Keep the opaque public
+ * C-API functions available, including when their addresses are taken. */
+#ifndef PK_NO_INLINE_ACCESSORS
+static inline py_i64 pk__inline_toint(py_Ref self) {
+    assert(self->type == tp_int);
+    return self->_i64;
+}
+static inline double pk__inline_tofloat(py_Ref self) {
+    assert(self->type == tp_float);
+    return self->_f64;
+}
+static inline bool pk__inline_tobool(py_Ref self) {
+    assert(self->type == tp_bool);
+    return self->_bool;
+}
+#define py_toint(self) pk__inline_toint((self))
+#define py_tofloat(self) pk__inline_tofloat((self))
+#define py_tobool(self) pk__inline_tobool((self))
+#endif
 
 /*
  * Inline scalar constructors for the interpreter. The first word (type,

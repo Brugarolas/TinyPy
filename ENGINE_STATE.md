@@ -44,6 +44,10 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   methods and `type_version` are checked; custom methods, slices and errors go
   through the shared RegVM helper and continue in native code. Swapping list
   items no longer materializes scalar-replaced tuples on each store.
+- **Tuple and dictionary reads**: exact-tuple integer indexing is native, including negative indices
+  and bounds guards. Exact-dict reads and membership tests use a non-allocating C probe for integer
+  and string keys, guarded by the canonical builtin method and type version. Mixed or custom key
+  comparisons, missing subscriptions, modified methods and other container types take the generic path.
 - **Escaping constructors**: the existing field-only `__init__` analysis also
   builds a plan for real allocations. Both stack and register call paths can
   allocate the object and populate its final shape directly. Guards cover the
@@ -58,8 +62,10 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   exit (`REG_JIT_EXIT_ERROR`) and unwinds exactly like the interpreter's `REG_FAIL`, with the same traceback.
   After a helper call the per-entry state the callee may have changed (inline cache array, `type_version`) is
   refreshed.
-- **Pure leaf inlining**: simple positional calls can inline argument forwarding or one integer
-  addition, subtraction or multiplication, including bound methods. Exact declaration, arity, argument
+- **Pure leaf inlining**: simple positional calls can inline argument forwarding or up to six integer
+  additions, subtractions or multiplications, including bound methods. Intermediate results stay in
+  scratch registers until every guard succeeds; each distinct argument needs only one type guard.
+  Exact declaration, arity, argument
   types, overflow, tracing/watchdog, GC safepoint and recursion/value-stack guards retain the ordinary
   call path when required. The callee declaration remains alive for the lifetime of the compiled caller.
 - **Shared inline caches**: `LOAD_GLOBAL`, `LOAD_NONLOCAL` (closure-free functions), `LOAD_ATTR` (shape slot),
@@ -164,6 +170,110 @@ Not done yet (in priority order):
 6. Module-level statements outside loops still run in the stack interpreter (loops are outlined, see below).
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+
+## Optimization round 5 (2026-12-02): container reads and internal accessors
+
+The baseline is the completed round 4, committed as `e6e98d5`, saved before this round as
+`tmp/perf/optimization-round5/tinypy-before.exe`.
+
+- **Primitive dictionary queries.** Exact builtin dictionaries can answer subscriptions and membership
+  tests without the generic magic-method dispatch. The probe handles integer/string hashes, tombstones
+  and both index widths, but stops before any custom comparison. A miss in a subscription falls back
+  to the original operation, preserving `__missing__` and `KeyError`. No entry pointer is retained across
+  operations, callbacks or mutations. Canonical method and type-version guards preserve monkeypatching.
+- **Tuple indexing.** Exact tuples with integer indices load their elements directly, with negative
+  index normalization and bounds checks. This path is placed after the existing list fast path, so
+  successful list indexing does not execute extra tuple guards. Slices and errors keep the old helper.
+- **Expression inlining.** The previous one-operation leaf analysis now admits up to six integer
+  additions, subtractions or multiplications in at most 64 bytecodes. Symbolic moves preserve the
+  expression's data dependencies. Results remain in six scratch registers; repeated uses of an argument
+  share one type guard. Every intermediate checks overflow, and only the final value is committed.
+  Falling back partway through therefore cannot duplicate Python effects. Existing callable, GC,
+  tracing/watchdog and stack/recursion guards remain active.
+- **Global-update fusion.** A global read followed by an immediate integer `+`, `-` or `*` and a store
+  to the same name shares one checked namespace slot. The result and original temporary registers are
+  committed only after type and overflow guards succeed. NOPs may be crossed, but branch entries may
+  not. Failure executes the original load/arithmetic/store sequence, preserving builtin fallback,
+  namespace growth/deletion, user-defined operators and exception behavior.
+- **Internal C accessors.** Scalar reads, userdata offsets and string views are inline in internal
+  headers. The opaque public header and exported functions remain available, including function
+  pointers. `PK_NO_INLINE_ACCESSORS` selects the exported path for internal consumers when needed.
+  This also benefits the interpreters without JIT; it does not change object layouts or GC policy.
+- **GC native-payload dispatch.** After scanning a pure Python instance's fields, the marker skips
+  native-payload dispatch and base-type traversal. Python subclasses of C types retain native tracing
+  through the inherited `is_python == false` flag. Both minor and full collections share this path.
+
+Three new benchmarks and five new Python regression scripts cover these paths. The previous
+26 benchmark scripts are unchanged. Tests cover integer/string keys, tombstones, large index tables,
+custom equality and hash callbacks, GC, builtin method replacement, negative indices and slices,
+intermediate overflow and late type-guard failures. GC tests also cover multilevel Python inheritance,
+dict subclasses, defaultdict payloads, cycles and old-to-young references. Existing TinyPy semantics are preserved; this round
+does not repair unrelated Python-compatibility differences.
+
+Validation: all 120 Python scripts pass with release JIT, debug JIT, release RegVM without JIT and
+release stack interpreter. The five new scripts also pass on CPython (builtin monkeypatch tests are
+conditional). The RegVM-to-MIR C test passes. `tests_c/value_accessors.c` compiles with
+`-std=c11 -O2 -Wall -Wextra -Werror` and passes both with and without `PK_NO_INLINE_ACCESSORS`, comparing
+the exported ABI against internal reads for scalars, short/heap strings and every object-slot layout.
+
+### Round 5 measurements
+
+Windows 11 x64, GCC 16.2.0; release + mimalloc + RegVM + JIT, no LTO/PGO. The comparison uses seven
+serial fresh processes per engine with rotating order, including startup and JIT compilation.
+Raw samples, stdout and executable fingerprints are in
+[`tools/perf-results/2026-12-02-round5.json`](tools/perf-results/2026-12-02-round5.json).
+
+| Benchmark | Before (s) | After (s) | Change |
+| --- | ---: | ---: | ---: |
+| dict_0 | 0.139510 | 0.119078 | -14.6% |
+| dict_1 | 0.198117 | 0.198352 | +0.1% |
+| dict_lookup (new) | 0.061972 | 0.032123 | -48.2% |
+| dumps_loads_json | 0.447429 | 0.441795 | -1.3% |
+| dumps_loads_pkl | 0.163920 | 0.151101 | -7.8% |
+| fib | 0.060137 | 0.060648 | +0.8% |
+| float_arithmetic | 0.021845 | 0.021792 | -0.2% |
+| float_branches | 0.015089 | 0.014892 | -1.3% |
+| function_0 | 0.154678 | 0.153912 | -0.5% |
+| function_1 | 0.198354 | 0.200533 | +1.1% |
+| gc_live_heap | 0.208451 | 0.213669 | +2.5% |
+| inline_expressions (new) | 0.074298 | 0.020226 | -72.8% |
+| ldtk_json | 0.055394 | 0.054836 | -1.0% |
+| leaf_calls | 0.030672 | 0.030754 | +0.3% |
+| loop_0 | 0.026057 | 0.025861 | -0.7% |
+| loop_0_if | 0.035962 | 0.035255 | -2.0% |
+| loop_1 | 0.044314 | 0.045072 | +1.7% |
+| loop_2 | 0.046573 | 0.040218 | -13.6% |
+| loop_3 | 0.138550 | 0.138592 | +0.0% |
+| loop_4 | 0.139767 | 0.135868 | -2.8% |
+| numeric_redundancy | 0.016429 | 0.016322 | -0.6% |
+| primes | 1.053324 | 0.977271 | -7.2% |
+| recursive | 0.009272 | 0.008825 | -4.8% |
+| sequence_iteration | 0.027254 | 0.027524 | +1.0% |
+| simple | 0.021872 | 0.022093 | +1.0% |
+| sort | 0.032007 | 0.031463 | -1.7% |
+| sum | 0.008369 | 0.008171 | -2.4% |
+| tuple_index (new) | 0.034589 | 0.013454 | -61.1% |
+| vec | 0.939386 | 0.904848 | -3.7% |
+
+The printed workload medians (excluding startup) improve from 0.053364 to 0.023564 seconds for
+dictionary reads (2.26x), 0.065134 to 0.012118 seconds for expressions (5.38x), and 0.026306 to
+0.005729 seconds for tuple indexing (4.59x). These targeted results are not general speedup claims.
+The GC workload is 2.5% slower in the final full-suite comparison. An earlier isolated eleven-trial
+comparison, before global-update fusion, measured 0.206183 -> 0.201548 seconds (-2.2%); a reliable
+overall GC speedup is not established. Those samples and the pre-GC-adjustment executable are
+recorded in [`2026-12-02-round5-gc-final.json`](tools/perf-results/2026-12-02-round5-gc-final.json).
+The earlier four-build diagnostic is retained in
+[`2026-12-02-round5-gc-check.json`](tools/perf-results/2026-12-02-round5-gc-check.json).
+The [short-workload check](tools/perf-results/2026-12-02-round5-short-check.json) and
+[intermediate-build loop check](tools/perf-results/2026-12-02-round5-loop-check.json) document the
+pre-fusion investigation of `loop_2`; the final fusion turns that regression into the improvement above.
+
+Reproduce after preserving the baseline executable:
+
+```powershell
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round5/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round5.json
+```
 
 ## Optimization round 4 (2026-12-02): calls and sequence iteration
 

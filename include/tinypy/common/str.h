@@ -3,6 +3,7 @@
 #include "tinypy/common/vector.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/tinypy.h"
+#include "tinypy/objects/object.h"
 
 #include <stdarg.h>
 
@@ -14,6 +15,21 @@ typedef struct c11_string {
 } c11_string;
 
 c11_string* pk_tostr(py_Ref self);
+
+#ifndef PK_NO_INLINE_ACCESSORS
+static inline c11_string* pk__inline_tostr(py_Ref self) {
+    assert(self->type == tp_str);
+    return self->is_ptr ? (c11_string*)PyObject__userdata(self->_obj)
+                        : (c11_string*)&self->extra;
+}
+static inline c11_sv pk__inline_tosv(py_Ref self) {
+    const c11_string* str = pk__inline_tostr(self);
+    c11_sv view = {str->data, str->size};
+    return view;
+}
+#define pk_tostr(self) pk__inline_tostr((self))
+#define py_tosv(self) pk__inline_tosv((self))
+#endif
 
 /* bytes */
 typedef struct c11_bytes {

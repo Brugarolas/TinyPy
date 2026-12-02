@@ -40,3 +40,33 @@ These platforms are officially tested.
 | Generator       | `yield i`                       | ✅       |
 | Decorator       | `@cache`                        | ✅       |
 | Match Case      | `match code: case 200:`         | ✅       |
+
+## Performance
+
+| Benchmark            | CPython v3.15.2 | TinyPy v0.2.0 | CPython vs TinyPy      |
+| -------------------- | --------------- | ------------- | ---------------------- |
+| dict_0.py            | 211.7 ms        | 96.8 ms       | -54.3% (2.2x faster)   |
+| dict_1.py            | 301.8 ms        | 193.4 ms      | -35.9% (1.6x faster)   |
+| dict_lookup.py       | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| fib.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| float_arithmetic.py  | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| float_branches.py    | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| function_0.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| function_1.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| inline_epressions.py | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| leaf_calls.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_0_if.py         | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_0.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_1.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_2.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_3.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| loop_4.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| numeric_redundancy.py| xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| primes.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| recursive.py         | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| secuence_iteration.py| xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| simple.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| sort.py              | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| sum.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| tuple_index          | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| vec.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |

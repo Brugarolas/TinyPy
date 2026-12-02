@@ -8,7 +8,7 @@
 #include "tinypy/interpreter/bindings.h"
 #include <stdbool.h>
 
-c11_string* pk_tostr(py_Ref self) {
+c11_string* (pk_tostr)(py_Ref self) {
     assert(self->type == tp_str);
     if(!self->is_ptr) {
         return (c11_string*)(&self->extra);

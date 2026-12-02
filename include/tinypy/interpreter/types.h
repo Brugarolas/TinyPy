@@ -24,6 +24,14 @@ typedef c11_vector List;
 /* Canonical methods, also used to guard the JIT's exact-list fast paths. */
 bool pk_list__getitem__(int argc, py_Ref argv);
 bool pk_list__setitem__(int argc, py_Ref argv);
+bool pk_tuple__getitem__(int argc, py_Ref argv);
+
+bool pk_dict__getitem__(int argc, py_Ref argv);
+bool pk_dict__contains__(int argc, py_Ref argv);
+/* No allocation, Python callbacks or errors. False means generic comparison is
+ * required; true writes either the found entry or NULL for a missing key.
+ * The returned pointer is valid only until the dictionary is mutated. */
+bool pk_dict_lookup_primitive(py_Ref self, py_Ref key, DictEntry** out);
 
 void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack);
 void function__gc_mark(void* ud, c11_vector* p_stack);

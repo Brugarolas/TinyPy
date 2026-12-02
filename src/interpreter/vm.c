@@ -844,6 +844,10 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
             // NOTE: `defaultdict` -> `dict` -> `object`
             // NOTE: native types must extend from `object`.
             py_TypeInfo* ti = pk_typeinfo(obj->type);
+            /* Pure Python classes (including their subclasses) have no native
+             * payload references. Their fields/slots were scanned above.
+             * Python subclasses of C types inherit is_python == false. */
+            if(ti->is_python) continue;
             while(ti->base != tp_object) {
                 ti = ti->base_ti;
             }

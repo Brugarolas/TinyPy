@@ -41,6 +41,18 @@ int PyObject__namespace_length(PyObject* self);
                   : (slots) == PK_OBJ_DICT_SLOTS ? sizeof(NameDict)                             \
                                                  : sizeof(void*) + PK_SHAPE_INLINE_BYTES)
 
+#ifndef PK_NO_INLINE_ACCESSORS
+static inline void* pk__inline_userdata(PyObject* self) {
+    return self->flex + PK_OBJ_SLOTS_SIZE(self->slots);
+}
+static inline void* pk__inline_touserdata(py_Ref self) {
+    assert(self && self->is_ptr);
+    return pk__inline_userdata(self->_obj);
+}
+#define PyObject__userdata(self) pk__inline_userdata((self))
+#define py_touserdata(self) pk__inline_touserdata((self))
+#endif
+
 void PyObject__dtor(PyObject* self);
 
 /* Exact immutable byte/string payloads cannot contain Python references.

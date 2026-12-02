@@ -1615,9 +1615,9 @@ static void emit_dict_guard(TinyJitEmitter* out, int pc, sljit_sw run_field,
                                  SLJIT_MEM1(SLJIT_R0), version_field), pc);
 }
 
-/* R1 = dict, R0 = cache: R[dst] = dict->items[cache->index].value if its key is `name`. */
-static void emit_dict_item(TinyJitEmitter* out, int pc, sljit_sw index_field,
-                           py_Name name, unsigned dst) {
+/* R1 = dict, R0 = cache: leave the checked NameDict_KV address in R2. */
+static void emit_dict_item_address(TinyJitEmitter* out, int pc, sljit_sw index_field,
+                                   py_Name name) {
     struct sljit_compiler* c = out->compiler;
     sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), index_field);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
@@ -1630,7 +1630,12 @@ static void emit_dict_item(TinyJitEmitter* out, int pc, sljit_sw index_field,
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2),
                                  (sljit_sw)offsetof(NameDict_KV, key),
                                  SLJIT_IMM, (sljit_sw)(uintptr_t)name), pc);
-    emit_load_value(c, dst, SLJIT_R2, (sljit_sw)offsetof(NameDict_KV, value));
+}
+
+static void emit_dict_item(TinyJitEmitter* out, int pc, sljit_sw index_field,
+                           py_Name name, unsigned dst) {
+    emit_dict_item_address(out, pc, index_field, name);
+    emit_load_value(out->compiler, dst, SLJIT_R2, (sljit_sw)offsetof(NameDict_KV, value));
 }
 
 /* LOAD_GLOBAL[_IC] A, Bx: mirrors reg_global_cache_apply(). */
@@ -1975,18 +1980,26 @@ typedef struct TinyInlineValue {
     py_i64 integer;
 } TinyInlineValue;
 
-typedef struct TinyInlinePlan {
-    TinyInlineValue result;
+/* R0/R1 load operands; the remaining scratch registers retain intermediate
+ * results until all guards have passed. No Python-visible register is spilled. */
+#define TINYJIT_INLINE_OPS (TINYJIT_LIR_GPRS - 2)
+typedef struct TinyInlineOperation {
     TinyInlineValue lhs, rhs;
     sljit_s32 operation;
+} TinyInlineOperation;
+
+typedef struct TinyInlinePlan {
+    TinyInlineValue result;
+    TinyInlineOperation operations[TINYJIT_INLINE_OPS];
+    unsigned count;
 } TinyInlinePlan;
 
-/* A bounded, effect-free leaf: argument forwarding or one integer operation.
+/* A bounded, effect-free leaf: argument forwarding or a short integer expression.
  * Symbolically follow moves so call-window temporaries do not hide the body.
  * Speculation never writes the caller's result until all guards have passed. */
 static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
     RegCode* rc = RegVM__ensure_code(decl);
-    if(rc == NULL || rc->code.length > 32 || rc->nregs > TINYJIT_MAX_REGS) return false;
+    if(rc == NULL || rc->code.length > 64 || rc->nregs > TINYJIT_MAX_REGS) return false;
     TinyInlineValue values[TINYJIT_MAX_REGS] = {0};
     for(int i = 0; i < decl->args.length; i++)
         values[i] = (TinyInlineValue){INLINE_ARGUMENT, i, 0};
@@ -2008,18 +2021,18 @@ static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
             }
             case RBC_RETURN:
                 plan->result = values[a];
-                return plan->result.kind != INLINE_UNKNOWN &&
-                       (plan->operation == 0 || plan->result.kind == INLINE_RESULT);
+                return plan->result.kind != INLINE_UNKNOWN;
             default: {
                 const JitLirOpcode arith = int_binary_lir(op);
-                if(plan->operation != 0 || (arith != JIT_LIR_ADD_I64 &&
+                if(plan->count == TINYJIT_INLINE_OPS || (arith != JIT_LIR_ADD_I64 &&
                    arith != JIT_LIR_SUB_I64 && arith != JIT_LIR_MUL_I64)) return false;
-                plan->lhs = values[b];
-                plan->rhs = is_arith_i8(op) ? (TinyInlineValue){INLINE_INTEGER, 0, (int8_t)d} : values[d];
-                if(plan->lhs.kind == INLINE_UNKNOWN || plan->rhs.kind == INLINE_UNKNOWN) return false;
-                plan->operation = arith == JIT_LIR_ADD_I64 ? SLJIT_ADD
+                TinyInlineOperation* operation = &plan->operations[plan->count];
+                operation->lhs = values[b];
+                operation->rhs = is_arith_i8(op) ? (TinyInlineValue){INLINE_INTEGER, 0, (int8_t)d} : values[d];
+                if(operation->lhs.kind == INLINE_UNKNOWN || operation->rhs.kind == INLINE_UNKNOWN) return false;
+                operation->operation = arith == JIT_LIR_ADD_I64 ? SLJIT_ADD
                                       : arith == JIT_LIR_SUB_I64 ? SLJIT_SUB : SLJIT_MUL;
-                values[a] = (TinyInlineValue){INLINE_RESULT, 0, 0};
+                values[a] = (TinyInlineValue){INLINE_RESULT, (int)plan->count++, 0};
                 break;
             }
         }
@@ -2059,7 +2072,7 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     if(!constant && !inline_leaf_plan(decl, &plan)) return false;
 
     struct sljit_compiler* c = out->compiler;
-    struct sljit_jump* fail[12];
+    struct sljit_jump* fail[9 + 3 * TINYJIT_INLINE_OPS];
     int fail_count = 5;
     const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
@@ -2098,22 +2111,32 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
                                            offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0);
 #endif
         const unsigned base = a + (bound ? 1 : 2);
-        if(plan.operation != 0) {
-            const TinyInlineValue inputs[2] = {plan.lhs, plan.rhs};
+        bool guarded[TINYJIT_MAX_REGS] = {false};
+        for(unsigned j = 0; j < plan.count; j++) {
+            const TinyInlineOperation* operation = &plan.operations[j];
+            const TinyInlineValue inputs[2] = {operation->lhs, operation->rhs};
             for(int i = 0; i < 2; i++) {
                 if(inputs[i].kind == INLINE_ARGUMENT) {
                     const unsigned reg = base + inputs[i].argument;
-                    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0),
-                                   field_offset(reg, offsetof(py_TValue, type)));
-                    fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, tp_int);
+                    if(!guarded[inputs[i].argument]) {
+                        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R(i), 0, SLJIT_MEM1(SLJIT_S0),
+                                       field_offset(reg, offsetof(py_TValue, type)));
+                        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R(i), 0, SLJIT_IMM, tp_int);
+                        guarded[inputs[i].argument] = true;
+                    }
                     emit_load_int(c, reg, SLJIT_R(i));
+                } else if(inputs[i].kind == INLINE_RESULT) {
+                    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R(i), 0, SLJIT_R(2 + inputs[i].argument), 0);
                 } else {
                     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R(i), 0, SLJIT_IMM, inputs[i].integer);
                 }
             }
-            sljit_emit_op2(c, plan.operation | SLJIT_SET_OVERFLOW, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+            sljit_emit_op2(c, operation->operation | SLJIT_SET_OVERFLOW,
+                           SLJIT_R(2 + j), 0, SLJIT_R0, 0, SLJIT_R1, 0);
             fail[fail_count++] = sljit_emit_jump(c, SLJIT_OVERFLOW);
-            emit_store_int(c, a, SLJIT_R0, 0);
+        }
+        if(plan.result.kind == INLINE_RESULT) {
+            emit_store_int(c, a, SLJIT_R(2 + plan.result.argument), 0);
         } else if(plan.result.kind == INLINE_ARGUMENT) {
             emit_copy_value(c, a, base + plan.result.argument);
         } else {
@@ -2316,6 +2339,99 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
                        store ? SLJIT_MEM1(SLJIT_R0) : SLJIT_MEM1(SLJIT_S0),
                        store ? (sljit_sw)i : field_offset(a, i), SLJIT_R1, 0);
     }
+}
+
+/* This helper cannot allocate, raise or call Python. A failed primitive probe
+ * has no effects, so the caller may execute the original opcode exactly once. */
+static sljit_sw SLJIT_FUNC tinyjit_dict_lookup(TinyJitRun* run, sljit_sw word) {
+    const RegBytecode inst = (RegBytecode)word;
+    py_TValue* R = run->frame->locals;
+    DictEntry* entry;
+    if(!pk_dict_lookup_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &entry)) return 0;
+    if(RBC_OP(inst) == RBC_LOAD_SUBSCR) {
+        if(entry == NULL) return 0; /* Preserve __missing__ and KeyError. */
+        R[RBC_A(inst)] = entry->val;
+    } else {
+        py_newbool(&R[RBC_A(inst)], (entry != NULL) != (RBC_OP(inst) == RBC_NOT_CONTAINS));
+    }
+    return 1;
+}
+
+static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const bool load = RBC_OP(inst) == RBC_LOAD_SUBSCR;
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), load ? __getitem__ : __contains__);
+    if(method == NULL || method->type != tp_nativefunc ||
+       method->_cfunc != (load ? pk_dict__getitem__ : pk_dict__contains__)) {
+        emit_helper_call(out, pc);
+        return;
+    }
+    struct sljit_jump* fail[3];
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_B(inst), offsetof(py_TValue, type)));
+    fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
+    fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)inst);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(tinyjit_dict_lookup));
+    fail[2] = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(done == NULL || slow == NULL) { out->failed = true; return; }
+    for(int i = 0; i < 3; i++) {
+        if(fail[i] == NULL) { out->failed = true; return; }
+        sljit_set_label(fail[i], slow);
+    }
+    emit_helper_call(out, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
+}
+
+/* Kept on LOAD_SUBSCR's list-miss path so ordinary list indexing pays no
+ * additional tuple checks. Tuple elements are rooted in the original frame. */
+static void emit_tuple_load(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_tuple), __getitem__);
+    if(method == NULL || method->type != tp_nativefunc || method->_cfunc != pk_tuple__getitem__) {
+        emit_dict_lookup(out, inst, pc);
+        return;
+    }
+    struct sljit_jump* fail[4];
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_B(inst), offsetof(py_TValue, type)));
+    fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_tuple);
+    fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_C(inst), offsetof(py_TValue, type)));
+    fail[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_B(inst), offsetof(py_TValue, _obj)));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(PyObject, slots));
+    emit_load_int(c, RBC_C(inst), SLJIT_R1);
+    struct sljit_jump* positive = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_R2, 0);
+    struct sljit_label* bounds = sljit_emit_label(c);
+    if(positive == NULL || bounds == NULL) { out->failed = true; return; }
+    sljit_set_label(positive, bounds);
+    fail[3] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0);
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+    emit_load_value(c, RBC_A(inst), SLJIT_R2, offsetof(PyObject, flex));
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(done == NULL || slow == NULL) { out->failed = true; return; }
+    for(int i = 0; i < 4; i++) {
+        if(fail[i] == NULL) { out->failed = true; return; }
+        sljit_set_label(fail[i], slow);
+    }
+    emit_dict_lookup(out, inst, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2622,12 +2738,64 @@ static void emit_alias_move(TinyJitEmitter* out, int pc, unsigned dst, unsigned 
         sljit_emit_op2(c, SLJIT_OR, SLJIT_MEM1(SLJIT_S1), RUN_MASK(i), SLJIT_R1, 0, SLJIT_R2, 0);
     }
 }
+/* Fuse a global read, immediate integer operation and write to the same name.
+ * One checked namespace slot serves both accesses. Failures take this LOAD's
+ * ordinary helper and then the original arithmetic/store, with no committed
+ * frame or namespace writes. Labels for those instructions remain available. */
+static bool emit_global_update(TinyJitEmitter* out, const CodeObject* source,
+                               RegBytecode load, int pc) {
+    const RegCode* code = out->code;
+    int arithmetic_pc = pc + 1;
+    while(arithmetic_pc < code->code.length &&
+          RBC_OP(c11__getitem(RegBytecode, &code->code, arithmetic_pc)) == RBC_NOP) {
+        if(out->entry[arithmetic_pc]) return false;
+        arithmetic_pc++;
+    }
+    const int store_pc = arithmetic_pc + 1;
+    if(store_pc + 1 >= code->code.length || out->entry[arithmetic_pc] || out->entry[store_pc])
+        return false;
+    const RegBytecode arith = c11__getitem(RegBytecode, &code->code, arithmetic_pc);
+    const RegBytecode store = c11__getitem(RegBytecode, &code->code, store_pc);
+    sljit_s32 operation;
+    switch(RBC_OP(arith)) {
+        case RBC_ADD_I8: operation = SLJIT_ADD; break;
+        case RBC_SUB_I8: operation = SLJIT_SUB; break;
+        case RBC_MUL_I8: operation = SLJIT_MUL; break;
+        default: return false;
+    }
+    if(RBC_OP(store) != RBC_STORE_GLOBAL || RBC_BX(store) != RBC_BX(load) ||
+       RBC_B(arith) != RBC_A(load) || RBC_A(store) != RBC_A(arith)) return false;
+    struct sljit_compiler* c = out->compiler;
+    const py_Name name = c11__getitem(py_Name, &source->names, RBC_BX(load));
+    emit_cache_entry(out, pc, REG_IC_KIND_GLOBAL);
+    emit_require_variant(out, pc, REG_GLOBAL_CACHE_GLOBAL);
+    emit_dict_guard(out, pc, RUN_FIELD(globals), IC_FIELD(guard0), IC_FIELD(version0));
+    emit_dict_item_address(out, pc, IC_FIELD(index0), name);
+    const sljit_sw value = offsetof(NameDict_KV, value);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2),
+                   value + offsetof(py_TValue, type));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2),
+                   value + offsetof(py_TValue, _i64));
+    sljit_emit_op2(c, operation | SLJIT_SET_OVERFLOW, SLJIT_R1, 0,
+                   SLJIT_R1, 0, SLJIT_IMM, RBC_I8(arith));
+    ic_miss(out, sljit_emit_jump(c, SLJIT_OVERFLOW), pc);
+    emit_alias_clears(out, pc + 1, store_pc + 1);
+    emit_load_value(c, RBC_A(load), SLJIT_R2, value);
+    emit_store_int(c, RBC_A(arith), SLJIT_R1, 0);
+    emit_store_value(c, SLJIT_R2, value, RBC_A(arith));
+    emit_branch(out, pc, store_pc + 1);
+    return true;
+}
+
 /* IC fast path already emitted: skip over the slow path that follows it. */
 static void emit_slow_path(TinyJitEmitter* out, int pc) {
     struct sljit_compiler* c = out->compiler;
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
     out->slow[pc] = sljit_emit_label(c);
-    emit_helper_call(out, pc);
+    const RegBytecode inst = c11__getitem(RegBytecode, &out->code->code, pc);
+    if(RBC_OP(inst) == RBC_LOAD_SUBSCR) emit_tuple_load(out, inst, pc);
+    else emit_helper_call(out, pc);
     struct sljit_label* after = sljit_emit_label(c);
     if(done == NULL || out->slow[pc] == NULL || after == NULL) {
         out->failed = true;
@@ -2695,6 +2863,7 @@ static bool emit_instructions(TinyJitEmitter* out,
             }
             if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) emit_sequence_iteration(out, inst, pc);
             else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
+            else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) emit_dict_lookup(out, inst, pc);
             else emit_helper_call(out, pc);
             if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
             continue;
@@ -2761,7 +2930,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 emit_range_iteration(out, inst, pc);
                 break;
             case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-                emit_load_global(out, source, inst, pc);
+                if(!emit_global_update(out, source, inst, pc)) emit_load_global(out, source, inst, pc);
                 emit_slow_path(out, pc);
                 break;
             case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:

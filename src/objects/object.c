@@ -20,7 +20,7 @@ int PyObject__namespace_length(PyObject* self) {
     return count;
 }
 
-PK_INLINE void* PyObject__userdata(PyObject* self) {
+PK_INLINE void* (PyObject__userdata)(PyObject* self) {
     return self->flex + PK_OBJ_SLOTS_SIZE(self->slots);
 }
 

@@ -176,6 +176,33 @@ static bool Dict__try_get(Dict* self, py_TValue* key, DictEntry** out) {
     return Dict__probe(self, key, &hash, &idx, out);
 }
 
+bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
+    uint64_t hash;
+    c11_sv needle = {0};
+    if(key->type == tp_int) hash = (uint64_t)key->_i64;
+    else if(key->type == tp_str) {
+        needle = py_tosv(key);
+        hash = c11_sv__hash(needle);
+    } else return false;
+    Dict* self = py_touserdata(object);
+    const uint32_t mask = self->capacity - 1;
+    const uint32_t dummy = Dict__dummy_index(self);
+    uint32_t index = Dict__slot(hash, mask);
+    for(;; index = Dict__step(index)) {
+        const uint32_t slot = Dict__get_index(self, index);
+        if(slot == self->null_index_value) { *out = NULL; return true; }
+        if(slot == dummy) continue;
+        DictEntry* entry = c11__at(DictEntry, &self->entries, slot);
+        if(entry->hash != hash) continue;
+        /* Even a primitive query can collide with a user-defined stored key.
+         * Do not call __eq__ here: the ordinary lookup owns all Python effects. */
+        if(entry->key.type != key->type) return false;
+        const bool equal = key->type == tp_int ? entry->key._i64 == key->_i64
+                                               : c11__sveq(py_tosv(&entry->key), needle);
+        if(equal) { *out = entry; return true; }
+    }
+}
+
 static void Dict__clear(Dict* self) {
     size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
                                                : self->capacity * sizeof(uint32_t);
@@ -329,7 +356,7 @@ static bool dict__init__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool dict__getitem__(int argc, py_Ref argv) {
+bool pk_dict__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     DictEntry* entry;
@@ -364,7 +391,7 @@ static bool dict__delitem__(int argc, py_Ref argv) {
     return false;
 }
 
-static bool dict__contains__(int argc, py_Ref argv) {
+bool pk_dict__contains__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     DictEntry* entry;
@@ -561,10 +588,10 @@ py_Type pk_dict__register() {
 
     py_bindmagic(type, __new__, dict__new__);
     py_bindmagic(type, __init__, dict__init__);
-    py_bindmagic(type, __getitem__, dict__getitem__);
+    py_bindmagic(type, __getitem__, pk_dict__getitem__);
     py_bindmagic(type, __setitem__, dict__setitem__);
     py_bindmagic(type, __delitem__, dict__delitem__);
-    py_bindmagic(type, __contains__, dict__contains__);
+    py_bindmagic(type, __contains__, pk_dict__contains__);
     py_bindmagic(type, __len__, dict__len__);
     py_bindmagic(type, __repr__, dict__repr__);
     py_bindmagic(type, __eq__, dict__eq__);
