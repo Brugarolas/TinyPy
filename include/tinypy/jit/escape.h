@@ -11,24 +11,27 @@
  * A forward dataflow over the whole CFG computes, before every PC, the set of
  * registers that MAY name the new object (union at merges): MOVE propagates
  * it, any other write removes the register, and reaching the allocation again
- * restarts it. Every read of such a register must be one of these uses:
+ * restarts it. These uses can operate directly on scalar slots:
  *
  *   UNPACK_SEQUENCE     of a tuple/list with the matching length;
  *   LOAD_SUBSCR         of a tuple/list with a constant (LOAD_I16) index;
+ *   STORE_SUBSCR        of a list with a constant index and non-alias value;
  *   CALL len(x)         of a tuple/list, when the site's IC says it calls len;
  *   LOAD_ATTR[_IC]      of an object field written by __init__;
  *   STORE_ATTR[_IC]     of an object field written by __init__ (field write);
  *   MOVE                (another register names the object).
  *
- * Anything else that reads such a register is an escape and keeps the real
- * allocation.
+ * Supported escaping uses materialize only on the path reaching that use.
+ * Other escapes conservatively keep the real allocation. A candidate with
+ * explicit escapes must also have a path on which its allocation disappears.
  *
  * At run time the native code keeps, per virtual object, an alias mask with
  * one bit per register that may name it (alias_regs): the allocation sets it to
  * the result register, MOVE copies the bit, other writes clear it. The object
- * itself never exists; its slots (tuple items, or object fields) live in a
- * GC-rooted save area. A use whose register bit is clear operates on whatever
- * real object the register holds instead, through the interpreter's own helper.
+ * is allocated only if materialized; until then its slots (sequence items or
+ * object fields) live in a GC-rooted save area. A use whose register bit is clear
+ * operates on whatever real object the register holds instead, through the
+ * interpreter's own helper.
  * Leaving native code (side exit) or a frame introspection (RegJit__force_frame)
  * materializes the real object into exactly the registers whose bits are set,
  * so the interpreter always observes the unoptimized state - whatever path led
@@ -69,6 +72,7 @@ typedef enum JitEaAction {
     JIT_EA_LEN,     /* CALL len(x): the item count */
     JIT_EA_ATTR,    /* LOAD_ATTR of field `arg` */
     JIT_EA_SETATTR, /* STORE_ATTR of field `arg` */
+    JIT_EA_SETSUBSCR, /* STORE_SUBSCR of list slot `arg` */
 } JitEaAction;
 
 /* A 256-bit register set. */
@@ -137,6 +141,7 @@ typedef struct JitEaResult {
     JitEaVirtual virtuals[JIT_EA_MAX_VIRTUALS];
     JitEaSite* sites;     /* one per PC */
     uint8_t* live;        /* per PC: some virtual object may exist before it */
+    uint16_t* materialize; /* per PC: virtuals to materialize before this instruction */
     int site_count;
     py_CFunction len_cfunc; /* builtin len (JIT_EA_LEN guards) */
 } JitEaResult;

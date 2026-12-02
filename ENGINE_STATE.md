@@ -63,8 +63,11 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   After a helper call the per-entry state the callee may have changed (inline cache array, `type_version`) is
   refreshed.
 - **Pure leaf inlining**: simple positional calls can inline argument forwarding or up to six integer
-  additions, subtractions or multiplications, including bound methods. Intermediate results stay in
-  scratch registers until every guard succeeds; each distinct argument needs only one type guard.
+  additions, subtractions or multiplications per path, including bound methods. Forward comparison
+  and integer-truthiness branches support separate returns and joins. The analyzer expands paths
+  with independent symbolic environments, bounded by 64 source instructions, 32 emitted steps and
+  four branch levels. Intermediate results stay in scratch registers until the selected return;
+  each distinct arithmetic/comparison argument needs only one dominating type guard.
   Exact declaration, arity, argument
   types, overflow, tracing/watchdog, GC safepoint and recursion/value-stack guards retain the ordinary
   call path when required. The callee declaration remains alive for the lifetime of the compiled caller.
@@ -81,8 +84,12 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   only stores its arguments or scalar constants into fields of self. A forward may-alias dataflow over the
   whole CFG (union at merges, restarted at the allocation) finds the registers that may name the object at
   each PC; every read of one must be an accepted use - `UNPACK_SEQUENCE`, `LOAD_SUBSCR` with a constant
-  index, `len(x)` (per the site's call IC), `LOAD_ATTR` / `STORE_ATTR` of a field, or `MOVE` - anything
-  else is an escape. Uses may sit after branches, and up to 4 allocations may reach the same use.
+  index, constant-index `STORE_SUBSCR` on lists, `len(x)` (per the site's call IC),
+  `LOAD_ATTR` / `STORE_ATTR` of a field, or `MOVE` - anything else is an escape.
+  Calls, returns, global/container stores and other supported escapes now materialize just the
+  affected objects before the escaping instruction. Other paths may keep their objects virtual;
+  candidates with no allocation-eliding path remain real. Unsupported escapes still reject a
+  candidate. Uses may sit after branches, and up to 4 allocations may reach the same use.
   At run time each virtual object has an alias mask (one bit per register that may name it): the allocation
   sets it to the result register, `MOVE` copies the bit, other writes clear it - only where the dataflow
   says the bit may be set. Slots (tuple items, object fields) live in a per-activation save area registered as
@@ -92,10 +99,13 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   into exactly the registers whose bits are set (objects by writing their fields in `__init__`'s store order,
   never by re-running it), so aliases that die on only some paths stay exact. Objects revalidate the class
   state when `type_version` moves; a `len` that is no longer the builtin materializes and calls it.
+  Sequence indexing, stores and length additionally guard the canonical methods and type version.
   `MOVE t <- p` feeding a use through a dead temporary is fused (no alias bookkeeping).
   `tests/jit/escape_semantics.py` and `tests/jit/escape_paths.py` cover deopts mid-lifetime, introspection,
   identity, field writes then materialization, class changes, `len` shadowing, path-dependent aliases,
   loop-carried values, GC of slots held only by the save area and genuine escapes.
+  `tests/jit/escape_partial.py` covers selective materialization, writes to virtual lists, nested
+  aliases, cycles, joins with real objects and sequence-method replacement.
 - **Side exits**: unsupported opcodes return to the interpreter at that PC. Supported generic arithmetic,
   container operations and remaining iterator types use RegVM helpers while staying in native code. After a side exit the
   interpreter executes the instruction and re-enters native code at the next hot loop header. Entries that return 32
@@ -161,15 +171,78 @@ Not done yet (in priority order):
    but remaining calls still initialize a rooted register window and Python frame.
 3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
    iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
-4. Partial escape analysis: today an object that escapes on any path stays a real allocation everywhere;
-   materializing it only at the escaping instruction would keep the other paths allocation-free. Also
-   item stores on virtual lists (`xs[0] = v`) and field additions/deletions on virtual objects.
+4. Extend partial escape analysis to more escape opcodes and dynamic-index list stores; scalar
+   replacement still excludes field additions/deletions and virtual-to-virtual references.
+   A nested virtual object is materialized before it is stored into another object's scalar slots.
 5. Wiring the MIR path (`reg_frontend.c` -> optimizer -> `backend.c` -> `regalloc.c`) to SLJIT emission. The
    RegVM -> MIR frontend (`include/tinypy/jit/reg_frontend.h`) is built and tested but not used for code
    generation: `JitState.locals` represents all RegVM registers and `bytecode_ip` values are RegVM PCs.
 6. Module-level statements outside loops still run in the stack interpreter (loops are outlined, see below).
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+
+## Optimization round 6 (2026-12-02): branching inlining and partial escape
+
+Baseline: completed round 5 (`59990b7`), saved as
+`tmp/perf/optimization-round6/tinypy-before.exe`. The public C-API is preserved.
+
+- **Branching leaf inlining.** Forward branches, multiple returns and joins now inline with
+  separate symbolic environments for each path. Scratch registers retain intermediate values;
+  a return is the first frame write. Argument guards dominate every branch, and overflow or
+  other guard failures restart the original call without repeating Python effects. Bounds on
+  source size, expanded steps, nesting and per-path arithmetic prevent uncontrolled code growth.
+  Loops, calls with effects and field accesses in the callee still use the ordinary call path.
+- **Partial escape analysis.** A supported escaping instruction ends the virtual lifetime on
+  that path. Its per-PC bitmask materializes only the affected objects, before alias clears or
+  the instruction itself. Joins can carry both real and virtual objects; existing runtime alias
+  masks choose the correct path. The helper is skipped when all selected objects are already
+  real. Candidates that cannot eliminate an allocation on any path stay real.
+- **List SROA.** Constant-index stores, including negative indices, update GC-rooted scalar slots.
+  Dynamic indices, bounds failures, self-reference and publication use real lists. A virtual
+  child is materialized before being stored into another virtual aggregate. Method guards cover
+  indexing, length and stores, including changes made before or after JIT compilation.
+
+Validation: all **122 Python scripts pass** in release JIT, debug JIT, release RegVM without JIT,
+and release stack interpreter. RegVM-to-MIR tests and the C accessor ABI smoke test also pass.
+The two new regression scripts additionally pass CPython. They cover both sides of branches,
+joins, untouched arguments, custom operators, overflow, method/function replacement, selective
+escape of tuples/lists/objects, mutations through aliases, nested objects, cycles, bounds errors,
+GC and frame introspection. Trace output confirms that the intended callees inline and that the
+partial-escape examples actually use virtual objects.
+
+### Round 6 measurements
+
+Windows x64, GCC 16.2.0 release with mimalloc, register interpreter and JIT enabled; CPython 3.15.2.
+Seven serial repetitions with rotating engine order. The baseline and final executable hashes,
+raw samples and outputs are in the linked reports. Workload timing includes JIT warmup but excludes
+process startup; the full-suite report measures total process time instead.
+
+| New workload | Before (ms) | After (ms) | Speedup | CPython (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `inline_branches` | 57.894 | 12.545 | 4.62x | 102.084 |
+| `escape_partial` | 35.808 | 11.212 | 3.19x | 85.006 |
+| `list_sroa` | 54.271 | 13.969 | 3.89x | 99.464 |
+
+[Workload samples](tools/perf-results/2026-12-02-round6-workload.json).
+Including startup, the corresponding before/after medians are 64.978/20.119 ms,
+43.654/19.346 ms and 60.864/21.401 ms. Across the 29 pre-existing workloads,
+median process-time changes range from -3.57% to +1.97%; those small differences
+do not establish a general speedup or a broad regression.
+[All 32 benchmarks](tools/perf-results/2026-12-02-round6.json).
+
+Diagnostic runs show native entries for `inline_branches` dropping from 2,560,616 to 1,250.
+For two million iterations, `escape_partial` materializes 2,441 virtual objects and `list_sroa`
+materializes 488; these include materialization at periodic native exits. Interpreter warmup
+and real allocations outside native execution are not included in that counter.
+The `virtual_allocations` diagnostic counts compiled allocation sites, not dynamic allocations.
+[Diagnostic output](tools/perf-results/2026-12-02-round6-stats.json).
+
+Reproduce after building the release JIT:
+
+```powershell
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round6.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --benchmarks inline_branches escape_partial list_sroa --timing workload --repeat 7 --output tmp/perf/round6-workload.json
+```
 
 ## Optimization round 5 (2026-12-02): container reads and internal accessors
 

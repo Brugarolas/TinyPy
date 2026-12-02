@@ -8,6 +8,7 @@
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/typeinfo.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/objects/object.h"
 
@@ -561,13 +562,19 @@ static bool merge_site(JitEaSite* into, const JitEaSite* use) {
     return true;
 }
 
+static bool canonical_sequence_method(JitEaKind kind, py_Name name, py_CFunction expected) {
+    py_Ref method = pk_tpfindmagic(pk_typeinfo(kind == JIT_EA_LIST ? tp_list : tp_tuple), name);
+    return method != NULL && method->type == tp_nativefunc && method->_cfunc == expected;
+}
+
 /*
  * One instruction of the dataflow: `in` = registers that may name the object
- * before `pc`. Records accepted uses in `sites`; returns false on an escape.
+ * before `pc`. Records accepted uses and materialization points; returns false
+ * for escapes that cannot safely be materialized within native code.
  */
 static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc,
                      const JitEaRegs* in, JitEaRegs* out, JitEaSite* sites,
-                     py_CFunction len_cfunc) {
+                     uint8_t* escapes, py_CFunction len_cfunc) {
     const RegCode* code = ctx->code;
     const RegBytecode inst = code_at(code, pc);
     const RegOpcode op = RBC_OP(inst);
@@ -576,6 +583,12 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
     effects(code, pc, &e);
     *out = *in;
     const bool items = v->kind != JIT_EA_OBJECT;
+    /* A larger may-alias set can invalidate an earlier accepted use. Once an
+     * instruction needs materialization, keep that decision monotonic. */
+    if(escapes[pc]) {
+        memset(out, 0, sizeof(*out));
+        return true;
+    }
 
     if(op == RBC_MOVE) {
         if(JitEaRegs__has(in, b)) {
@@ -590,7 +603,9 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
         regs_minus(out, &e.writes);
         return true;
     }
-    if(op == RBC_LOAD_SUBSCR && items && JitEaRegs__has(in, b) && !JitEaRegs__has(in, c)) {
+    if(op == RBC_LOAD_SUBSCR && items && JitEaRegs__has(in, b) && !JitEaRegs__has(in, c) &&
+       canonical_sequence_method(v->kind, __getitem__,
+                                 v->kind == JIT_EA_LIST ? pk_list__getitem__ : pk_tuple__getitem__)) {
         int index;
         if(known_int(ctx, pc, c, &index)) {
             if(index < 0) index += v->component_count;
@@ -601,9 +616,23 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
             }
         }
     }
+    if(op == RBC_STORE_SUBSCR && v->kind == JIT_EA_LIST && JitEaRegs__has(in, b) &&
+       !JitEaRegs__has(in, a) && !JitEaRegs__has(in, c)) {
+        int index;
+        if(canonical_sequence_method(v->kind, __setitem__, pk_list__setitem__) &&
+           known_int(ctx, pc, c, &index)) {
+            if(index < 0) index += v->component_count;
+            if(index >= 0 && index < v->component_count) {
+                sites[pc] = site_for(JIT_EA_SETSUBSCR, vindex, index, b);
+                return true;
+            }
+        }
+    }
     if((op == RBC_CALL || op == RBC_CALL_IC) && items && b == 1 && c == 0 &&
        JitEaRegs__has(in, a + 2) && !JitEaRegs__has(in, a) && !JitEaRegs__has(in, a + 1) &&
-       calls_len(code, pc, len_cfunc)) {
+       calls_len(code, pc, len_cfunc) &&
+       canonical_sequence_method(v->kind, __len__,
+                                 v->kind == JIT_EA_LIST ? pk_list__len__ : pk_tuple__len__)) {
         sites[pc] = site_for(JIT_EA_LEN, vindex, 0, a + 2);
         regs_del(out, a);
         return true;
@@ -626,7 +655,24 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
             return true;
         }
     }
-    if(e.reads_all || regs_intersect(&e.reads, in)) return false; /* escapes */
+    if(e.reads_all || regs_intersect(&e.reads, in)) {
+        /* These operations execute outside arithmetic islands: all live
+         * values are in the frame and a materialization call can clobber the
+         * scratch registers safely. Other opcodes remain conservative. */
+        switch(op) {
+            case RBC_CALL: case RBC_CALL_IC: case RBC_RETURN: case RBC_STORE_GLOBAL:
+            case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR:
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
+            case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+            case RBC_BUILD_TUPLE: case RBC_BUILD_LIST: case RBC_BUILD_DICT:
+                escapes[pc] = 1;
+                memset(&sites[pc], 0, sizeof(sites[pc]));
+                memset(out, 0, sizeof(*out));
+                return true;
+            default: return false;
+        }
+    }
     /*
      * A register that may or may not be overwritten cannot be tracked: its
      * alias bit would be wrong on one of the paths.
@@ -643,7 +689,8 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
  * success fills the alias register set and the per-PC liveness.
  */
 static bool follow(EaCtx* ctx, JitEaVirtual* v, int vindex, JitEaSite* sites,
-                   py_CFunction len_cfunc, JitEaRegs* aliases, uint8_t* live, JitEaRegs** in_out) {
+                   py_CFunction len_cfunc, JitEaRegs* aliases, uint8_t* live,
+                   uint8_t* escapes, JitEaRegs** in_out) {
     const RegCode* code = ctx->code;
     const int length = ctx->length;
     const int nlocals = ctx->co->nlocals;
@@ -675,7 +722,7 @@ static bool follow(EaCtx* ctx, JitEaVirtual* v, int vindex, JitEaSite* sites,
         queued[pc] = 0;
         if(pc == v->build_pc || regs_empty(&in[pc])) continue; /* the build restarts it */
         JitEaRegs out;
-        if(!transfer(ctx, v, vindex, pc, &in[pc], &out, sites, len_cfunc)) {
+        if(!transfer(ctx, v, vindex, pc, &in[pc], &out, sites, escapes, len_cfunc)) {
             ok = false;
             break;
         }
@@ -727,9 +774,24 @@ static bool follow(EaCtx* ctx, JitEaVirtual* v, int vindex, JitEaSite* sites,
         }
     }
     if(ok) {
+        bool escaping = false, elided = !regs_empty(&in[v->build_pc]);
         for(int pc = 0; pc < length; pc++) {
-            if(!regs_empty(&in[pc])) live[pc] = 1;
+            if(regs_empty(&in[pc])) continue;
+            live[pc] = 1;
+            if(pc == v->build_pc) continue;
+            if(escapes[pc]) { escaping = true; continue; }
+            JitEaRegs out;
+            if(!transfer(ctx, v, vindex, pc, &in[pc], &out, sites, escapes, len_cfunc)) {
+                ok = false;
+                break;
+            }
+            if(regs_empty(&out) || successors(code, pc, succ) == 0) elided = true;
         }
+        /* Do not replace an unconditional allocation with save-area traffic
+         * followed by the same unconditional allocation. */
+        if(escaping && !elided) ok = false;
+    }
+    if(ok) {
         *in_out = in; /* the caller derives the per-PC alias bit masks */
     } else {
         free(in);
@@ -774,7 +836,8 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
     out->site_count = code->code.length;
     out->sites = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
     out->live = calloc((size_t)code->code.length + 1, 1);
-    if(out->sites == NULL || out->live == NULL) return;
+    out->materialize = calloc((size_t)code->code.length + 1, sizeof(uint16_t));
+    if(out->sites == NULL || out->live == NULL || out->materialize == NULL) return;
     py_Ref len = pk_current_vm != NULL && pk_current_vm->builtins != NULL
                      ? py_getdict(pk_current_vm->builtins, py_name("len"))
                      : NULL;
@@ -787,9 +850,11 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
     }
     JitEaSite* scratch = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
     uint8_t* live = calloc((size_t)code->code.length + 1, 1);
-    if(scratch == NULL || live == NULL) {
+    uint8_t* escapes = calloc((size_t)code->code.length + 1, 1);
+    if(scratch == NULL || live == NULL || escapes == NULL) {
         free(scratch);
         free(live);
+        free(escapes);
         ctx_dtor(&ctx);
         return;
     }
@@ -800,9 +865,10 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
         if(out->save_count + v->slot_count > JIT_EA_MAX_SAVE) continue;
         memset(scratch, 0, sizeof(JitEaSite) * (size_t)ctx.length);
         memset(live, 0, (size_t)ctx.length);
+        memset(escapes, 0, (size_t)ctx.length);
         JitEaRegs aliases;
         JitEaRegs* in = NULL;
-        bool ok = follow(&ctx, v, out->virtual_count, scratch, out->len_cfunc, &aliases, live, &in);
+        bool ok = follow(&ctx, v, out->virtual_count, scratch, out->len_cfunc, &aliases, live, escapes, &in);
         /* Uses shared with other objects must agree on what the PC does. */
         for(int i = 0; ok && i < ctx.length; i++) {
             if(scratch[i].action == JIT_EA_NONE) continue;
@@ -839,6 +905,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
             v->clear[i] = clear_mask(&ctx, v, i);
             if(scratch[i].action != JIT_EA_NONE) (void)merge_site(&out->sites[i], &scratch[i]);
             if(live[i]) out->live[i] = 1;
+            if(escapes[i]) out->materialize[i] |= (uint16_t)(1u << out->virtual_count);
         }
         out->sites[pc] = site_for(JIT_EA_BUILD, out->virtual_count, 0, v->result_reg);
         v->save_offset = out->save_count;
@@ -855,7 +922,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
     for(int pc = 1; pc < ctx.length && out->virtual_count > 0; pc++) {
         JitEaSite* site = &out->sites[pc];
         if(site->action == JIT_EA_NONE || site->action == JIT_EA_BUILD || ctx.block_start[pc] ||
-           ctx.is_payload[pc - 1])
+           ctx.is_payload[pc - 1] || out->materialize[pc])
             continue;
         const RegBytecode prev = code_at(code, pc - 1);
         if(RBC_OP(prev) != RBC_MOVE || RBC_A(prev) != site->reg || RBC_B(prev) == site->reg) continue;
@@ -884,6 +951,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
     }
     free(scratch);
     free(live);
+    free(escapes);
     ctx_dtor(&ctx);
 }
 
@@ -895,5 +963,6 @@ void JitEa__dtor(JitEaResult* self) {
     }
     free(self->sites);
     free(self->live);
+    free(self->materialize);
     memset(self, 0, sizeof(*self));
 }

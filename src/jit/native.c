@@ -1983,28 +1983,29 @@ typedef struct TinyInlineValue {
 /* R0/R1 load operands; the remaining scratch registers retain intermediate
  * results until all guards have passed. No Python-visible register is spilled. */
 #define TINYJIT_INLINE_OPS (TINYJIT_LIR_GPRS - 2)
+#define TINYJIT_INLINE_STEPS 32
+enum { INLINE_ARITHMETIC, INLINE_BRANCH, INLINE_RETURN };
 typedef struct TinyInlineOperation {
     TinyInlineValue lhs, rhs;
     sljit_s32 operation;
+    unsigned kind, result, target;
 } TinyInlineOperation;
 
 typedef struct TinyInlinePlan {
-    TinyInlineValue result;
-    TinyInlineOperation operations[TINYJIT_INLINE_OPS];
+    TinyInlineOperation operations[TINYJIT_INLINE_STEPS];
+    bool integer_args[TINYJIT_MAX_REGS];
     unsigned count;
 } TinyInlinePlan;
 
-/* A bounded, effect-free leaf: argument forwarding or a short integer expression.
- * Symbolically follow moves so call-window temporaries do not hide the body.
- * Speculation never writes the caller's result until all guards have passed. */
-static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
-    RegCode* rc = RegVM__ensure_code(decl);
-    if(rc == NULL || rc->code.length > 64 || rc->nregs > TINYJIT_MAX_REGS) return false;
-    TinyInlineValue values[TINYJIT_MAX_REGS] = {0};
-    for(int i = 0; i < decl->args.length; i++)
-        values[i] = (TinyInlineValue){INLINE_ARGUMENT, i, 0};
-    memset(plan, 0, sizeof(*plan));
-    for(int pc = 0; pc < rc->code.length; pc++) {
+/* Expand forward paths independently, retaining symbolic values at joins.
+ * Limits bound both code growth and analysis stack usage. No callee frame value
+ * is written at runtime until a return; speculation may therefore restart the
+ * original call without repeating Python effects. */
+static bool inline_leaf_walk(FuncDecl* decl, TinyInlinePlan* plan, int pc,
+                              TinyInlineValue* values, unsigned used, unsigned depth) {
+    RegCode* rc = decl->regcode;
+    for(; pc < rc->code.length; pc++) {
+        if(plan->count == TINYJIT_INLINE_STEPS) return false;
         const RegBytecode inst = c11__getitem(RegBytecode, &rc->code, pc);
         const RegOpcode op = RBC_OP(inst);
         const unsigned a = RBC_A(inst), b = RBC_B(inst), d = RBC_C(inst);
@@ -2014,30 +2015,87 @@ static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
             case RBC_MOVE: values[a] = values[b]; break;
             case RBC_LOAD_I16: values[a] = (TinyInlineValue){INLINE_INTEGER, 0, RBC_SBX(inst)}; break;
             case RBC_LOAD_CONST: {
+                if(RBC_BX(inst) >= decl->code.consts.length) return false;
                 const py_TValue* value = c11__at(py_TValue, &decl->code.consts, RBC_BX(inst));
                 if(value->type != tp_int) return false;
                 values[a] = (TinyInlineValue){INLINE_INTEGER, 0, value->_i64};
                 break;
             }
-            case RBC_RETURN:
-                plan->result = values[a];
-                return plan->result.kind != INLINE_UNKNOWN;
+            case RBC_RETURN: {
+                if(values[a].kind == INLINE_UNKNOWN) return false;
+                TinyInlineOperation* step = &plan->operations[plan->count++];
+                step->kind = INLINE_RETURN;
+                step->lhs = values[a];
+                return true;
+            }
+            case RBC_JUMP: {
+                const int next = pc + RBC_SBX(inst);
+                if(next <= pc || next >= rc->code.length) return false;
+                pc = next - 1;
+                break;
+            }
+            case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH:
+            case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE: {
+                if(depth >= 4) return false;
+                const unsigned at = plan->count++;
+                TinyInlineOperation* step = &plan->operations[at];
+                step->kind = INLINE_BRANCH;
+                step->lhs = values[a];
+                int next = pc + 1, target = pc + RBC_SBX(inst);
+                if(op == RBC_JUMP_IF_TRUE || op == RBC_JUMP_IF_FALSE) {
+                    step->rhs = (TinyInlineValue){INLINE_INTEGER, 0, 0};
+                    step->operation = op == RBC_JUMP_IF_TRUE ? SLJIT_NOT_EQUAL : SLJIT_EQUAL;
+                } else {
+                    if(pc + 1 >= rc->code.length || (d & REG_CMP_BRANCH_CODE_MASK) >= 6) return false;
+                    RegBytecode ext = c11__getitem(RegBytecode, &rc->code, pc + 1);
+                    if(RBC_OP(ext) != RBC_SUPER_DATA) return false;
+                    next = pc + 2 + RBC_A(ext);
+                    target = pc + 1 + RBC_SBX(ext);
+                    step->rhs = op == RBC_CMP_I8_BRANCH
+                                    ? (TinyInlineValue){INLINE_INTEGER, 0, (int8_t)b} : values[b];
+                    step->operation = compare_condition(compare_from_code(d));
+                    if(!(d & REG_CMP_BRANCH_TRUE)) step->operation = invert_condition(step->operation);
+                }
+                if(next <= pc || target <= pc || next >= rc->code.length || target >= rc->code.length ||
+                   step->lhs.kind == INLINE_UNKNOWN || step->rhs.kind == INLINE_UNKNOWN) return false;
+                if(step->lhs.kind == INLINE_ARGUMENT) plan->integer_args[step->lhs.argument] = true;
+                if(step->rhs.kind == INLINE_ARGUMENT) plan->integer_args[step->rhs.argument] = true;
+                TinyInlineValue other[TINYJIT_MAX_REGS];
+                memcpy(other, values, sizeof(other));
+                if(!inline_leaf_walk(decl, plan, next, other, used, depth + 1)) return false;
+                plan->operations[at].target = plan->count;
+                return inline_leaf_walk(decl, plan, target, values, used, depth + 1);
+            }
             default: {
                 const JitLirOpcode arith = int_binary_lir(op);
-                if(plan->count == TINYJIT_INLINE_OPS || (arith != JIT_LIR_ADD_I64 &&
+                if(used == TINYJIT_INLINE_OPS || (arith != JIT_LIR_ADD_I64 &&
                    arith != JIT_LIR_SUB_I64 && arith != JIT_LIR_MUL_I64)) return false;
                 TinyInlineOperation* operation = &plan->operations[plan->count];
                 operation->lhs = values[b];
                 operation->rhs = is_arith_i8(op) ? (TinyInlineValue){INLINE_INTEGER, 0, (int8_t)d} : values[d];
                 if(operation->lhs.kind == INLINE_UNKNOWN || operation->rhs.kind == INLINE_UNKNOWN) return false;
+                if(operation->lhs.kind == INLINE_ARGUMENT) plan->integer_args[operation->lhs.argument] = true;
+                if(operation->rhs.kind == INLINE_ARGUMENT) plan->integer_args[operation->rhs.argument] = true;
                 operation->operation = arith == JIT_LIR_ADD_I64 ? SLJIT_ADD
                                       : arith == JIT_LIR_SUB_I64 ? SLJIT_SUB : SLJIT_MUL;
-                values[a] = (TinyInlineValue){INLINE_RESULT, (int)plan->count++, 0};
+                operation->kind = INLINE_ARITHMETIC;
+                operation->result = used;
+                values[a] = (TinyInlineValue){INLINE_RESULT, (int)used++, 0};
+                plan->count++;
                 break;
             }
         }
     }
     return false;
+}
+
+static bool inline_leaf_plan(FuncDecl* decl, TinyInlinePlan* plan) {
+    RegCode* rc = RegVM__ensure_code(decl);
+    if(rc == NULL || rc->code.length > 64 || rc->nregs > TINYJIT_MAX_REGS) return false;
+    TinyInlineValue values[TINYJIT_MAX_REGS] = {0};
+    for(int i = 0; i < decl->args.length; i++) values[i] = (TinyInlineValue){INLINE_ARGUMENT, i, 0};
+    memset(plan, 0, sizeof(*plan));
+    return inline_leaf_walk(decl, plan, 0, values, 0, 0);
 }
 
 /*
@@ -2072,7 +2130,11 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     if(!constant && !inline_leaf_plan(decl, &plan)) return false;
 
     struct sljit_compiler* c = out->compiler;
-    struct sljit_jump* fail[9 + 3 * TINYJIT_INLINE_OPS];
+    struct sljit_jump* fail[9 + 3 * TINYJIT_INLINE_STEPS];
+    struct sljit_jump* done[TINYJIT_INLINE_STEPS];
+    struct sljit_jump* branches[TINYJIT_INLINE_STEPS] = {0};
+    struct sljit_label* labels[TINYJIT_INLINE_STEPS];
+    unsigned ndone = 0;
     int fail_count = 5;
     const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
@@ -2111,19 +2173,30 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
                                            offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0);
 #endif
         const unsigned base = a + (bound ? 1 : 2);
-        bool guarded[TINYJIT_MAX_REGS] = {false};
+        /* Guards dominate every path, including sibling branches that reuse
+         * scratch registers. Untouched arguments may still have any type. */
+        for(int i = 0; i < decl->args.length; i++) {
+            if(!plan.integer_args[i]) continue;
+            sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                           field_offset(base + i, offsetof(py_TValue, type)));
+            fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
+        }
         for(unsigned j = 0; j < plan.count; j++) {
             const TinyInlineOperation* operation = &plan.operations[j];
+            labels[j] = sljit_emit_label(c);
+            if(labels[j] == NULL) { out->failed = true; return true; }
+            if(operation->kind == INLINE_RETURN) {
+                const TinyInlineValue value = operation->lhs;
+                if(value.kind == INLINE_RESULT) emit_store_int(c, a, SLJIT_R(2 + value.argument), 0);
+                else if(value.kind == INLINE_ARGUMENT) emit_copy_value(c, a, base + value.argument);
+                else emit_store_int(c, a, SLJIT_IMM, value.integer);
+                done[ndone++] = sljit_emit_jump(c, SLJIT_JUMP);
+                continue;
+            }
             const TinyInlineValue inputs[2] = {operation->lhs, operation->rhs};
             for(int i = 0; i < 2; i++) {
                 if(inputs[i].kind == INLINE_ARGUMENT) {
                     const unsigned reg = base + inputs[i].argument;
-                    if(!guarded[inputs[i].argument]) {
-                        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R(i), 0, SLJIT_MEM1(SLJIT_S0),
-                                       field_offset(reg, offsetof(py_TValue, type)));
-                        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R(i), 0, SLJIT_IMM, tp_int);
-                        guarded[inputs[i].argument] = true;
-                    }
                     emit_load_int(c, reg, SLJIT_R(i));
                 } else if(inputs[i].kind == INLINE_RESULT) {
                     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R(i), 0, SLJIT_R(2 + inputs[i].argument), 0);
@@ -2131,21 +2204,21 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
                     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R(i), 0, SLJIT_IMM, inputs[i].integer);
                 }
             }
-            sljit_emit_op2(c, operation->operation | SLJIT_SET_OVERFLOW,
-                           SLJIT_R(2 + j), 0, SLJIT_R0, 0, SLJIT_R1, 0);
-            fail[fail_count++] = sljit_emit_jump(c, SLJIT_OVERFLOW);
+            if(operation->kind == INLINE_BRANCH) {
+                branches[j] = sljit_emit_cmp(c, operation->operation, SLJIT_R0, 0, SLJIT_R1, 0);
+                if(branches[j] == NULL) { out->failed = true; return true; }
+            } else {
+                sljit_emit_op2(c, operation->operation | SLJIT_SET_OVERFLOW,
+                               SLJIT_R(2 + operation->result), 0, SLJIT_R0, 0, SLJIT_R1, 0);
+                fail[fail_count++] = sljit_emit_jump(c, SLJIT_OVERFLOW);
+            }
         }
-        if(plan.result.kind == INLINE_RESULT) {
-            emit_store_int(c, a, SLJIT_R(2 + plan.result.argument), 0);
-        } else if(plan.result.kind == INLINE_ARGUMENT) {
-            emit_copy_value(c, a, base + plan.result.argument);
-        } else {
-            emit_store_int(c, a, SLJIT_IMM, plan.result.integer);
-        }
+        for(unsigned j = 0; j < plan.count; j++)
+            if(branches[j] != NULL) sljit_set_label(branches[j], labels[plan.operations[j].target]);
     } else {
         emit_template(c, a, &result);
+        done[ndone++] = sljit_emit_jump(c, SLJIT_JUMP);
     }
-    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* slow = sljit_emit_label(c);
     for(int i = 0; i < fail_count; i++) {
         if(fail[i] == NULL) {
@@ -2156,13 +2229,17 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     }
     emit_helper_call(out, pc);
     struct sljit_label* after = sljit_emit_label(c);
-    if(done == NULL || slow == NULL || after == NULL) {
+    if(slow == NULL || after == NULL) {
         out->failed = true;
         return true;
     }
-    sljit_set_label(done, after);
+    for(unsigned i = 0; i < ndone; i++) {
+        if(done[i] == NULL) { out->failed = true; return true; }
+        sljit_set_label(done[i], after);
+    }
     PK_INCREF(decl);
     target->inlined[target->inlined_count++] = decl;
+    jit_trace(decl, "inlined at caller pc=%d (%u steps)", pc, constant ? 0u : plan.count);
     return true;
 }
 
@@ -2511,6 +2588,32 @@ static void emit_materialize_call(struct sljit_compiler* c) {
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS1(W, P), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_materialize));
 }
 
+static sljit_sw SLJIT_FUNC tinyjit_materialize_mask(TinyJitRun* run, sljit_sw mask) {
+    for(int i = 0; i < run->compiled->ea.virtual_count; i++) {
+        if((mask & ((sljit_sw)1 << i)) && run->masks[i]) materialize_virtual(run, i);
+    }
+    return 1;
+}
+
+/* Partial escape: materialize only the selected objects, and avoid the helper
+ * altogether on paths where their aliases already name real objects. */
+static void emit_partial_escape(TinyJitEmitter* out, uint16_t mask) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+    for(int i = 0; i < out->ea->virtual_count; i++) {
+        if(mask & (1u << i))
+            sljit_emit_op2(c, SLJIT_OR, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_MASK(i));
+    }
+    struct sljit_jump* real = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, mask);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(tinyjit_materialize_mask));
+    struct sljit_label* done = sljit_emit_label(c);
+    if(real == NULL || done == NULL) out->failed = true;
+    else sljit_set_label(real, done);
+}
+
 /* Copy one value between [R1 + slot] (the save area) and a RegVM register, via R0. */
 static void emit_slot_copy(struct sljit_compiler* c, bool to_slot, unsigned reg, unsigned slot) {
     for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
@@ -2643,6 +2746,14 @@ static void emit_virtual_use(TinyJitEmitter* out, const JitEaSite* site, RegByte
                         SLJIT_IMM, (sljit_sw)(UINT64_C(1) << v->reg_bit[through]));
         struct sljit_jump* next = sljit_emit_jump(c, SLJIT_ZERO);
         if(v->kind == JIT_EA_OBJECT) to_materialize[nmaterialize++] = emit_validated_check(out, index, false);
+        if(site->action == JIT_EA_SETSUBSCR || site->action == JIT_EA_SUBSCR ||
+           site->action == JIT_EA_LEN) {
+            /* The analysis checked the canonical sequence method. A later
+             * mutation restores the object before calling the live method. */
+            to_materialize[nmaterialize++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+                SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version), SLJIT_IMM,
+                (sljit_sw)pk_current_vm->type_version);
+        }
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vsave));
         switch(site->action) {
             case JIT_EA_UNPACK:
@@ -2653,6 +2764,7 @@ static void emit_virtual_use(TinyJitEmitter* out, const JitEaSite* site, RegByte
                 emit_slot_copy(c, false, a, slot);
                 break;
             case JIT_EA_SETATTR:
+            case JIT_EA_SETSUBSCR:
                 emit_slot_copy(c, true, a, slot); /* R[A] is the value */
                 break;
             case JIT_EA_LEN: {
@@ -2752,7 +2864,8 @@ static bool emit_global_update(TinyJitEmitter* out, const CodeObject* source,
         arithmetic_pc++;
     }
     const int store_pc = arithmetic_pc + 1;
-    if(store_pc + 1 >= code->code.length || out->entry[arithmetic_pc] || out->entry[store_pc])
+    if(store_pc + 1 >= code->code.length || out->entry[arithmetic_pc] || out->entry[store_pc] ||
+       (out->ea->materialize != NULL && out->ea->materialize[store_pc]))
         return false;
     const RegBytecode arith = c11__getitem(RegBytecode, &code->code, arithmetic_pc);
     const RegBytecode store = c11__getitem(RegBytecode, &code->code, store_pc);
@@ -2823,6 +2936,9 @@ static bool emit_instructions(TinyJitEmitter* out,
         const unsigned b = RBC_B(inst);
         out->blocks[pc] = sljit_emit_label(c);
         if(out->blocks[pc] == NULL) return false;
+
+        if(out->ea->materialize != NULL && out->ea->materialize[pc])
+            emit_partial_escape(out, out->ea->materialize[pc]);
 
         if(out->kind[pc] == TINYJIT_SITE_VIRTUAL) {
             const JitEaSite* site = &out->ea->sites[pc];
@@ -3019,6 +3135,8 @@ static void jit_trace_dump(const FuncDecl* decl, const RegCode* code, const uint
         fprintf(stderr, "    %4d  %-20s A=%-3u B=%-3u C=%-3u sBx=%-6d%s\n", pc,
                 RegOpcode__name(op), RBC_A(word), RBC_B(word), RBC_C(word),
                 RBC_SBX(word), how);
+        if(ea->materialize != NULL && ea->materialize[pc])
+            fprintf(stderr, "          <partial escape: materialize mask=0x%04x>\n", ea->materialize[pc]);
     }
 }
 

@@ -25,6 +25,8 @@ typedef c11_vector List;
 bool pk_list__getitem__(int argc, py_Ref argv);
 bool pk_list__setitem__(int argc, py_Ref argv);
 bool pk_tuple__getitem__(int argc, py_Ref argv);
+bool pk_list__len__(int argc, py_Ref argv);
+bool pk_tuple__len__(int argc, py_Ref argv);
 
 bool pk_dict__getitem__(int argc, py_Ref argv);
 bool pk_dict__contains__(int argc, py_Ref argv);

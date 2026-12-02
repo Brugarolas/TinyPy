@@ -42,7 +42,7 @@ static bool tuple__add__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool tuple__len__(int argc, py_Ref argv) {
+bool pk_tuple__len__(int argc, py_Ref argv) {
     py_newint(py_retval(), py_tuple_len(argv));
     return true;
 }
@@ -195,7 +195,7 @@ py_Type pk_tuple__register() {
     py_Type type = pk_newtype("tuple", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __add__, tuple__add__);
-    py_bindmagic(type, __len__, tuple__len__);
+    py_bindmagic(type, __len__, pk_tuple__len__);
     py_bindmagic(type, __repr__, tuple__repr__);
     py_bindmagic(type, __new__, tuple__new__);
     py_bindmagic(type, __getitem__, pk_tuple__getitem__);

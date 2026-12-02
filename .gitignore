@@ -48,3 +48,5 @@ tmp/
 
 pnpm-lock.yaml
 node_modules/
+
+perf-results/

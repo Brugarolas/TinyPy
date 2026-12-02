@@ -72,7 +72,7 @@ void py_list_insert(py_Ref self, int i, py_Ref val) {
 }
 
 ////////////////////////////////
-static bool list__len__(int argc, py_Ref argv) {
+bool pk_list__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 res = py_list_len(py_arg(0));
     py_newint(py_retval(), res);
@@ -448,7 +448,7 @@ py_Type pk_list__register() {
     py_Type type =
         pk_newtype("list", tp_object, NULL, (void (*)(void*))c11_vector__dtor, false, true);
 
-    py_bindmagic(type, __len__, list__len__);
+    py_bindmagic(type, __len__, pk_list__len__);
     py_bindmagic(type, __eq__, list__eq__);
     py_bindmagic(type, __ne__, list__ne__);
     py_bindmagic(type, __new__, list__new__);
