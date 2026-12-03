@@ -185,6 +185,56 @@ Not done yet (in priority order):
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
 
+## Full-collection GC throughput (2026-12-03)
+
+Baseline: `ff36f99`, saved as `tmp/perf/optimization-gc-live/before.exe` before changing sources.
+The original `benchmarks/gc_live_heap.py` is unchanged. Its 40 explicit `gc.collect()` calls
+perform full collections, so optimizing nursery policy alone would not address its dominant cost.
+A diagnostic run spent 211 ms collecting versus 32 ms creating strings, bytes and records.
+
+- **Skip redundant mark clearing.** A completed full sweep already clears all survivor marks,
+  and new objects start unmarked. `ManagedHeap::marks_dirty` records when a marking pass has
+  left marks behind; full marking clears them only when needed. Minor sweeps keep this flag set
+  because old objects retain marks. Root tracing and reclamation still run on every full collection.
+- **Trace list-held Python instances immediately.** The marker scans their shaped fields while
+  their header is hot, avoiding a worklist push/pop and a later header visit. This only handles
+  pure Python instances, respects `gc.untrack()`, and expands one level; child references use the
+  normal iterative worklist. Native subclasses retain payload tracing. The work counter used for
+  automatic GC pacing includes these inline scans, preserving the existing collection policy.
+- **Reduce sweep bookkeeping.** Each pool arena reserves survivor-vector capacity once and
+  appends through a local pointer, rather than checking vector capacity for each live object.
+  The marker also accesses known object layouts directly after checking their slot kind.
+
+These changes add no object-header fields, write barriers or remembered sets, and retain the
+existing non-moving collector, public C-API and complete-collection semantics.
+
+Windows x64, MinGW release, mimalloc, RegVM and JIT, without LTO/PGO. Median workload times from
+15 serial repetitions, rotating engine order:
+
+| Engine | `gc_live_heap` |
+| --- | ---: |
+| TinyPy before | 199.297 ms |
+| TinyPy after | 142.517 ms |
+| CPython 3.15.2 | 204.583 ms |
+
+The new version takes 28.5% less time than the baseline and 30.3% less than CPython (1.44x).
+Raw samples, executable hashes and environment are saved locally in the ignored
+`tools/perf-results/2026-12-03-gc-live-final.json` artifact. Intermediate measurements isolating
+mark clearing and traversal changes are in the same directory.
+
+All 34 benchmarks completed across seven wall-time repetitions. `gc_live_heap` improved from
+220.794 to 155.984 ms including startup (-29.4%). Follow-up workload measurements of
+`float_arithmetic`, `leaf_calls` and `vec` over 15 repetitions ranged from -1.7% to +1.6%,
+without reproducing the larger initial variation. See `2026-12-03-gc-live-all.json` and
+`2026-12-03-gc-live-check.json`. The phase diagnostic retained the same 3 minor collections,
+40 full collections, 5 reclaimed objects and 160,000-allocation threshold before/after.
+
+`tests/715_gc_full_collections.py` covers consecutive full collections, minor/full transitions,
+old-to-young edges, immediate cycle reclamation, shared children, grown/deleted shape slots,
+native dictionary subclasses, tracking changes and a 20,001-node cycle without C recursion.
+It also passes on the baseline and CPython. All 124 regression scripts pass with release JIT,
+debug JIT, release RegVM without JIT and the release stack interpreter.
+
 ## Numeric negation (2026-12-03)
 
 Baseline: `918297e`, saved as `tmp/perf/optimization-negation/before.exe` before changing sources.

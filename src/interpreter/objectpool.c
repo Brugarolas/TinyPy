@@ -4,6 +4,7 @@
 #include "tinypy/common/sstream.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -30,6 +31,18 @@ static void* PoolArena__alloc(PoolArena* self) {
 
 static int PoolArena__sweep_dealloc(PoolArena* self, int* out_types,
                                     c11_vector* old_objects) {
+    /* Reserve once for this arena, instead of checking/growing the vector for
+     * every survivor. Even a completely live arena fits in the reserved span. */
+    if(old_objects->length > INT_MAX - self->block_count)
+        c11__abort("too many live GC objects");
+    const int required = old_objects->length + self->block_count;
+    if(required > old_objects->capacity) {
+        const int grown = old_objects->capacity > INT_MAX / 2
+                              ? INT_MAX : old_objects->capacity * 2;
+        c11_vector__reserve(old_objects, c11__max(required, grown));
+    }
+    PyObject** survivors = (PyObject**)old_objects->data + old_objects->length;
+    int survivor_count = 0;
     int unused_length_before = self->unused_length;
     self->unused_length = 0;
     for(int i = 0; i < self->block_count; i++) {
@@ -42,7 +55,7 @@ static int PoolArena__sweep_dealloc(PoolArena* self, int* out_types,
             if(obj->gc_marked & PK_GC_MARKED) {
                 // marked, clear mark
                 obj->gc_marked = (obj->gc_marked & PK_GC_UNTRACKED) | PK_GC_OLD;
-                c11_vector__push(PyObject*, old_objects, obj);
+                survivors[survivor_count++] = obj;
             } else {
                 // not marked, need to free
                 if(out_types) out_types[obj->type]++;
@@ -54,6 +67,7 @@ static int PoolArena__sweep_dealloc(PoolArena* self, int* out_types,
             }
         }
     }
+    old_objects->length += survivor_count;
     return self->unused_length - unused_length_before;
 }
 

@@ -61,6 +61,7 @@ void ManagedHeap__ctor(ManagedHeap* self) {
     self->total_objects_freed = 0;
     self->gc_enabled = true;
     self->gc_collecting = false;
+    self->marks_dirty = false;
     self->debug_callback = *py_None();
 }
 
@@ -325,6 +326,7 @@ int ManagedHeap__sweep(ManagedHeap* self, ManagedHeapSwpetInfo* out_info) {
     // shrink `self->large_objects`
     int large_freed = self->large_objects.length - large_living_count;
     self->large_objects.length = large_living_count;
+    self->marks_dirty = false;
     if(out_info) {
         out_info->small_freed = small_freed;
         out_info->large_freed = large_freed;

@@ -739,10 +739,36 @@ static void pk__mark_value_func(py_Ref val, void* ctx) {
     pk__mark_value(val);
 }
 
+/* Lists often hold many small Python instances. Trace those fields while the
+ * object's header is hot, rather than queueing every instance and visiting its
+ * header again later. This is deliberately one level deep: children use the
+ * ordinary worklist, so arbitrary graph depth and cycles cannot recurse in C.
+ * Native subclasses still need the payload dispatch in the main marker. */
+static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
+    if(!val->is_ptr) return 0;
+    PyObject* obj = val->_obj;
+    if(obj->gc_marked & PK_GC_MARKED) return 0;
+    obj->gc_marked |= PK_GC_MARKED;
+    if((obj->gc_marked & PK_GC_UNTRACKED) || !PyObject__gc_has_children(obj)) return 0;
+    assert(obj->type > 0 && obj->type < vm->types.length);
+    if(obj->slots == PK_OBJ_SHAPED_SLOTS &&
+       c11__getitem(TypePointer, &vm->types, obj->type).ti->is_python) {
+        ShapeStorage* storage = *(ShapeStorage**)obj->flex;
+        const uint16_t count = ShapeStorage__slot_count(storage);
+        for(uint16_t i = 0; i < count; i++) {
+            pk__mark_value(&storage->values[i]);
+        }
+        return 1 + (size_t)count;
+    }
+    c11_vector__push(PyObject*, p_stack, obj);
+    return 0;
+}
+
 static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
     VM* vm = pk_current_vm;
     c11_vector* p_stack = &self->gc_roots;
     assert(p_stack->length == 0);
+    self->marks_dirty = true;
 
     if(minor) {
         /*
@@ -818,12 +844,12 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
         work++;
 
         if(obj->slots > 0) {
-            py_TValue* p = PyObject__slots(obj);
+            py_TValue* p = (py_TValue*)obj->flex;
             work += (size_t)obj->slots;
             for(int i = 0; i < obj->slots; i++)
                 pk__mark_value(p + i);
         } else if(obj->slots == -1) {
-            NameDict* dict = PyObject__dict(obj);
+            NameDict* dict = (NameDict*)obj->flex;
             work += (size_t)dict->capacity;
             for(int i = 0; i < dict->capacity; i++) {
                 NameDict_KV* kv = &dict->items[i];
@@ -831,7 +857,7 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
                 pk__mark_value(&kv->value);
             }
         } else if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
-            ShapeStorage* storage = ShapeObject__storage(obj);
+            ShapeStorage* storage = *(ShapeStorage**)obj->flex;
             uint16_t count = ShapeStorage__slot_count(storage);
             work += count;
             for(uint16_t i = 0; i < count; i++) {
@@ -843,7 +869,8 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
         if(obj->type > tp_object) {
             // NOTE: `defaultdict` -> `dict` -> `object`
             // NOTE: native types must extend from `object`.
-            py_TypeInfo* ti = pk_typeinfo(obj->type);
+            assert(obj->type < vm->types.length);
+            py_TypeInfo* ti = c11__getitem(TypePointer, &vm->types, obj->type).ti;
             /* Pure Python classes (including their subclasses) have no native
              * payload references. Their fields/slots were scanned above.
              * Python subclasses of C types inherit is_python == false. */
@@ -859,7 +886,7 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
                     work += (size_t)self->length;
                     for(int i = 0; i < self->length; i++) {
                         py_TValue* val = c11__at(py_TValue, self, i);
-                        pk__mark_value(val);
+                        work += mark_list_value(vm, val, p_stack);
                     }
                     break;
                 }
@@ -910,11 +937,14 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
 
 /* Both collectors share the exact same Python/native root-tracing logic. */
 void ManagedHeap__mark(ManagedHeap* self) {
-    /* Old objects retain marks across minor cycles; a full mark starts clean. */
-    MultiPool__clear_marks(&self->small_objects);
-    for(int i = 0; i < self->large_objects.length; i++) {
-        PyObject* obj = c11__getitem(PyObject*, &self->large_objects, i);
-        obj->gc_marked &= (uint8_t)~PK_GC_MARKED;
+    /* A full sweep clears every surviving mark; allocations start unmarked.
+     * Only minor collections leave old objects marked between collections. */
+    if(self->marks_dirty) {
+        MultiPool__clear_marks(&self->small_objects);
+        for(int i = 0; i < self->large_objects.length; i++) {
+            PyObject* obj = c11__getitem(PyObject*, &self->large_objects, i);
+            obj->gc_marked &= (uint8_t)~PK_GC_MARKED;
+        }
     }
     ManagedHeap__mark_impl(self, false);
 }

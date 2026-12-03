@@ -23,6 +23,8 @@ typedef struct ManagedHeap {
     int gc_counter;
     bool gc_enabled;
     bool gc_collecting;
+    /* Full sweeps clear all marks; minor sweeps leave tenured marks set. */
+    bool marks_dirty;
     py_TValue debug_callback;
 
     unsigned minor_collections;

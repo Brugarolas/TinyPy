@@ -60,7 +60,7 @@ These platforms are officially tested.
 | float_branches.py    |  95.2 ms        |  14.6 ms      | -84.7% ( 6.5x faster)  |
 | function_0.py        | 680.9 ms        | 156.0 ms      | -77.1% ( 4.4x faster)  |
 | function_1.py        | 729.1 ms        | 202.5 ms      | -72.2% ( 3.6x faster)  |
-| gc_live_heap.py      | 231.4 ms        | 211.4 ms      | -08.6%                 |
+| gc_live_heap.py      | 241.5 ms        | 163.3 ms      | -32.4% ( 1.5x faster)  |
 | inline_expressions.py| 158.2 ms        |  19.7 ms      | -87.6% ( 8.0x faster)  |
 | leaf_calls.py        | 151.8 ms        |  31.8 ms      | -79.1% ( 4.8x faster)  |
 | list_sroa.py         | 118.9 ms        |  22.0 ms      | -81.5% ( 5.4x faster)  |
