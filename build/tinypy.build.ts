@@ -177,6 +177,7 @@ const builder = new ProjectBuilder({
     ...(windows ? { _CRT_SECURE_NO_WARNINGS: 1 } : {}),
   },
   libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
+  linkFlags: windows ? ['-static'] : [],
 });
 
 if (jit === 'on') {
