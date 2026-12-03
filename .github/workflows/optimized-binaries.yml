@@ -9,7 +9,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/optimized-binaries.yml'
-      - 'scripts/**'
+      - 'scripts/ci/**'
       - 'build/**'
       - 'src/**'
       - 'include/**'
@@ -122,7 +122,7 @@ jobs:
       # Training tolerates failing workloads; this separate gate does not.
       - name: Verify architecture, test final binary, and package
         run: >-
-          python scripts/package_optimized.py --platform "${{ matrix.platform }}"
+          python scripts/ci/package_optimized.py --platform "${{ matrix.platform }}"
           --arch "${{ matrix.arch }}" --compiler "${{ matrix.compiler }}"
           --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
 
