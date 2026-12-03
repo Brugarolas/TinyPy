@@ -365,7 +365,7 @@ void c11_dap_send_exited_event(int exitCode) {
 void c11_dap_send_fatal_event(const char* message) {
     char body[128];
     snprintf(body, sizeof(body), "{\"message\":\"%s\"}", message);
-    c11_dap_send_event("pkpy/fatalError", body);
+    c11_dap_send_event("tinypy/fatalError", body);
 }
 
 void c11_dap_send_initialized_event() { c11_dap_send_event("initialized", "{}"); }

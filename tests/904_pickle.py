@@ -76,7 +76,7 @@ assert b is not a
 assert b[0] is b[2]
 assert b[1] is b[3]
 
-from pkpy import TValue
+from tinypy import TValue
 
 class Base(TValue[int]):
     def __eq__(self, other):

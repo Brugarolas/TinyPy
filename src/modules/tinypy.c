@@ -38,7 +38,7 @@ DEF_TVALUE_METHODS(vec2, _vec2)
 DEF_TVALUE_METHODS(vec2i, _vec2i)
 
 
-static bool pkpy_memory_usage(int argc, py_Ref argv) {
+static bool tinypy_memory_usage(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     ManagedHeap* heap = &pk_current_vm->heap;
     py_i64 size = MultiPool__total_allocated_bytes(&heap->small_objects);
@@ -48,7 +48,7 @@ static bool pkpy_memory_usage(int argc, py_Ref argv) {
     return true;
 }
 
-static bool pkpy_memory_usage_info(int argc, py_Ref argv) {
+static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     ManagedHeap* heap = &pk_current_vm->heap;
     c11_string* small_objects_usage = MultiPool__summary(&heap->small_objects);
@@ -77,7 +77,7 @@ static bool pkpy_memory_usage_info(int argc, py_Ref argv) {
     return true;
 }
 
-static bool pkpy_currentvm(int argc, py_Ref argv) {
+static bool tinypy_currentvm(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     py_newint(py_retval(), py_currentvm());
     return true;
@@ -94,7 +94,7 @@ void py_watchdog_end() {
     info->max_reset_time = 0;
 }
 
-static bool pkpy_watchdog_begin(int argc, py_Ref argv) {
+static bool tinypy_watchdog_begin(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_int);
     py_watchdog_begin(py_toint(argv));
@@ -102,7 +102,7 @@ static bool pkpy_watchdog_begin(int argc, py_Ref argv) {
     return true;
 }
 
-static bool pkpy_watchdog_end(int argc, py_Ref argv) {
+static bool tinypy_watchdog_end(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     py_watchdog_end();
     py_newnone(py_retval());
@@ -464,14 +464,14 @@ static void pk_ComputeThread__register(py_Ref mod) {
 
 #endif  // PK_ENABLE_THREADS
 
-static void pkpy_configmacros_add(py_Ref dict, const char* key, int val) {
+static void tinypy_configmacros_add(py_Ref dict, const char* key, int val) {
     assert(dict->type == tp_dict);
     py_TValue tmp;
     py_newint(&tmp, val);
     py_dict_setitem_by_str(dict, key, &tmp);
 }
 
-static bool pkpy_profiler_begin(int argc, py_Ref argv) {
+static bool tinypy_profiler_begin(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     TraceInfo* trace_info = &pk_current_vm->trace_info;
     if(trace_info->func == NULL) py_sys_settrace(LineProfiler_tracefunc, true);
@@ -483,21 +483,21 @@ static bool pkpy_profiler_begin(int argc, py_Ref argv) {
     return true;
 }
 
-static bool pkpy_profiler_end(int argc, py_Ref argv) {
+static bool tinypy_profiler_end(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     LineProfiler__end(&pk_current_vm->line_profiler);
     py_newnone(py_retval());
     return true;
 }
 
-static bool pkpy_profiler_reset(int argc, py_Ref argv) {
+static bool tinypy_profiler_reset(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     LineProfiler__reset(&pk_current_vm->line_profiler);
     py_newnone(py_retval());
     return true;
 }
 
-static bool pkpy_profiler_report(int argc, py_Ref argv) {
+static bool tinypy_profiler_report(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     LineProfiler* lp = &pk_current_vm->line_profiler;
     if(lp->enabled) LineProfiler__end(lp);
@@ -507,8 +507,8 @@ static bool pkpy_profiler_report(int argc, py_Ref argv) {
     return ok;
 }
 
-void pk__add_module_pkpy() {
-    py_Ref mod = py_newmodule("pkpy");
+void pk__add_module_tinypy() {
+    py_Ref mod = py_newmodule("tinypy");
 
     py_Type ttype;
     py_Ref TValue_dict = py_pushtmp();
@@ -541,33 +541,33 @@ void pk__add_module_pkpy() {
     py_setdict(mod, py_name("TValue"), TValue_dict);
     py_pop();
 
-    py_bindfunc(mod, "memory_usage", pkpy_memory_usage);
-    py_bindfunc(mod, "memory_usage_info", pkpy_memory_usage_info);
+    py_bindfunc(mod, "memory_usage", tinypy_memory_usage);
+    py_bindfunc(mod, "memory_usage_info", tinypy_memory_usage_info);
 
-    py_bindfunc(mod, "currentvm", pkpy_currentvm);
+    py_bindfunc(mod, "currentvm", tinypy_currentvm);
 
 #if PK_ENABLE_WATCHDOG
-    py_bindfunc(mod, "watchdog_begin", pkpy_watchdog_begin);
-    py_bindfunc(mod, "watchdog_end", pkpy_watchdog_end);
+    py_bindfunc(mod, "watchdog_begin", tinypy_watchdog_begin);
+    py_bindfunc(mod, "watchdog_end", tinypy_watchdog_end);
 #endif
 
 #if PK_ENABLE_THREADS
     pk_ComputeThread__register(mod);
 #endif
 
-    py_bindfunc(mod, "profiler_begin", pkpy_profiler_begin);
-    py_bindfunc(mod, "profiler_end", pkpy_profiler_end);
-    py_bindfunc(mod, "profiler_reset", pkpy_profiler_reset);
-    py_bindfunc(mod, "profiler_report", pkpy_profiler_report);
+    py_bindfunc(mod, "profiler_begin", tinypy_profiler_begin);
+    py_bindfunc(mod, "profiler_end", tinypy_profiler_end);
+    py_bindfunc(mod, "profiler_reset", tinypy_profiler_reset);
+    py_bindfunc(mod, "profiler_report", tinypy_profiler_report);
 
     py_Ref configmacros = py_emplacedict(mod, py_name("configmacros"));
     py_newdict(configmacros);
-    pkpy_configmacros_add(configmacros, "PK_ENABLE_OS", PK_ENABLE_OS);
-    pkpy_configmacros_add(configmacros, "PK_ENABLE_THREADS", PK_ENABLE_THREADS);
-    pkpy_configmacros_add(configmacros, "PK_ENABLE_DETERMINISM", PK_ENABLE_DETERMINISM);
-    pkpy_configmacros_add(configmacros, "PK_ENABLE_WATCHDOG", PK_ENABLE_WATCHDOG);
-    pkpy_configmacros_add(configmacros, "PK_GC_MIN_THRESHOLD", PK_GC_MIN_THRESHOLD);
-    pkpy_configmacros_add(configmacros, "PK_VM_STACK_SIZE", PK_VM_STACK_SIZE);
+    tinypy_configmacros_add(configmacros, "PK_ENABLE_OS", PK_ENABLE_OS);
+    tinypy_configmacros_add(configmacros, "PK_ENABLE_THREADS", PK_ENABLE_THREADS);
+    tinypy_configmacros_add(configmacros, "PK_ENABLE_DETERMINISM", PK_ENABLE_DETERMINISM);
+    tinypy_configmacros_add(configmacros, "PK_ENABLE_WATCHDOG", PK_ENABLE_WATCHDOG);
+    tinypy_configmacros_add(configmacros, "PK_GC_MIN_THRESHOLD", PK_GC_MIN_THRESHOLD);
+    tinypy_configmacros_add(configmacros, "PK_VM_STACK_SIZE", PK_VM_STACK_SIZE);
 }
 
 #undef DEF_TVALUE_METHODS

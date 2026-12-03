@@ -75,7 +75,7 @@ class B(Z):
 assert Z(1) == (Z, 1)
 assert B(1) == (B, 1)
 
-from pkpy import TValue
+from tinypy import TValue
 
 class fixed(TValue[int]):
     def __new__(cls, value: str):

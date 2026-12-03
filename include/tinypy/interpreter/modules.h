@@ -23,7 +23,7 @@ void pk__add_module_stdc();
 void pk__add_module_vmath();
 void pk__add_module_array2d();
 
-void pk__add_module_pkpy();
+void pk__add_module_tinypy();
 
 #ifdef PK_BUILD_MODULE_PERIPHERY
 void py__add_module_periphery();

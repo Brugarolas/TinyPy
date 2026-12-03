@@ -101,7 +101,7 @@ using list_accessor = accessor<policy::list>;
 template <typename Key>
 using dict_accessor = accessor<policy::dict<Key>>;
 
-/// call a pkpy function which may raise a python exception.
+/// call a tinypy function which may raise a python exception.
 template <auto Fn, typename... Args>
 auto raise_call(Args&&... args);
 

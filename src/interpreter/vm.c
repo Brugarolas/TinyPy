@@ -277,7 +277,7 @@ void VM__ctor(VM* self) {
     pk__add_module_unicodedata();
 
     py__add_module_periphery();  // optional
-    pk__add_module_pkpy();
+    pk__add_module_tinypy();
 
     // add python builtins
     do {

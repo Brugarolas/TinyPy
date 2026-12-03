@@ -1,7 +1,7 @@
-from pkpy import configmacros
+from tinypy import configmacros
 
 if configmacros['PK_ENABLE_THREADS'] == 1:
-    from pkpy import ComputeThread
+    from tinypy import ComputeThread
 else:
     print('threads is not enabled, skipping test...')
     exit()
@@ -14,7 +14,7 @@ thread_2 = ComputeThread(2)
 for t in [thread_1, thread_2]:
     t.exec('''
 def func(a):
-    from pkpy import currentvm
+    from tinypy import currentvm
     print("Hello from thread", currentvm(), "a =", a)
     for i in range(500000):
         if i % 100000 == 0:

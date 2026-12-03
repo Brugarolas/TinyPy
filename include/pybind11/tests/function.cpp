@@ -11,7 +11,7 @@ def add(a, b):
 )");
     // position only
     EXPECT_CAST_EQ(m.attr("add")(1, 2), 3);
-    // FIXME: pkpy does not support such calling.
+    // FIXME: tinypy does not support such calling.
     // keyword only
     // EXPECT_CAST_EQ(m.attr("add")(py::arg("a") = 1, py::arg("b") = 2), 3);
     // mix

@@ -108,8 +108,8 @@ template <typename T>
 inline bool type::isinstance(handle obj) {
     if constexpr(is_pyobject_v<T>) {
         // for every python object wrapper type, there must be a `type_or_check` method.
-        // for some types, it returns the underlying type in pkpy, e.g., `int_` -> `tp_int`.
-        // for other types that may not have a corresponding type in pkpy, it returns a check
+        // for some types, it returns the underlying type in tinypy, e.g., `int_` -> `tp_int`.
+        // for other types that may not have a corresponding type in tinypy, it returns a check
         // function. e.g., `iterable` -> `[](handle h){ return hasattr(h, "iter"); }`.
         auto type_or_check = T::type_or_check();
         if constexpr(is_check_v<T>) {
