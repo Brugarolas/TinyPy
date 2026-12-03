@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://github.com/Brugarolas/TinyPy/blob/master/docs/img/logo-tinypy.png?raw=true" alt="Logo TinyPy">
+</p>
+
 # TinyPy
 
 TinyPy is a tiny Python 3 engine with a register-based interpreter, a generational garbage collector, and an optimizing JIT made with SLJIT. It's written in C11.
