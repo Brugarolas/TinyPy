@@ -13,6 +13,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -104,6 +105,18 @@ def verify(exe, target, logs):
                                  capture_output=True, text=True, errors='replace', timeout=180)
             results.append({'test': relative, 'code': run.returncode,
                             'stdout': run.stdout, 'stderr': run.stderr})
+            if run.returncode:
+                status = str(run.returncode)
+                if target == 'windows':
+                    native_status = run.returncode & 0xffffffff
+                    status += f' / 0x{native_status:08X}'
+                    if native_status == 0xc00000fd:
+                        status += ' (STATUS_STACK_OVERFLOW)'
+                print(f'FAIL {relative}: exit {status}', file=sys.stderr, flush=True)
+                for stream in (run.stdout, run.stderr):
+                    if stream:
+                        print(stream, file=sys.stderr, end='' if stream.endswith('\n') else '\n',
+                              flush=True)
         failures = [r for r in results if r['code'] != 0]
         if failures:
             raise RuntimeError('Regression failures: ' + ', '.join(r['test'] for r in failures))

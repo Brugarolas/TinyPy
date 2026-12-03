@@ -260,6 +260,10 @@ builder.addStaticLibrary('tinypy', {
 builder.addExecutable('tinypy-cli', {
   sources: ['examples/main.c'],
   includeDirs: ['include'],
+  // LLVM-MinGW otherwise reserves only 1 MiB: nested JIT/helper frames can
+  // exhaust it before Python's default recursion limit raises RecursionError.
+  // Reserve address space (not committed RAM), for both Windows x64 and ARM64.
+  linkFlags: windows ? ['-Wl,--stack,8388608'] : [],
   // Redirect only main.c's initialization call to the Mimalloc bootstrap.
   // The VM/library itself still exports and calls the real py_initialize().
   defines: useMimalloc ? { py_initialize: 'tinypy_initialize_mimalloc' } : {},

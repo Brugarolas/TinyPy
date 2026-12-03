@@ -112,6 +112,12 @@ with archive checksums verified before extraction. MSVC-style toolchains do not
 support this builder's PGO pipeline. Clang and `llvm-profdata` come from the same
 installation to avoid incompatible profile formats. Bun is pinned to 1.4.5.
 
+The Windows CLI explicitly reserves 8 MiB of native stack on both architectures
+(`-Wl,--stack,8388608`). LLVM-MinGW's 1 MiB default can overflow in nested JIT/helper
+calls before Python raises `RecursionError`. This reserves virtual address space;
+the initial committed stack size remains the linker default. Embedding applications
+control their own executable/thread stack sizes independently of this CLI setting.
+
 The build command is:
 
 ```sh
@@ -125,6 +131,9 @@ Because training tolerates workload failures, a separate mandatory validation
 step runs `tests/*.py` and `tests/jit/*.py` on the **final packaged executable**.
 It also checks the executable's PE/ELF/Mach-O architecture and requires successful
 native JIT execution in a smoke test. A failed validation prevents binary upload.
+Failing tests print their exit code and captured output in the job log; on Windows,
+the code is also shown in hexadecimal (including `STATUS_STACK_OVERFLOW`). Full
+per-test results remain available in the validation artifact's `tests.json`.
 
 Run it from **Actions → Optimized binaries (LTO + JIT + PGO) → Run workflow**.
 It also runs on pushes to `main`/`master`, `v*` tags, and relevant pull requests.
