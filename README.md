@@ -49,7 +49,7 @@ These platforms are officially tested.
 
 ## Performance
 
-| Benchmark            | CPython v3.15.2 | TinyPy v0.2.0 | TinyPy vs CPython      |
+| Benchmark            | CPython v3.15.2 | TinyPy (dev)  | TinyPy vs CPython      |
 | -------------------- | --------------- | ------------- | ---------------------- |
 | dict_0.py            | 209.2 ms        |  93.3 ms      | -55.4% ( 2.2x faster)  |
 | dict_1.py            | 314.8 ms        | 190.5 ms      | -39.5% ( 1.7x faster)  |
@@ -70,6 +70,8 @@ These platforms are officially tested.
 | loop_2.py            | 294.4 ms        |  39.1 ms      | -86.7% ( 7.5x faster)  |
 | loop_3.py            | 1.092  s        | 0.139  s      | -87.2% ( 7.8x faster)  |
 | loop_4.py            | 155.3 ms        | 135.8 ms      | -12.6%                 |
+| negation_float.py    | 123.0 ms        |  19.7 ms      | -84.0% ( 6.2x faster)  |
+| negation_int.py      |  96.0 ms        |  15.9 ms      | -83.4% ( 6.0x faster)  |
 | numeric_redundancy.py| 178.8 ms        |  16.4 ms      | -90.9% (10.9x faster)  |
 | primes.py            | 1.256  s        | 0.974  s      | -22.5%                 |
 | recursive.py         |  19.5 ms        |   7.5 ms      | -61.5% ( 2.6x faster)  |
