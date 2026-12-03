@@ -551,7 +551,6 @@ export default class ProjectBuilder {
     if (pgo === 'use' && isClangDriver(tc) && !options.dryRun && !existsSync(join(pgoDir, CLANG_MERGED_PROFILE))) {
       throw new Error(`No merged PGO profile in ${pgoDir}; run the instrumented (--pgo generate) build first.`);
     }
-    if (pgo === 'generate' && isClangDriver(tc) && !options.dryRun) await mkdir(pgoDir, { recursive: true });
     if (!options.dryRun) {
       await mkdir(this.outputBase, { recursive: true });
       const markerPath = join(this.outputBase, '.bruga-build.json');
@@ -563,6 +562,9 @@ export default class ProjectBuilder {
       } else if (existsSync(this.outputBase) && (await (await import('node:fs/promises')).readdir(this.outputBase)).length > 0) {
         throw new Error(`Refusing to use an existing unowned build directory: ${this.outputBase}`);
       } else await writeAtomic(markerPath, JSON.stringify({ root: this.root, version: 1 }) + '\n');
+      // Claim/validate the output directory before creating any PGO children.
+      // Otherwise a fresh Clang build rejects its own pgo-data as unowned.
+      if (pgo === 'generate' && isClangDriver(tc)) await mkdir(pgoDir, { recursive: true });
     }
     const cachePath = join(dir, 'cache.json');
     const cache = await loadCache(cachePath);

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
-import ProjectBuilder, { sourceTree } from '../main-builder.ts';
+import ProjectBuilder, { CLANG_MERGED_PROFILE, sourceTree } from '../main-builder.ts';
 import { runProcess } from '../src/process.ts';
 import { parseCli } from '../cli.ts';
 import { parseDepfile } from '../src/depfile.ts';
@@ -351,6 +351,54 @@ test('CLI parses PGO options', () => {
   assert.ok(off !== 'help');
   assert.equal(off.pgo, false);
   assert.throws(() => parseCli(['--pgo', 'sometimes']), /Invalid PGO mode/);
+});
+
+test('Clang PGO starts from a fresh directory and consumes its profile with full LTO', async t => {
+  for (const pgoDir of [undefined, 'custom profiles/nested']) {
+    await t.test(pgoDir ?? 'default profile directory', async t => {
+      const root = await fixture();
+      t.after(async () => { await rm(root, { recursive: true, force: true }); });
+      assert.equal(existsSync(join(root, 'build-ts')), false);
+      const options = { profile: 'release', lto: 'full', pgoDir } as const;
+      const generated = await project(root).build({ ...options, pgo: 'generate' });
+      const marker = JSON.parse(await readFile(join(root, 'build-ts', '.bruga-build.json'), 'utf8'));
+      assert.equal(marker.root, root);
+      const dataDir = pgoDir ? join(root, pgoDir) : join(generated.buildDir, 'pgo-data');
+      assert.equal((await runProcess([generated.outputs.sample], { cwd: root })).stdout.trim(), '8');
+      const profiles = (await readdir(dataDir)).filter(f => f.endsWith('.profraw')).map(f => join(dataDir, f));
+      assert.ok(profiles.length > 0, 'instrumented execution must record a profile');
+      assert.ok(generated.runtimeBinDir);
+      const profdata = join(generated.runtimeBinDir, process.platform === 'win32' ? 'llvm-profdata.exe' : 'llvm-profdata');
+      await runProcess([profdata, 'merge', '-output', join(dataDir, CLANG_MERGED_PROFILE), ...profiles], { cwd: root });
+      const optimized = await project(root).build({ ...options, pgo: 'use' });
+      assert.equal(optimized.buildDir, generated.buildDir);
+      assert.equal(optimized.compiled, 3);
+      assert.equal((await runProcess([optimized.outputs.sample], { cwd: root })).stdout.trim(), '8');
+    });
+  }
+});
+
+test('Clang PGO refuses foreign output directories before creating profile data', async t => {
+  for (const foreignMarker of [false, true]) {
+    await t.test(foreignMarker ? 'owned by another project' : 'unowned', async t => {
+      const root = await fixture();
+      t.after(async () => { await rm(root, { recursive: true, force: true }); });
+      const output = join(root, 'build-ts');
+      await mkdir(output);
+      await writeFile(join(output, 'keep.txt'), 'unrelated contents');
+      if (foreignMarker) {
+        await writeFile(join(output, '.bruga-build.json'), JSON.stringify({ root: join(root, 'another-project'), version: 1 }));
+      }
+      const before = (await readdir(output)).sort();
+      const error = foreignMarker ? /different project/ : /unowned build directory/;
+      for (const pgoDir of [undefined, 'custom profiles/nested']) {
+        await assert.rejects(project(root).build({ profile: 'release', lto: 'full', pgo: 'generate', pgoDir }), error);
+        assert.deepEqual((await readdir(output)).sort(), before);
+        assert.equal(existsSync(join(root, 'custom profiles')), false);
+        assert.equal(await readFile(join(output, 'keep.txt'), 'utf8'), 'unrelated contents');
+      }
+    });
+  }
 });
 
 test('GNU threaded builds link and run a pthread worker', async t => {
