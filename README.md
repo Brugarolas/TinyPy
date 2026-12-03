@@ -18,8 +18,6 @@ These platforms are officially tested.
 + Windows x86_64
 + Linux x86_64
 + macOS x86_64 / ARM64
-+ Android x86_64 / ARM64
-+ iOS ARM64
 
 ## Features
 
