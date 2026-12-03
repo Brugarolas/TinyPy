@@ -49,7 +49,7 @@ These platforms are officially tested.
 
 ## Performance
 
-| Benchmark            | CPython v3.15.2 | TinyPy v0.2.0 | CPython vs TinyPy      |
+| Benchmark            | CPython v3.15.2 | TinyPy v0.2.0 | TinyPy vs CPython      |
 | -------------------- | --------------- | ------------- | ---------------------- |
 | dict_0.py            | 209.2 ms        |  93.3 ms      | -55.4% ( 2.2x faster)  |
 | dict_1.py            | 314.8 ms        | 190.5 ms      | -39.5% ( 1.7x faster)  |
