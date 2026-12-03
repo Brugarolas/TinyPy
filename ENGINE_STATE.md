@@ -39,6 +39,10 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   use explicit ordered/unordered conditions, including fused branches, to preserve NaN semantics.
   Integer-only comparisons retain their full 64-bit precision. No floating-point reassociation or
   algebraic identities are applied.
+- **Numeric negation**: `NEG` emits integer subtraction from zero and SLJIT F64 sign negation
+  directly, with both exact-type paths available at the same site. Canonical `__neg__` methods
+  and the VM type version guard these paths. Other types, modified methods and `INT64_MIN`
+  use the original RegVM helper; signed zero, NaNs, exceptions and aliased destinations are preserved.
 - **List accesses**: `LOAD_SUBSCR` / `STORE_SUBSCR` use exact-list and integer
   guards, negative-index normalization and bounds checks. Canonical builtin
   methods and `type_version` are checked; custom methods, slices and errors go
@@ -165,7 +169,7 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 
 Not done yet (in priority order):
 
-1. Extend float coverage beyond `+ - * /` and comparisons (floor division, modulo, negation).
+1. Extend float coverage beyond `+ - * /`, negation and comparisons (floor division, modulo).
 2. Extend inlining beyond pure leaf functions to larger bodies and object field accesses.
    Scalar self-recursion, field-only constructors and small pure leaves bypass most call setup,
    but remaining calls still initialize a rooted register window and Python frame.
@@ -180,6 +184,44 @@ Not done yet (in priority order):
 6. Module-level statements outside loops still run in the stack interpreter (loops are outlined, see below).
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+
+## Numeric negation (2026-12-03)
+
+Baseline: `918297e`, saved as `tmp/perf/optimization-negation/before.exe` before changing sources.
+Both measured binaries use release MinGW, mimalloc, RegVM and JIT, without LTO or PGO.
+
+`RBC_NEG` previously called a RegVM helper on every execution while remaining in native code.
+It now uses guarded native int and float paths, without requiring monomorphic type feedback.
+Negation is emitted directly between numeric LIR islands.
+Functions whose only arithmetic is negation also qualify for native compilation. The fallback
+executes the original opcode exactly once, before any destination write. Canonical builtin
+functions are exposed internally for guards; the public C-API is unchanged.
+
+The new benchmarks alternate signs inside arithmetic loops and verify the resulting checksum.
+Serial runs rotate the before/after order. Median workload times across 11 repetitions:
+
+| Benchmark | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `negation_int` | 38.396 ms | 8.082 ms | 4.75x |
+| `negation_float` | 40.452 ms | 11.558 ms | 3.50x |
+
+These gains apply to the negation workloads, not the whole benchmark suite. Raw local samples,
+executable hashes and environment are in
+`tools/perf-results/2026-12-03-negation-targeted.json` (ignored performance artifacts).
+All 34 benchmarks also completed successfully across seven repetitions measuring process wall
+time (`2026-12-03-negation-all.json` in the same directory). Six workloads with initial slowdowns
+were checked again over 15 repetitions: median changes ranged from -2.7% to +2.6%, with no
+reproducible large slowdown (`2026-12-03-negation-check.json`).
+
+Validation on Windows x64/MinGW: all 123 regression scripts pass with release JIT, debug JIT,
+release RegVM without JIT, and release JIT with full LTO and PGO. The PGO build recorded 100
+profile files; training reported one nonzero exit. The local `922_py_compile.py` requires
+`main.exe` on PATH and fails without it; the regression runner supplies that executable and
+the complete PGO suite passes. `tests/jit/numeric_negation.py` also passes on the baseline and
+CPython. It covers mixed
+numeric inputs, booleans, signed zero, subnormals, infinities, NaNs, integer boundaries, destination
+aliasing, custom methods, GC, exceptions and builtin method replacements before/after compilation
+and inside a helper call. Native traces show `NEG` no longer classified as an unconditional helper.
 
 ## Optimization round 6 (2026-12-02): branching inlining and partial escape
 

@@ -52,14 +52,14 @@ DEF_NUM_BINARY_OP(__le__, <=, py_newbool, py_newbool)
 DEF_NUM_BINARY_OP(__gt__, >, py_newbool, py_newbool)
 DEF_NUM_BINARY_OP(__ge__, >=, py_newbool, py_newbool)
 
-static bool int__neg__(int argc, py_Ref argv) {
+bool pk_int__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 val = py_toint(&argv[0]);
     py_newint(py_retval(), -val);
     return true;
 }
 
-static bool float__neg__(int argc, py_Ref argv) {
+bool pk_float__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
     py_newfloat(py_retval(), -val);
@@ -650,8 +650,8 @@ void pk_number__register() {
     py_bindmagic(tp_float, __ge__, float__ge__);
 
     // __neg__
-    py_bindmagic(tp_int, __neg__, int__neg__);
-    py_bindmagic(tp_float, __neg__, float__neg__);
+    py_bindmagic(tp_int, __neg__, pk_int__neg__);
+    py_bindmagic(tp_float, __neg__, pk_float__neg__);
 
     // __repr__
     py_bindmagic(tp_int, __repr__, int__repr__);

@@ -310,7 +310,7 @@ static bool is_helper_op(RegOpcode op) {
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST:
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
         case RBC_GET_ITER: case RBC_BUILD_DICT: case RBC_DICT_ADD: case RBC_LIST_APPEND:
-        case RBC_NEG: case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
+        case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
             return true;
         default: return is_iter_helper_op(op);
     }
@@ -320,7 +320,7 @@ static bool is_helper_op(RegOpcode op) {
 static bool is_native_op(RegOpcode op) {
     if(is_island_op(op) || is_range_iteration(op) || is_helper_op(op)) return true;
     switch(op) {
-        case RBC_NOP: case RBC_MOVE: case RBC_CHECK_BOUND: case RBC_NOT:
+        case RBC_NOP: case RBC_MOVE: case RBC_CHECK_BOUND: case RBC_NOT: case RBC_NEG:
         case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_NIL:
         case RBC_LOAD_BOOL: case RBC_LOAD_I16:
         case RBC_JUMP: case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
@@ -335,7 +335,7 @@ static bool is_native_op(RegOpcode op) {
 /* Work that native code does faster than the interpreter (not just plumbing). */
 static bool is_native_work(RegOpcode op) {
     return is_island_op(op) || is_range_iteration(op) ||
-           op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH;
+           op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH || op == RBC_NEG;
 }
 
 /* Opcodes executed natively through the interpreter's own inline caches. */
@@ -447,7 +447,7 @@ static bool has_generic_slow_path(RegOpcode op) {
         case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH:
         case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
         case RBC_JUMP_IF_FALSE_OR_POP: case RBC_JUMP_IF_TRUE_OR_POP:
-        case RBC_NOT:
+        case RBC_NOT: case RBC_NEG:
             return true;
         default: return false;
     }
@@ -2370,6 +2370,75 @@ static void emit_helper_call(TinyJitEmitter* out, int pc) {
                     pc, TINYJIT_TARGET_ERROR);
 }
 
+/* Unlike binary arithmetic, RegVM always dispatches __neg__, including for
+ * exact int/float values. Check the canonical methods at compilation and the
+ * type version at execution, so monkeypatching retains that behavior. Both
+ * numeric types have native paths without needing monomorphic feedback. */
+static void emit_neg(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned dst = RBC_A(inst), src = RBC_B(inst);
+    py_ItemRef int_method = pk_tpfindmagic(pk_typeinfo(tp_int), __neg__);
+    py_ItemRef float_method = pk_tpfindmagic(pk_typeinfo(tp_float), __neg__);
+    const bool native_int = int_method != NULL && int_method->type == tp_nativefunc &&
+                            int_method->_cfunc == pk_int__neg__;
+    const bool native_float = float_method != NULL && float_method->type == tp_nativefunc &&
+                              float_method->_cfunc == pk_float__neg__;
+    if(!native_int && !native_float) {
+        emit_helper_call(out, pc);
+        return;
+    }
+    struct sljit_jump* fail[3];
+    int fail_count = 0;
+    struct sljit_jump* done[2];
+    int done_count = 0;
+    fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
+                                       RUN_FIELD(type_version), SLJIT_IMM,
+                                       (sljit_sw)pk_current_vm->type_version);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(src, offsetof(py_TValue, type)));
+    if(native_int) {
+        struct sljit_jump* other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+                                                  SLJIT_R0, 0, SLJIT_IMM, tp_int);
+        emit_load_int(c, src, SLJIT_R1);
+        sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_OVERFLOW, SLJIT_R1, 0,
+                       SLJIT_IMM, 0, SLJIT_R1, 0);
+        /* Preserve the interpreter's INT64_MIN behavior without committing a
+         * partial destination, including when dst aliases src. */
+        fail[fail_count++] = sljit_emit_jump(c, SLJIT_OVERFLOW);
+        emit_store_int(c, dst, SLJIT_R1, 0);
+        done[done_count++] = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* next = sljit_emit_label(c);
+        if(other == NULL || next == NULL) { out->failed = true; return; }
+        sljit_set_label(other, next);
+    }
+    if(native_float) {
+        fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+                                           SLJIT_R0, 0, SLJIT_IMM, tp_float);
+        /* Sign negation, not 0.0 - x: preserve signed zero and NaNs. Load
+         * before storing so an in-place negation is safe as well. */
+        sljit_emit_fop1(c, SLJIT_NEG_F64, SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_S0),
+                        field_offset(src, offsetof(py_TValue, _f64)));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(dst, 0),
+                       SLJIT_IMM, scalar_header_word(tp_float));
+        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
+                        field_offset(dst, offsetof(py_TValue, _f64)), SLJIT_FR0, 0);
+        done[done_count++] = sljit_emit_jump(c, SLJIT_JUMP);
+    }
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(slow == NULL) { out->failed = true; return; }
+    for(int i = 0; i < fail_count; i++) {
+        if(fail[i] == NULL) { out->failed = true; return; }
+        sljit_set_label(fail[i], slow);
+    }
+    emit_helper_call(out, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    for(int i = 0; i < done_count; i++) {
+        if(done[i] == NULL) { out->failed = true; return; }
+        sljit_set_label(done[i], after);
+    }
+}
+
 /* Exact builtin lists with int indices need neither a Python call nor a side
  * exit. Keep the generic method call for subclasses, slices, errors and type
  * mutations. No pointer into the list survives a call that could resize it. */
@@ -2996,6 +3065,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 }
                 break;
             case RBC_CHECK_BOUND: emit_check_bound(out, a, pc); break;
+            case RBC_NEG: emit_neg(out, inst, pc); break;
             case RBC_NOT:
                 emit_truthy_input(out, b, pc);
                 sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_R0, 0, SLJIT_IMM, 0);
