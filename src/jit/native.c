@@ -126,6 +126,7 @@ typedef sljit_sw (*TinyJitEntry)(py_TValue* values, TinyJitRun* run, sljit_sw st
 #define TINYJIT_FACTORY_OPS 8
 typedef struct TinyFactoryField {
     Shape* shape;
+    py_Name name;
     py_Type type;
     uint16_t slot;
     uint8_t argument;
@@ -190,6 +191,7 @@ typedef struct TinyJitContext {
     uint64_t completed;
     uint64_t scalar_returns;
     uint64_t factory_returns;
+    uint64_t virtual_factory_returns;
     uint64_t resumed;
     uint64_t disabled_entries;
     size_t generated_bytes;
@@ -1918,9 +1920,12 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
                    cache == NULL || cache->kind != REG_IC_KIND_ATTR ||
                    cache->variant != REG_ATTR_CACHE_SHAPE_SLOT ||
                    cache->version0 != plan.version || cache->guard0 == 0 ||
-                   cache->index0 > UINT16_MAX) return NULL;
+                   cache->index0 > UINT16_MAX || RBC_BX(inst) >= decl->code.names.length)
+                    return NULL;
                 plan.fields[plan.field_count] = (TinyFactoryField){
-                    (Shape*)cache->guard0, cache->type, (uint16_t)cache->index0,
+                    (Shape*)cache->guard0,
+                    c11__getitem(py_Name, &decl->code.names, RBC_BX(inst)),
+                    cache->type, (uint16_t)cache->index0,
                     (uint8_t)values[a].index};
                 values[a] = (Value){F_FIELD, plan.field_count++};
                 break;
@@ -1959,7 +1964,55 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
     return NULL;
 }
 
-static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Ref args) {
+/* No borrowed function/code pointer survives a call or a type mutation. */
+static Function* factory_operator(py_Type type, RegOpcode op) {
+    /* A real-valued path can quicken this PC after the caller was compiled. */
+    py_Name name;
+    switch(op) {
+        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: name = __add__; break;
+        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: name = __sub__; break;
+        default: return NULL;
+    }
+    py_Ref method = pk_tpfindmagic(pk_typeinfo(type), name);
+    if(method == NULL || method->type != tp_function) return NULL;
+    Function* fn = py_touserdata(method);
+    RegCode* code = fn->decl->regcode;
+    if(fn->cfunc != NULL || fn->decl->type != FuncType_SIMPLE || fn->decl->args.length != 2 ||
+       fn->decl->regcode_state != REGCODE_READY || code == NULL ||
+       code->function_jit_state != REG_JIT_COMPILED || code->jit_code == NULL ||
+       ((TinyJitCode*)code->jit_code)->factory == NULL) return NULL;
+    return fn;
+}
+
+static int factory_virtual_field(const JitEaVirtual* v, const TinyFactoryField* field) {
+    if(v->type != field->type) return -1;
+    if(field->slot < v->field_count && v->fields[field->slot].name == field->name)
+        return field->slot;
+    for(int i = 0; i < v->field_count; i++)
+        if(v->fields[i].name == field->name) return i;
+    return -1;
+}
+
+static bool factory_accepts_virtual(const RegCode* code, int pc,
+                                     const JitEaVirtual* v, unsigned mask) {
+    const RegProfileSite* site = RegProfile__site(code, pc);
+    uint32_t pair = 0;
+    if(site == NULL || RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u)
+        return false;
+    py_Type lhs = (mask & 1) ? v->type : (py_Type)(pair & 0xFFFFu);
+    Function* fn = factory_operator(lhs, RBC_OP(c11__getitem(RegBytecode, &code->code, pc)));
+    if(fn == NULL) return false;
+    const TinyFactoryPlan* plan = ((TinyJitCode*)fn->decl->regcode->jit_code)->factory;
+    if(plan->version != pk_current_vm->type_version) return false;
+    for(unsigned i = 0; i < plan->field_count; i++) {
+        const TinyFactoryField* field = &plan->fields[i];
+        if((mask & (1u << field->argument)) && factory_virtual_field(v, field) < 0) return false;
+    }
+    return true;
+}
+
+static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Ref args,
+                        const JitEaVirtual* v, const py_TValue* save, unsigned virtual_mask) {
     if(plan == NULL || plan->version != vm->type_version || fn->closure != NULL ||
        fn->globals.type != tp_module || vm->recursion_depth + 2 >= vm->max_recursion_depth)
         return false;
@@ -1970,19 +2023,27 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
     if(ti->cached_init.type != tp_function) return false;
     Function* init = py_touserdata(&ti->cached_init);
     RegCode* init_code = init->decl->regcode;
+    /* A fused operator also skips py_binaryop's two rooted operand slots. */
     if(init_code == NULL || (size_t)(vm->stack.end - vm->stack.sp) <
-       (size_t)fn->decl->regcode->nregs + (size_t)init_code->nregs + 4) return false;
+       (size_t)fn->decl->regcode->nregs + (size_t)init_code->nregs +
+       (virtual_mask ? 6u : 4u)) return false;
     py_TValue fields[TINYJIT_FACTORY_FIELDS], numbers[TINYJIT_FACTORY_OPS];
     py_TValue output[JIT_EA_MAX_COMPONENTS];
     for(unsigned i = 0; i < plan->field_count; i++) {
         const TinyFactoryField* field = &plan->fields[i];
-        py_Ref arg = args + field->argument;
-        if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != PK_OBJ_SHAPED_SLOTS)
-            return false;
-        ShapeStorage* storage = *(ShapeStorage**)arg->_obj->flex;
-        if(storage == NULL || storage->shape != field->shape ||
-           field->slot >= ShapeStorage__slot_count(storage)) return false;
-        fields[i] = storage->values[field->slot];
+        if(virtual_mask & (1u << field->argument)) {
+            int slot = factory_virtual_field(v, field);
+            if(slot < 0) return false;
+            fields[i] = save[slot];
+        } else {
+            py_Ref arg = args + field->argument;
+            if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != PK_OBJ_SHAPED_SLOTS)
+                return false;
+            ShapeStorage* storage = *(ShapeStorage**)arg->_obj->flex;
+            if(storage == NULL || storage->shape != field->shape ||
+               field->slot >= ShapeStorage__slot_count(storage)) return false;
+            fields[i] = storage->values[field->slot];
+        }
         if(fields[i].type != tp_int && fields[i].type != tp_float) return false;
     }
     for(unsigned i = 0; i < plan->op_count; i++) {
@@ -2041,7 +2102,7 @@ static PK_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args)
     py_TValue* p0 = vm->stack.sp;
     if((size_t)(vm->stack.end - p0) < (size_t)code->nregs + 2) return -1;
     const TinyFactoryPlan* factory = ((TinyJitCode*)code->jit_code)->factory;
-    if(factory != NULL && try_factory(vm, fn, factory, args)) return 1;
+    if(factory != NULL && try_factory(vm, fn, factory, args, NULL, NULL, 0)) return 1;
     py_TValue* argv = p0 + 2;
     const py_TValue function = *callable;
     if(argc != 0) memmove(argv, args, (size_t)argc * sizeof(py_TValue));
@@ -2809,6 +2870,44 @@ static void materialize_all(TinyJitRun* run) {
     }
 }
 
+/* Consume a scalar-replaced operand without exposing nil to Python. Every
+ * guard precedes allocation/effects; fallback materializes aliases and runs
+ * the original opcode exactly once (including reflected dispatch/errors). */
+static sljit_sw SLJIT_FUNC tinyjit_virtual_factory(TinyJitRun* run, sljit_sw pc) {
+    VM* vm = run->vm;
+    const RegBytecode inst = c11__getitem(RegBytecode, &run->code->code, pc);
+    const JitEaSite* site = &run->compiled->ea.sites[pc];
+    py_TValue* R = run->frame->locals;
+    run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, pc);
+    if(vm->trace_info.func != NULL ||
+       (vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
+#if PK_ENABLE_WATCHDOG
+       || vm->watchdog_info.max_reset_time > 0
+#endif
+       ) goto fallback;
+    for(unsigned k = 0; k < site->count; k++) {
+        const unsigned index = site->virtual_index[k];
+        const JitEaVirtual* v = &run->compiled->ea.virtuals[index];
+        const uint64_t aliases = (uint64_t)run->masks[index];
+        int left = v->reg_bit[RBC_B(inst)], right = v->reg_bit[RBC_C(inst)];
+        unsigned mask = (left >= 0 && (aliases & (UINT64_C(1) << left)) ? 1u : 0u) |
+                        (right >= 0 && (aliases & (UINT64_C(1) << right)) ? 2u : 0u);
+        if(!mask) continue;
+        if(run->compiled->validated[index] != vm->type_version) goto fallback;
+        Function* fn = factory_operator((mask & 1) ? v->type : R[RBC_B(inst)].type, RBC_OP(inst));
+        if(fn == NULL) goto fallback;
+        const TinyFactoryPlan* plan = ((TinyJitCode*)fn->decl->regcode->jit_code)->factory;
+        py_TValue args[2] = {R[RBC_B(inst)], R[RBC_C(inst)]};
+        if(!try_factory(vm, fn, plan, args, v, run->vsave + v->save_offset, mask)) goto fallback;
+        R[RBC_A(inst)] = vm->last_retval;
+        ((TinyJitContext*)vm->regjit_userdata)->virtual_factory_returns++;
+        return 1;
+    }
+fallback:
+    materialize_all(run);
+    return tinyjit_helper_step(run, pc, RegVM__jit_step_fn(RBC_OP(inst)));
+}
+
 /* Leaving native code, or about to run the real operation on an object. */
 static sljit_sw SLJIT_FUNC tinyjit_materialize(TinyJitRun* run) {
     materialize_all(run);
@@ -2914,6 +3013,32 @@ static void emit_virtual_build(TinyJitEmitter* out, int index, int pc) {
     const JitEaVirtual* v = &out->ea->virtuals[index];
     const unsigned a = v->result_reg;
     if(v->kind == JIT_EA_OBJECT) {
+        /* An elided CALL retains its safepoint and call limits. Exit before
+         * touching saved fields so callbacks see the pre-call Python state. */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        remember(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                    offsetof(VM, trace_info.func), SLJIT_IMM, 0), pc, true);
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_enabled));
+        struct sljit_jump* gc_disabled = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
+        remember(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc, true);
+        struct sljit_label* gc_ok = sljit_emit_label(c);
+        if(gc_disabled == NULL || gc_ok == NULL) { out->failed = true; return; }
+        sljit_set_label(gc_disabled, gc_ok);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
+        remember(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc, true);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.sp));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM,
+                       (v->init_decl->regcode->nregs + 2) * sizeof(py_TValue));
+        remember(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
+                                     SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)), pc, true);
+#if PK_ENABLE_WATCHDOG
+        remember(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                    offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc, true);
+#endif
         const py_TypeInfo* ti = pk_typeinfo(v->type);
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0),
                        field_offset(a, offsetof(py_TValue, type)));
@@ -2957,6 +3082,16 @@ static void emit_virtual_build(TinyJitEmitter* out, int index, int pc) {
  * materializes, then does the same.
  */
 static void emit_virtual_use(TinyJitEmitter* out, const JitEaSite* site, RegBytecode inst, int pc) {
+    if(site->action == JIT_EA_FACTORY) {
+        struct sljit_compiler* c = out->compiler;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
+                         SLJIT_FUNC_ADDR(tinyjit_virtual_factory));
+        remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0),
+                        pc, TINYJIT_TARGET_ERROR);
+        return;
+    }
     struct sljit_compiler* c = out->compiler;
     const unsigned a = RBC_A(inst);
     struct sljit_jump* to_materialize[2 * JIT_EA_MAX_SITE_VIRTUALS + 2];
@@ -3472,7 +3607,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     }
     /* Escape analysis: allocations whose objects never escape are removed. */
     JitEaResult ea;
-    JitEa__analyze(code, &decl->code, &ea);
+    JitEa__analyze(code, &decl->code, &ea, factory_accepts_virtual);
     uint32_t virtual_sites = 0;
     for(int pc = 0; ea.sites != NULL && pc < code->code.length; pc++) {
         if(ea.sites[pc].action == JIT_EA_NONE) continue;
@@ -4016,7 +4151,7 @@ void TinyJit__detach(VM* vm) {
                 "lir_islands=%llu lir_instructions=%llu "
                 "colored_vregs=%llu spills=%llu shared_ic_sites=%llu helper_call_sites=%llu "
                 "helper_errors=%llu side_exit_sites=%llu released=%llu "
-                "virtual_allocations=%llu materialized=%llu\n",
+                "virtual_allocations=%llu materialized=%llu virtual_factory_returns=%llu\n",
                 (unsigned long long)context->compiled,
                 (unsigned long long)context->entered,
                 (unsigned long long)context->completed,
@@ -4035,7 +4170,8 @@ void TinyJit__detach(VM* vm) {
                 (unsigned long long)context->side_exit_sites,
                 (unsigned long long)context->released,
                 (unsigned long long)context->virtual_sites,
-                (unsigned long long)context->materialized);
+                (unsigned long long)context->materialized,
+                (unsigned long long)context->virtual_factory_returns);
     }
     /*
      * Two passes: freeing one code can drop the last reference to a FuncDecl

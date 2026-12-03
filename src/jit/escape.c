@@ -233,6 +233,7 @@ static bool is_terminator(RegOpcode op) {
 typedef struct EaCtx {
     const RegCode* code;
     const CodeObject* co;
+    JitEaFactoryCheck factory_check;
     int length;
     uint8_t* block_start; /* jump targets, loop headers, PC 0 */
     uint8_t* is_payload;  /* SUPER_DATA words */
@@ -655,6 +656,16 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
             return true;
         }
     }
+    if(!items && ctx->factory_check != NULL &&
+       (op == RBC_ADD || op == RBC_SUB)) {
+        unsigned mask = (JitEaRegs__has(in, b) ? 1u : 0u) |
+                        (JitEaRegs__has(in, c) ? 2u : 0u);
+        if(mask && ctx->factory_check(code, pc, v, mask)) {
+            sites[pc] = site_for(JIT_EA_FACTORY, vindex, mask, (mask & 1) ? b : c);
+            regs_minus(out, &e.writes);
+            return true;
+        }
+    }
     if(e.reads_all || regs_intersect(&e.reads, in)) {
         /* These operations execute outside arithmetic islands: all live
          * values are in the frame and a materialization call can clobber the
@@ -831,7 +842,8 @@ static uint64_t clear_mask(const EaCtx* ctx, const JitEaVirtual* v, int pc) {
     return alias_bits(v, &e.writes) & v->maybe[pc];
 }
 
-void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out) {
+void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
+                    JitEaFactoryCheck factory_check) {
     memset(out, 0, sizeof(*out));
     out->site_count = code->code.length;
     out->sites = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
@@ -848,6 +860,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
         ctx_dtor(&ctx);
         return;
     }
+    ctx.factory_check = factory_check;
     JitEaSite* scratch = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
     uint8_t* live = calloc((size_t)code->code.length + 1, 1);
     uint8_t* escapes = calloc((size_t)code->code.length + 1, 1);
@@ -921,7 +934,8 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out)
      */
     for(int pc = 1; pc < ctx.length && out->virtual_count > 0; pc++) {
         JitEaSite* site = &out->sites[pc];
-        if(site->action == JIT_EA_NONE || site->action == JIT_EA_BUILD || ctx.block_start[pc] ||
+        if(site->action == JIT_EA_NONE || site->action == JIT_EA_BUILD ||
+           site->action == JIT_EA_FACTORY || ctx.block_start[pc] ||
            ctx.is_payload[pc - 1] || out->materialize[pc])
             continue;
         const RegBytecode prev = code_at(code, pc - 1);

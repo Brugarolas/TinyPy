@@ -19,6 +19,7 @@
  *   CALL len(x)         of a tuple/list, when the site's IC says it calls len;
  *   LOAD_ATTR[_IC]      of an object field written by __init__;
  *   STORE_ATTR[_IC]     of an object field written by __init__ (field write);
+ *   ADD / SUB          through a backend-approved numeric factory plan;
  *   MOVE                (another register names the object).
  *
  * Supported escaping uses materialize only on the path reaching that use.
@@ -73,6 +74,7 @@ typedef enum JitEaAction {
     JIT_EA_ATTR,    /* LOAD_ATTR of field `arg` */
     JIT_EA_SETATTR, /* STORE_ATTR of field `arg` */
     JIT_EA_SETSUBSCR, /* STORE_SUBSCR of list slot `arg` */
+    JIT_EA_FACTORY, /* numeric factory operator; arg = virtual operand mask */
 } JitEaAction;
 
 /* A 256-bit register set. */
@@ -146,12 +148,18 @@ typedef struct JitEaResult {
     py_CFunction len_cfunc; /* builtin len (JIT_EA_LEN guards) */
 } JitEaResult;
 
+/* A backend may consume object fields across a guarded, effect-free operator.
+ * operand_mask identifies the candidate in the left (1) / right (2) argument. */
+typedef bool (*JitEaFactoryCheck)(const RegCode* code, int pc,
+                                 const JitEaVirtual* object, unsigned operand_mask);
+
 /*
  * Analyze one compiled body. Never fails the compilation: on any problem the
  * result simply has fewer (or no) virtual objects. `out` must be destroyed with
- * JitEa__dtor().
+ * JitEa__dtor(). A null factory_check disables interprocedural factory uses.
  */
-void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out);
+void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
+                    JitEaFactoryCheck factory_check);
 void JitEa__dtor(JitEaResult* self);
 
 /*

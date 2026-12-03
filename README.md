@@ -78,6 +78,6 @@ These platforms are officially tested.
 | sort.py              |  92.4 ms        |  34.9 ms      | -62.2% ( 2.6x faster)  |
 | sum.py               |  19.6 ms        |   8.0 ms      | -59.2% ( 2.5x faster)  |
 | tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% ( 4.4x faster)  |
-| vec.py               | 1.367  s        | 0.729  s      | -46.6% ( 1.9x faster)  |
+| vec.py               | 1.423  s        | 0.500  s      | -64.8% ( 2.8x faster)  |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)

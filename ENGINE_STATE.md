@@ -211,8 +211,8 @@ million objects in total.
 Objects still allocate independently; no identities or allocations are merged. The public C-API
 is retained. `TINYPY_JIT_STATS=1` reports `factory_returns`; a diagnostic run of `vec.py` completed
 9,998,991 additions through this specialization, with the remaining calls taking the ordinary
-paths for warmup and GC safepoints. The next substantial opportunity is interprocedural escape
-analysis of the temporary operand; this change does not eliminate that allocation.
+paths for warmup and GC safepoints. This first stage did not eliminate the temporary operand;
+the following optimization extends escape analysis across those factory operators.
 
 Windows x64, MinGW release, mimalloc, RegVM and JIT, without LTO/PGO. Median workload times from
 11 serial repetitions with rotating engine order:
@@ -238,6 +238,60 @@ closures, recursion limits and GC callbacks changing the initializer. It passes 
 and CPython. All 125 regression scripts pass with release JIT, debug JIT, release RegVM without
 JIT, the release stack interpreter and release JIT with full LTO and PGO. PGO training completed
 all 160 scripts and recorded 100 profile files.
+
+## Scalar replacement across factory operators (2026-12-03)
+
+Baseline: `b6c5195`, saved as `tmp/perf/optimization-vec-escape/before.exe`. The original
+`benchmarks/vec.py` is unchanged. Escape analysis now recognizes `ADD`/`SUB` uses whose live
+Python method has an already compiled numeric-factory plan. The temporary operand's fields
+stay in the rooted scalar save area and feed that plan directly; the result remains a fresh
+real object. This connects the existing factory analysis and SROA, without adding a MIR pass.
+
+- Left/right operands, two aliases of one object, branch joins, field mutation and later
+  partial escapes retain the runtime alias masks. If two distinct candidates would require
+  incompatible uses at one PC, analysis conservatively retains a real allocation.
+- Virtual field reads match names, not just cached shape-slot indices: another instance may
+  have acquired the same fields in a different order. Real inputs retain exact shape checks.
+- The helper resolves the live operator and plan on every use. Method/type changes, constructor
+  rebinding, tracing, GC, nonnumeric fields and overflow materialize aliases before executing
+  the original opcode exactly once. No borrowed callee/code pointer survives a callback.
+  Both generic and subsequently quickened numeric opcodes preserve the operator's identity.
+- Elided object-constructor calls now retain pending-GC, tracing/watchdog and stack/recursion
+  guards before changing saved fields. The factory guard also reserves the operand-stack slots
+  omitted by fusion. Results and any materialized operands retain independent identities.
+
+`TINYPY_JIT_STATS=1` now reports `virtual_factory_returns` in addition to `factory_returns`.
+This counts successful uses of a virtual operand, whereas `virtual_allocations` counts static
+allocation sites; neither is a direct count of allocations saved. Periodic exits can still
+materialize an operand after its factory use. A diagnostic `vec.py` run recorded 9,997,489
+virtual factory returns, one virtual allocation site and 2,001 materializations.
+
+Windows x64, MinGW, mimalloc and RegVM/JIT. Median workload times from 11 serial repetitions
+with rotating engine order:
+
+| Engine | `vec.py` |
+| --- | ---: |
+| TinyPy before, release without LTO/PGO | 729.442 ms |
+| TinyPy after, release without LTO/PGO | 546.464 ms |
+| TinyPy after, release with full LTO/PGO | 437.085 ms |
+| CPython 3.15.2 | 1400.278 ms |
+
+The equivalent release configuration takes 25.1% less time and runs 2.56x as fast as CPython;
+the new full-LTO/PGO build runs 3.20x as fast as CPython. No old PGO binary is used in this
+comparison. All 34 benchmarks completed the seven-repetition wall-time comparison. An initial
+`primes` slowdown did not reproduce in the targeted nine-repetition workload check
+(1032.795 -> 1014.516 ms). Raw samples, binary hashes and environment metadata are in the ignored
+`tools/perf-results/2026-12-03-vec-escape-final.json`, `2026-12-03-vec-escape-suite.json` and
+`2026-12-03-vec-escape-check.json` local artifacts.
+
+`tests/jit/virtual_factories.py` exercises both operand positions, aliases and branch joins,
+long accumulation loops, partial escape, field/shape changes, arithmetic fallbacks, signed zero,
+overflow, exceptions, frame inspection, method/constructor changes, reflected dispatch,
+subsequent numeric quickening and GC callbacks changing the constructor. The new script also
+passes on CPython. All 126 regression scripts pass in release JIT, debug JIT, release RegVM
+without JIT, the release stack interpreter and release JIT with full LTO/PGO. PGO training
+completed 161 scripts and recorded
+100 profile files. Validation here is on Windows x64 with MinGW.
 
 ## Full-collection GC throughput (2026-12-03)
 
