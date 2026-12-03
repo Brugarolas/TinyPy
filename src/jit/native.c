@@ -120,6 +120,30 @@ typedef struct TinyJitRun {
 /* S0 = RegVM registers, S1 = TinyJitRun*, S2 = entry PC. */
 typedef sljit_sw (*TinyJitEntry)(py_TValue* values, TinyJitRun* run, sljit_sw start_pc);
 
+/* A bounded, effect-free field arithmetic prefix followed by construction.
+ * These plans are independent of class/function names and retain no objects. */
+#define TINYJIT_FACTORY_FIELDS 16
+#define TINYJIT_FACTORY_OPS 8
+typedef struct TinyFactoryField {
+    Shape* shape;
+    py_Type type;
+    uint16_t slot;
+    uint8_t argument;
+} TinyFactoryField;
+typedef struct TinyFactoryOp {
+    uint8_t lhs, rhs;
+    bool subtract;
+} TinyFactoryOp;
+typedef struct TinyFactoryPlan {
+    uint64_t version;
+    py_Name global;
+    py_Type type;
+    uint8_t field_count, op_count, argc;
+    TinyFactoryField fields[TINYJIT_FACTORY_FIELDS];
+    TinyFactoryOp ops[TINYJIT_FACTORY_OPS];
+    uint8_t outputs[JIT_EA_MAX_COMPONENTS];
+} TinyFactoryPlan;
+
 typedef struct TinyJitCode {
     const RegCode* regcode;
     const CodeObject* source;
@@ -127,6 +151,7 @@ typedef struct TinyJitCode {
     TinyJitEntry entry;
     JitScalarCode* scalar;
     JitEaVirtual* constructor;
+    TinyFactoryPlan* factory;
     Shape* constructor_shape;
     uint64_t constructor_version;
     size_t executable_bytes;
@@ -164,6 +189,7 @@ typedef struct TinyJitContext {
     uint64_t entered;
     uint64_t completed;
     uint64_t scalar_returns;
+    uint64_t factory_returns;
     uint64_t resumed;
     uint64_t disabled_entries;
     size_t generated_bytes;
@@ -1851,52 +1877,176 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
                             int32_t start_pc, RegJitExit* exit, void* userdata);
 static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv);
 
-/* The common Python -> Python native call avoids the interpreter call-cache,
- * shadow-frame allocator and dispatch setup. The callee still has a complete
- * Python frame and rooted register window, including on exceptions/deopts. */
-static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
-    VM* vm = run->vm;
-    run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, pc);
-    /* A collection may invoke the Python debug callback. Read callable/code
-     * guards afterwards, just as reg_exec_call does, never across the callback. */
-    if(vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
-        ManagedHeap__collect_hint(&vm->heap);
-    const RegBytecode inst = c11__getitem(RegBytecode, &run->code->code, pc);
-    py_TValue* callbase = run->frame->locals + RBC_A(inst);
-    if(RBC_C(inst) != 0 || callbase->type != tp_function || vm->trace_info.func != NULL
+/* Every read and arithmetic operation is retained, including dead results:
+ * guard failure retries the original body before any observable effect. */
+static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* code) {
+    enum { F_UNKNOWN, F_ARGUMENT, F_GLOBAL, F_NIL, F_FIELD, F_NUMBER };
+    typedef struct { unsigned kind, index; } Value;
+    if(decl->type != FuncType_SIMPLE || decl->args.length != 2 ||
+       code->nregs > 64 || code->code.length > 64) return NULL;
+    Value values[64] = {{0}};
+    values[0] = (Value){F_ARGUMENT, 0};
+    values[1] = (Value){F_ARGUMENT, 1};
+    TinyFactoryPlan plan = {0};
+    plan.version = pk_current_vm->type_version;
+    for(int pc = 0; pc < code->code.length; pc++) {
+        RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
+        RegOpcode op = RBC_OP(inst);
+        unsigned a = RBC_A(inst), b = RBC_B(inst), c = RBC_C(inst);
+        if(a >= code->nregs) return NULL;
+        switch(op) {
+            case RBC_NOP: break;
+            case RBC_MOVE:
+                if(b >= code->nregs) return NULL;
+                values[a] = values[b];
+                break;
+            case RBC_CHECK_BOUND:
+                if(values[a].kind == F_UNKNOWN) return NULL;
+                break;
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+                if(RBC_BX(inst) >= decl->code.names.length) return NULL;
+                /* Only the constructor binding may be read globally. */
+                if(plan.global != NULL) return NULL;
+                plan.global = c11__getitem(py_Name, &decl->code.names, RBC_BX(inst));
+                values[a] = (Value){F_GLOBAL, 0};
+                break;
+            case RBC_LOAD_NIL: values[a] = (Value){F_NIL, 0}; break;
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: {
+                const RegInlineCache* cache = RegProfile__inline_cache(code, pc);
+                if(values[a].kind != F_ARGUMENT || plan.field_count == TINYJIT_FACTORY_FIELDS ||
+                   cache == NULL || cache->kind != REG_IC_KIND_ATTR ||
+                   cache->variant != REG_ATTR_CACHE_SHAPE_SLOT ||
+                   cache->version0 != plan.version || cache->guard0 == 0 ||
+                   cache->index0 > UINT16_MAX) return NULL;
+                plan.fields[plan.field_count] = (TinyFactoryField){
+                    (Shape*)cache->guard0, cache->type, (uint16_t)cache->index0,
+                    (uint8_t)values[a].index};
+                values[a] = (Value){F_FIELD, plan.field_count++};
+                break;
+            }
+            case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM:
+            case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM:
+                if(b >= code->nregs || c >= code->nregs || values[b].kind != F_FIELD ||
+                   values[c].kind != F_FIELD || plan.op_count == TINYJIT_FACTORY_OPS) return NULL;
+                plan.ops[plan.op_count] = (TinyFactoryOp){(uint8_t)values[b].index,
+                    (uint8_t)values[c].index,
+                    op == RBC_SUB || op == RBC_SUB_INT || op == RBC_SUB_NUM};
+                values[a] = (Value){F_NUMBER, plan.op_count++};
+                break;
+            case RBC_CALL: case RBC_CALL_IC: {
+                if(c != 0 || b == 0 || b > JIT_EA_MAX_COMPONENTS || a + b + 1 >= code->nregs ||
+                   values[a].kind != F_GLOBAL || values[a + 1].kind != F_NIL ||
+                   pc + 2 != code->code.length) return NULL;
+                RegBytecode ret = c11__getitem(RegBytecode, &code->code, pc + 1);
+                if(RBC_OP(ret) != RBC_RETURN || RBC_A(ret) != a) return NULL;
+                const RegInlineCache* cache = RegProfile__inline_cache(code, pc);
+                if(cache == NULL || cache->kind != REG_IC_KIND_CALL ||
+                   cache->variant != REG_CALL_CACHE_CONSTRUCT || cache->argc != b) return NULL;
+                plan.type = cache->type;
+                plan.argc = (uint8_t)b;
+                for(unsigned i = 0; i < b; i++) {
+                    if(values[a + 2 + i].kind != F_NUMBER) return NULL;
+                    plan.outputs[i] = (uint8_t)values[a + 2 + i].index;
+                }
+                TinyFactoryPlan* result = malloc(sizeof(*result));
+                if(result != NULL) *result = plan;
+                return result;
+            }
+            default: return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Ref args) {
+    if(plan == NULL || plan->version != vm->type_version || fn->closure != NULL ||
+       fn->globals.type != tp_module || vm->recursion_depth + 2 >= vm->max_recursion_depth)
+        return false;
+    py_Ref binding = NameDict__try_get(PyObject__dict(fn->globals._obj), plan->global);
+    if(binding == NULL || binding->type != tp_type || py_totype(binding) != plan->type) return false;
+    py_TypeInfo* ti = pk_typeinfo(plan->type);
+    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    if(ti->cached_init.type != tp_function) return false;
+    Function* init = py_touserdata(&ti->cached_init);
+    RegCode* init_code = init->decl->regcode;
+    if(init_code == NULL || (size_t)(vm->stack.end - vm->stack.sp) <
+       (size_t)fn->decl->regcode->nregs + (size_t)init_code->nregs + 4) return false;
+    py_TValue fields[TINYJIT_FACTORY_FIELDS], numbers[TINYJIT_FACTORY_OPS];
+    py_TValue output[JIT_EA_MAX_COMPONENTS];
+    for(unsigned i = 0; i < plan->field_count; i++) {
+        const TinyFactoryField* field = &plan->fields[i];
+        py_Ref arg = args + field->argument;
+        if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != PK_OBJ_SHAPED_SLOTS)
+            return false;
+        ShapeStorage* storage = *(ShapeStorage**)arg->_obj->flex;
+        if(storage == NULL || storage->shape != field->shape ||
+           field->slot >= ShapeStorage__slot_count(storage)) return false;
+        fields[i] = storage->values[field->slot];
+        if(fields[i].type != tp_int && fields[i].type != tp_float) return false;
+    }
+    for(unsigned i = 0; i < plan->op_count; i++) {
+        const TinyFactoryOp* op = &plan->ops[i];
+        py_Ref a = &fields[op->lhs], b = &fields[op->rhs];
+        if(a->type == tp_int && b->type == tp_int) {
+            /* Unsigned arithmetic avoids signed-overflow UB on every compiler. */
+            uint64_t x = (uint64_t)a->_i64, y = (uint64_t)b->_i64;
+            uint64_t result = op->subtract ? x - y : x + y;
+            uint64_t signs = op->subtract ? x ^ y : ~(x ^ y);
+            if((signs & (x ^ result)) >> 63) return false;
+            int64_t value;
+            memcpy(&value, &result, sizeof(value));
+            py_newint(&numbers[i], value);
+        } else {
+            double x = a->type == tp_int ? (double)a->_i64 : a->_f64;
+            double y = b->type == tp_int ? (double)b->_i64 : b->_f64;
+            py_newfloat(&numbers[i], op->subtract ? x - y : x + y);
+        }
+    }
+    for(unsigned i = 0; i < plan->argc; i++) output[i] = numbers[plan->outputs[i]];
+    /* No calls or allocation have occurred. The existing constructor guard
+     * validates __new__, __init__, descriptors and hooks before allocating a
+     * real, independent object. Allocation here cannot trigger a collection. */
+    if(!native_construct(vm, plan->type, plan->argc, output)) return false;
+    /* Match a completed call: inspection must not expose the caller as the
+     * most recently invoked function merely because its callee was fused. */
+    vm->curr_function = vm->stack.sp;
+    ((TinyJitContext*)vm->regjit_userdata)->factory_returns++;
+    return true;
+}
+
+/* Shared direct entry for JIT calls and C-side py_call (including operators).
+ * Skip vectorcall/RegVM dispatch setup; retain a complete rooted Python frame
+ * for arbitrary bodies, exceptions and deopts. Pure numeric factories can
+ * finish before creating that frame because their guarded prefix has no effects. */
+static PK_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args) {
+    /* py_call may receive C locals: let its normal path root them before a GC
+     * safepoint. Declining here must neither allocate nor execute Python. */
+    if(callable->type != tp_function || argc < 0 || vm->trace_info.func != NULL ||
+       (vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
 #if PK_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
-       ) {
-        /* native_construct validates the live class, __new__/__init__, hooks,
-         * tracing and stack budgets before allocating anything. Keep this
-         * dispatch off the common Python-function path. */
-        if(RBC_C(inst) == 0 && callbase->type == tp_type && py_isnil(callbase + 1) &&
-           native_construct(vm, py_totype(callbase), RBC_B(inst), callbase + 2)) {
-            *callbase = vm->last_retval;
-            run->caches = (RegInlineCache*)run->code->inline_caches.data;
-            run->type_version = vm->type_version;
-            run->helper_calls++;
-            return 1;
-        }
-        return tinyjit_helper_step(run, pc, step);
-    }
-    Function* fn = py_touserdata(callbase);
+       ) return -1;
+    Function* fn = py_touserdata(callable);
     FuncDecl* decl = fn->decl;
     RegCode* code = decl->regcode;
-    const bool unbound = py_isnil(callbase + 1);
-    const int argc = RBC_B(inst) + !unbound;
     if(fn->cfunc != NULL || decl->type != FuncType_SIMPLE ||
        decl->regcode_state != REGCODE_READY || code == NULL ||
        code->function_jit_state != REG_JIT_COMPILED || code->jit_code == NULL ||
        argc != decl->args.length ||
        ((TinyJitCode*)code->jit_code)->valid_entry_pc[0] == 0 ||
        vm->recursion_depth + 1 >= vm->max_recursion_depth)
-        return tinyjit_helper_step(run, pc, step);
-    py_TValue* p0 = run->frame->locals + run->code->nregs;
-    py_TValue* argv = p0 + 1 + unbound;
-    if(argv + code->nregs > vm->stack.end) return tinyjit_helper_step(run, pc, step);
-    memcpy(p0, callbase, (size_t)(2 + RBC_B(inst)) * sizeof(py_TValue));
+        return -1;
+    py_TValue* p0 = vm->stack.sp;
+    if((size_t)(vm->stack.end - p0) < (size_t)code->nregs + 2) return -1;
+    const TinyFactoryPlan* factory = ((TinyJitCode*)code->jit_code)->factory;
+    if(factory != NULL && try_factory(vm, fn, factory, args)) return 1;
+    py_TValue* argv = p0 + 2;
+    const py_TValue function = *callable;
+    if(argc != 0) memmove(argv, args, (size_t)argc * sizeof(py_TValue));
+    p0[0] = function;
+    py_newnil(p0 + 1);
     memset(argv + argc, 0, (size_t)(code->nregs - argc) * sizeof(py_TValue));
     vm->curr_function = p0;
     vm->stack.sp = argv + code->nregs;
@@ -1932,11 +2082,32 @@ static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStep
         result = RegVM__resume_frame(vm, code, entered ? exit.resume_pc : 0);
     }
     vm->stack.sp = p0;
-    if(result == RES_RETURN) *callbase = vm->last_retval;
+    return result == RES_RETURN;
+}
+
+static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
+    VM* vm = run->vm;
+    run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, pc);
+    /* A collection can change class/callable bindings through Python callbacks. */
+    if(vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
+        ManagedHeap__collect_hint(&vm->heap);
+    const RegBytecode inst = c11__getitem(RegBytecode, &run->code->code, pc);
+    py_TValue* callbase = run->frame->locals + RBC_A(inst);
+    if(RBC_C(inst) != 0) return tinyjit_helper_step(run, pc, step);
+    int result = -1;
+    if(callbase->type == tp_function) {
+        const bool bound = !py_isnil(callbase + 1);
+        result = native_call(vm, callbase, RBC_B(inst) + bound, callbase + (bound ? 1 : 2));
+    } else if(callbase->type == tp_type && py_isnil(callbase + 1) &&
+              native_construct(vm, py_totype(callbase), RBC_B(inst), callbase + 2)) {
+        result = 1;
+    }
+    if(result < 0) return tinyjit_helper_step(run, pc, step);
+    if(result) *callbase = vm->last_retval;
     run->caches = (RegInlineCache*)run->code->inline_caches.data;
     run->type_version = vm->type_version;
     run->helper_calls++;
-    return result == RES_RETURN;
+    return result;
 }
 
 /*
@@ -3441,6 +3612,9 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     _Static_assert(sizeof(TinyJitEntry) == sizeof(void*), "Incompatible native code pointer");
     memcpy(&result->entry, &executable, sizeof(result->entry));
     result->scalar = JitScalar__compile(decl, code);
+    result->factory = analyze_factory(decl, code);
+    if(result->factory != NULL) jit_trace(decl, "numeric factory: %u fields, %u operations",
+                                         result->factory->field_count, result->factory->op_count);
     result->executable_bytes += JitScalar__size(result->scalar);
     if(strcmp(decl->code.name->data, "__init__") == 0 && decl->args.length > 0) {
         JitEaVirtual* plan = calloc(1, sizeof(*plan));
@@ -3495,6 +3669,7 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
     if(code->executable != NULL) sljit_free_code(code->executable, NULL);
     JitScalar__delete(code->scalar);
     free(code->constructor);
+    free(code->factory);
     free(code->valid_entry_pc);
     free(code->futile);
     /*
@@ -3818,6 +3993,7 @@ static const RegJitHooks kTinyJitHooks = {
     .release = native_release,
     .force = native_force,
     .construct = native_construct,
+    .call = native_call,
 };
 
 void TinyJit__attach(VM* vm) {
@@ -3835,7 +4011,7 @@ void TinyJit__detach(VM* vm) {
     const char* stats = getenv("TINYPY_JIT_STATS");
     if(stats != NULL && stats[0] != '\0' && strcmp(stats, "0") != 0) {
         fprintf(stderr,
-                "[TinyPy SLJIT] compiled=%llu entered=%llu native_returns=%llu scalar_returns=%llu "
+                "[TinyPy SLJIT] compiled=%llu entered=%llu native_returns=%llu scalar_returns=%llu factory_returns=%llu "
                 "resumes=%llu disabled_entries=%llu executable_bytes=%zu "
                 "lir_islands=%llu lir_instructions=%llu "
                 "colored_vregs=%llu spills=%llu shared_ic_sites=%llu helper_call_sites=%llu "
@@ -3845,6 +4021,7 @@ void TinyJit__detach(VM* vm) {
                 (unsigned long long)context->entered,
                 (unsigned long long)context->completed,
                 (unsigned long long)context->scalar_returns,
+                (unsigned long long)context->factory_returns,
                 (unsigned long long)context->resumed,
                 (unsigned long long)context->disabled_entries,
                 context->generated_bytes,

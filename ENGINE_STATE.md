@@ -185,6 +185,60 @@ Not done yet (in priority order):
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
 
+## Vector/operator calls and numeric factories (2026-12-03)
+
+Baseline: `e520696`, saved as `tmp/perf/optimization-vec/before.exe`. The original `vec.py`
+is unchanged. Its ten million additions already used native coordinate arithmetic, but each
+addition still entered a Python method and constructed a result; the loop allocates twenty
+million objects in total.
+
+- **Direct compiled calls from C.** `py_call()` can use an optional internal JIT hook to enter
+  an already compiled simple Python function. Operators and other C-dispatched callbacks now
+  share the existing JIT-to-JIT call bridge. Arbitrary bodies retain a rooted register window,
+  Python frame, exception propagation and interpreter resumption. Pending GC, tracing, watchdog,
+  argument mismatch and stack/recursion limits retain the normal path. The shared routine is
+  inlined into the JIT call helper to avoid an extra C activation on ordinary recursive calls.
+- **Guarded numeric factories.** The JIT recognizes bounded straight-line functions taking two
+  objects, reading numeric fields and returning a global class constructed from field sums or
+  differences. A small C execution plan checks existing shape/type guards, computes exact
+  int/float results and uses the existing guarded constructor, without preparing the method's
+  Python frame. These are execution plans alongside the SLJIT body, not additional MIR passes.
+  They support at most 16 field reads, eight independent additions/subtractions and eight
+  constructor arguments. Closures, other instructions and arithmetic overflows use the original
+  body. Every read/calculation is retained even when its result is dead. Guards run before any
+  effects, including checks for live constructor rebinding and type-version changes.
+
+Objects still allocate independently; no identities or allocations are merged. The public C-API
+is retained. `TINYPY_JIT_STATS=1` reports `factory_returns`; a diagnostic run of `vec.py` completed
+9,998,991 additions through this specialization, with the remaining calls taking the ordinary
+paths for warmup and GC safepoints. The next substantial opportunity is interprocedural escape
+analysis of the temporary operand; this change does not eliminate that allocation.
+
+Windows x64, MinGW release, mimalloc, RegVM and JIT, without LTO/PGO. Median workload times from
+11 serial repetitions with rotating engine order:
+
+| Engine | `vec.py` |
+| --- | ---: |
+| TinyPy before | 896.721 ms |
+| TinyPy after | 743.558 ms |
+| CPython 3.15.2 | 1378.251 ms |
+
+That is 17.1% less time than the baseline and 1.85x CPython's speed. All 34 benchmarks completed
+in the seven-repetition wall-time comparison; `vec` went from 914.454 to 748.193 ms. Short tests
+remain sensitive to startup variation: a targeted recursion workload measured 0.593 ms before
+and 0.619 ms after (the first bridge version took 0.883 ms, before restoring C inlining).
+Raw local samples and hashes are in the ignored `tools/perf-results/2026-12-03-vec-final-inline.json`,
+`2026-12-03-vec-all-final.json`, `2026-12-03-vec-recursion.json` and
+`2026-12-03-vec-check-final.json` artifacts.
+
+`tests/jit/numeric_factories.py` covers independent objects, mixed int/float fields, signed zero,
+nonfinite values, overflow, custom arithmetic, missing/dead field reads, changed shapes, constructor
+rebinding, initializer replacement, properties, reflected dispatch, exceptions, frame inspection,
+closures, recursion limits and GC callbacks changing the initializer. It passes on the baseline
+and CPython. All 125 regression scripts pass with release JIT, debug JIT, release RegVM without
+JIT, the release stack interpreter and release JIT with full LTO and PGO. PGO training completed
+all 160 scripts and recorded 100 profile files.
+
 ## Full-collection GC throughput (2026-12-03)
 
 Baseline: `ff36f99`, saved as `tmp/perf/optimization-gc-live/before.exe` before changing sources.
@@ -233,7 +287,9 @@ without reproducing the larger initial variation. See `2026-12-03-gc-live-all.js
 old-to-young edges, immediate cycle reclamation, shared children, grown/deleted shape slots,
 native dictionary subclasses, tracking changes and a 20,001-node cycle without C recursion.
 It also passes on the baseline and CPython. All 124 regression scripts pass with release JIT,
-debug JIT, release RegVM without JIT and the release stack interpreter.
+debug JIT, release RegVM without JIT, the release stack interpreter and release JIT with full
+LTO and PGO. The PGO training completed all 159 scripts successfully and recorded 100 profile
+files. Its `py_compile` subprocess uses the same tested release executable as `main.exe` on PATH.
 
 ## Numeric negation (2026-12-03)
 

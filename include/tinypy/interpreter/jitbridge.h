@@ -73,6 +73,10 @@ typedef void (*RegJitForceFn)(VM* vm, py_Frame* frame, void* userdata);
  * False means no effects: use normal __new__/__init__ dispatch. */
 typedef bool (*RegJitConstructFn)(VM* vm, py_Type type, int argc, py_Ref argv);
 
+/* -1: declined without effects; 0: raised; 1: returned into last_retval.
+ * Arguments/callable may be unrooted C values on entry. */
+typedef int (*RegJitCallFn)(VM* vm, py_Ref callable, int argc, py_Ref argv);
+
 typedef struct RegJitHooks {
     RegJitCompileFn compile;
     RegJitEnterFunctionFn enter_function;
@@ -80,6 +84,7 @@ typedef struct RegJitHooks {
     RegJitReleaseFn release;
     RegJitForceFn force;
     RegJitConstructFn construct;
+    RegJitCallFn call;
 } RegJitHooks;
 
 bool RegJit__construct(VM* vm, py_Type type, int argc, py_Ref argv);

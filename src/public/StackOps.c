@@ -1,5 +1,6 @@
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/jitbridge.h"
 
 PK_INLINE py_Ref(py_peek)(int i) {
     assert(i <= 0);
@@ -62,6 +63,11 @@ bool py_call(py_Ref f, int argc, py_Ref argv) {
     if(f->type == tp_nativefunc) {
         return py_callcfunc(f->_cfunc, argc, argv);
     } else {
+        VM* vm = pk_current_vm;
+        if(f->type == tp_function && vm->regjit_hooks != NULL && vm->regjit_hooks->call != NULL) {
+            int result = vm->regjit_hooks->call(vm, f, argc, argv);
+            if(result >= 0) return result != 0;
+        }
         py_push(f);
         py_pushnil();
         for(int i = 0; i < argc; i++)
