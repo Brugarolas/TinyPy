@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://github.com/Brugarolas/TinyPy/blob/master/docs/img/logo-tinypy.png?raw=true" alt="Logo TinyPy">
+  <img src="https://github.com/Brugarolas/TinyPy/blob/master/img/logo-tinypy.png?raw=true" alt="Logo TinyPy">
 </p>
 
 # TinyPy
