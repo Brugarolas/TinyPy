@@ -1,8 +1,10 @@
 # TinyPy
 
 TinyPy is a tiny Python 3 engine with a register-based interpreter, a generational garbage collector, and an optimizing JIT made with SLJIT. It's written in C11.
-It has a competitive performance, normally on par or exceeding CPython 3.15 performance, with a much lower impact on memory and CPU usage.
+It has a competitive performance, exceeding by far CPython 3.15 performance, with a much lower impact on memory and CPU usage.
 Developers are able to write Python bindings via C-API or pybind11 compatible interfaces.
+
+It's main purpose is to serve as an embedible engine, where it has a lot of potential for example on videogames, or as a very tiny Python engine.
 
 ## Supported Platforms
 
@@ -45,28 +47,31 @@ These platforms are officially tested.
 
 | Benchmark            | CPython v3.15.2 | TinyPy v0.2.0 | CPython vs TinyPy      |
 | -------------------- | --------------- | ------------- | ---------------------- |
-| dict_0.py            | 211.7 ms        | 96.8 ms       | -54.3% (2.2x faster)   |
-| dict_1.py            | 301.8 ms        | 193.4 ms      | -35.9% (1.6x faster)   |
-| dict_lookup.py       | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| fib.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| float_arithmetic.py  | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| float_branches.py    | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| function_0.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| function_1.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| inline_epressions.py | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| leaf_calls.py        | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_0_if.py         | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_0.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_1.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_2.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_3.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| loop_4.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| numeric_redundancy.py| xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| primes.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| recursive.py         | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| secuence_iteration.py| xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| simple.py            | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| sort.py              | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| sum.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| tuple_index          | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
-| vec.py               | xxx.x ms        | xxx.x ms      | -xx.x% (x.xx faster)   |
+| dict_0.py            | 209.2 ms        |  93.3 ms      | -55.4% ( 2.2x faster)  |
+| dict_1.py            | 314.8 ms        | 190.5 ms      | -39.5% ( 1.7x faster)  |
+| dict_lookup.py       |  80.2 ms        |  29.6 ms      | -63.1% ( 2.7x faster)  |
+| escape_partial.py    | 106.8 ms        |  18.6 ms      | -82.6% ( 5.7x faster)  |
+| fib.py               | 850.3 ms        |  60.7 ms      | -92.9% (14.0x faster)  |
+| float_arithmetic.py  | 109.7 ms        |  21.1 ms      | -80.7% ( 5.2x faster)  |
+| float_branches.py    |  95.2 ms        |  14.6 ms      | -84.7% ( 6.5x faster)  |
+| function_0.py        | 680.9 ms        | 156.0 ms      | -77.1% ( 4.4x faster)  |
+| function_1.py        | 729.1 ms        | 202.5 ms      | -72.2% ( 3.6x faster)  |
+| gc_live_heap.py      | 231.4 ms        | 211.4 ms      | -08.6%                 |
+| inline_expressions.py| 158.2 ms        |  19.7 ms      | -87.6% ( 8.0x faster)  |
+| leaf_calls.py        | 151.8 ms        |  31.8 ms      | -79.1% ( 4.8x faster)  |
+| list_sroa.py         | 118.9 ms        |  22.0 ms      | -81.5% ( 5.4x faster)  |
+| loop_0_if.py         | 215.0 ms        |  36.4 ms      | -83.1% ( 5.9x faster)  |
+| loop_0.py            | 138.5 ms        |  26.6 ms      | -80.8% ( 5.2x faster)  |
+| loop_1.py            | 253.3 ms        |  45.7 ms      | -81.9% ( 5.5x faster)  |
+| loop_2.py            | 294.4 ms        |  39.1 ms      | -86.7% ( 7.5x faster)  |
+| loop_3.py            | 1.092  s        | 0.139  s      | -87.2% ( 7.8x faster)  |
+| loop_4.py            | 155.3 ms        | 135.8 ms      | -12.6%                 |
+| numeric_redundancy.py| 178.8 ms        |  16.4 ms      | -90.9% (10.9x faster)  |
+| primes.py            | 1.256  s        | 0.974  s      | -22.5%                 |
+| recursive.py         |  19.5 ms        |   7.5 ms      | -61.5% ( 2.6x faster)  |
+| sequence_iteration.py|  92.2 ms        |  28.3 ms      | -69.3% ( 3.3x faster)  |
+| simple.py            | 100.1 ms        |  22.5 ms      | -77.5% ( 4.4x faster)  |
+| sort.py              |  92.4 ms        |  34.9 ms      | -62.2% ( 2.6x faster)  |
+| sum.py               |  19.6 ms        |   8.0 ms      | -59.2% ( 2.5x faster)  |
+| tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% ( 4.4x faster)  |
+| vec.py               | 1.367  s        | 1.203  s      | -12.0%                 |
