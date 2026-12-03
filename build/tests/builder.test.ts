@@ -352,3 +352,33 @@ test('CLI parses PGO options', () => {
   assert.equal(off.pgo, false);
   assert.throws(() => parseCli(['--pgo', 'sometimes']), /Invalid PGO mode/);
 });
+
+test('GNU threaded builds link and run a pthread worker', async t => {
+  const root = await fixture();
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  await writeFile(join(root, 'app/main.c'), `
+#include <pthread.h>
+static void* worker(void* input) { return input; }
+int main(void) {
+    pthread_t thread;
+    int value = 42;
+    void* result = 0;
+    if(pthread_create(&thread, 0, worker, &value) != 0) return 1;
+    if(pthread_join(thread, &result) != 0) return 2;
+    return result == &value ? 0 : 3;
+}
+`);
+  const builder = new ProjectBuilder({ rootDir: root, toolchain: 'clang', threads: true });
+  builder.addExecutable('threaded', { sources: ['app/main.c'] });
+  const built = await builder.build({ profile: 'release', lto: 'full' });
+  const env = { ...process.env };
+  if (built.runtimeBinDir) {
+    const { delimiter } = await import('node:path');
+    // Windows environment names are case-insensitive; do not retain two PATH keys.
+    const oldPath = Object.keys(env).find(key => key.toLowerCase() === 'path');
+    const value = oldPath ? env[oldPath] : '';
+    if (oldPath) delete env[oldPath];
+    env.PATH = built.runtimeBinDir + delimiter + (value ?? '');
+  }
+  await runProcess([built.outputs.threaded], { cwd: root, env });
+});

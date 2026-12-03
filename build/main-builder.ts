@@ -104,7 +104,7 @@ function compileOptions(tc: ResolvedCompiler, profile: Profile, lto: LtoMode, ki
     flags.push(...ltoFlags(lto, tc));
   }
   if (pic) flags.push('-fPIC');
-  if (threads && tc.targetPlatform !== 'win32') flags.push('-pthread');
+  if (threads) flags.push('-pthread');
   return flags;
 }
 
@@ -410,7 +410,8 @@ export default class ProjectBuilder {
     return [driver, ...(isCxx ? (tc.cxxCompilerArgs ?? []) : (tc.cCompilerArgs ?? [])), ...units.map(x => x.object), ...dependencyOutputs,
       ...[...libs].flatMap(l => systemLib(l, tc)),
       ...((target.kind === 'shared') ? [platform === 'darwin' ? '-dynamiclib' : '-shared'] : []),
-      ...(threadEnabled && platform !== 'win32' ? ['-pthread'] : []), ...ltoFlags(lto, tc), ...pgo, ...(tc.name === 'clang' && lto && platform === 'linux' ? ['-fuse-ld=lld'] : []), ...rpath,
+      // GNU Windows drivers use winpthreads too (MSVC returned above).
+      ...(threadEnabled ? ['-pthread'] : []), ...ltoFlags(lto, tc), ...pgo, ...(tc.name === 'clang' && lto && platform === 'linux' ? ['-fuse-ld=lld'] : []), ...rpath,
       ...(target.kind === 'shared' && (tc.targetPlatform ?? process.platform) === 'win32' ? [`-Wl,--out-implib,${join(dir, 'lib', validateName(target.outputName ?? target.name) + '.dll.a')}`] : []),
       ...(this.settings.linkFlags ?? []), ...(target.linkFlags ?? []), '-o', output];
   }

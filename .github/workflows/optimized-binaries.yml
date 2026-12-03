@@ -1,0 +1,147 @@
+name: Optimized binaries (LTO + JIT + PGO)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+    paths-ignore: ['docs/**', 'web/**', '**.md']
+  pull_request:
+    paths:
+      - '.github/workflows/optimized-binaries.yml'
+      - 'scripts/ci/**'
+      - 'build/**'
+      - 'src/**'
+      - 'include/**'
+      - 'lib/**'
+      - 'tests/**'
+      - 'benchmarks/**'
+      - 'tools/pgo_workload.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optimized-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux, arch: x64, runner: ubuntu-24.04, compiler: gcc}
+          - {platform: linux, arch: arm64, runner: ubuntu-24.04-arm, compiler: gcc}
+          - {platform: macos, arch: x64, runner: macos-15-intel, compiler: clang}
+          - {platform: macos, arch: arm64, runner: macos-15, compiler: clang}
+          - platform: windows
+            arch: x64
+            runner: windows-2025
+            compiler: clang-mingw
+            llvm_arch: x86_64
+            llvm_sha256: 89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158
+          - platform: windows
+            arch: arm64
+            runner: windows-11-arm
+            compiler: clang-mingw
+            llvm_arch: aarch64
+            llvm_sha256: cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      LLVM_MINGW_VERSION: '20261202'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
+
+      - name: Require native Bun (PGO executes the target binary)
+        run: bun -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error("Bun architecture mismatch"); console.log(process.platform, process.arch, Bun.version)'
+
+      - name: Install GCC on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y gcc g++ binutils
+          echo 'TINYPY_TOOLCHAIN_DIR=/usr/bin' >> "$GITHUB_ENV"
+
+      - name: Select a matching Clang / llvm-profdata on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew list --versions llvm@18 || brew install llvm@18
+          llvm_bin="$(brew --prefix llvm@18)/bin"
+          test -x "$llvm_bin/clang"
+          test -x "$llvm_bin/llvm-profdata"
+          echo "TINYPY_TOOLCHAIN_DIR=$llvm_bin" >> "$GITHUB_ENV"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+
+      - name: Install native LLVM-MinGW on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LLVM_ARCH: ${{ matrix.llvm_arch }}
+          LLVM_SHA256: ${{ matrix.llvm_sha256 }}
+        run: |
+          $archiveName = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-$env:LLVM_ARCH"
+          $archivePath = Join-Path $env:RUNNER_TEMP "$archiveName.zip"
+          $extractPath = Join-Path $env:RUNNER_TEMP 'tinypy-llvm'
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$archiveName.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archivePath
+          if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:LLVM_SHA256) {
+            throw 'LLVM-MinGW archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath
+          $llvmBin = Join-Path $extractPath "$archiveName/bin"
+          if (!(Test-Path -LiteralPath "$llvmBin/llvm-profdata.exe")) { throw 'llvm-profdata missing' }
+          "TINYPY_TOOLCHAIN_DIR=$llvmBin" >> $env:GITHUB_ENV
+          $llvmBin >> $env:GITHUB_PATH
+
+      - name: Build, train PGO, and rebuild with the profile
+        run: >-
+          bun run build/tinypy.build.ts --release --interpreter regvm
+          --lto full --jit on --pgo-train --allocator mimalloc
+          --compiler "${{ matrix.compiler }}" --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
+
+      # Training tolerates failing workloads; this separate gate does not.
+      - name: Verify architecture, test final binary, and package
+        run: >-
+          python scripts/ci/package_optimized.py --platform "${{ matrix.platform }}"
+          --arch "${{ matrix.arch }}" --compiler "${{ matrix.compiler }}"
+          --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
+
+      - name: Upload tested binary and checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: tinypy-${{ matrix.platform }}-${{ matrix.arch }}-release-lto-jit-pgo
+          path: |
+            tmp/ci-artifacts/*.zip
+            tmp/ci-artifacts/*.tar.gz
+            tmp/ci-artifacts/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: validation-${{ matrix.platform }}-${{ matrix.arch }}
+          path: tmp/ci-validation/
+          if-no-files-found: ignore
+          retention-days: 14
