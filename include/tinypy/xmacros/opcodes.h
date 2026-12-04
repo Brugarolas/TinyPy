@@ -129,5 +129,15 @@ OPCODE(RE_RAISE)
 OPCODE(PUSH_EXCEPTION)
 /**************************/
 OPCODE(FORMAT_STRING)
+/* Append opcodes to preserve existing serialized opcode numbers. */
+OPCODE(GET_AWAITABLE)
+OPCODE(AWAIT)
+OPCODE(YIELD_RESUME)
+OPCODE(YIELD_FROM)
+OPCODE(GET_AITER)
+OPCODE(GET_ANEXT)
+OPCODE(END_ASYNC_FOR)
+OPCODE(ASYNC_WITH_ENTER)
+OPCODE(ASYNC_WITH_EXIT)
 /**************************/
 #endif

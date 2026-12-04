@@ -1,5 +1,4 @@
 #include "tinypy/interpreter/frame.h"
-#include "tinypy/interpreter/framestack.h"
 #include "tinypy/common/memorypool.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/objects/base.h"
@@ -76,63 +75,33 @@ py_Frame* Frame__new(const CodeObject* co,
     return self;
 }
 
-py_Frame* Frame__new_stack(const CodeObject* co,
-                           py_StackRef p0,
-                           py_GlobalRef module,
-                           py_Ref globals,
-                           py_Ref locals,
-                           bool is_locals_special) {
-    py_Frame* self = FrameStack__alloc(&pk_current_vm->frame_stack);
-    Frame__init(self,
-                co,
-                p0,
-                module,
-                globals,
-                locals,
-                is_locals_special,
-                FRAME_STORAGE_SHADOW);
-    return self;
-}
-
 void Frame__delete(py_Frame* self) {
     c11_vector__dtor(&self->exc_stack);
-    if(self->storage_kind == FRAME_STORAGE_SHADOW) {
-        FrameStack__release(&pk_current_vm->frame_stack, self);
-    } else if(self->storage_kind == FRAME_STORAGE_POOL) {
+    if(self->storage_kind == FRAME_STORAGE_POOL) {
         FixedMemoryPool__dealloc(&pk_current_vm->pool_frame, self);
     }
 }
 
-int Frame__goto_exception_handler(py_Frame* self, ValueStack* value_stack, py_Ref exc) {
+int32_t Frame__find_handler(py_Frame* self, py_Ref exc) {
     FrameExcInfo* p = self->exc_stack.data;
     for(int i = self->exc_stack.length - 1; i >= 0; i--) {
-        CodeBlock* block = c11__at(CodeBlock, &self->co->blocks, p[i].iblock);
         if(py_isnil(&p[i].exc)) {
-            // A nil `exc` means OP_HANDLE_EXCEPTION has not run for this block,
+            // A nil `exc` means RBC_HANDLE_EXCEPTION has not run for this entry,
             // i.e. we are still inside its `try` body, so it can take over.
             // Anything raised from an `except <expr>` or from a handler body
-            // finds `exc` already set and falls through to the outer block.
-            // `ip == block->end` is the handler entry itself, which is still
-            // reachable: the watchdog checks for a timeout on the instruction
-            // boundary right before OP_HANDLE_EXCEPTION gets to run.
-            assert(self->ip >= block->start && self->ip <= block->end);
-            value_stack->sp = (self->p0 + p[i].offset);
+            // finds `exc` already set and falls through to the outer entry.
             /* Handled here: a later re-raise starts a fresh caller chain. */
             if(exc->is_ptr) ((BaseException*)py_touserdata(exc))->skip_caller_frame = false;
-            return block->end;
-        } else {
-            self->exc_stack.length--;
+            return p[i].handler;
         }
+        self->exc_stack.length--;
     }
     return -1;
 }
 
-void Frame__begin_try(py_Frame* self, py_TValue* sp) {
-    int iblock = Frame__iblock(self);
-    assert(iblock >= 0);
+void Frame__begin_try(py_Frame* self, int32_t handler) {
     FrameExcInfo* info = c11_vector__emplace(&self->exc_stack);
-    info->iblock = iblock;
-    info->offset = (int)(sp - self->p0);
+    info->handler = handler;
     py_newnil(&info->exc);
 }
 

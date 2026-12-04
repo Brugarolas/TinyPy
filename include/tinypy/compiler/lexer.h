@@ -82,6 +82,8 @@ typedef enum TokenIndex {
     TK_AND_KW,
     TK_AS,
     TK_ASSERT,
+    TK_ASYNC,
+    TK_AWAIT,
     TK_BREAK,
     TK_CLASS,
     TK_CONTINUE,

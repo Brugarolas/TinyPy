@@ -19,6 +19,8 @@ typedef enum FuncType {
     FuncType_NORMAL,
     FuncType_SIMPLE,
     FuncType_GENERATOR,
+    FuncType_COROUTINE,
+    FuncType_ASYNC_GENERATOR,
 } FuncType;
 
 typedef enum NameScope {
@@ -35,6 +37,7 @@ typedef enum CodeBlockType {
     CodeBlockType_WITH,
     /* context blocks (flag-based) */
     CodeBlockType_EXCEPT,
+    CodeBlockType_ASYNC_WITH,
 } CodeBlockType;
 
 typedef enum Opcode {
@@ -87,6 +90,12 @@ typedef struct CodeObject {
     int end_line;
     /* Synthetic function holding a module-level loop; presented as the module frame. */
     bool is_outline;
+    /*
+     * Lazily lowered register bytecode when this code runs as a module, class
+     * body or exec/eval frame; never serialized. Function bodies use
+     * FuncDecl::regcode instead (lowered with their argument binding).
+     */
+    struct RegCode* exec_regcode;
 } CodeObject;
 
 void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name);

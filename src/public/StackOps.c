@@ -56,7 +56,7 @@ bool py_pusheval(const char* expr, py_GlobalRef module) {
 }
 
 PK_INLINE bool py_vectorcall(uint16_t argc, uint16_t kwargc) {
-    return VM__vectorcall(pk_current_vm, argc, kwargc, false) != RES_ERROR;
+    return VM__vectorcall(pk_current_vm, argc, kwargc) != RES_ERROR;
 }
 
 bool py_call(py_Ref f, int argc, py_Ref argv) {

@@ -37,7 +37,12 @@ typedef struct RegBuilder {
     int32_t vdepth;
     uint16_t stack_base;
     uint16_t temp_base;
-    uint16_t next_temp;
+    /*
+     * Temporaries that may not be handed out: those on the virtual stack when
+     * the current instruction started (including its operands) plus the ones
+     * it allocated. Everything else above temp_base is dead.
+     */
+    uint64_t temp_busy[REG_MAX_REGISTERS / 64];
     uint16_t max_reg_plus_one;
 
     int32_t source_ip;
@@ -156,12 +161,45 @@ static bool is_supported_opcode(Opcode op) {
         case OP_UNPACK_EX:
         case OP_RAISE:
         case OP_RAISE_ASSERT:
+        case OP_YIELD_VALUE:
+        case OP_YIELD_RESUME:
+        case OP_GET_AWAITABLE:
+        case OP_AWAIT:
+        case OP_YIELD_FROM:
+        case OP_GET_AITER:
+        case OP_GET_ANEXT:
+        case OP_END_ASYNC_FOR:
+        case OP_ASYNC_WITH_ENTER:
+        case OP_ASYNC_WITH_EXIT:
+        case OP_BEGIN_TRY:
+        case OP_END_TRY:
+        case OP_HANDLE_EXCEPTION:
+        case OP_EXCEPTION_MATCH:
+        case OP_PUSH_EXCEPTION:
+        case OP_RE_RAISE:
+        case OP_PRINT_EXPR:
+        case OP_LOAD_NAME:
+        case OP_STORE_NAME:
+        case OP_DELETE_NAME:
+        case OP_LOAD_CLASS_GLOBAL:
+        case OP_BUILD_SET:
+        case OP_SET_ADD:
+        case OP_UNARY_STAR:
+        case OP_CALL_VARGS:
+        case OP_IMPORT_PATH:
+        case OP_POP_IMPORT_STAR:
+        case OP_BEGIN_CLASS:
+        case OP_END_CLASS:
+        case OP_STORE_CLASS_ATTR:
+        case OP_ADD_CLASS_ANNOTATION:
+        case OP_WITH_ENTER:
+        case OP_WITH_EXIT:
         case OP_FORMAT_STRING: return true;
         default: return false;
     }
 }
 
-static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
+static bool stack_effect(const CodeObject* co, const Bytecode* bc, int32_t ip, StackEffect* out) {
     memset(out, 0, sizeof(*out));
     out->has_fallthrough = true;
 
@@ -174,6 +212,36 @@ static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
     }
 
     switch(op) {
+        case OP_BEGIN_TRY: {
+            int block = c11__getitem(BytecodeEx, &co->codes_ex, ip).iblock;
+            out->has_branch = true;
+            out->target = c11__getitem(CodeBlock, &co->blocks, block).end;
+            out->branch_effect = -(int32_t)bc->arg;
+            break;
+        }
+        case OP_END_TRY:
+        case OP_HANDLE_EXCEPTION:
+        case OP_EXCEPTION_MATCH:
+        case OP_GET_AWAITABLE:
+        case OP_AWAIT:
+        case OP_YIELD_FROM:
+        case OP_GET_AITER: break;
+        case OP_YIELD_RESUME:
+        case OP_GET_ANEXT:
+        case OP_PUSH_EXCEPTION: out->fall_effect = 1; break;
+        case OP_YIELD_VALUE: out->fall_effect = bc->arg == 1 ? 0 : -1; break;
+        case OP_ASYNC_WITH_ENTER: out->fall_effect = 2; break;
+        case OP_ASYNC_WITH_EXIT: out->fall_effect = -1; break;
+        case OP_END_ASYNC_FOR:
+            out->has_fallthrough = false;
+            out->has_branch = true;
+            out->target = ip + (int16_t)bc->arg;
+            out->branch_effect = -1;
+            break;
+        case OP_RE_RAISE:
+            out->has_fallthrough = false;
+            out->terminal = true;
+            break;
         case OP_NO_OP:
         case OP_ROT_TWO:
         case OP_ROT_THREE:
@@ -181,13 +249,24 @@ static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
         case OP_UNARY_NEGATIVE:
         case OP_UNARY_NOT:
         case OP_UNARY_INVERT:
+        case OP_UNARY_STAR:
         case OP_GET_ITER:
+        case OP_BEGIN_CLASS:
+        case OP_DELETE_NAME:
         case OP_FORMAT_STRING: out->fall_effect = 0; break;
 
         case OP_POP_TOP:
         case OP_STORE_FAST:
         case OP_STORE_GLOBAL:
+        case OP_STORE_NAME:
         case OP_LIST_APPEND:
+        case OP_SET_ADD:
+        case OP_PRINT_EXPR:
+        case OP_POP_IMPORT_STAR:
+        case OP_END_CLASS:
+        case OP_STORE_CLASS_ATTR:
+        case OP_ADD_CLASS_ANNOTATION:
+        case OP_WITH_EXIT:
         case OP_DELETE_ATTR: out->fall_effect = -1; break;
 
         case OP_DUP_TOP:
@@ -203,6 +282,10 @@ static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
         case OP_LOAD_FAST:
         case OP_LOAD_NONLOCAL:
         case OP_LOAD_GLOBAL:
+        case OP_LOAD_NAME:
+        case OP_LOAD_CLASS_GLOBAL:
+        case OP_IMPORT_PATH:
+        case OP_WITH_ENTER:
         case OP_BUILD_BYTES: out->fall_effect = 1; break;
 
         case OP_DUP_TOP_TWO: out->fall_effect = 2; break;
@@ -217,7 +300,8 @@ static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
         case OP_DELETE_GLOBAL: out->fall_effect = 0; break;
         case OP_DELETE_SUBSCR: out->fall_effect = -2; break;
         case OP_BUILD_TUPLE:
-        case OP_BUILD_LIST: out->fall_effect = 1 - (int32_t)bc->arg; break;
+        case OP_BUILD_LIST:
+        case OP_BUILD_SET: out->fall_effect = 1 - (int32_t)bc->arg; break;
         case OP_BUILD_DICT: out->fall_effect = 1 - (int32_t)bc->arg * 2; break;
         case OP_BUILD_SLICE: out->fall_effect = -2; break;
         case OP_BUILD_STRING: out->fall_effect = 1 - (int32_t)bc->arg; break;
@@ -272,7 +356,8 @@ static bool stack_effect(const Bytecode* bc, int32_t ip, StackEffect* out) {
             out->branch_effect = -1;
             break;
 
-        case OP_CALL: {
+        case OP_CALL:
+        case OP_CALL_VARGS: {
             uint16_t argc = bc->arg & 0xFFu;
             uint16_t kwargc = bc->arg >> 8;
             out->fall_effect = -(int32_t)(1u + argc + kwargc * 2u);
@@ -387,7 +472,7 @@ static bool analyze(const CodeObject* co,
         if(ip == n) continue;
         int32_t current = depth[ip];
         StackEffect effect;
-        if(!stack_effect(&codes[ip], ip, &effect)) {
+        if(!stack_effect(co, &codes[ip], ip, &effect)) {
             set_error(error,
                       REG_LOWER_UNSUPPORTED,
                       ip,
@@ -448,7 +533,7 @@ static bool analyze(const CodeObject* co,
         for(int32_t ip = 0; ip < n; ip++) {
             if(depth[ip] == REG_DEPTH_UNKNOWN || !bound_seen[ip]) continue;
             StackEffect effect;
-            c11__rtassert(stack_effect(&codes[ip], ip, &effect));
+            c11__rtassert(stack_effect(co, &codes[ip], ip, &effect));
             uint64_t out_mask = transfer_bound(&codes[ip], bound_in[ip]);
 
             int32_t succ[2];
@@ -499,6 +584,9 @@ void RegCode__ctor(RegCode* self) {
     c11_vector__ctor(&self->inline_caches, sizeof(RegInlineCache));
     c11_vector__ctor(&self->profile_sites, sizeof(RegProfileSite));
     c11_vector__ctor(&self->loop_profiles, sizeof(RegLoopProfile));
+    self->has_handlers = false;
+    self->suspendable = false;
+    self->no_jit = false;
     self->nregs = 0;
     self->max_stack = 0;
     self->temp_base = 0;
@@ -547,19 +635,45 @@ static bool ensure_reg(RegBuilder* b, uint32_t reg) {
     return true;
 }
 
+static bool temp_is_busy(const RegBuilder* b, uint32_t reg) {
+    return (b->temp_busy[reg / 64] >> (reg % 64)) & 1u;
+}
+
+static void temp_mark_busy(RegBuilder* b, uint32_t reg) {
+    b->temp_busy[reg / 64] |= UINT64_C(1) << (reg % 64);
+}
+
+/* Instruction boundary: only temporaries still on the virtual stack stay allocated. */
+static void reset_temps(RegBuilder* b) {
+    memset(b->temp_busy, 0, sizeof(b->temp_busy));
+    for(int32_t i = 0; i < b->vdepth; i++) {
+        if(b->vstack[i] >= b->temp_base) temp_mark_busy(b, b->vstack[i]);
+    }
+}
+
+/* The lowest run of `count` free temporaries. */
 static bool alloc_range(RegBuilder* b, uint16_t count, uint16_t* out) {
-    uint32_t base = b->next_temp;
+    uint32_t base = b->temp_base;
+    uint32_t run = 0;
+    for(uint32_t reg = b->temp_base; reg < REG_MAX_REGISTERS && run < count; reg++) {
+        if(temp_is_busy(b, reg)) {
+            run = 0;
+            base = reg + 1;
+        } else {
+            run++;
+        }
+    }
     uint32_t end = base + count;
-    if(end > REG_MAX_REGISTERS) {
+    if(run < count || end > REG_MAX_REGISTERS) {
         set_error(b->error,
                   REG_LOWER_TOO_MANY_REGISTERS,
                   b->source_ip,
-                  "register-bytecode lowering requires %u registers",
-                  end);
+                  "register-bytecode lowering requires more than %u registers",
+                  REG_MAX_REGISTERS);
         return false;
     }
+    for(uint32_t reg = base; reg < end; reg++) temp_mark_busy(b, reg);
     *out = (uint16_t)base;
-    b->next_temp = (uint16_t)end;
     if(end > b->max_reg_plus_one) b->max_reg_plus_one = (uint16_t)end;
     return true;
 }
@@ -854,6 +968,9 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_LOAD_NULL:
         case OP_LOAD_NONLOCAL:
         case OP_LOAD_GLOBAL:
+        case OP_LOAD_NAME:
+        case OP_LOAD_CLASS_GLOBAL:
+        case OP_IMPORT_PATH:
         case OP_BUILD_BYTES: {
             uint16_t dst;
             if(!alloc_temp(b, &dst)) return false;
@@ -874,6 +991,11 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
                 case OP_LOAD_NULL: inst = RBC_ABC(RBC_LOAD_NIL, dst, 0, 0); break;
                 case OP_LOAD_NONLOCAL: inst = RBC_ABX(RBC_LOAD_NONLOCAL, dst, bc->arg); break;
                 case OP_LOAD_GLOBAL: inst = RBC_ABX(RBC_LOAD_GLOBAL, dst, bc->arg); break;
+                case OP_LOAD_NAME: inst = RBC_ABX(RBC_LOAD_NAME, dst, bc->arg); break;
+                case OP_LOAD_CLASS_GLOBAL:
+                    inst = RBC_ABX(RBC_LOAD_CLASS_GLOBAL, dst, bc->arg);
+                    break;
+                case OP_IMPORT_PATH: inst = RBC_ABX(RBC_IMPORT_PATH, dst, bc->arg); break;
                 case OP_BUILD_BYTES: inst = RBC_ABX(RBC_BUILD_BYTES, dst, bc->arg); break;
                 default: c11__unreachable();
             }
@@ -915,10 +1037,72 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             return vpush(b, dst);
         }
 
-        case OP_STORE_GLOBAL: {
+        case OP_STORE_GLOBAL:
+        case OP_STORE_NAME:
+        case OP_END_CLASS:
+        case OP_STORE_CLASS_ATTR:
+        case OP_ADD_CLASS_ANNOTATION: {
             uint16_t value;
             if(!vpop(b, &value)) return false;
-            return emit_raw(b, RBC_ABX(RBC_STORE_GLOBAL, value, bc->arg));
+            RegOpcode rop = op == OP_STORE_GLOBAL      ? RBC_STORE_GLOBAL
+                            : op == OP_STORE_NAME      ? RBC_STORE_NAME
+                            : op == OP_END_CLASS       ? RBC_END_CLASS
+                            : op == OP_STORE_CLASS_ATTR ? RBC_STORE_CLASS_ATTR
+                                                       : RBC_ADD_CLASS_ANNOTATION;
+            return emit_raw(b, RBC_ABX(rop, value, bc->arg));
+        }
+
+        case OP_BEGIN_CLASS: {
+            /*
+             * The class object stays on the stack for the whole class body and
+             * VM::curr_class points at its register, so it must live in its
+             * canonical stack slot: block-local temporaries are reused, and
+             * leaders inside the body would otherwise move it.
+             */
+            if(!materialize_stack(b)) return false;
+            uint16_t base;
+            if(!vpop(b, &base)) return false;
+            c11__rtassert(base == (uint16_t)(b->stack_base + b->vdepth));
+            if(!emit_def(b, RBC_ABX(RBC_BEGIN_CLASS, base, bc->arg), base, false)) return false;
+            return vpush(b, base);
+        }
+
+        case OP_PRINT_EXPR:
+        case OP_POP_IMPORT_STAR:
+        case OP_WITH_EXIT: {
+            uint16_t value;
+            if(!vpop(b, &value)) return false;
+            RegOpcode rop = op == OP_PRINT_EXPR        ? RBC_PRINT_EXPR
+                            : op == OP_POP_IMPORT_STAR ? RBC_IMPORT_STAR
+                                                       : RBC_WITH_EXIT;
+            return emit_raw(b, RBC_ABC(rop, value, 0, 0));
+        }
+
+        case OP_WITH_ENTER: {
+            // [expr] -> [expr, expr.__enter__()]
+            uint16_t dst;
+            if(b->vdepth < 1 || !alloc_temp(b, &dst)) return false;
+            if(!emit_def(b, RBC_ABC(RBC_WITH_ENTER, dst, b->vstack[b->vdepth - 1], 0), dst, true))
+                return false;
+            return vpush(b, dst);
+        }
+
+        case OP_DELETE_NAME: return emit_raw(b, RBC_ABX(RBC_DELETE_NAME, 0, bc->arg));
+
+        case OP_UNARY_STAR: {
+            uint16_t src, dst;
+            if(bc->arg > 255u || !vpop(b, &src) || !alloc_temp(b, &dst)) return false;
+            if(!emit_def(b, RBC_ABC(RBC_UNARY_STAR, dst, src, bc->arg), dst, true)) return false;
+            return vpush(b, dst);
+        }
+
+        case OP_SET_ADD: {
+            // [set, iter, value] -> [set, iter]
+            if(b->vdepth < 3) return false;
+            uint16_t value;
+            if(!vpop(b, &value)) return false;
+            uint16_t set = b->vstack[b->vdepth - 2];
+            return emit_raw(b, RBC_ABC(RBC_SET_ADD, set, value, 0));
         }
 
         case OP_STORE_ATTR:
@@ -973,6 +1157,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_BUILD_TUPLE:
         case OP_BUILD_LIST:
+        case OP_BUILD_SET:
         case OP_BUILD_STRING: {
             uint16_t count = bc->arg;
             if(count > 255u || b->vdepth < count) return false;
@@ -984,6 +1169,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             if(!alloc_temp(b, &dst)) return false;
             RegOpcode rop = op == OP_BUILD_TUPLE ? RBC_BUILD_TUPLE
                               : op == OP_BUILD_LIST ? RBC_BUILD_LIST
+                              : op == OP_BUILD_SET  ? RBC_BUILD_SET
                                                     : RBC_BUILD_STRING;
             if(!emit_def(b, RBC_ABC(rop, dst, base, count), dst, true)) return false;
             return vpush(b, dst);
@@ -1037,7 +1223,8 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             return vpush(b, dst);
         }
 
-        case OP_CALL: {
+        case OP_CALL:
+        case OP_CALL_VARGS: {
             uint16_t argc = bc->arg & 0xFFu;
             uint16_t kwargc = bc->arg >> 8;
             uint32_t window = 2u + argc + kwargc * 2u;
@@ -1047,7 +1234,8 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             if(!gather_window(b, start, (uint16_t)window, &base)) return false;
             if(window > b->out->max_call_window) b->out->max_call_window = (uint16_t)window;
             b->vdepth = start;
-            if(!emit_def(b, RBC_ABC(RBC_CALL, base, argc, kwargc), base, false)) return false;
+            RegOpcode rop = op == OP_CALL ? RBC_CALL : RBC_CALL_VARGS;
+            if(!emit_def(b, RBC_ABC(rop, base, argc, kwargc), base, false)) return false;
             return vpush(b, base);
         }
 
@@ -1158,6 +1346,78 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             return vpush(b, (uint16_t)(iterator + 1));
         }
 
+        case OP_BEGIN_TRY: {
+            /* The handler entry sees the canonical stack below the try depth. */
+            if(!materialize_stack(b)) return false;
+            int32_t iblock = c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).iblock;
+            int32_t handler = c11__getitem(CodeBlock, &b->co->blocks, iblock).end;
+            return emit_patch(b, RBC_ASBX(RBC_BEGIN_TRY, 0, 0), handler);
+        }
+        case OP_END_TRY: return emit_raw(b, RBC_ABC(RBC_END_TRY, 0, 0, 0));
+        case OP_HANDLE_EXCEPTION: return emit_raw(b, RBC_ABC(RBC_HANDLE_EXCEPTION, 0, 0, 0));
+        case OP_RE_RAISE: return emit_raw(b, RBC_ABC(RBC_RE_RAISE, 0, 0, 0));
+        case OP_PUSH_EXCEPTION:
+        case OP_YIELD_RESUME: {
+            uint16_t dst;
+            if(!alloc_temp(b, &dst)) return false;
+            RegOpcode rop = op == OP_PUSH_EXCEPTION ? RBC_PUSH_EXCEPTION : RBC_YIELD_RESUME;
+            if(!emit_def(b, RBC_ABC(rop, dst, 0, 0), dst, true)) return false;
+            return vpush(b, dst);
+        }
+        case OP_YIELD_VALUE: {
+            uint16_t value = 0;
+            if(bc->arg != 1 && !vpop(b, &value)) return false;
+            b->out->suspendable = true;
+            return emit_raw(b, RBC_ABC(RBC_YIELD, value, bc->arg == 1, 0));
+        }
+        case OP_AWAIT:
+        case OP_YIELD_FROM: {
+            uint16_t src, dst;
+            if(!vpop(b, &src) || !alloc_temp(b, &dst) || !emit_move(b, dst, src)) return false;
+            b->out->suspendable = true;
+            if(!emit_def(b, RBC_ABC(RBC_AWAIT, dst, 0, 0), dst, false)) return false;
+            return vpush(b, dst);
+        }
+        case OP_GET_AWAITABLE:
+        case OP_GET_AITER:
+        case OP_EXCEPTION_MATCH: {
+            uint16_t src, dst;
+            if(!vpop(b, &src) || !alloc_temp(b, &dst)) return false;
+            RegOpcode rop = op == OP_GET_AWAITABLE ? RBC_GET_AWAITABLE :
+                            op == OP_GET_AITER ? RBC_GET_AITER : RBC_EXCEPTION_MATCH;
+            if(!emit_def(b, RBC_ABC(rop, dst, src, 0), dst, true)) return false;
+            return vpush(b, dst);
+        }
+        case OP_GET_ANEXT: {
+            uint16_t dst;
+            if(b->vdepth < 1 || !alloc_temp(b, &dst)) return false;
+            if(!emit_def(b, RBC_ABC(RBC_GET_ANEXT, dst, b->vstack[b->vdepth-1], 0), dst, true)) return false;
+            return vpush(b, dst);
+        }
+        case OP_END_ASYNC_FOR:
+            if(!materialize_stack(b) || b->vdepth < 1) return false;
+            b->vdepth--;
+            return emit_patch(b, RBC_ASBX(RBC_END_ASYNC_FOR, 0, 0), b->source_ip + (int16_t)bc->arg);
+        case OP_ASYNC_WITH_ENTER: {
+            uint16_t manager, base;
+            if(!vpop(b, &manager) || !alloc_range(b, 3, &base)) return false;
+            if(!emit_raw(b, RBC_ABC(RBC_ASYNC_WITH_ENTER, base, manager, 0))) return false;
+            return vpush(b, base) && vpush(b, base+1) && vpush(b, base+2);
+        }
+        case OP_ASYNC_WITH_EXIT: {
+            if(b->vdepth < ((bc->arg & 2) ? 3 : 2)) return false;
+            if(bc->arg & 2) {
+                uint16_t value = b->vstack[b->vdepth-1];
+                b->vstack[b->vdepth-1] = b->vstack[b->vdepth-2];
+                b->vstack[b->vdepth-2] = b->vstack[b->vdepth-3];
+                b->vstack[b->vdepth-3] = value;
+            }
+            if(!materialize_stack(b)) return false;
+            uint16_t base = b->vstack[b->vdepth-2];
+            b->vdepth--;
+            return emit_raw(b, RBC_ABC(RBC_ASYNC_WITH_EXIT, base, bc->arg & 1, 0));
+        }
+
         case OP_RETURN_VALUE:
             if(bc->arg == BC_NOARG) {
                 uint16_t value;
@@ -1204,8 +1464,24 @@ static bool lower_impl(RegCode* out,
         return false;
     }
 
+    bool has_handlers = false, has_delete_fast = false;
+    c11__foreach(Bytecode, &co->codes, bc) {
+        if(bc->op == OP_BEGIN_TRY) has_handlers = true;
+        if(bc->op == OP_DELETE_FAST) has_delete_fast = true;
+    }
     RegAnalysis analysis = {0};
     if(!analyze(co, entry_bound, &analysis, error)) return false;
+    /*
+     * A handler is entered from any point of its try body, but the analysis
+     * only follows the BEGIN_TRY edge. Without DELETE_FAST the bound set only
+     * grows along a path, so that edge's set is a subset of every point in the
+     * body and stays a sound approximation. DELETE_FAST can unbind a local in
+     * the body: then assume nothing is definitely bound.
+     */
+    if(has_handlers && has_delete_fast)
+        memset(analysis.bound_in, 0, (size_t)(co->codes.length + 1) * sizeof(uint64_t));
+    out->has_handlers = has_handlers;
+    out->suspendable = false;
     if((uint32_t)co->nlocals + (uint32_t)analysis.max_stack >= REG_MAX_REGISTERS) {
         set_error(error,
                   REG_LOWER_TOO_MANY_REGISTERS,
@@ -1250,7 +1526,6 @@ static bool lower_impl(RegCode* out,
     b.vstack = vstack;
     b.stack_base = (uint16_t)co->nlocals;
     b.temp_base = (uint16_t)(co->nlocals + analysis.max_stack);
-    b.next_temp = b.temp_base;
     b.max_reg_plus_one = b.temp_base;
     b.last_def_code_index = -1;
     out->temp_base = b.temp_base;
@@ -1265,13 +1540,13 @@ static bool lower_impl(RegCode* out,
 
         if(analysis.leader[ip]) {
             b.vdepth = analysis.depth[ip];
-            b.next_temp = b.temp_base;
             b.last_def_retargetable = false;
             for(int32_t i = 0; i < b.vdepth; i++) b.vstack[i] = (uint16_t)(b.stack_base + i);
         }
+        reset_temps(&b);
 
         StackEffect effect;
-        if(!stack_effect(&codes[ip], ip, &effect)) {
+        if(!stack_effect(co, &codes[ip], ip, &effect)) {
             set_error(error,
                       REG_LOWER_UNSUPPORTED,
                       ip,
@@ -1332,6 +1607,7 @@ static bool lower_impl(RegCode* out,
     if(ok) {
         out->nregs = b.max_reg_plus_one;
         if(out->nregs < (uint16_t)co->nlocals) out->nregs = (uint16_t)co->nlocals;
+        out->no_jit = out->no_jit || out->has_handlers || out->suspendable;
         ok = RegCode__prepare_runtime(out, co, error);
     }
     if(!ok) {
@@ -1423,6 +1699,8 @@ static void mark_jump_targets(const RegCode* code, uint8_t* target) {
             case RBC_JUMP_IF_FALSE_OR_POP:
             case RBC_SHORTCUT_IF_FALSE_OR_POP:
             case RBC_JUMP_IF_NOT_MATCH:
+            case RBC_BEGIN_TRY: /* the handler entry */
+            case RBC_END_ASYNC_FOR:
                 dst = pc + RBC_SBX(inst);
                 break;
             default: break;
@@ -1451,6 +1729,8 @@ static bool is_reg_control_terminator(RegOpcode op) {
         case RBC_RETURN:
         case RBC_RETURN_NONE:
         case RBC_RAISE:
+        case RBC_RE_RAISE:
+        case RBC_END_ASYNC_FOR:
             return true;
         default:
             return false;
@@ -1464,6 +1744,41 @@ static bool is_reg_control_terminator(RegOpcode op) {
  * immediate byte equal to the temp number may suppress a fold, but can never
  * make an unsafe fold legal.
  */
+/*
+ * Opcodes that write A and otherwise only read registers B/C (or carry Bx /
+ * an immediate). Writing the temporary there ends its previous value.
+ */
+static bool writes_a_only(RegOpcode op) {
+    if(op >= RBC_ADD && op <= RBC_NOT_CONTAINS) return true;
+    if(op >= RBC_ADD_INT && op <= RBC_CMP_GE_NUM) return true;
+    if(op >= RBC_ADD_I8 && op <= RBC_CMP_GE_I8) return true;
+    switch(op) {
+        case RBC_MOVE:
+        case RBC_LOAD_CONST:
+        case RBC_LOAD_NONE:
+        case RBC_LOAD_NIL:
+        case RBC_LOAD_ELLIPSIS:
+        case RBC_LOAD_BOOL:
+        case RBC_LOAD_I16:
+        case RBC_LOAD_NAME_INT:
+        case RBC_LOAD_GLOBAL:
+        case RBC_LOAD_GLOBAL_IC:
+        case RBC_LOAD_NONLOCAL:
+        case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_FUNCTION:
+        case RBC_LOAD_SUBSCR:
+        case RBC_LOAD_NAME:
+        case RBC_LOAD_CLASS_GLOBAL:
+        case RBC_IMPORT_PATH:
+        case RBC_BUILD_BYTES:
+        case RBC_NEG:
+        case RBC_NOT:
+        case RBC_INVERT:
+        case RBC_GET_ITER: return true;
+        default: return false;
+    }
+}
+
 static bool temp_has_later_block_use(const RegCode* code,
                                      const uint8_t* target,
                                      int32_t first_pc,
@@ -1472,8 +1787,13 @@ static bool temp_has_later_block_use(const RegCode* code,
     for(int32_t pc = first_pc; pc < code->code.length; pc++) {
         if(target[pc]) break;
         RegBytecode inst = words[pc];
+        RegOpcode op = RBC_OP(inst);
+        /* Temporaries are recycled within a block: a redefinition ends the search. */
+        if(writes_a_only(op) && RBC_A(inst) == temp && RBC_B(inst) != temp &&
+           RBC_C(inst) != temp)
+            return false;
         if(RBC_A(inst) == temp || RBC_B(inst) == temp || RBC_C(inst) == temp) return true;
-        if(is_reg_control_terminator(RBC_OP(inst))) break;
+        if(is_reg_control_terminator(op)) break;
     }
     return false;
 }
@@ -1897,6 +2217,48 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_UNPACK_EX:
                 ok = verify_reg(code, b) && verify_range(code, a, c + 1u);
                 break;
+            case RBC_END_TRY:
+            case RBC_HANDLE_EXCEPTION:
+            case RBC_RE_RAISE: break;
+            case RBC_BEGIN_TRY: {
+                int32_t target = pc + RBC_SBX(inst);
+                ok = target > pc && target < code->code.length;
+                break;
+            }
+            case RBC_PRINT_EXPR:
+            case RBC_IMPORT_STAR:
+            case RBC_WITH_EXIT: ok = verify_reg(code, a); break;
+            case RBC_LOAD_NAME:
+            case RBC_STORE_NAME:
+            case RBC_LOAD_CLASS_GLOBAL:
+            case RBC_BEGIN_CLASS:
+            case RBC_END_CLASS:
+            case RBC_STORE_CLASS_ATTR:
+            case RBC_ADD_CLASS_ANNOTATION:
+                ok = verify_reg(code, a) && bx < (uint32_t)co->names.length;
+                break;
+            case RBC_DELETE_NAME: ok = bx < (uint32_t)co->names.length; break;
+            case RBC_IMPORT_PATH: ok = verify_reg(code, a) && bx < (uint32_t)co->consts.length; break;
+            case RBC_BUILD_SET: ok = verify_reg(code, a) && verify_range(code, b, c); break;
+            case RBC_SET_ADD:
+            case RBC_UNARY_STAR:
+            case RBC_WITH_ENTER: ok = verify_reg(code, a) && verify_reg(code, b); break;
+            case RBC_CALL_VARGS: ok = verify_range(code, a, 2u + b + c * 2u); break;
+            case RBC_YIELD: ok = b == 1 || verify_reg(code, a); break;
+            case RBC_YIELD_RESUME:
+            case RBC_AWAIT:
+            case RBC_PUSH_EXCEPTION: ok = verify_reg(code, a); break;
+            case RBC_GET_AWAITABLE:
+            case RBC_GET_AITER:
+            case RBC_GET_ANEXT:
+            case RBC_EXCEPTION_MATCH: ok = verify_reg(code, a) && verify_reg(code, b); break;
+            case RBC_ASYNC_WITH_ENTER: ok = verify_range(code, a, 3) && verify_reg(code, b); break;
+            case RBC_ASYNC_WITH_EXIT: ok = verify_range(code, a, 2) && b <= 1; break;
+            case RBC_END_ASYNC_FOR: {
+                int32_t target = pc + RBC_SBX(inst);
+                ok = target >= 0 && target < code->code.length;
+                break;
+            }
             case RBC_RETURN: ok = verify_reg(code, a); break;
             case RBC_RETURN_NONE: break;
             case RBC_RAISE: ok = b <= 2 && (b == 2 || verify_reg(code, a)); break;
@@ -1917,6 +2279,8 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
 }
 
 bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
+    /* Module, class-body and exec/eval code runs once per execution: never compiled. */
+    if(out) out->no_jit = true;
     return lower_impl(out, co, 0, error);
 }
 
@@ -1941,6 +2305,38 @@ bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* 
 
 const char* RegOpcode__name(RegOpcode op) {
     static const char* names[RBC__COUNT] = {
+        [RBC_YIELD_RESUME] = "YIELD_RESUME",
+        [RBC_GET_AWAITABLE] = "GET_AWAITABLE",
+        [RBC_AWAIT] = "AWAIT",
+        [RBC_GET_AITER] = "GET_AITER",
+        [RBC_GET_ANEXT] = "GET_ANEXT",
+        [RBC_END_ASYNC_FOR] = "END_ASYNC_FOR",
+        [RBC_ASYNC_WITH_ENTER] = "ASYNC_WITH_ENTER",
+        [RBC_ASYNC_WITH_EXIT] = "ASYNC_WITH_EXIT",
+        [RBC_BEGIN_TRY] = "BEGIN_TRY",
+        [RBC_END_TRY] = "END_TRY",
+        [RBC_HANDLE_EXCEPTION] = "HANDLE_EXCEPTION",
+        [RBC_EXCEPTION_MATCH] = "EXCEPTION_MATCH",
+        [RBC_PUSH_EXCEPTION] = "PUSH_EXCEPTION",
+        [RBC_RE_RAISE] = "RE_RAISE",
+        [RBC_YIELD] = "YIELD",
+        [RBC_PRINT_EXPR] = "PRINT_EXPR",
+        [RBC_LOAD_NAME] = "LOAD_NAME",
+        [RBC_STORE_NAME] = "STORE_NAME",
+        [RBC_DELETE_NAME] = "DELETE_NAME",
+        [RBC_LOAD_CLASS_GLOBAL] = "LOAD_CLASS_GLOBAL",
+        [RBC_IMPORT_PATH] = "IMPORT_PATH",
+        [RBC_IMPORT_STAR] = "IMPORT_STAR",
+        [RBC_BEGIN_CLASS] = "BEGIN_CLASS",
+        [RBC_END_CLASS] = "END_CLASS",
+        [RBC_STORE_CLASS_ATTR] = "STORE_CLASS_ATTR",
+        [RBC_ADD_CLASS_ANNOTATION] = "ADD_CLASS_ANNOTATION",
+        [RBC_BUILD_SET] = "BUILD_SET",
+        [RBC_SET_ADD] = "SET_ADD",
+        [RBC_UNARY_STAR] = "UNARY_STAR",
+        [RBC_CALL_VARGS] = "CALL_VARGS",
+        [RBC_WITH_ENTER] = "WITH_ENTER",
+        [RBC_WITH_EXIT] = "WITH_EXIT",
         [RBC_NOP] = "NOP",
         [RBC_MOVE] = "MOVE",
         [RBC_CHECK_BOUND] = "CHECK_BOUND",

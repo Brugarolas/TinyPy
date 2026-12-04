@@ -16,7 +16,7 @@ void Bytecode__set_signed_arg(Bytecode* self, int arg) {
 bool Bytecode__is_forward_jump(const Bytecode* self) {
     Opcode op = self->op;
     return (op >= OP_JUMP_FORWARD && op <= OP_LOOP_BREAK) ||
-           (op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE);
+           (op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE || op == OP_END_ASYNC_FOR);
 }
 
 void FuncDecl__dtor(void* p) {
@@ -122,12 +122,18 @@ void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
     self->start_line = -1;
     self->end_line = -1;
     self->is_outline = false;
+    self->exec_regcode = NULL;
 
     CodeBlock root_block = {CodeBlockType_NO_BLOCK, -1, 0, -1, -1};
     c11_vector__push(CodeBlock, &self->blocks, root_block);
 }
 
 void CodeObject__dtor(CodeObject* self) {
+    if(self->exec_regcode != NULL) {
+        RegJit__release_code(pk_current_vm, self->exec_regcode);
+        RegCode__delete(self->exec_regcode);
+        self->exec_regcode = NULL;
+    }
     PK_DECREF(self->src);
     c11_string__delete(self->name);
 

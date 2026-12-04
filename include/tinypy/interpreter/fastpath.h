@@ -25,7 +25,7 @@
  * Fast truthiness path for interpreter branches.
  *
  * These four types cover the cheap cases already handled by py_bool(). Keeping
- * them inline in ceval avoids a C call on branch-heavy numeric code while the
+ * them inline in the interpreter avoids a C call on branch-heavy numeric code while the
  * fallback preserves the complete Python protocol (__bool__, then __len__).
  */
 static PK_INLINE int pk_ceval_bool(py_Ref val) {
@@ -42,7 +42,7 @@ static PK_INLINE int pk_ceval_bool(py_Ref val) {
  * Fast iterator dispatch for FOR_ITER.
  *
  * Built-in iterators already have non-allocating exhaustion paths. Dispatching
- * them directly from ceval removes the extra py_next() call/switch layer. The
+ * them directly from the interpreter removes the extra py_next() call/switch layer. The
  * fallback handles user-defined iterators and preserves StopIteration semantics.
  */
 static PK_INLINE int pk_ceval_next(py_Ref val) {

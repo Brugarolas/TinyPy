@@ -5,7 +5,6 @@
 #include "tinypy/common/memorypool.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/generator.h"
-#include "tinypy/interpreter/framestack.h"
 #include "tinypy/interpreter/shape.h"
 #include "tinypy/interpreter/modules.h"
 #include "tinypy/interpreter/typeinfo.h"
@@ -119,7 +118,6 @@ void VM__ctor(VM* self) {
     memset(&self->watchdog_info, 0, sizeof(WatchdogInfo));
     LineProfiler__ctor(&self->line_profiler);
 
-    FrameStack__ctor(&self->frame_stack);
     FixedMemoryPool__ctor(&self->pool_frame, sizeof(py_Frame), 32);
 
     ManagedHeap__ctor(&self->heap);
@@ -221,8 +219,6 @@ void VM__ctor(VM* self) {
     INJECT_BUILTIN_EXC(AssertionError, tp_Exception);
     INJECT_BUILTIN_EXC(KeyError, tp_Exception);
 
-#undef INJECT_BUILTIN_EXC
-#undef validate
 
     /* Setup Public Builtin Types */
     py_Type public_types[] = {
@@ -256,6 +252,16 @@ void VM__ctor(VM* self) {
     pk__add_module_stdc();
     pk__add_module_vmath();
     pk__add_module_array2d();
+
+    validate(tp_coroutine, pk_coroutine__register());
+    validate(tp_coroutine_wrapper, pk_coroutine_wrapper__register());
+    validate(tp_async_generator, pk_async_generator__register());
+    validate(tp_async_generator_asend, pk_async_generator_asend__register());
+    INJECT_BUILTIN_EXC(StopAsyncIteration, tp_Exception);
+    INJECT_BUILTIN_EXC(GeneratorExit, tp_BaseException);
+
+#undef INJECT_BUILTIN_EXC
+#undef validate
 
     // add modules
     pk__add_module_os();
@@ -335,7 +341,6 @@ void VM__dtor(VM* self) {
     }
     BinTree__dtor(&self->modules);
     FixedMemoryPool__dtor(&self->pool_frame);
-    FrameStack__dtor(&self->frame_stack);
     CachedNames__dtor(&self->cached_names);
     /* Release shape metadata after every object using it has died. */
     c11__foreach(ShapeArena*, &shape_arenas, arena) ShapeArena__delete(*arena);
@@ -520,10 +525,8 @@ static bool
     return true;
 }
 
-FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall) {
+FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
 #ifndef NDEBUG
-    pk_print_stack(self, self->top_frame, (Bytecode){0});
-
     if(py_checkexc()) {
         const char* name = py_tpname(self->unhandled_exc.type);
         c11__abort("unhandled exception `%s` was set!", name);
@@ -575,12 +578,6 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
                 }
                 // submit the call
                 if(!fn->cfunc) {
-                    // python function
-                    if(opcall) {
-                        VM__push_frame(self, Frame__new_stack(co, p0, fn->module, &fn->globals,
-                                                              argv, false));
-                        return RES_CALL;
-                    }
                     /* Run to completion here: the frame can live on the C stack. */
                     py_Frame frame;
                     Frame__init_native(&frame, co, p0, fn->module, &fn->globals, argv);
@@ -606,12 +603,6 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
                 memset(p1, 0, (char*)self->stack.sp - (char*)p1);
                 // submit the call
                 if(!fn->cfunc) {
-                    // python function
-                    if(opcall) {
-                        VM__push_frame(self, Frame__new_stack(co, p0, fn->module, &fn->globals,
-                                                              argv, false));
-                        return RES_CALL;
-                    }
                     /* Run to completion here: the frame can live on the C stack. */
                     py_Frame frame;
                     Frame__init_native(&frame, co, p0, fn->module, &fn->globals, argv);
@@ -623,12 +614,19 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
                     self->stack.sp = p0;
                     return ok ? RES_RETURN : RES_ERROR;
                 }
-            case FuncType_GENERATOR: {
+            case FuncType_GENERATOR:
+            case FuncType_COROUTINE:
+            case FuncType_ASYNC_GENERATOR: {
                 bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl);
                 if(!ok) return RES_ERROR;
-                // copy buffer back to stack
-                self->stack.sp = argv + co->nlocals;
+                // copy buffer back to stack; the generator saves the whole register window
+                self->stack.sp = argv + frame_slots;
                 memcpy(argv, self->vectorcall_buffer, co->nlocals * sizeof(py_TValue));
+                if(frame_slots > co->nlocals) {
+                    memset(argv + co->nlocals,
+                           0,
+                           (size_t)(frame_slots - co->nlocals) * sizeof(py_TValue));
+                }
                 /* Generator owns this frame after the call returns; it must escape. */
                 py_Frame* frame = Frame__new(co, p0, fn->module, &fn->globals, argv, false);
                 pk_newgenerator(py_retval(), frame, p0, self->stack.sp);
@@ -674,7 +672,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
         memcpy(self->stack.sp, argv, span * sizeof(py_TValue));
         self->stack.sp += span;
         // [new_f, cls, args..., kwargs...]
-        if(VM__vectorcall(self, argc, kwargc, false) == RES_ERROR) return RES_ERROR;
+        if(VM__vectorcall(self, argc, kwargc) == RES_ERROR) return RES_ERROR;
         // by recursively using vectorcall, args and kwargs are consumed
 
         // try __init__
@@ -688,7 +686,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
                 *p0 = *init_f;              // __init__
                 p0[1] = self->last_retval;  // self
                 // [__init__, self, args..., kwargs...]
-                if(VM__vectorcall(self, argc, kwargc, false) == RES_ERROR) return RES_ERROR;
+                if(VM__vectorcall(self, argc, kwargc) == RES_ERROR) return RES_ERROR;
                 *py_retval() = p0[1];  // restore the new instance
             }
         } else {
@@ -707,7 +705,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall
     // handle `__call__` overload
     if(pk_loadmethod(p0, __call__)) {
         // [__call__, self, args..., kwargs...]
-        return VM__vectorcall(self, argc, kwargc, opcall);
+        return VM__vectorcall(self, argc, kwargc);
     }
 
     TypeError("'%t' object is not callable", p0->type);
@@ -901,7 +899,9 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
                     }
                     break;
                 }
-                case tp_generator: {
+                case tp_generator:
+                case tp_coroutine:
+                case tp_async_generator: {
                     Generator* self = ud;
                     if(self->frame) Frame__gc_mark(self->frame, p_stack);
                     break;

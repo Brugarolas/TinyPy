@@ -61,5 +61,10 @@ MAGIC_METHOD(__class__)
 MAGIC_METHOD(__getattr__)
 MAGIC_METHOD(__reduce__)
 MAGIC_METHOD(__missing__)
+MAGIC_METHOD(__await__)
+MAGIC_METHOD(__aiter__)
+MAGIC_METHOD(__anext__)
+MAGIC_METHOD(__aenter__)
+MAGIC_METHOD(__aexit__)
 
 #endif

@@ -2,10 +2,10 @@
 
 ## Current state: native baseline JIT (`src/jit/native.c`)
 
-This is the JIT that actually runs today. Build it with `--jit on` (requires `--interpreter regvm`):
+This is the JIT that actually runs today. Build it with `--jit on`:
 
 ```powershell
-bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
 ```
 
 Pipeline: `RegVM register bytecode -> numeric LIR islands -> graph coloring -> SLJIT`.
@@ -163,7 +163,7 @@ TINYPY_REGVM_DUMP=1  dump every function's register bytecode when it is lowered
 Tests: `tests/jit/*.py` (run with the JIT build) and the RegVM -> MIR frontend test:
 
 ```powershell
-bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on --mir-test
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on --mir-test
 .\build-ts-mimalloc-jit\release-mingw-x64\bin\tinypy-mir-test.exe
 ```
 
@@ -181,9 +181,71 @@ Not done yet (in priority order):
 5. Wiring the MIR path (`reg_frontend.c` -> optimizer -> `backend.c` -> `regalloc.c`) to SLJIT emission. The
    RegVM -> MIR frontend (`include/tinypy/jit/reg_frontend.h`) is built and tested but not used for code
    generation: `JitState.locals` represents all RegVM registers and `bytecode_ip` values are RegVM PCs.
-6. Module-level statements outside loops still run in the stack interpreter (loops are outlined, see below).
+6. Functions with `try` regions or suspension points (generators, coroutines, async generators) and
+   module/exec code run in the register interpreter but are never JIT-compiled (`RegCode::no_jit`):
+   the native CFG and escape analyses do not model exception edges or suspension yet.
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+
+## Single interpreter: the register VM runs everything (2026-12-04)
+
+The stack interpreter (`ceval.c`) is gone. The compiler still emits stack bytecode (it is
+the serialized `.pyc` format and the lowering input), but the only engine executing it is
+the register VM: every Python function, generator, coroutine, async generator, module body,
+class body and `exec`/`eval` frame is lowered to register bytecode and run by `reg_run()`.
+The `--interpreter` build option and `PK_ENABLE_REGVM` were removed, as were the frames the
+stack interpreter used for its in-loop calls (`FrameStack`, `Frame__new_stack`, `RES_CALL`,
+the `opcall` argument of `VM__vectorcall`).
+
+- **Exceptions.** `RBC_BEGIN_TRY sBx` pushes a frame entry whose handler is a register pc
+  (`FrameExcInfo` is now `{handler, exc}`). The lowering materializes the operand stack at
+  `BEGIN_TRY`, so a handler always finds the canonical stack below the try depth in place.
+  A failing instruction records the traceback and jumps to the innermost active handler;
+  without one it unwinds the frame as before (a tail call, so the shared unwinding block
+  stays off code that never handles exceptions). Definite-assignment analysis stays precise
+  across handlers unless the function deletes a local.
+- **Suspension.** Generator frames keep their whole register window across suspensions.
+  `RegResume` carries the sent value, the resume pc and whether to throw: `YIELD` resumes at
+  the next pc, `AWAIT` (also `yield from`) re-enters itself so `send`/`throw`/`close` reach
+  the delegate, and a throw into a frame suspended at a `YIELD` raises at that line. This
+  completes `async def`, `await`, `async for` and `async with` (compiler and object model
+  from the previous step), now executed by the register VM.
+- **Module, class-body and exec frames** keep their namespace in `frame->locals` and their
+  registers at `frame->p0`; their lowered code is cached in `CodeObject::exec_regcode`. New
+  opcodes cover names (`LOAD/STORE/DELETE_NAME`, `LOAD_CLASS_GLOBAL`), classes, imports,
+  `with`, sets, `*args`/`**kwargs` calls and the REPL echo.
+- **Tracing and the watchdog** (line profiler, debugger, `watchdog_begin`) are checked per
+  instruction only in slow mode: tracing drops the loop's pc limit to 0, so the fast path
+  keeps its single bounds check. Tracing enabled by a call takes effect when it returns.
+- **Register budget.** Literals larger than 64 items are built in chunks (`[container, NULL]`
+  plus the comprehension add opcodes; tuples concatenate chunks), and dead temporaries are
+  reused at every instruction boundary, so long module bodies and data literals fit the
+  8-bit register space. Code that still cannot be lowered raises `RuntimeError` pointing at
+  the offending line instead of falling back.
+
+Bugs found and fixed on the way (each with a regression test): a `try`/`except` in a class
+body that caught an exception from a callee cleared the class being defined and crashed the
+next class attribute store (`tests/281_exception_handlers.py`); calls expanding more than 64
+arguments through `*args`/`**kwargs` overflowed `VM::vectorcall_buffer`
+(`tests/442_star_call_large.py`); the line profiler crashed on line events of frames entered
+before profiling started (`tests/911_line_tracing.py`).
+
+New tests: `281_exception_handlers`, `263_large_code`, `442_star_call_large`,
+`511_generator_frames`, `530_async_await`, `531_async_generators`, `532_async_statements`,
+`672_exec_frames` and `911_line_tracing`; all except the TinyPy-specific `911` also pass on
+CPython. All 135 scripts pass with release JIT, debug JIT and release without JIT; the
+RegVM-to-MIR test passes. The watchdog was checked with a `-DPK_ENABLE_WATCHDOG=1` build.
+
+Performance against the previous commit (`a854de7`), Windows x64, MinGW, mimalloc, all 34
+benchmarks, median wall time of 7 runs including startup: release JIT geomean -0.2%, release
+without JIT geomean +0.6%. Startup is unchanged (~7 ms). Re-measured outliers: with JIT,
+`fib` +4% and `list_sroa` +6% (15 runs, workload time) with identical JIT statistics; `fib`
+runs entirely in native scalar-recursion code, now 22 bytes smaller because temporaries use
+lower register numbers, so this is attributed to code placement. Without JIT, `simple` is
+consistently ~7% slower and `float_arithmetic` ~6% faster; the register bytecode of `simple`
+is identical before and after, so this too is attributed to the layout of the larger
+dispatch switch. Functions with handlers or suspension did not run in the register VM
+before, so they gain its quickening and inline caches but stay interpreted (item 6 above).
 
 ## Vector/operator calls and numeric factories (2026-12-03)
 
@@ -546,7 +608,7 @@ pre-fusion investigation of `loop_2`; the final fusion turns that regression int
 Reproduce after preserving the baseline executable:
 
 ```powershell
-bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
 python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round5/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round5.json
 ```
 
@@ -630,7 +692,7 @@ speedup or improvement in every benchmark is claimed. The confirmation samples a
 Reproduce after preserving the previous executable:
 
 ```powershell
-bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
 python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round4/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round4.json
 ```
 
@@ -720,7 +782,7 @@ Reproduce the build and comparison from the repository root (the `before` execut
 pre-change build; when repeating this experiment elsewhere, save it before rebuilding):
 
 ```powershell
-bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --interpreter regvm --jit on
+bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
 python tools/benchmark_compare.py --engine before=tmp/perf/optimization-dec01/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --all --timing wall --repeat 7 --output tmp/perf/comparison.json
 ```
 

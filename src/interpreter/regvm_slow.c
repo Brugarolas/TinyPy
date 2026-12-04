@@ -141,6 +141,18 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix)
     return true;
 }
 
+PK_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
+    self->curr_function = NULL;
+    /*
+     * The class being defined lives in a register of the frame running its
+     * body; it only dies with that frame. An exception that a class body
+     * catches from a callee must leave it intact.
+     */
+    if(self->curr_class != NULL && self->curr_class >= frame->p0) self->curr_class = NULL;
+    VM__pop_frame(self);
+    return RES_ERROR;
+}
+
 PK_CEVAL_COLD FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip) {
     frame->ip = source_ip;
     assert(!py_isnil(&self->unhandled_exc));
@@ -148,9 +160,6 @@ PK_CEVAL_COLD FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t s
                              &self->unhandled_exc,
                              frame->co->src,
                              Frame__lineno(frame),
-                             frame->co->name->data);
-    self->curr_class = NULL;
-    self->curr_function = NULL;
-    VM__pop_frame(self);
-    return RES_ERROR;
+                             !frame->is_locals_special ? frame->co->name->data : NULL);
+    return RegVM__unwind_frame(self, frame);
 }

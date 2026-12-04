@@ -468,13 +468,47 @@ typedef struct SequenceExpr {
     Opcode opcode;
 } SequenceExpr;
 
+/*
+ * Items pushed at once by a literal. The register VM maps every operand-stack
+ * slot to one of 256 registers, so a large literal is built in chunks instead
+ * of pushing all its items before a single BUILD_*.
+ */
+#define PK_LITERAL_CHUNK 64
+
 static void SequenceExpr__emit_(Expr* self_, Ctx* ctx) {
     SequenceExpr* self = (SequenceExpr*)self_;
-    for(int i = 0; i < self->itemCount; i++) {
-        Expr* item = self->items[i];
-        vtemit_(item, ctx);
+    /* A dict item pushes two values. */
+    const int chunk = self->opcode == OP_BUILD_DICT ? PK_LITERAL_CHUNK / 2 : PK_LITERAL_CHUNK;
+    if(self->itemCount <= chunk || self->opcode == OP_BUILD_STRING) {
+        for(int i = 0; i < self->itemCount; i++) vtemit_(self->items[i], ctx);
+        Ctx__emit_(ctx, self->opcode, self->itemCount, self->line);
+        return;
     }
-    Ctx__emit_(ctx, self->opcode, self->itemCount, self->line);
+    if(self->opcode == OP_BUILD_TUPLE) {
+        /* chunk_0 + chunk_1 + ...: tuples are immutable, concatenate the pieces. */
+        for(int start = 0; start < self->itemCount; start += chunk) {
+            int end = c11__min(start + chunk, self->itemCount);
+            for(int i = start; i < end; i++) vtemit_(self->items[i], ctx);
+            Ctx__emit_(ctx, OP_BUILD_TUPLE, end - start, self->line);
+            if(start > 0) Ctx__emit_(ctx, OP_BINARY_ADD, BC_NOARG, self->line);
+        }
+        return;
+    }
+    /*
+     * [container, NULL] has the layout of a comprehension ([container, iter]),
+     * so each further item is added with the comprehension's opcode.
+     */
+    Opcode add_op = self->opcode == OP_BUILD_LIST  ? OP_LIST_APPEND
+                    : self->opcode == OP_BUILD_SET ? OP_SET_ADD
+                                                   : OP_DICT_ADD;
+    for(int i = 0; i < chunk; i++) vtemit_(self->items[i], ctx);
+    Ctx__emit_(ctx, self->opcode, chunk, self->line);
+    Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, self->line);
+    for(int i = chunk; i < self->itemCount; i++) {
+        vtemit_(self->items[i], ctx);
+        Ctx__emit_(ctx, add_op, BC_NOARG, self->line);
+    }
+    Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, self->line);
 }
 
 void SequenceExpr__dtor(Expr* self_) {
@@ -1182,6 +1216,13 @@ static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break) {
     while(index >= 0) {
         CodeBlock* block = c11__at(CodeBlock, &self->co->blocks, index);
         switch(block->type) {
+            case CodeBlockType_ASYNC_WITH:
+                Ctx__emit_(self, OP_END_TRY, 0, line);
+                Ctx__emit_(self, OP_ASYNC_WITH_EXIT, 0, line);
+                Ctx__emit_(self, OP_GET_AWAITABLE, 0, line);
+                Ctx__emit_(self, OP_AWAIT, 0, line);
+                Ctx__emit_(self, OP_POP_TOP, 0, line);
+                break;
             case CodeBlockType_WHILE_LOOP: return index;
             case CodeBlockType_FOR_LOOP: {
                 if(is_break) Ctx__emit_(self, OP_POP_TOP, BC_NOARG, line);
@@ -1443,6 +1484,11 @@ static bool in_function(Compiler* self) {
     return self->contexts.length > 1 && !ctx()->is_outline;
 }
 
+static bool in_async_function(Compiler* self) {
+    return in_function(self) && !ctx()->is_compiling_class &&
+           ctx()->func->type == FuncType_COROUTINE;
+}
+
 Error* SyntaxError(Compiler* self, const char* fmt, ...) {
     Error* err = py_malloc(sizeof(Error));
     err->src = self->src;
@@ -1601,7 +1647,8 @@ static Error* pop_context(Compiler* self) {
         } else if(bc->op == OP_LOOP_BREAK) {
             CodeBlock* block = c11__at(CodeBlock, &ctx()->co->blocks, bc->arg);
             Bytecode__set_signed_arg(bc, (block->end2 != -1 ? block->end2 : block->end) - i);
-        } else if(bc->op == OP_FOR_ITER || bc->op == OP_FOR_ITER_YIELD_VALUE) {
+        } else if(bc->op == OP_FOR_ITER || bc->op == OP_FOR_ITER_YIELD_VALUE ||
+                  bc->op == OP_END_ASYNC_FOR) {
             CodeBlock* block = c11__at(CodeBlock, &ctx()->co->blocks, bc->arg);
             Bytecode__set_signed_arg(bc, block->end - i);
         }
@@ -1614,10 +1661,17 @@ static Error* pop_context(Compiler* self) {
         int codes_length = func->code.codes.length;
 
         for(int i = 0; i < codes_length; i++) {
-            if(codes[i].op == OP_YIELD_VALUE || codes[i].op == OP_FOR_ITER_YIELD_VALUE) {
-                func->type = FuncType_GENERATOR;
+            if(codes[i].op == OP_YIELD_VALUE || codes[i].op == OP_FOR_ITER_YIELD_VALUE ||
+               codes[i].op == OP_YIELD_FROM) {
+                func->type = func->type == FuncType_COROUTINE
+                                 ? FuncType_ASYNC_GENERATOR : FuncType_GENERATOR;
                 break;
             }
+        }
+        if(func->type == FuncType_ASYNC_GENERATOR) {
+            for(int i = 0; i < codes_length; i++)
+                if(codes[i].op == OP_RETURN_VALUE && codes[i].arg == 0)
+                    return SyntaxError(self, "'return' with value in async generator");
         }
 
         if(func->type == FuncType_UNSET) {
@@ -1789,6 +1843,44 @@ static Error* exprBinaryOp(Compiler* self) {
         e->lhs = Ctx__s_popx(ctx());
     }
     Ctx__s_push(ctx(), (Expr*)e);
+    return NULL;
+}
+
+/* Await binds tighter than exponentiation, but includes calls/attributes. */
+static Error* exprAwait(Compiler* self) {
+    Error* err;
+    int line = prev()->line;
+    if(!in_async_function(self))
+        return SyntaxError(self, "'await' outside async function");
+    check(parse_expression(self, PREC_PRIMARY, false));
+    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_GET_AWAITABLE);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_AWAIT));
+    return NULL;
+}
+
+static Error* exprYield(Compiler* self) {
+    Error* err;
+    int line = prev()->line;
+    if(!in_function(self)) return SyntaxError(self, "'yield' outside function");
+    if(is_expression(self, false)) {
+        check(EXPR_TUPLE(self));
+    } else {
+        Ctx__s_push(ctx(), (Expr*)Literal0Expr__new(line, TK_NONE));
+    }
+    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_YIELD_VALUE);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_YIELD_RESUME));
+    return NULL;
+}
+
+static Error* exprYieldFrom(Compiler* self) {
+    Error* err;
+    int line = prev()->line;
+    if(!in_function(self)) return SyntaxError(self, "'yield from' outside function");
+    if(ctx()->func->type == FuncType_COROUTINE)
+        return SyntaxError(self, "'yield from' inside async function");
+    check(EXPR(self));
+    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_GET_ITER);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_YIELD_FROM));
     return NULL;
 }
 
@@ -2217,17 +2309,120 @@ static Error* compile_for_loop(Compiler* self) {
     return NULL;
 }
 
+static Error* compile_async_for(Compiler* self) {
+    Error* err;
+    check(EXPR_VARS(self));
+    consume(TK_IN);
+    check(EXPR_TUPLE(self));
+    Ctx__s_emit_top(ctx());
+    Ctx__emit_(ctx(), OP_GET_AITER, 0, BC_KEEPLINE);
+    int loop = Ctx__enter_block(ctx(), CodeBlockType_FOR_LOOP);
+    int start = ctx()->co->codes.length;
+    Ctx__enter_block(ctx(), CodeBlockType_TRY);
+    Ctx__emit_(ctx(), OP_BEGIN_TRY, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_GET_ANEXT, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_GET_AWAITABLE, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_AWAIT, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+    int body = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+    Ctx__exit_block(ctx());
+    Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_END_ASYNC_FOR, loop, BC_KEEPLINE);
+    Ctx__patch_jump(ctx(), body);
+    Expr* vars = Ctx__s_popx(ctx());
+    bool ok = vtemit_store(vars, ctx());
+    vtdelete(vars);
+    if(!ok) return SyntaxError(self, "invalid async for target");
+    check(compile_block_body(self));
+    Ctx__emit_jump(ctx(), start, BC_KEEPLINE);
+    Ctx__exit_block(ctx());
+    if(match(TK_ELSE)) {
+        check(compile_block_body(self));
+        c11__at(CodeBlock, &ctx()->co->blocks, loop)->end2 = ctx()->co->codes.length;
+    }
+    return NULL;
+}
+
+static void emit_async_exit(Ctx* context, int flags, int line) {
+    Ctx__emit_(context, OP_ASYNC_WITH_EXIT, flags, line);
+    Ctx__emit_(context, OP_GET_AWAITABLE, 0, line);
+    Ctx__emit_(context, OP_AWAIT, 0, line);
+}
+
+static Error* compile_async_with(Compiler* self, bool parenthesized) {
+    Error* err;
+    check(EXPR(self));
+    Ctx__s_emit_top(ctx());
+    Ctx__emit_(ctx(), OP_ASYNC_WITH_ENTER, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_GET_AWAITABLE, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_AWAIT, 0, BC_KEEPLINE);
+    Ctx__enter_block(ctx(), CodeBlockType_ASYNC_WITH);
+    // Include assignment to the 'as' target in the protected region.
+    Ctx__emit_(ctx(), OP_BEGIN_TRY, 1, BC_KEEPLINE);
+    if(match(TK_AS)) {
+        check(EXPR(self));
+        Expr* target = Ctx__s_popx(ctx());
+        bool ok = vtemit_store(target, ctx());
+        vtdelete(target);
+        if(!ok) return SyntaxError(self, "invalid async with target");
+    } else {
+        Ctx__emit_(ctx(), OP_POP_TOP, 0, BC_KEEPLINE);
+    }
+    if(match(TK_COMMA) && !(parenthesized && curr()->type == TK_RPAREN)) {
+        check(compile_async_with(self, parenthesized));
+    } else {
+        if(parenthesized) consume(TK_RPAREN);
+        check(compile_block_body(self));
+    }
+    Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+    int normal = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+    Ctx__exit_block(ctx());
+    Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+    emit_async_exit(ctx(), 1, BC_KEEPLINE);
+    int propagate = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+    int suppressed = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+    Ctx__patch_jump(ctx(), propagate);
+    Ctx__emit_(ctx(), OP_RE_RAISE, 0, BC_KEEPLINE);
+    Ctx__patch_jump(ctx(), normal);
+    emit_async_exit(ctx(), 0, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_POP_TOP, 0, BC_KEEPLINE);
+    Ctx__patch_jump(ctx(), suppressed);
+    return NULL;
+}
+
+/* A return value stays below any awaited context-manager exits. */
+static void emit_async_return_cleanup(Ctx* context, int line) {
+    for(int index = context->curr_iblock; index >= 0;) {
+        const CodeBlock* block = c11__at(CodeBlock, &context->co->blocks, index);
+        switch(block->type) {
+            case CodeBlockType_ASYNC_WITH:
+                Ctx__emit_(context, OP_END_TRY, 0, line);
+                emit_async_exit(context, 2, line);
+                Ctx__emit_(context, OP_POP_TOP, 0, line);
+                break;
+            case CodeBlockType_TRY: case CodeBlockType_EXCEPT:
+                Ctx__emit_(context, OP_END_TRY, 0, line);
+                break;
+            case CodeBlockType_FOR_LOOP: case CodeBlockType_WITH:
+                Ctx__emit_(context, OP_ROT_TWO, 0, line);
+                Ctx__emit_(context, OP_POP_TOP, 0, line);
+                break;
+            default: break;
+        }
+        index = block->parent;
+    }
+}
+
 static Error* compile_yield_from(Compiler* self, int kw_line) {
     Error* err;
     if(!in_function(self)) return SyntaxError(self, "'yield from' outside function");
     check(EXPR_TUPLE(self));
     Ctx__s_emit_top(ctx());
-    Ctx__emit_(ctx(), OP_GET_ITER, BC_NOARG, kw_line);
-    int block = Ctx__enter_block(ctx(), CodeBlockType_FOR_LOOP);
-    int block_start = Ctx__emit_(ctx(), OP_FOR_ITER_YIELD_VALUE, block, kw_line);
-    Ctx__emit_jump(ctx(), block_start, BC_KEEPLINE);
-    Ctx__exit_block(ctx());
-    // StopIteration.value will be pushed onto the stack
+    if(ctx()->func->type == FuncType_COROUTINE)
+        return SyntaxError(self, "'yield from' inside async function");
+    Ctx__emit_(ctx(), OP_GET_ITER, 0, kw_line);
+    Ctx__emit_(ctx(), OP_YIELD_FROM, 0, kw_line);
     return NULL;
 }
 
@@ -2468,13 +2663,14 @@ static Error* consume_pep695_py312(Compiler* self) {
     return NULL;
 }
 
-static Error* compile_function(Compiler* self, int decorators) {
+static Error* compile_function(Compiler* self, int decorators, bool is_async) {
     Error* err;
     int def_line = prev()->line;
     consume(TK_ID);
     c11_sv decl_name_sv = Token__sv(prev());
     int decl_index;
     FuncDecl_ decl = push_f_context(self, decl_name_sv, &decl_index);
+    if(is_async) decl->type = FuncType_COROUTINE;
     consume_pep695_py312(self);
     consume(TK_LPAREN);
     if(!match(TK_RPAREN)) {
@@ -2571,8 +2767,9 @@ static Error* compile_decorated(Compiler* self) {
     if(match(TK_CLASS)) {
         check(compile_class(self, count));
     } else {
+        bool is_async = match(TK_ASYNC);
         consume(TK_DEF);
-        check(compile_function(self, count));
+        check(compile_function(self, count, is_async));
     }
     return NULL;
 }
@@ -2821,9 +3018,11 @@ static Error* compile_stmt(Compiler* self) {
             } else {
                 check(EXPR_TUPLE(self));
                 Ctx__s_emit_top(ctx());
-                Ctx__emit_(ctx(), OP_YIELD_VALUE, BC_NOARG, kw_line);
+                Ctx__emit_(ctx(), OP_YIELD_VALUE, 0, kw_line);
                 consume_end_stmt();
             }
+            Ctx__emit_(ctx(), OP_YIELD_RESUME, 0, kw_line);
+            Ctx__emit_(ctx(), OP_POP_TOP, 0, kw_line);
             break;
         case TK_YIELD_FROM:
             check(compile_yield_from(self, kw_line));
@@ -2833,11 +3032,16 @@ static Error* compile_stmt(Compiler* self) {
         case TK_RETURN:
             if(!in_function(self)) return SyntaxError(self, "'return' outside function");
             if(match_end_stmt(self)) {
+                if(ctx()->func->type == FuncType_COROUTINE) {
+                    Ctx__emit_(ctx(), OP_LOAD_NONE, 0, kw_line);
+                    emit_async_return_cleanup(ctx(), kw_line);
+                }
                 Ctx__emit_(ctx(), OP_RETURN_VALUE, 1, kw_line);
             } else {
                 check(EXPR_TUPLE(self));
                 Ctx__s_emit_top(ctx());
                 consume_end_stmt();
+                if(ctx()->func->type == FuncType_COROUTINE) emit_async_return_cleanup(ctx(), kw_line);
                 Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, kw_line);
             }
             break;
@@ -2876,7 +3080,32 @@ static Error* compile_stmt(Compiler* self) {
             if(err) return err;
             break;
         }
-        case TK_DEF: check(compile_function(self, 0)); break;
+        case TK_DEF: check(compile_function(self, 0, false)); break;
+        case TK_ASYNC:
+            if(match(TK_DEF)) {
+                check(compile_function(self, 0, true));
+            } else {
+                if(!in_async_function(self))
+                    return SyntaxError(self, "async for/with outside async function");
+                if(match(TK_FOR)) { check(compile_async_for(self)); }
+                else if(match(TK_WITH)) {
+                    bool parenthesized = false;
+                    if(curr()->type == TK_LPAREN) {
+                        int depth = 0;
+                        for(int i = self->i; i + 1 < self->tokens_length; i++) {
+                            if(tk(i)->type == TK_LPAREN) depth++;
+                            if(tk(i)->type == TK_RPAREN && --depth == 0) {
+                                parenthesized = tk(i + 1)->type == TK_COLON;
+                                break;
+                            }
+                        }
+                    }
+                    if(parenthesized) advance();
+                    check(compile_async_with(self, parenthesized));
+                }
+                else return SyntaxError(self, "expected def, for or with after async");
+            }
+            break;
         case TK_DECORATOR: check(compile_decorated(self)); break;
         case TK_TRY: check(compile_try_except(self)); break;
         case TK_PASS: consume_end_stmt(); break;
@@ -3105,6 +3334,9 @@ const static PrattRule rules[TK__COUNT__] = {
     [TK_IS_NOT] =      { NULL,          exprBinaryOp,       PREC_COMPARISION   },
     [TK_AND_KW ] =     { NULL,          exprAnd,            PREC_LOGICAL_AND   },
     [TK_OR_KW] =       { NULL,          exprOr,             PREC_LOGICAL_OR    },
+    [TK_AWAIT] = { exprAwait, NULL, PREC_PRIMARY },
+    [TK_YIELD] = { exprYield, NULL, PREC_LOWEST },
+    [TK_YIELD_FROM] = { exprYieldFrom, NULL, PREC_LOWEST },
     [TK_NOT_KW] =      { exprNot,       NULL,               PREC_LOGICAL_NOT   },
     [TK_WALRUS] =      { NULL,          exprWalrus,         PREC_NAMED_EXPR    },
     [TK_TRUE] =        { exprLiteral0 },

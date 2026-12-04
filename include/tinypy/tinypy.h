@@ -928,6 +928,14 @@ enum py_PredefinedType {
     tp_array2d,
     tp_array2d_view,
     tp_chunked_array2d,
+    /* Keep existing public type IDs stable. */
+    tp_coroutine,
+    tp_coroutine_wrapper,
+    tp_async_generator,
+    tp_async_generator_asend,
+    tp_StopAsyncIteration,
+    tp_GeneratorExit,
+
 };
 
 #ifndef PK_IS_AMALGAMATED_C

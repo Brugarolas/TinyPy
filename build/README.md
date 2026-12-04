@@ -93,7 +93,7 @@ choice.
 ## Optimized GitHub Actions binaries
 
 [`optimized-binaries.yml`](../.github/workflows/optimized-binaries.yml) builds six
-native CLI packages with release optimization, full LTO, the register interpreter,
+native CLI packages with release optimization, full LTO,
 the native JIT, mimalloc and trained PGO:
 
 | System | CPU | GitHub runner | Compiler |
@@ -121,7 +121,7 @@ control their own executable/thread stack sizes independently of this CLI settin
 The build command is:
 
 ```sh
-bun run build/tinypy.build.ts --release --interpreter regvm --lto full --jit on --pgo-train --allocator mimalloc --compiler <compiler> --toolchain-dir <native-toolchain-bin>
+bun run build/tinypy.build.ts --release --lto full --jit on --pgo-train --allocator mimalloc --compiler <compiler> --toolchain-dir <native-toolchain-bin>
 ```
 
 PGO runs the regression scripts, benchmarks and `tools/pgo_workload.py`, then

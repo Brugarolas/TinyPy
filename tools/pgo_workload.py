@@ -1,8 +1,8 @@
 # PGO training workload (used by `build/tinypy.build.ts --pgo-train`).
 #
 # The regression tests give breadth but run mostly cold code, and the scripts
-# in benchmarks/ keep their hot loops at module level (stack interpreter). This
-# workload adds what real programs spend their time on inside functions: calls,
+# in benchmarks/ keep their hot loops at module level (outlined into synthetic
+# functions). This workload adds what real programs spend their time on inside functions: calls,
 # methods, attribute and global access, recursion, allocation, containers and
 # string work, so the profile does not teach the compiler that those are cold.
 # Keep it balanced: whatever dominates here gets the best code layout.

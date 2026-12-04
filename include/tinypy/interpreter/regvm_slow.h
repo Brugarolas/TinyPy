@@ -16,7 +16,10 @@ bool RegVM__slow_build_imag(VM* self, py_Ref out, py_Ref value);
 bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref begin, uint8_t count);
 bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t expected);
 bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix);
+/* Record `frame` at source_ip in the in-flight exception's traceback, then unwind it. */
 FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip);
+/* Pop the top frame `frame` with an exception in flight (already in its traceback). */
+FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame);
 
 #ifdef __cplusplus
 }  // extern "C"

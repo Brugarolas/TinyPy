@@ -14,12 +14,10 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { delimiter, join, resolve } from 'node:path';
 
-type InterpreterMode = 'regvm' | 'stack';
 type AllocatorMode = 'mimalloc' | 'system';
 type JitMode = 'on' | 'off';
 
 interface TinyPyOptions {
-  readonly interpreter: InterpreterMode;
   readonly allocator: AllocatorMode;
   readonly jit: JitMode;
   readonly mirTest: boolean;
@@ -29,12 +27,10 @@ interface TinyPyOptions {
 
 /** Read project-specific arguments without interfering with Bruga's CLI parser. */
 function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
-  let interpreter: InterpreterMode = 'regvm';
   let allocator: AllocatorMode = 'mimalloc';
   let jit: JitMode = 'off';
   let mirTest = false;
   let pgoTrain = false;
-  let interpreterSelected = false;
   let allocatorSelected = false;
   let jitSelected = false;
   const cliArgs: string[] = [];
@@ -60,7 +56,10 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
 
     const equal = arg.indexOf('=');
     const option = equal === -1 ? arg : arg.slice(0, equal);
-    if (option !== '--interpreter' && option !== '--allocator' && option !== '--jit') {
+    if (option === '--interpreter') {
+      throw new Error('--interpreter was removed: the register VM is the only interpreter.');
+    }
+    if (option !== '--allocator' && option !== '--jit') {
       cliArgs.push(arg);
       continue;
     }
@@ -77,14 +76,7 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
       i++;
     }
 
-    if (option === '--interpreter') {
-      if (interpreterSelected) throw new Error('Specify --interpreter only once.');
-      if (value !== 'regvm' && value !== 'stack') {
-        throw new Error(`Invalid interpreter ${JSON.stringify(value)}. Expected regvm or stack.`);
-      }
-      interpreter = value;
-      interpreterSelected = true;
-    } else if (option === '--allocator') {
+    if (option === '--allocator') {
       if (allocatorSelected) throw new Error('Specify --allocator only once.');
       if (value !== 'mimalloc' && value !== 'system') {
         throw new Error(`Invalid allocator ${JSON.stringify(value)}. Expected mimalloc or system.`);
@@ -101,19 +93,16 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     }
   }
 
-  if (jit === 'on' && interpreter !== 'regvm') {
-    throw new Error('The native JIT requires --interpreter regvm.');
-  }
   if (mirTest && jit !== 'on') {
     throw new Error('--mir-test requires --jit on.');
   }
   if (pgoTrain && mirTest) {
     throw new Error('--pgo-train builds the interpreter; do not combine it with --mir-test.');
   }
-  return { interpreter, allocator, jit, mirTest, pgoTrain, cliArgs };
+  return { allocator, jit, mirTest, pgoTrain, cliArgs };
 }
 
-const { interpreter, allocator, jit, mirTest, pgoTrain, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
+const { allocator, jit, mirTest, pgoTrain, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
 
 const cwd = process.cwd();
 const hasProjectLayout = (path: string): boolean =>
@@ -155,11 +144,11 @@ if (jit === 'on' && !inspectionOnly) {
 const windows = process.platform === 'win32';
 const linux = process.platform === 'linux';
 const determinismFlags = windows ? [] : ['-ffp-contract=off', '-fno-fast-math'];
-const baseBuildDir = interpreter === 'regvm' ? 'build-ts' : 'build-ts-stack';
+const baseBuildDir = 'build-ts';
 
 const builder = new ProjectBuilder({
   rootDir: root,
-  // Separate allocator/interpreter combinations for reproducible benchmarks.
+  // Separate allocator/JIT combinations for reproducible benchmarks.
   buildDir: `${useMimalloc ? `${baseBuildDir}-mimalloc` : baseBuildDir}${jit === 'on' ? '-jit' : ''}`, 
   toolchain: 'auto',
   profile: 'debug',
@@ -250,7 +239,6 @@ builder.addStaticLibrary('tinypy', {
   ],
   cFlags: [...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
   defines: {
-    PK_ENABLE_REGVM: interpreter === 'regvm' ? 1 : 0,
     PK_ENABLE_JIT: jit === 'on' ? 1 : 0,
   },
   dependencies: [...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
@@ -353,9 +341,8 @@ async function trainPgo(args: readonly string[]): Promise<void> {
 
 const tinypyHelp =
   'TinyPy options:\n' +
-  '  --interpreter MODE       regvm | stack (default: regvm)\n' +
   '  --allocator MODE         mimalloc | system (default: mimalloc)\n' +
-  '  --jit MODE               on | off (default: off; requires regvm)\n' +
+  '  --jit MODE               on | off (default: off)\n' +
   '  --mir-test               build the standalone RegVM -> MIR C test\n' +
   '  --pgo-train              instrumented build, training run, then PGO build\n';
 

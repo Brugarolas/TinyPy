@@ -18,20 +18,35 @@ enum {
 /* Build and cache a register-bytecode body for a function declaration. */
 RegCode* RegVM__ensure_code(FuncDecl* decl);
 
+/* The same for code run as a module, class body or exec/eval frame. */
+RegCode* RegVM__ensure_exec_code(CodeObject* co);
+
 /* Number of TValue slots required by an interpreted function frame. */
 int RegVM__frame_slots(FuncDecl* decl);
 
-/* True only for ordinary function frames with a ready register body. */
+/*
+ * The register body for a frame: a Python function frame, or a module /
+ * exec / eval frame (is_locals_special). False if it cannot be lowered.
+ */
 bool RegVM__can_run_frame(py_Frame* frame, RegCode** out_code);
-
-/* Also checks tracing/watchdog state, which requires reference interpreter semantics. */
-bool RegVM__can_execute_now(VM* self, py_Frame* frame, RegCode** out_code);
-
-/* Fast register interpreter. The frame must satisfy RegVM__can_run_frame(). */
-FrameResult VM__run_top_frame_reg(VM* self);
 
 /* Resume a precise native side exit without repeating function-entry work. */
 FrameResult RegVM__resume_frame(VM* self, RegCode* code, int32_t pc);
+
+/* State exchanged with a suspended generator / coroutine / async generator frame. */
+typedef struct RegResume {
+    py_Ref sent;   /* value for YIELD_RESUME / AWAIT; rooted by the caller, reset to None */
+    int32_t pc;    /* in: pc to resume at; out (RES_YIELD): where to resume next time */
+    bool throwing; /* in: raise the in-flight exception at the suspension point */
+    bool yielded;  /* out (RES_YIELD): suspended by YIELD, not inside AWAIT */
+} RegResume;
+
+/*
+ * Run the suspended frame already pushed as the top frame (its registers
+ * restored at frame->locals). RES_YIELD leaves the frame pushed for the caller
+ * to save; RES_RETURN and RES_ERROR pop it.
+ */
+FrameResult RegVM__resume_generator(VM* self, RegResume* resume);
 
 /*
  * Native-code helpers. A helper executes the instruction at `pc` of `frame`
@@ -61,9 +76,6 @@ int RegVM__jit_iter_next_unpack2(VM* self, py_Frame* frame, RegCode* rc, int32_t
 
 /* Reserve stable indices so cold attribute/global sites can warm up natively. */
 void RegVM__prepare_jit_caches(RegCode* code);
-
-/* Legacy stack interpreter entry point, implemented by ceval.c after integration. */
-FrameResult VM__run_top_frame_stack(VM* self);
 
 #ifdef __cplusplus
 }  // extern "C"

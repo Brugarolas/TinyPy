@@ -8,7 +8,6 @@
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/heap.h"
 #include "tinypy/interpreter/frame.h"
-#include "tinypy/interpreter/framestack.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/line_profiler.h"
 #include <time.h>
@@ -94,7 +93,6 @@ typedef struct VM {
     void* regjit_userdata;
     py_JitRoots* jit_roots;
 
-    FrameStack frame_stack;
     FixedMemoryPool pool_frame;
     ManagedHeap heap;
     ValueStack stack;  // put `stack` at the end for better cache locality
@@ -150,14 +148,14 @@ const char* pk_op2str(py_Name op);
 typedef enum FrameResult {
     RES_ERROR = 0,
     RES_RETURN = 1,
-    RES_CALL = 2,
     RES_YIELD = 3,
 } FrameResult;
 
+/* Run the top frame (a function, module, class-body or exec/eval frame) in the register VM. */
 FrameResult VM__run_top_frame(VM* self);
-FrameResult VM__run_top_frame_stack(VM* self);
 
-FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc, bool opcall);
+/* Call [callable, self-or-nil, args..., kwargs...] on the value stack to completion. */
+FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc);
 
 const char* pk_opname(Opcode op);
 
@@ -175,8 +173,6 @@ bool pk_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals);
 /// The result is stored in `self->last_retval`.
 /// The stack remains unchanged.
 bool pk_stack_binaryop(VM* self, py_Name op, py_Name rop);
-
-void pk_print_stack(VM* self, py_Frame* frame, Bytecode byte);
 
 bool pk_format_object(VM* self, py_Ref val, c11_sv spec);
 

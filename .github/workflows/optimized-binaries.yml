@@ -115,7 +115,7 @@ jobs:
 
       - name: Build, train PGO, and rebuild with the profile
         run: >-
-          bun run build/tinypy.build.ts --release --interpreter regvm
+          bun run build/tinypy.build.ts --release
           --lto full --jit on --pgo-train --allocator mimalloc
           --compiler "${{ matrix.compiler }}" --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
 

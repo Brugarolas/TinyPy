@@ -62,6 +62,15 @@ void LineProfiler__tracefunc_internal(LineProfiler* self,
     // SourceLocation curr_loc = Frame__source_location(frame);
     // printf("==> frame: %p:%d, event: %d, now: %ld\n", frame, curr_loc.lineno, event, now);
 
+    /*
+     * Profiling can start in the middle of a frame (profiler_begin() is an
+     * ordinary call), so frames entered before it have no record: their lines
+     * and their exit are not attributed.
+     */
+    bool recorded = self->frame_records.length > 0 &&
+                    c11_vector__back(FrameRecord, &self->frame_records).frame == frame;
+    if(event != TRACE_EVENT_PUSH && !recorded) return;
+
     SourceLocation curr_loc = Frame__source_location(frame);
     LineRecord* curr_line = LineProfiler__get_record(self, curr_loc);
 

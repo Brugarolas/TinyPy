@@ -170,6 +170,88 @@ typedef enum RegOpcode {
     /* RAISE A, B: B = 0 raises R[A]; B = 1 fails an assert with message R[A]; B = 2 without one. */
     RBC_RAISE,
 
+    /*
+     * Suspension (generators, coroutines, async generators). Only code with
+     * RegCode::suspendable contains these; it always runs through
+     * RegVM__resume_generator().
+     *   YIELD A, B:        suspend producing R[A] (None when B = 1); resumes at pc + 1.
+     *   YIELD_RESUME A:    R[A] = the value sent into the suspension.
+     *   GET_AWAITABLE A, B: R[A] = the iterator `await R[B]` drives.
+     *   AWAIT A:           delegate to iterator R[A] (await / yield from); each
+     *                      suspension resumes at this same pc. R[A] = the result.
+     *   GET_AITER A, B:    R[A] = R[B].__aiter__().
+     *   GET_ANEXT A, B:    R[A] = R[B].__anext__().
+     *   END_ASYNC_FOR sBx: end of `async for` on StopAsyncIteration, else re-raise.
+     *   ASYNC_WITH_ENTER A, B: R[A..A+2] = __aexit__, manager, manager.__aenter__().
+     *   ASYNC_WITH_EXIT A, B:  R[A] = R[A](R[A+1], exc_type, exc, None); B = 1 passes
+     *                      the exception being handled, B = 0 passes None.
+     */
+    RBC_YIELD,
+    RBC_YIELD_RESUME,
+    RBC_GET_AWAITABLE,
+    RBC_AWAIT,
+    RBC_GET_AITER,
+    RBC_GET_ANEXT,
+    RBC_END_ASYNC_FOR,
+    RBC_ASYNC_WITH_ENTER,
+    RBC_ASYNC_WITH_EXIT,
+    /*
+     * Exception handling. BEGIN_TRY sBx pushes a frame exception entry whose
+     * handler is pc + sBx; an exception raised while it is active jumps there.
+     *   END_TRY:            pop the innermost entry.
+     *   HANDLE_EXCEPTION:   move the in-flight exception into the innermost entry.
+     *   EXCEPTION_MATCH A, B: R[A] = handled exception matches class(es) R[B].
+     *   PUSH_EXCEPTION A:   R[A] = the exception being handled.
+     *   RE_RAISE:           re-raise the exception being handled.
+     */
+    RBC_BEGIN_TRY,
+    RBC_END_TRY,
+    RBC_HANDLE_EXCEPTION,
+    RBC_EXCEPTION_MATCH,
+    RBC_PUSH_EXCEPTION,
+    RBC_RE_RAISE,
+
+    /*
+     * Module, class-body and dynamic (exec/eval) code. Bx is a names index unless
+     * noted.
+     *   PRINT_EXPR A:           REPL echo of R[A].
+     *   LOAD_NAME A, Bx / STORE_NAME A, Bx / DELETE_NAME Bx: frame locals
+     *                           (dict or proxy), then globals, then builtins.
+     *   LOAD_CLASS_GLOBAL A, Bx: class body namespace, then globals, then builtins.
+     *   IMPORT_PATH A, Bx:      R[A] = import of the path in constant Bx.
+     *   IMPORT_STAR A:          from R[A] import *.
+     *   BEGIN_CLASS A, Bx:      R[A] (base or None) becomes the new class, which is
+     *                           the current class until END_CLASS.
+     *   END_CLASS A, Bx:        bind R[A] (the possibly decorated class) as global Bx.
+     *   STORE_CLASS_ATTR A, Bx: current_class.Bx = R[A].
+     *   ADD_CLASS_ANNOTATION A, Bx: record annotation R[A] for Bx.
+     */
+    RBC_PRINT_EXPR,
+    RBC_LOAD_NAME,
+    RBC_STORE_NAME,
+    RBC_DELETE_NAME,
+    RBC_LOAD_CLASS_GLOBAL,
+    RBC_IMPORT_PATH,
+    RBC_IMPORT_STAR,
+    RBC_BEGIN_CLASS,
+    RBC_END_CLASS,
+    RBC_STORE_CLASS_ATTR,
+    RBC_ADD_CLASS_ANNOTATION,
+    /*
+     *   BUILD_SET A, B, C:      R[A] = set(R[B..B+C)).
+     *   SET_ADD A, B:           R[A].add(R[B]).
+     *   UNARY_STAR A, B, C:     R[A] = star wrapper of R[B] at level C (*x / **x).
+     *   CALL_VARGS A, B, C:     CALL whose window may contain star wrappers.
+     *   WITH_ENTER A, B:        R[A] = R[B].__enter__().
+     *   WITH_EXIT A:            R[A].__exit__().
+     */
+    RBC_BUILD_SET,
+    RBC_SET_ADD,
+    RBC_UNARY_STAR,
+    RBC_CALL_VARGS,
+    RBC_WITH_ENTER,
+    RBC_WITH_EXIT,
+
     RBC__COUNT,
 } RegOpcode;
 
@@ -335,6 +417,15 @@ typedef struct RegProfileSite RegProfileSite;
 typedef struct RegLoopProfile RegLoopProfile;
 
 typedef struct RegCode {
+    /* The body contains a try region (BEGIN_TRY). */
+    bool has_handlers;
+    /* The body can suspend (YIELD / AWAIT): generator, coroutine or async generator. */
+    bool suspendable;
+    /*
+     * Never handed to the native JIT. Its CFG/escape analyses do not model
+     * exception edges or suspension, so such bodies stay interpreted.
+     */
+    bool no_jit;
     c11_vector /*T=RegBytecode*/ code;
     c11_vector /*T=int32_t*/ source_ip;
     c11_vector /*T=RegRuntimeSite*/ runtime_sites;
@@ -365,9 +456,9 @@ RegCode* RegCode__new(void);
 void RegCode__delete(RegCode* self);
 
 /*
- * Lower the existing stack bytecode into register bytecode. The pass is
- * conservative: unsupported cold language features reject the whole CodeObject
- * so execution can transparently fall back to the legacy interpreter.
+ * Lower the compiler's stack bytecode into register bytecode, the only form
+ * that executes. A CodeObject that cannot be lowered (malformed bytecode, or
+ * exhausting the 8-bit register space) cannot run; the caller raises.
  */
 bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error);
 

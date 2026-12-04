@@ -57,14 +57,6 @@ mkdir -p "$OUT"
 "$OUT/namedict_smoke"
 
 "$CC" $CFLAGS \
-    -I"$ROOT/tests/frame_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/framestack.c" \
-    "$ROOT/tests/framestack_smoke.c" \
-    -o "$OUT/framestack_smoke"
-"$OUT/framestack_smoke"
-
-"$CC" $CFLAGS \
     -I"$ROOT/tests/shape_stubs" \
     -I"$ROOT/include" \
     "$ROOT/src/interpreter/shape.c" \

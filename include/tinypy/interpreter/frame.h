@@ -14,15 +14,20 @@ typedef struct ValueStack {
     py_TValue begin[PK_VM_STACK_SIZE + PK_MAX_CO_VARNAMES];
 } ValueStack;
 
+/*
+ * One active `try` region of a frame. `handler` is the register-bytecode pc of
+ * the handler entry (its RBC_HANDLE_EXCEPTION). `exc` stays nil while the try
+ * body runs; RBC_HANDLE_EXCEPTION moves the caught exception into it, after
+ * which the entry no longer catches (an exception raised from the handler goes
+ * to the next outer entry).
+ */
 typedef struct FrameExcInfo {
-    int iblock;
-    int offset;
+    int32_t handler;
     py_TValue exc;
 } FrameExcInfo;
 
 typedef enum FrameStorageKind {
-    FRAME_STORAGE_POOL = 0,
-    FRAME_STORAGE_SHADOW = 1,
+    FRAME_STORAGE_POOL = 0,   /* exec/eval and generator frames */
     FRAME_STORAGE_NATIVE = 2, /* owned by an active C/JIT call, never a generator */
 } FrameStorageKind;
 
@@ -50,19 +55,12 @@ py_Frame* Frame__new(const CodeObject* co,
                      py_Ref globals,
                      py_Ref locals,
                      bool is_locals_special);
-py_Frame* Frame__new_stack(const CodeObject* co,
-                           py_StackRef p0,
-                           py_GlobalRef module,
-                           py_Ref globals,
-                           py_Ref locals,
-                           bool is_locals_special);
 void Frame__delete(py_Frame* self);
 
 /*
  * A function frame owned by the C activation that runs the call to completion
  * (FRAME_STORAGE_NATIVE): no allocator round trip. VM__pop_frame() only drops
- * its (empty) exception vector. Never for generators, whose frames outlive the
- * call, nor for opcalls that the stack interpreter continues in its own loop.
+ * its exception vector. Never for generators, whose frames outlive the call.
  */
 static inline void Frame__init_native(py_Frame* self, const CodeObject* co, py_StackRef p0,
                                       py_GlobalRef module, py_Ref globals, py_Ref locals) {
@@ -91,8 +89,9 @@ int Frame__delglobal(py_Frame* self, py_Name name) PY_RAISE;
 py_Ref Frame__getclosure(py_Frame* self, py_Name name);
 py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name);
 
-int Frame__goto_exception_handler(py_Frame* self, ValueStack*, py_Ref);
-void Frame__begin_try(py_Frame* self, py_TValue* sp);
+/* Handler pc for the in-flight exception `exc`, or -1 (entries already handling are dropped). */
+int32_t Frame__find_handler(py_Frame* self, py_Ref exc);
+void Frame__begin_try(py_Frame* self, int32_t handler);
 FrameExcInfo* Frame__top_exc_info(py_Frame* self);
 
 void Frame__gc_mark(py_Frame* self, c11_vector* p_stack);

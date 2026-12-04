@@ -16,19 +16,25 @@
 #include "tinypy/objects/exception.h"
 #include "tinypy/tinypy.h"
 
+#include "tinypy/interpreter/generator.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-/* Select the interpreter at build time. The register engine is the default. */
-#ifndef PK_ENABLE_REGVM
-#define PK_ENABLE_REGVM 1
+/*
+ * Line tracing (sys.settrace, the debugger, the line profiler) or an armed
+ * watchdog: the interpreter then checks every instruction and stays out of
+ * native code.
+ */
+static PK_INLINE bool reg_slow_checks(const VM* self) {
+#if PK_ENABLE_WATCHDOG
+    if(self->watchdog_info.max_reset_time > 0) return true;
 #endif
-
-#if PK_ENABLE_REGVM != 0 && PK_ENABLE_REGVM != 1
-#error "PK_ENABLE_REGVM must be 0 (stack) or 1 (register)"
-#endif
+    return self->trace_info.func != NULL;
+}
 
 static PK_INLINE bool reg_isnum(const py_TValue* v) {
     return v->type == tp_int || v->type == tp_float;
@@ -953,7 +959,7 @@ static PK_REGVM_COLD void reg_dump_code(const FuncDecl* decl, const RegCode* cod
 }
 
 RegCode* RegVM__ensure_code(FuncDecl* decl) {
-    if(decl == NULL || decl->type == FuncType_GENERATOR) return NULL;
+    if(decl == NULL) return NULL;
     if(decl->regcode_state == REGCODE_READY) return decl->regcode;
     if(decl->regcode_state == REGCODE_UNSUPPORTED) return NULL;
 
@@ -977,46 +983,68 @@ RegCode* RegVM__ensure_code(FuncDecl* decl) {
     return code;
 }
 
+RegCode* RegVM__ensure_exec_code(CodeObject* co) {
+    if(co->exec_regcode != NULL) return co->exec_regcode;
+    RegCode* code = RegCode__new();
+    if(code == NULL) return NULL;
+    RegLowerError error;
+    if(!RegCode__lower(code, co, &error)) {
+        RegCode__delete(code);
+        return NULL;
+    }
+    co->exec_regcode = code;
+    return code;
+}
+
 int RegVM__frame_slots(FuncDecl* decl) {
-#if PK_ENABLE_REGVM
+    /* An unlowerable body still gets its locals; running it raises. */
     RegCode* code = RegVM__ensure_code(decl);
     return code ? code->nregs : decl->code.nlocals;
-#else
-    /* Legacy mode does not lower functions or reserve register-only slots. */
-    return decl->code.nlocals;
-#endif
 }
 
 bool RegVM__can_run_frame(py_Frame* frame, RegCode** out_code) {
-#if PK_ENABLE_REGVM
-    if(frame == NULL || frame->is_locals_special) return false;
-    if(frame->p0 == NULL || frame->p0->type != tp_function) return false;
-    Function* fn = py_touserdata(frame->p0);
-    if(fn->cfunc != NULL || &fn->decl->code != frame->co) return false;
-    RegCode* code = RegVM__ensure_code(fn->decl);
+    if(frame == NULL || frame->p0 == NULL) return false;
+    RegCode* code;
+    if(frame->is_locals_special) {
+        /* Module, class-body or exec/eval code: registers start at p0. */
+        code = RegVM__ensure_exec_code((CodeObject*)frame->co);
+    } else {
+        if(frame->p0->type != tp_function) return false;
+        Function* fn = py_touserdata(frame->p0);
+        if(fn->cfunc != NULL || &fn->decl->code != frame->co) return false;
+        code = RegVM__ensure_code(fn->decl);
+    }
     if(code == NULL) return false;
     if(out_code) *out_code = code;
     return true;
-#else
-    (void)frame;
-    (void)out_code;
-    return false;
-#endif
 }
 
-bool RegVM__can_execute_now(VM* self, py_Frame* frame, RegCode** out_code) {
-#if PK_ENABLE_REGVM
-    if(self->trace_info.func != NULL) return false;
-#if PK_ENABLE_WATCHDOG
-    if(self->watchdog_info.max_reset_time > 0) return false;
-#endif
-    return RegVM__can_run_frame(frame, out_code);
-#else
-    (void)self;
-    (void)frame;
-    (void)out_code;
-    return false;
-#endif
+/*
+ * The top frame's code cannot be lowered (exhausted register space or invalid
+ * bytecode). Lower it again to report why, raise, and unwind the frame.
+ */
+static PK_REGVM_COLD FrameResult reg_cannot_run(VM* self, py_Frame* frame) {
+    RegLowerError error;
+    error.message[0] = '\0';
+    error.bytecode_ip = -1;
+    RegCode* code = RegCode__new();
+    if(code != NULL) {
+        if(frame->is_locals_special) {
+            (void)RegCode__lower(code, frame->co, &error);
+        } else if(frame->p0 != NULL && frame->p0->type == tp_function) {
+            (void)RegCode__lower_function(code, ((Function*)py_touserdata(frame->p0))->decl, &error);
+        }
+        RegCode__delete(code);
+    }
+    py_exception(tp_RuntimeError,
+                 "cannot execute '%s': %s",
+                 frame->co->name->data,
+                 error.message[0] ? error.message : "register lowering failed");
+    /* Point the traceback at the offending statement when the lowering knows it. */
+    int32_t ip = error.bytecode_ip >= 0 && error.bytecode_ip < frame->co->codes.length
+                     ? error.bytecode_ip
+                     : -1;
+    return RegVM__slow_error(self, frame, ip);
 }
 
 static bool reg_apply_jit_exit(VM* self,
@@ -1155,10 +1183,17 @@ static bool reg_binary(VM* self,
     return RegVM__slow_binary(op, out, lhs, rhs);
 }
 
-static FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc);
+static FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc, RegResume* resume);
 
 FrameResult RegVM__resume_frame(VM* self, RegCode* code, int32_t pc) {
-    return reg_run(self, code, pc);
+    return reg_run(self, code, pc, NULL);
+}
+
+FrameResult RegVM__resume_generator(VM* self, RegResume* resume) {
+    RegCode* code;
+    if(!RegVM__can_run_frame(self->top_frame, &code)) return reg_cannot_run(self, self->top_frame);
+    c11__rtassert(resume->pc >= 0 && resume->pc < code->code.length);
+    return reg_run(self, code, resume->pc, resume);
 }
 
 /*
@@ -1192,7 +1227,7 @@ static PK_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCod
                 *result = RegVM__slow_error(self, frame, frame->ip);
                 return true;
             }
-            *result = reg_run(self, rc, exit.resume_pc);
+            *result = reg_run(self, rc, exit.resume_pc, NULL);
             return true;
         default: c11__unreachable();
     }
@@ -1206,17 +1241,13 @@ static PK_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCod
 static PK_INLINE FrameResult reg_run_callee(VM* self) {
     py_Frame* frame = self->top_frame;
     const FuncDecl* decl = ((Function*)py_touserdata(frame->p0))->decl;
-    if(PK_REGVM_LIKELY(decl->regcode_state == REGCODE_READY && self->trace_info.func == NULL
-#if PK_ENABLE_WATCHDOG
-                       && self->watchdog_info.max_reset_time <= 0
-#endif
-                       )) {
+    if(PK_REGVM_LIKELY(decl->regcode_state == REGCODE_READY)) {
         RegCode* rc = decl->regcode;
         FrameResult result;
-        if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED &&
+        if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED && !reg_slow_checks(self) &&
            reg_enter_native(self, frame, rc, &result))
             return result;
-        return reg_run(self, rc, -1);
+        return reg_run(self, rc, -1, NULL);
     }
     return VM__run_top_frame(self);
 }
@@ -1245,7 +1276,6 @@ static PK_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TVal
         if(reg_call_cache_apply(self, frame_limit, &R[A], (uint8_t)B, (uint8_t)C, cache,
                                 &cached_result)) {
             if(profile_enabled) RegProfile__record_ic_hit(rc, here);
-            if(cached_result == RES_CALL) cached_result = reg_run_callee(self);
             self->stack.sp = frame_limit;
             if(cached_result == RES_ERROR) return false;
             c11__rtassert(cached_result == RES_RETURN);
@@ -1280,12 +1310,477 @@ static PK_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TVal
     memcpy(self->stack.sp, &R[A], (size_t)window * sizeof(py_TValue));
     self->stack.sp += window;
 
-    FrameResult res = VM__vectorcall(self, (uint16_t)B, (uint16_t)C, true);
-    if(res == RES_CALL) res = VM__run_top_frame(self);
+    FrameResult res = VM__vectorcall(self, (uint16_t)B, (uint16_t)C);
     self->stack.sp = frame_limit;
     if(res == RES_ERROR) return false;
     c11__rtassert(res == RES_RETURN);
     R[A] = self->last_retval;
+    return true;
+}
+
+/* `**kwargs` expansion: one (name, value) pair per string key. */
+static bool reg_unpack_kwargs(py_Ref key, py_Ref val, void* ctx) {
+    py_TValue** p = ctx;
+    if(!py_isstr(key)) return TypeError("keywords must be strings, not '%t'", key->type);
+    py_newint(*p, (uintptr_t)py_namev(py_tosv(key)));
+    (*p)[1] = *val;
+    (*p) += 2;
+    return true;
+}
+
+/*
+ * CALL_VARGS A, B (argc), C (kwargc): like CALL, but positional slots may hold
+ * `*x` and keyword values `**x` star wrappers. The expanded call is built
+ * directly on the value stack above the frame, so the number of expanded
+ * arguments is bounded only by the stack.
+ */
+static PK_REGVM_NOINLINE bool reg_exec_call_vargs(VM* self, py_TValue* R, py_TValue* frame_limit,
+                                                  unsigned A, unsigned B, unsigned C) {
+    if(self->heap.gc_enabled && self->heap.gc_counter >= self->heap.gc_threshold)
+        ManagedHeap__collect_hint(&self->heap);
+    const py_TValue* src = &R[A];
+    py_TValue* out = frame_limit;
+    py_TValue* const end = self->stack.end;
+    int argc = 0, kwargc = 0;
+    if(out + 2 > end) goto overflow;
+    *out++ = src[0];
+    *out++ = src[1];
+    /* Nothing below allocates GC objects until the stack pointer covers `out`. */
+    for(unsigned i = 0; i < B; i++) {
+        const py_TValue* v = &src[2 + i];
+        if(v->type != tp_star_wrapper) {
+            if(out >= end) goto overflow;
+            *out++ = *v;
+            argc++;
+            continue;
+        }
+        py_Ref args = py_getslot((py_Ref)v, 0);
+        py_TValue* p;
+        int length = pk_arrayview(args, &p);
+        if(length == -1) return TypeError("*args must be a list or tuple, got '%t'", args->type);
+        if(out + length > end) goto overflow;
+        memcpy(out, p, (size_t)length * sizeof(py_TValue));
+        out += length;
+        argc += length;
+    }
+    for(unsigned j = 0; j < C; j++) {
+        const py_TValue* kv = &src[2 + B + 2 * j];
+        if(kv[1].type != tp_star_wrapper) {
+            if(out + 2 > end) goto overflow;
+            out[0] = kv[0];
+            out[1] = kv[1];
+            out += 2;
+            kwargc++;
+            continue;
+        }
+        py_Ref kwargs = py_getslot((py_Ref)&kv[1], 0);
+        if(kwargs->type != tp_dict)
+            return TypeError("**kwargs must be a dict, got '%t'", kwargs->type);
+        int length = py_dict_len(kwargs);
+        if(out + 2 * length > end) goto overflow;
+        if(!py_dict_apply(kwargs, reg_unpack_kwargs, &out)) return false;
+        kwargc += length;
+    }
+    if(argc > UINT16_MAX || kwargc > UINT16_MAX) return TypeError("too many arguments in call");
+    self->stack.sp = out;
+    FrameResult res = VM__vectorcall(self, (uint16_t)argc, (uint16_t)kwargc);
+    self->stack.sp = frame_limit;
+    if(res == RES_ERROR) return false;
+    R[A] = self->last_retval;
+    return true;
+
+overflow:
+    py_exception(tp_RecursionError, "value stack overflow");
+    return false;
+}
+
+/* WITH_ENTER / WITH_EXIT: manager.__enter__() / manager.__exit__(), result in py_retval(). */
+static PK_REGVM_NOINLINE bool reg_with_call(VM* self, py_TValue* frame_limit, py_Ref manager,
+                                            py_Name name) {
+    self->stack.sp = frame_limit;
+    py_push(manager);
+    if(!py_pushmethod(name)) {
+        self->stack.sp = frame_limit;
+        return TypeError("'%t' object does not support the context manager protocol",
+                         manager->type);
+    }
+    bool ok = py_vectorcall(0, 0);
+    self->stack.sp = frame_limit;
+    return ok;
+}
+
+/* Record this frame in the in-flight exception's traceback at `source_ip`. */
+static PK_REGVM_COLD void reg_push_traceback(VM* self, py_Frame* frame, int32_t source_ip) {
+    frame->ip = source_ip;
+    assert(!py_isnil(&self->unhandled_exc));
+    py_BaseException__stpush(frame,
+                             &self->unhandled_exc,
+                             frame->co->src,
+                             Frame__lineno(frame),
+                             !frame->is_locals_special ? frame->co->name->data : NULL);
+}
+
+/*
+ * Per-instruction work while tracing or under a watchdog: line events and the
+ * timeout. Returns false with TimeoutError set.
+ */
+static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t source_ip) {
+    frame->ip = source_ip;
+    if(self->trace_info.func) {
+        Bytecode byte = c11__getitem(Bytecode, &frame->co->codes, source_ip);
+        bool is_virtual = byte.op == OP_RETURN_VALUE && byte.arg == BC_RETURN_VIRTUAL;
+        if(!is_virtual) {
+            SourceLocation loc = Frame__source_location(frame);
+            SourceLocation prev_loc = self->trace_info.prev_loc;
+            if(loc.lineno != prev_loc.lineno || loc.src != prev_loc.src) {
+                if(prev_loc.src) PK_DECREF(prev_loc.src);
+                PK_INCREF(loc.src);
+                self->trace_info.prev_loc = loc;
+                self->trace_info.func(frame, TRACE_EVENT_LINE);
+            }
+        }
+    }
+#if PK_ENABLE_WATCHDOG
+    if(self->watchdog_info.max_reset_time > 0) {
+        if(py_debugger_status() == 0 && clock() > self->watchdog_info.max_reset_time) {
+            self->watchdog_info.max_reset_time = 0;
+            return TimeoutError("watchdog timeout");
+        }
+    }
+#endif
+    return true;
+}
+
+/* LOAD_NAME: dynamic frame locals (dict or another frame's proxy), globals, builtins. */
+static PK_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name name, py_Ref out) {
+    switch(frame->locals->type) {
+        case tp_locals: {
+            py_Frame* noproxy = frame->locals->_ptr;
+            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
+            if(slot == NULL) break;
+            if(py_isnil(slot)) return UnboundLocalError(name);
+            *out = *slot;
+            return true;
+        }
+        case tp_dict: {
+            int res = py_dict_getitem(frame->locals, py_name2ref(name));
+            if(res == 1) {
+                *out = self->last_retval;
+                return true;
+            }
+            if(res == -1) return false;
+            break;
+        }
+        case tp_nil: break;
+        default: c11__unreachable();
+    }
+    int res = Frame__getglobal(frame, name);
+    if(res == 1) {
+        *out = self->last_retval;
+        return true;
+    }
+    if(res == -1) return false;
+    py_Ref tmp = py_getdict(self->builtins, name);
+    if(tmp != NULL) {
+        *out = *tmp;
+        return true;
+    }
+    return NameError(name);
+}
+
+static PK_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_Ref value) {
+    switch(frame->locals->type) {
+        case tp_locals: {
+            py_Frame* noproxy = frame->locals->_ptr;
+            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
+            if(slot == NULL) return UnboundLocalError(name);
+            *slot = *value;
+            return true;
+        }
+        case tp_dict: return py_dict_setitem(frame->locals, py_name2ref(name), value);
+        case tp_nil: return Frame__setglobal(frame, name, value);
+        default: c11__unreachable();
+    }
+}
+
+static PK_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
+    switch(frame->locals->type) {
+        case tp_locals: {
+            py_Frame* noproxy = frame->locals->_ptr;
+            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
+            if(slot == NULL || py_isnil(slot)) return UnboundLocalError(name);
+            py_newnil(slot);
+            return true;
+        }
+        case tp_dict: {
+            int res = py_dict_delitem(frame->locals, py_name2ref(name));
+            if(res == 1) return true;
+            if(res == 0) UnboundLocalError(name);
+            return false;
+        }
+        case tp_nil: {
+            int res = Frame__delglobal(frame, name);
+            if(res == 1) return true;
+            if(res == 0) NameError(name);
+            return false;
+        }
+        default: c11__unreachable();
+    }
+}
+
+/* LOAD_CLASS_GLOBAL: the class being defined, then globals, then builtins. */
+static PK_REGVM_COLD bool reg_load_class_global(VM* self, py_Frame* frame, py_Name name,
+                                                py_Ref out) {
+    if(self->curr_class) {
+        py_Ref tmp = py_getdict(self->curr_class, name);
+        if(tmp) {
+            *out = *tmp;
+            return true;
+        }
+    }
+    int res = Frame__getglobal(frame, name);
+    if(res == 1) {
+        *out = self->last_retval;
+        return true;
+    }
+    if(res == -1) return false;
+    py_Ref tmp = py_getdict(self->builtins, name);
+    if(tmp) {
+        *out = *tmp;
+        return true;
+    }
+    return NameError(name);
+}
+
+static PK_REGVM_COLD bool reg_import_path(VM* self, py_Ref path_object, py_Ref out) {
+    const char* path = py_tostr(path_object);
+    int res = py_import(path);
+    if(res == -1) return false;
+    if(res == 0) return ImportError("No module named '%s'", path);
+    *out = self->last_retval;
+    return true;
+}
+
+/* from <module> import * */
+static PK_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
+    NameDict* dict = PyObject__dict(module->_obj);
+    py_ItemRef all = NameDict__try_get(dict, __all__);
+    if(all) {
+        py_TValue* p;
+        int length = pk_arrayview(all, &p);
+        if(length == -1)
+            return TypeError("'__all__' must be a list or tuple, got '%t'", all->type);
+        for(int i = 0; i < length; i++) {
+            py_Name name = py_namev(py_tosv(p + i));
+            py_ItemRef value = NameDict__try_get(dict, name);
+            if(value == NULL) return ImportError("cannot import name '%n'", name);
+            if(!Frame__setglobal(frame, name, value)) return false;
+        }
+        return true;
+    }
+    for(int i = 0; i < dict->capacity; i++) {
+        NameDict_KV* kv = &dict->items[i];
+        if(kv->key == NULL) continue;
+        c11_sv name = py_name2sv(kv->key);
+        if(name.size == 0 || name.data[0] == '_') continue;
+        if(!Frame__setglobal(frame, kv->key, &kv->value)) return false;
+    }
+    return true;
+}
+
+/* BEGIN_CLASS: R[A] holds the base (or None) and becomes the new class. */
+static PK_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
+    py_Type base;
+    if(py_isnone(slot)) {
+        base = tp_object;
+    } else {
+        if(!py_checktype(slot, tp_type)) return false;
+        base = py_totype(slot);
+    }
+    py_TypeInfo* base_ti = pk_typeinfo(base);
+    if(base_ti->is_final) return TypeError("type '%t' is not an acceptable base type", base);
+    py_Type type = pk_newtypewithmode(name,
+                                      base,
+                                      frame->module,
+                                      NULL,
+                                      base_ti->is_python,
+                                      false,
+                                      frame->co->src->mode);
+    *slot = *py_tpobject(type);
+    self->curr_class = slot;
+    return true;
+}
+
+/* END_CLASS: bind the (possibly decorated) class and finish it. */
+static PK_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
+    if(!Frame__setglobal(frame, name, value)) return false;
+    if(py_istype(value, tp_type)) {
+        py_TypeInfo* ti = py_touserdata(value);
+        if(ti->base != tp_object) {
+            py_TypeInfo* base_ti = ti->base_ti;
+            if(base_ti->on_end_subclass) base_ti->on_end_subclass(ti);
+        }
+        py_TValue* slot_eq = py_getdict(&ti->self, __eq__);
+        py_TValue* slot_ne = py_getdict(&ti->self, __ne__);
+        if(slot_eq && !slot_ne)
+            return TypeError("'%n' implements '__eq__' but not '__ne__'", ti->name);
+    }
+    self->curr_class = NULL;
+    return true;
+}
+
+static PK_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, py_Ref hint) {
+    c11__rtassert(self->curr_class != NULL);
+    py_TypeInfo* ti = py_touserdata(self->curr_class);
+    if(py_isnil(&ti->annotations)) py_newdict(&ti->annotations);
+    return py_dict_setitem_by_str(&ti->annotations, py_name2str(name), hint);
+}
+
+/* BUILD_SET: set() then .add() each item, all on the value stack above the frame. */
+static PK_REGVM_COLD bool reg_build_set(VM* self, py_TValue* frame_limit, py_Ref out,
+                                        py_Ref begin, int count) {
+    self->stack.sp = frame_limit;
+    py_Ref set_type = py_getdict(self->builtins, py_name("set"));
+    assert(set_type != NULL);
+    py_push(set_type);
+    py_pushnil();
+    if(!py_vectorcall(0, 0)) goto fail;
+    py_push(py_retval());  // the set, rooted
+    py_Name id_add = py_name("add");
+    for(int i = 0; i < count; i++) {
+        py_push(py_peek(-1));
+        if(!py_pushmethod(id_add)) c11__abort("BUILD_SET: failed to load method 'add'");
+        py_push(begin + i);
+        if(!py_vectorcall(1, 0)) goto fail;
+    }
+    *out = *py_peek(-1);
+    self->stack.sp = frame_limit;
+    return true;
+fail:
+    self->stack.sp = frame_limit;
+    return false;
+}
+
+static PK_REGVM_COLD bool reg_set_add(VM* self, py_TValue* frame_limit, py_Ref set, py_Ref value) {
+    self->stack.sp = frame_limit;
+    py_push(set);
+    if(!py_pushmethod(py_name("add"))) c11__abort("SET_ADD: failed to load method 'add'");
+    py_push(value);
+    bool ok = py_vectorcall(1, 0);
+    self->stack.sp = frame_limit;
+    return ok;
+}
+
+static PK_REGVM_COLD bool reg_print_expr(VM* self, py_Ref value) {
+    if(self->callbacks.displayhook) return self->callbacks.displayhook(value);
+    if(value->type != tp_NoneType) {
+        if(!py_repr(value)) return false;
+        self->callbacks.print(py_tostr(&self->last_retval));
+        self->callbacks.print("\n");
+    }
+    return true;
+}
+
+/*
+ * EXCEPTION_MATCH: does the exception being handled match class(es) `spec`?
+ * Returns 1/0, or -1 with an exception set (the handled one is dropped).
+ */
+static PK_REGVM_COLD int reg_exception_match(py_Frame* frame, py_Ref spec) {
+    FrameExcInfo* info = Frame__top_exc_info(frame);
+    assert(info != NULL && !py_isnil(&info->exc));
+    bool ok = false;
+    bool has_invalid = false;
+    if(spec->type == tp_type) {
+        ok = py_isinstance(&info->exc, py_totype(spec));
+    } else if(spec->type == tp_tuple) {
+        int len = py_tuple_len(spec);
+        py_ObjectRef data = py_tuple_data(spec);
+        for(int i = 0; i < len; i++) {
+            if(data[i].type != tp_type) {
+                has_invalid = true;
+                break;
+            }
+        }
+        if(!has_invalid) {
+            for(int i = 0; i < len; i++) {
+                if(py_isinstance(&info->exc, py_totype(data + i))) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        has_invalid = true;
+    }
+    if(has_invalid) {
+        // raise first, so `py_raise` can chain `info->exc`, then drop it
+        TypeError("catching classes that do not inherit from BaseException is not allowed");
+        c11_vector__pop(&frame->exc_stack);
+        return -1;
+    }
+    return ok;
+}
+
+/* ASYNC_WITH_ENTER A, B: R[A..A+2] = __aexit__, manager, manager.__aenter__(). */
+static PK_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref manager) {
+    py_Ref enter = py_tpfindmagic(manager->type, __aenter__);
+    py_Ref exit = py_tpfindmagic(manager->type, __aexit__);
+    if(enter == NULL || exit == NULL) {
+        return TypeError("'%t' object does not support the asynchronous context manager protocol",
+                         manager->type);
+    }
+    py_TValue enter_fn = *enter;
+    out[1] = *manager;
+    out[0] = *exit;
+    if(!py_call(&enter_fn, 1, &out[1])) return false;
+    out[2] = self->last_retval;
+    return true;
+}
+
+/*
+ * ASYNC_WITH_EXIT A, B: R[A] = R[A](R[A + 1], type, exc, None) with the
+ * exception being handled (B = 1) or None. Arguments live on the value stack.
+ */
+static PK_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_TValue* frame_limit,
+                                              py_Ref base, bool with_exception) {
+    self->stack.sp = frame_limit;
+    py_StackRef args = self->stack.sp;
+    py_push(&base[1]);
+    if(with_exception) {
+        FrameExcInfo* info = Frame__top_exc_info(frame);
+        py_push(py_tpobject(info->exc.type));
+        py_push(&info->exc);
+    } else {
+        py_pushnone();
+        py_pushnone();
+    }
+    py_pushnone(); /* TinyPy exceptions do not expose traceback objects. */
+    py_TValue exit_fn = base[0];
+    bool ok = py_call(&exit_fn, 4, args);
+    self->stack.sp = frame_limit;
+    if(!ok) return false;
+    base[0] = self->last_retval;
+    return true;
+}
+
+static PK_REGVM_COLD bool reg_get_aiter(VM* self, py_Ref out, py_Ref value) {
+    py_Ref method = py_tpfindmagic(value->type, __aiter__);
+    if(method == NULL)
+        return TypeError("'%t' object does not support asynchronous iteration", value->type);
+    py_TValue fn = *method;
+    if(!py_call(&fn, 1, value)) return false;
+    if(py_tpfindmagic(self->last_retval.type, __anext__) == NULL)
+        return TypeError("__aiter__() returned a non-async-iterator");
+    *out = self->last_retval;
+    return true;
+}
+
+static PK_REGVM_COLD bool reg_get_anext(VM* self, py_Ref out, py_Ref iterator) {
+    py_Ref method = py_tpfindmagic(iterator->type, __anext__);
+    if(method == NULL) return TypeError("async iterator has no __anext__");
+    py_TValue fn = *method;
+    if(!py_call(&fn, 1, iterator)) return false;
+    *out = self->last_retval;
     return true;
 }
 
@@ -1817,32 +2312,36 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
     }
 }
 
-FrameResult VM__run_top_frame_reg(VM* self) {
-    RegCode* rc;
-    if(!RegVM__can_run_frame(self->top_frame, &rc)) return VM__run_top_frame_stack(self);
-    return reg_run(self, rc, -1);
-}
-
 /*
  * The top frame satisfies RegVM__can_run_frame() with body `rc`. A fresh call
  * passes start_pc = -1 (function-entry profiling and JIT entry); start_pc >= 0
  * continues a frame whose native code returned to the interpreter at that pc.
+ * `resume` is non-NULL exactly when a suspended generator/coroutine frame is
+ * resumed at resume->pc (== start_pc); YIELD and AWAIT report through it.
+ *
+ * Function frames keep their registers at frame->locals. Module, class-body
+ * and exec/eval frames (is_locals_special) hold a namespace in frame->locals,
+ * so their registers start at frame->p0.
  */
-static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc) {
+static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc,
+                                                         RegResume* resume) {
     py_Frame* frame = self->top_frame;
     if(PK_REGVM_UNLIKELY(self->recursion_depth >= self->max_recursion_depth)) {
         py_exception(tp_RecursionError, "maximum recursion depth exceeded");
         return RegVM__slow_error(self, frame, frame->ip);
     }
 
-    Function* current_fn = py_touserdata(frame->p0);
-    FuncDecl* decl = current_fn->decl;
-    py_TValue* R = frame->locals;
+    const bool special_frame = frame->is_locals_special;
+    Function* current_fn = special_frame ? NULL : py_touserdata(frame->p0);
+    FuncDecl* decl = special_frame ? NULL : current_fn->decl;
+    py_TValue* R = special_frame ? frame->p0 : frame->locals;
     py_TValue* frame_limit = R + rc->nregs;
     if(PK_REGVM_UNLIKELY(frame_limit > self->stack.end)) {
         py_exception(tp_RecursionError, "value stack overflow");
         return RegVM__slow_error(self, frame, frame->ip);
     }
+    /* A fresh module/exec frame's registers are uninitialized stack memory. */
+    if(special_frame && start_pc < 0) memset(R, 0, (size_t)rc->nregs * sizeof(py_TValue));
     self->stack.sp = frame_limit;
 
     RegBytecode* code = (RegBytecode*)rc->code.data;
@@ -1853,14 +2352,40 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     const py_Name* varnames = (const py_Name*)frame->co->varnames.data;
     FuncDecl_* func_decls = (FuncDecl_*)frame->co->func_decls.data;
     /*
-     * Entries and backedges are routed to the JIT whenever it is attached, but
-     * per-op feedback is collected only while this code is still cold: once it
-     * has been compiled (or rejected) the profile has served its purpose.
+     * Tracing or a watchdog makes every instruction take reg_slow_step(). It is
+     * re-read after CALL, through which Python code enables it; once on, it
+     * stays on for the rest of this activation (reg_slow_step() tolerates it
+     * being switched off again). Instead of a per-instruction flag test, slow
+     * mode drops pc_limit to 0 so the loop's existing pc bounds check diverts
+     * every instruction.
      */
-    const bool jit_enabled = self->regjit_hooks != NULL;
+    bool slow_checks = reg_slow_checks(self);
+    /*
+     * Entries and backedges are routed to the JIT whenever it is attached (and
+     * the body may be compiled), but per-op feedback is collected only while
+     * this code is still cold: once it has been compiled (or rejected) the
+     * profile has served its purpose.
+     */
+    bool jit_enabled = self->regjit_hooks != NULL && !rc->no_jit && !slow_checks;
     bool profile_enabled = jit_enabled && rc->function_jit_state == (uint8_t)REG_JIT_COLD;
     const int32_t code_length = rc->code.length;
+    int32_t pc_limit = slow_checks ? 0 : code_length;
     int32_t pc = start_pc < 0 ? 0 : start_pc;
+    int32_t here = pc;
+    RegBytecode inst;
+    RegOpcode op;
+    uint8_t A, B, C;
+
+    if(resume != NULL && resume->throwing && RBC_OP(code[pc]) != RBC_AWAIT) {
+        /*
+         * An exception thrown into a suspended frame is raised at its
+         * suspension point: the YIELD before pc, or the definition line when
+         * the frame never started. AWAIT instead forwards it to its iterator.
+         */
+        resume->throwing = false;
+        reg_push_traceback(self, frame, pc > 0 ? source_ip[pc - 1] : -1);
+        goto reg_unwind;
+    }
 
     if(jit_enabled && start_pc < 0) {
         if(profile_enabled && RegProfile__function_entry(rc))
@@ -1877,7 +2402,17 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     }
 
 #define REG_SYNC_IP() do { frame->ip = source_ip[here]; } while(0)
-#define REG_FAIL() do { return RegVM__slow_error(self, frame, source_ip[here]); } while(0)
+/*
+ * Unwind the in-flight exception: to a handler of this frame, else out of it.
+ * Without an active try region this is a tail call, keeping the shared
+ * unwinding block off the paths of code that never handles exceptions.
+ */
+#define REG_FAIL()                                                                                 \
+    do {                                                                                           \
+        if(PK_REGVM_LIKELY(frame->exc_stack.length == 0))                                          \
+            return RegVM__slow_error(self, frame, source_ip[here]);                                \
+        goto reg_fail;                                                                             \
+    } while(0)
 #define REG_BRANCH_TO(target_expr)                                                                 \
     do {                                                                                            \
         int32_t _target_pc = (target_expr);                                                         \
@@ -1900,6 +2435,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 #define REG_CASE(opcode) case opcode: reg_op_##opcode:
 #define REG_DISPATCH_NEXT()                                                                        \
     do {                                                                                           \
+        if(PK_REGVM_UNLIKELY(slow_checks)) goto reg_loop;                                          \
         here = pc;                                                                                 \
         inst = code[pc++];                                                                         \
         op = RBC_OP(inst);                                                                         \
@@ -2054,12 +2590,9 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     };
 #pragma GCC diagnostic pop
 #endif
-    int32_t here;
-    RegBytecode inst;
-    RegOpcode op;
-    uint8_t A, B, C;
-
-    while(PK_REGVM_LIKELY((uint32_t)pc < (uint32_t)code_length)) {
+reg_loop:
+    while(PK_REGVM_LIKELY((uint32_t)pc < (uint32_t)pc_limit)) {
+    reg_dispatch_one:
         here = pc;
         inst = code[pc++];
         op = RBC_OP(inst);
@@ -2103,13 +2636,18 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             REG_CASE(RBC_LOAD_NONLOCAL)
             REG_CASE(RBC_LOAD_NONLOCAL_IC)
                 if(!reg_exec_load_nonlocal(self, frame, rc, R, here, op, A, names[RBC_BX(inst)],
-                                           current_fn->closure == NULL, profile_enabled))
+                                           current_fn == NULL || current_fn->closure == NULL,
+                                           profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_LOAD_FUNCTION) {
                 REG_SYNC_IP();
                 FuncDecl_ decl = func_decls[RBC_BX(inst)];
+                if(PK_REGVM_UNLIKELY(decl->nested && frame->is_locals_special)) {
+                    RuntimeError("cannot create closure from special locals");
+                    REG_FAIL();
+                }
                 Function* fn = py_newobject(&R[A], tp_function, 0, sizeof(Function));
                 Function__ctor(fn, decl, frame->module, frame->globals);
                 if(decl->nested) {
@@ -2563,6 +3101,12 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
                 REG_SYNC_IP();
                 if(!reg_exec_call(self, rc, R, frame_limit, here, op, A, B, C, profile_enabled))
                     REG_FAIL();
+                /* The callee may have started tracing or armed a watchdog. */
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_LIST_APPEND)
@@ -2598,7 +3142,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             REG_CASE(RBC_RAISE)
                 REG_SYNC_IP();
                 if(B == 0) {
-                    /* Same steps as the stack interpreter's OP_RAISE. */
+                    /* raise X: instantiate a class, then require a BaseException. */
                     if(py_istype(&R[A], tp_type)) {
                         if(!py_tpcall(py_totype(&R[A]), 0, NULL)) REG_FAIL();
                         R[A] = self->last_retval;
@@ -2616,9 +3160,216 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
                 }
                 REG_FAIL();
 
+            /*************** exception handling ***************/
+            REG_CASE(RBC_BEGIN_TRY)
+                Frame__begin_try(frame, here + RBC_SBX(inst));
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_END_TRY)
+                c11_vector__pop(&frame->exc_stack);
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_HANDLE_EXCEPTION) {
+                FrameExcInfo* info = Frame__top_exc_info(frame);
+                assert(info != NULL && py_isnil(&info->exc));
+                info->exc = self->unhandled_exc;
+                py_newnil(&self->unhandled_exc);
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_EXCEPTION_MATCH) {
+                REG_SYNC_IP();
+                int matched = reg_exception_match(frame, &R[B]);
+                if(matched < 0) REG_FAIL();
+                py_newbool(&R[A], matched);
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_PUSH_EXCEPTION) {
+                FrameExcInfo* info = Frame__top_exc_info(frame);
+                assert(info != NULL && !py_isnil(&info->exc));
+                R[A] = info->exc;
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_RE_RAISE) {
+                /* HANDLE_EXCEPTION took the exception out of flight; put it back. */
+                assert(py_isnil(&self->unhandled_exc));
+                FrameExcInfo* info = Frame__top_exc_info(frame);
+                assert(info != NULL && !py_isnil(&info->exc));
+                self->unhandled_exc = info->exc;
+                c11_vector__pop(&frame->exc_stack);
+                goto reg_unwind;
+            }
+
+            /*************** suspension ***************/
+            REG_CASE(RBC_YIELD)
+                if(B) {
+                    py_newnone(&self->last_retval);
+                } else {
+                    self->last_retval = R[A];
+                }
+                REG_SYNC_IP();
+                resume->pc = pc;
+                resume->yielded = true;
+                return RES_YIELD;
+            REG_CASE(RBC_YIELD_RESUME)
+                R[A] = *resume->sent;
+                py_newnone(resume->sent);
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_GET_AWAITABLE)
+                REG_SYNC_IP();
+                if(!pk_getawaitable(&R[B])) REG_FAIL();
+                R[A] = self->last_retval;
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_AWAIT) {
+                REG_SYNC_IP();
+                bool throwing = resume->throwing;
+                resume->throwing = false;
+                int result = pk_resume_iterator(&R[A], resume->sent, throwing);
+                py_newnone(resume->sent);
+                if(result < 0) REG_FAIL();
+                if(result) {
+                    /* The delegate suspended: resume by re-entering this AWAIT. */
+                    resume->pc = here;
+                    resume->yielded = false;
+                    return RES_YIELD;
+                }
+                R[A] = self->last_retval;
+                if(py_isnil(&R[A])) py_newnone(&R[A]);
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_GET_AITER)
+                REG_SYNC_IP();
+                if(!reg_get_aiter(self, &R[A], &R[B])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_GET_ANEXT)
+                REG_SYNC_IP();
+                if(!reg_get_anext(self, &R[A], &R[B])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_END_ASYNC_FOR) {
+                FrameExcInfo* info = Frame__top_exc_info(frame);
+                assert(info != NULL && !py_isnil(&info->exc));
+                if(!py_isinstance(&info->exc, tp_StopAsyncIteration)) {
+                    self->unhandled_exc = info->exc;
+                    c11_vector__pop(&frame->exc_stack);
+                    goto reg_unwind;
+                }
+                c11_vector__pop(&frame->exc_stack);
+                pc = here + RBC_SBX(inst);
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_ASYNC_WITH_ENTER)
+                REG_SYNC_IP();
+                if(!reg_async_with_enter(self, &R[A], &R[B])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_ASYNC_WITH_EXIT)
+                REG_SYNC_IP();
+                if(!reg_async_with_exit(self, frame, frame_limit, &R[A], B != 0)) REG_FAIL();
+                REG_DISPATCH_NEXT();
+
+            /*************** module, class body and exec/eval code ***************/
+            REG_CASE(RBC_PRINT_EXPR)
+                REG_SYNC_IP();
+                if(!reg_print_expr(self, &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_LOAD_NAME)
+                REG_SYNC_IP();
+                if(!reg_load_name(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_STORE_NAME)
+                REG_SYNC_IP();
+                if(!reg_store_name(frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_DELETE_NAME)
+                REG_SYNC_IP();
+                if(!reg_delete_name(frame, names[RBC_BX(inst)])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_LOAD_CLASS_GLOBAL)
+                REG_SYNC_IP();
+                if(!reg_load_class_global(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_IMPORT_PATH)
+                REG_SYNC_IP();
+                if(!reg_import_path(self, (py_Ref)&consts[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_IMPORT_STAR)
+                REG_SYNC_IP();
+                if(!reg_import_star(frame, &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_BEGIN_CLASS)
+                REG_SYNC_IP();
+                if(!reg_begin_class(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_END_CLASS)
+                REG_SYNC_IP();
+                if(!reg_end_class(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_STORE_CLASS_ATTR)
+                c11__rtassert(self->curr_class != NULL);
+                /* R[A] can be a function, classmethod or custom decorator. */
+                py_setdict(self->curr_class, names[RBC_BX(inst)], &R[A]);
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_ADD_CLASS_ANNOTATION)
+                REG_SYNC_IP();
+                if(!reg_add_class_annotation(self, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+
+            /*************** sets, star arguments, with ***************/
+            REG_CASE(RBC_BUILD_SET)
+                REG_SYNC_IP();
+                if(!reg_build_set(self, frame_limit, &R[A], &R[B], C)) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_SET_ADD)
+                REG_SYNC_IP();
+                if(!reg_set_add(self, frame_limit, &R[A], &R[B])) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_UNARY_STAR) {
+                py_TValue value = R[B];
+                int* level = py_newobject(&R[A], tp_star_wrapper, 1, sizeof(int));
+                *level = C;
+                py_setslot(&R[A], 0, &value);
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_CALL_VARGS)
+                REG_SYNC_IP();
+                if(!reg_exec_call_vargs(self, R, frame_limit, A, B, C)) REG_FAIL();
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_WITH_ENTER)
+                REG_SYNC_IP();
+                if(!reg_with_call(self, frame_limit, &R[B], __enter__)) REG_FAIL();
+                R[A] = self->last_retval;
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_WITH_EXIT)
+                REG_SYNC_IP();
+                if(!reg_with_call(self, frame_limit, &R[A], __exit__)) REG_FAIL();
+                REG_DISPATCH_NEXT();
+
             default: c11__unreachable();
         }
     }
+    if((uint32_t)pc < (uint32_t)code_length) {
+        /* Slow mode (pc_limit == 0): trace/watchdog step, then run the instruction. */
+        here = pc;
+        if(!reg_slow_step(self, frame, source_ip[here])) REG_FAIL();
+        goto reg_dispatch_one;
+    }
+    c11__abort("register bytecode fell off the end without RETURN");
+
+reg_fail:
+    reg_push_traceback(self, frame, source_ip[here]);
+reg_unwind:
+    /* Already recorded in the traceback (or re-raised): find a handler. */
+    self->curr_function = NULL;
+    if(frame->exc_stack.length > 0) {
+        int32_t handler = Frame__find_handler(frame, &self->unhandled_exc);
+        if(handler >= 0) {
+            self->stack.sp = frame_limit;
+            pc = handler;
+            goto reg_loop;
+        }
+    }
+    return RegVM__unwind_frame(self, frame);
 
 #undef REG_CASE
 #undef REG_DISPATCH_NEXT
@@ -2626,13 +3377,11 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 #undef REG_BRANCH_TO
 #undef REG_FAIL
 #undef REG_SYNC_IP
-    c11__abort("register bytecode fell off the end without RETURN");
 }
 
 FrameResult VM__run_top_frame(VM* self) {
-#if PK_ENABLE_REGVM
     RegCode* code;
-    if(RegVM__can_execute_now(self, self->top_frame, &code)) return reg_run(self, code, -1);
-#endif
-    return VM__run_top_frame_stack(self);
+    if(PK_REGVM_UNLIKELY(!RegVM__can_run_frame(self->top_frame, &code)))
+        return reg_cannot_run(self, self->top_frame);
+    return reg_run(self, code, -1, NULL);
 }
