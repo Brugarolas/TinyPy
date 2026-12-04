@@ -81,7 +81,7 @@ def bundle_windows_dlls(exe, toolchain, arch):
 
 def verify(exe, target, logs):
     env = os.environ.copy()
-    for key in ('TINYPY_JIT_STATS', 'TINYPY_JIT_TRACE', 'TINYPY_JIT_PERFMAP', 'TINYPY_REGVM_DUMP'):
+    for key in ('TINYPY_JIT_STATS', 'TINYPY_JIT_TRACE', 'TINYPY_JIT_PERFMAP', 'TINYPY_REGVM_DUMP', 'TINYPY_REGVM_OPSTATS'):
         env.pop(key, None)
     if target == 'windows':
         # A compiler installation on PATH must not hide a missing packaged DLL.

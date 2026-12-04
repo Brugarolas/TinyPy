@@ -46,6 +46,10 @@ typedef struct RegBuilder {
     uint16_t max_reg_plus_one;
 
     int32_t source_ip;
+    /* The previous instruction stored R[stored_global_reg] into global `stored_global_name`. */
+    int32_t stored_global_ip;
+    uint16_t stored_global_name;
+    uint16_t stored_global_reg;
     uint16_t last_def;
     int32_t last_def_code_index;
     bool last_def_retargetable;
@@ -879,13 +883,82 @@ static RegOpcode binary_reg_opcode(Opcode op, uint16_t arg) {
     }
 }
 
+/*
+ * Result register for an operation that reads its operands before writing
+ * its result: the lowest operand that is a temporary no longer on the stack
+ * (so `t = a - 1` feeding a call window needs no copy), else a fresh one.
+ */
+static bool result_reg(RegBuilder* b, uint16_t x, uint16_t y, uint16_t* out) {
+    uint16_t best = UINT16_MAX;
+    if(x >= b->temp_base && count_stack_reg(b, x) == 0) best = x;
+    if(y != UINT16_MAX && y >= b->temp_base && y < best && count_stack_reg(b, y) == 0) best = y;
+    if(best != UINT16_MAX) {
+        *out = best;
+        return true;
+    }
+    return alloc_temp(b, out);
+}
+
 static bool emit_binary(RegBuilder* b, Opcode op, uint16_t arg) {
     uint16_t rhs, lhs, dst;
-    if(!vpop(b, &rhs) || !vpop(b, &lhs) || !alloc_temp(b, &dst)) return false;
+    if(!vpop(b, &rhs) || !vpop(b, &lhs) || !result_reg(b, lhs, rhs, &dst)) return false;
     RegOpcode rop = binary_reg_opcode(op, arg);
     if(rop == RBC_NOP) return false;
     if(!emit_def(b, RBC_ABC(rop, dst, lhs, rhs), dst, true)) return false;
     return vpush(b, dst);
+}
+
+/*
+ * Build the window in place when the stack already holds it: the first entry
+ * is a temporary r and every entry i is either r + i itself (and nowhere else
+ * on the stack, since the consumer may overwrite its window) or is copied
+ * into r + i, which must be a free temporary. No source may sit inside the
+ * window at another position, so the copies never clobber a pending source.
+ * Calls and literals then reuse the registers their operands were evaluated
+ * into instead of copying every operand.
+ */
+static bool gather_window_in_place(RegBuilder* b, int32_t start, uint16_t count,
+                                   uint16_t* out_base) {
+    const uint16_t r = b->vstack[start];
+    if(r < b->temp_base || (uint32_t)r + count > REG_MAX_REGISTERS) return false;
+    for(uint16_t i = 0; i < count; i++) {
+        const uint16_t reg = (uint16_t)(r + i), src = b->vstack[start + i];
+        if(src == reg) {
+            if(count_stack_reg(b, reg) != 1) return false;
+        } else {
+            if(temp_is_busy(b, reg)) return false;
+            if(src >= r && src < r + count) return false;
+        }
+    }
+    for(uint16_t i = 0; i < count; i++) {
+        const uint16_t reg = (uint16_t)(r + i), src = b->vstack[start + i];
+        if(src == reg) continue;
+        temp_mark_busy(b, reg);
+        if(!emit_move(b, reg, src)) return false;
+    }
+    if((uint32_t)r + count > b->max_reg_plus_one) b->max_reg_plus_one = (uint16_t)(r + count);
+    *out_base = r;
+    return true;
+}
+
+/*
+ * Destination of an in-place instruction (A is both its input and output)
+ * whose input `src` was just popped: `src` itself when it is a temporary no
+ * longer referenced by the stack and the next width - 1 registers are free;
+ * otherwise a fresh range with `src` copied into its first register.
+ */
+static bool inplace_dest(RegBuilder* b, uint16_t src, uint16_t width, uint16_t* out) {
+    bool reuse = src >= b->temp_base && (uint32_t)src + width <= REG_MAX_REGISTERS &&
+                 count_stack_reg(b, src) == 0;
+    for(uint16_t k = 1; reuse && k < width; k++) reuse = !temp_is_busy(b, (uint32_t)src + k);
+    if(reuse) {
+        for(uint16_t k = 1; k < width; k++) temp_mark_busy(b, (uint32_t)src + k);
+        if((uint32_t)src + width > b->max_reg_plus_one) b->max_reg_plus_one = (uint16_t)(src + width);
+        *out = src;
+        return true;
+    }
+    if(!alloc_range(b, width, out)) return false;
+    return emit_move(b, *out, src);
 }
 
 static bool gather_window(RegBuilder* b,
@@ -896,6 +969,8 @@ static bool gather_window(RegBuilder* b,
         *out_base = 0;
         return true;
     }
+    if(gather_window_in_place(b, start, count, out_base)) return true;
+    if(b->error && b->error->status != REG_LOWER_OK) return false;
     uint16_t base;
     if(!alloc_range(b, count, &base)) return false;
     for(uint16_t i = 0; i < count; i++) {
@@ -972,6 +1047,15 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_LOAD_CLASS_GLOBAL:
         case OP_IMPORT_PATH:
         case OP_BUILD_BYTES: {
+            /*
+             * `x = ...` directly followed by a read of `x` (module-level loops
+             * keep their variables global): the stored register still holds
+             * the value, nothing ran in between.
+             */
+            if(op == OP_LOAD_GLOBAL && b->stored_global_ip == b->source_ip - 1 &&
+               b->stored_global_name == bc->arg && !b->analysis.leader[b->source_ip]) {
+                return vpush(b, b->stored_global_reg);
+            }
             uint16_t dst;
             if(!alloc_temp(b, &dst)) return false;
             RegBytecode inst;
@@ -1015,7 +1099,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
                 return false;
             }
             uint16_t dst;
-            if(!alloc_temp(b, &dst) || !emit_move(b, dst, object)) return false;
+            if(!inplace_dest(b, object, 1, &dst)) return false;
             /* In-place: A is both input and output, so its def cannot be retargeted. */
             if(!emit_def(b, RBC_ABX(RBC_LOAD_ATTR, dst, bc->arg), dst, false)) return false;
             return vpush(b, dst);
@@ -1023,8 +1107,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_LOAD_METHOD: {
             uint16_t object, base;
-            if(!vpop(b, &object) || !alloc_range(b, 2, &base)) return false;
-            if(!emit_move(b, base, object)) return false;
+            if(!vpop(b, &object) || !inplace_dest(b, object, 2, &base)) return false;
             if(!emit_def(b, RBC_ABX(RBC_LOAD_METHOD, base, bc->arg), base, false)) return false;
             if(!vpush(b, base)) return false;
             return vpush(b, (uint16_t)(base + 1));
@@ -1044,6 +1127,11 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_ADD_CLASS_ANNOTATION: {
             uint16_t value;
             if(!vpop(b, &value)) return false;
+            if(op == OP_STORE_GLOBAL) {
+                b->stored_global_ip = b->source_ip;
+                b->stored_global_name = bc->arg;
+                b->stored_global_reg = value;
+            }
             RegOpcode rop = op == OP_STORE_GLOBAL      ? RBC_STORE_GLOBAL
                             : op == OP_STORE_NAME      ? RBC_STORE_NAME
                             : op == OP_END_CLASS       ? RBC_END_CLASS
@@ -1107,19 +1195,18 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_STORE_ATTR:
         case OP_STORE_SELF_ATTR: {
-            uint16_t object, value, base;
+            // STORE_ATTR A, Bx reads the window [value, object] = R[A], R[A + 1]
             if(op == OP_STORE_SELF_ATTR) {
-                object = 0;
-                if(!vpop(b, &value)) return false;
+                if(b->vdepth < 1) return false;
                 if((b->analysis.bound_in[b->source_ip] & UINT64_C(1)) == 0) {
                     if(!emit_raw(b, RBC_ABC(RBC_CHECK_BOUND, 0, 0, 0))) return false;
                 }
-            } else {
-                if(!vpop(b, &object) || !vpop(b, &value)) return false;
+                if(!vpush(b, 0)) return false;  // self, as if it had been pushed
             }
-            if(!alloc_range(b, 2, &base)) return false;
-            if(!emit_move(b, base, value) || !emit_move(b, (uint16_t)(base + 1), object))
-                return false;
+            if(b->vdepth < 2) return false;
+            uint16_t base;
+            if(!gather_window(b, b->vdepth - 2, 2, &base)) return false;
+            b->vdepth -= 2;
             return emit_raw(b, RBC_ABX(RBC_STORE_ATTR, base, bc->arg));
         }
 
@@ -1148,8 +1235,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_BUILD_IMAG: {
             uint16_t value, dst;
-            if(!vpop(b, &value) || !alloc_temp(b, &dst) || !emit_move(b, dst, value))
-                return false;
+            if(!vpop(b, &value) || !inplace_dest(b, value, 1, &dst)) return false;
             /* In-place: A is both input and output, so its def cannot be retargeted. */
             if(!emit_def(b, RBC_ABC(RBC_BUILD_IMAG, dst, 0, 0), dst, false)) return false;
             return vpush(b, dst);
@@ -1206,7 +1292,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_UNARY_INVERT:
         case OP_GET_ITER: {
             uint16_t src, dst;
-            if(!vpop(b, &src) || !alloc_temp(b, &dst)) return false;
+            if(!vpop(b, &src) || !result_reg(b, src, UINT16_MAX, &dst)) return false;
             RegOpcode rop = op == OP_UNARY_NEGATIVE ? RBC_NEG
                               : op == OP_UNARY_NOT   ? RBC_NOT
                               : op == OP_UNARY_INVERT ? RBC_INVERT
@@ -1217,7 +1303,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_FORMAT_STRING: {
             uint16_t src, dst;
-            if(!vpop(b, &src) || !alloc_temp(b, &dst) || !emit_move(b, dst, src)) return false;
+            if(!vpop(b, &src) || !inplace_dest(b, src, 1, &dst)) return false;
             /* In-place: A is both input and output, so its def cannot be retargeted. */
             if(!emit_def(b, RBC_ABX(RBC_FORMAT_STRING, dst, bc->arg), dst, false)) return false;
             return vpush(b, dst);
@@ -1290,9 +1376,22 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_POP_JUMP_IF_FALSE:
         case OP_POP_JUMP_IF_TRUE: {
-            if(!materialize_stack(b)) return false;
+            /*
+             * The branch pops the condition on both edges, so only the stack
+             * below it must be canonical at the targets. Copy the condition
+             * aside first if materializing would overwrite its register.
+             */
             uint16_t cond;
             if(!vpop(b, &cond)) return false;
+            for(int32_t i = 0; i < b->vdepth; i++) {
+                if(cond == (uint16_t)(b->stack_base + i) && b->vstack[i] != cond) {
+                    uint16_t tmp;
+                    if(!alloc_temp(b, &tmp) || !emit_move(b, tmp, cond)) return false;
+                    cond = tmp;
+                    break;
+                }
+            }
+            if(!materialize_stack(b)) return false;
             RegOpcode rop = op == OP_POP_JUMP_IF_FALSE ? RBC_JUMP_IF_FALSE : RBC_JUMP_IF_TRUE;
             return emit_patch(b,
                               RBC_ASBX(rop, cond, 0),
@@ -1373,7 +1472,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_AWAIT:
         case OP_YIELD_FROM: {
             uint16_t src, dst;
-            if(!vpop(b, &src) || !alloc_temp(b, &dst) || !emit_move(b, dst, src)) return false;
+            if(!vpop(b, &src) || !inplace_dest(b, src, 1, &dst)) return false;
             b->out->suspendable = true;
             if(!emit_def(b, RBC_ABC(RBC_AWAIT, dst, 0, 0), dst, false)) return false;
             return vpush(b, dst);
@@ -1528,6 +1627,7 @@ static bool lower_impl(RegCode* out,
     b.temp_base = (uint16_t)(co->nlocals + analysis.max_stack);
     b.max_reg_plus_one = b.temp_base;
     b.last_def_code_index = -1;
+    b.stored_global_ip = -2;
     out->temp_base = b.temp_base;
 
     const Bytecode* codes = (const Bytecode*)co->codes.data;
@@ -1703,6 +1803,13 @@ static void mark_jump_targets(const RegCode* code, uint8_t* target) {
             case RBC_END_ASYNC_FOR:
                 dst = pc + RBC_SBX(inst);
                 break;
+            case RBC_CMP_BRANCH:
+            case RBC_CMP_I8_BRANCH:
+                if(pc + 1 < code->code.length) {
+                    const RegBytecode ext = c11__getitem(RegBytecode, &code->code, pc + 1);
+                    dst = pc + 1 + RBC_SBX(ext);
+                }
+                break;
             default: break;
         }
         if(dst >= 0 && dst < code->code.length) target[dst] = 1;
@@ -1779,6 +1886,55 @@ static bool writes_a_only(RegOpcode op) {
     }
 }
 
+static bool is_relative_jump(RegOpcode op);
+
+/*
+ * ABx / AsBx encodings: B and C hold a pool index, a constant or a branch
+ * offset, so only A (plus A + 1 for the two-register forms) names registers.
+ */
+static int bx_register_count(RegOpcode op) {
+    if(is_relative_jump(op)) return 1;
+    switch(op) {
+        case RBC_LOAD_CONST:
+        case RBC_LOAD_I16:
+        case RBC_LOAD_NAME_INT:
+        case RBC_LOAD_GLOBAL:
+        case RBC_LOAD_GLOBAL_IC:
+        case RBC_LOAD_NONLOCAL:
+        case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_FUNCTION:
+        case RBC_LOAD_ATTR:
+        case RBC_LOAD_ATTR_IC:
+        case RBC_STORE_GLOBAL:
+        case RBC_DELETE_FAST:
+        case RBC_DELETE_GLOBAL:
+        case RBC_DELETE_ATTR:
+        case RBC_BUILD_BYTES:
+        case RBC_FORMAT_STRING:
+        case RBC_LOAD_NAME:
+        case RBC_STORE_NAME:
+        case RBC_DELETE_NAME:
+        case RBC_LOAD_CLASS_GLOBAL:
+        case RBC_IMPORT_PATH:
+        case RBC_BEGIN_CLASS:
+        case RBC_END_CLASS:
+        case RBC_STORE_CLASS_ATTR:
+        case RBC_ADD_CLASS_ANNOTATION: return 1;
+        case RBC_LOAD_METHOD:
+        case RBC_LOAD_METHOD_IC:
+        case RBC_STORE_ATTR:
+        case RBC_STORE_ATTR_IC: return 2;
+        default: return 0; /* ABC: A, B and C may all be registers */
+    }
+}
+
+/* Does `inst` name register `reg` at all (read or write)? Conservative for ABC forms. */
+static bool names_register(RegBytecode inst, uint8_t reg) {
+    const int bx_regs = bx_register_count(RBC_OP(inst));
+    if(bx_regs == 0) return RBC_A(inst) == reg || RBC_B(inst) == reg || RBC_C(inst) == reg;
+    return reg >= RBC_A(inst) && reg < RBC_A(inst) + bx_regs;
+}
+
 static bool temp_has_later_block_use(const RegCode* code,
                                      const uint8_t* target,
                                      int32_t first_pc,
@@ -1789,10 +1945,10 @@ static bool temp_has_later_block_use(const RegCode* code,
         RegBytecode inst = words[pc];
         RegOpcode op = RBC_OP(inst);
         /* Temporaries are recycled within a block: a redefinition ends the search. */
-        if(writes_a_only(op) && RBC_A(inst) == temp && RBC_B(inst) != temp &&
-           RBC_C(inst) != temp)
+        if(writes_a_only(op) && RBC_A(inst) == temp &&
+           (bx_register_count(op) != 0 || (RBC_B(inst) != temp && RBC_C(inst) != temp)))
             return false;
-        if(RBC_A(inst) == temp || RBC_B(inst) == temp || RBC_C(inst) == temp) return true;
+        if(names_register(inst, temp)) return true;
         if(is_reg_control_terminator(op)) break;
     }
     return false;
@@ -1825,7 +1981,8 @@ static void optimize_superinstructions(RegCode* code) {
         const uint8_t tmp = RBC_A(move), src = RBC_B(move);
         uint8_t b = RBC_B(use), c = RBC_C(use);
         if(b != tmp && (!binary || c != tmp)) continue;
-        if(temp_has_later_block_use(code, target, next + 1, tmp)) continue;
+        /* A use that overwrites tmp itself ends its old value (it reads before writing). */
+        if(RBC_A(use) != tmp && temp_has_later_block_use(code, target, next + 1, tmp)) continue;
         if(b == tmp) b = src;
         if(binary && c == tmp) c = src;
         words[next] = RBC_ABC(op, RBC_A(use), b, c);
@@ -1869,7 +2026,7 @@ static void optimize_superinstructions(RegCode* code) {
         }
 
         if(folded == RBC_NOP) continue;
-        if(temp_has_later_block_use(code, target, pc + 2, tmp)) continue;
+        if(RBC_A(use) != tmp && temp_has_later_block_use(code, target, pc + 2, tmp)) continue;
         words[pc] = RBC_ABC(RBC_NOP, 0, 0, 0);
         words[pc + 1] = RBC_ABC(folded, RBC_A(use), other, (uint8_t)(int8_t)imm);
         code->superinstruction_count++;
@@ -1928,6 +2085,135 @@ static void optimize_superinstructions(RegCode* code) {
     }
 
     py_free(target);
+}
+
+/* Opcodes whose sBx is a branch offset relative to their own pc. */
+static bool is_relative_jump(RegOpcode op) {
+    switch(op) {
+        case RBC_FOR_ITER:
+        case RBC_FOR_GENERATOR:
+        case RBC_FOR_ARRAY2D:
+        case RBC_FOR_LIST:
+        case RBC_FOR_TUPLE:
+        case RBC_FOR_DICT:
+        case RBC_FOR_RANGE:
+        case RBC_FOR_STR:
+        case RBC_JUMP:
+        case RBC_JUMP_IF_FALSE:
+        case RBC_JUMP_IF_TRUE:
+        case RBC_JUMP_IF_TRUE_OR_POP:
+        case RBC_JUMP_IF_FALSE_OR_POP:
+        case RBC_SHORTCUT_IF_FALSE_OR_POP:
+        case RBC_JUMP_IF_NOT_MATCH:
+        case RBC_BEGIN_TRY:
+        case RBC_END_ASYNC_FOR: return true;
+        default: return false;
+    }
+}
+
+/*
+ * A conditional branch that falls through into an unconditional JUMP:
+ *     if cond goto T; goto L      =>      if !cond goto L; goto T
+ * A loop body ending in an `if` that leaves the loop (`if x % i == 0: return`)
+ * then branches back to the loop header directly and the JUMP leaves the hot
+ * path. Only the branch sense flips, never the comparison, so NaN operands
+ * keep their behavior. A JUMP that is itself a branch target stays put.
+ */
+static void invert_branches_over_jumps(RegCode* code) {
+    const int32_t n = code->code.length;
+    if(n < 2) return;
+    uint8_t* target = py_malloc((size_t)n);
+    if(target == NULL) return;
+    mark_jump_targets(code, target);
+    RegBytecode* words = (RegBytecode*)code->code.data;
+    for(int32_t pc = 0; pc + 1 < n; pc++) {
+        const RegBytecode inst = words[pc];
+        const RegOpcode op = RBC_OP(inst);
+        const bool fused = op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH;
+        if(!fused && op != RBC_JUMP_IF_FALSE && op != RBC_JUMP_IF_TRUE) continue;
+        /* The branch offset is relative to `base`: the payload word for fused branches. */
+        const int32_t base = fused ? pc + 1 : pc;
+        const RegBytecode encoded = words[base];
+        const int32_t jpc = fused ? pc + 2 + RBC_A(encoded) : pc + 1;
+        if(jpc >= n || target[jpc] || RBC_OP(words[jpc]) != RBC_JUMP) continue;
+        const int32_t taken = base + RBC_SBX(encoded);
+        const int32_t loop = jpc + RBC_SBX(words[jpc]);
+        const int32_t to_loop = loop - base, to_taken = taken - jpc;
+        if(to_loop < INT16_MIN || to_loop > INT16_MAX || to_taken < INT16_MIN || to_taken > INT16_MAX)
+            continue;
+        if(fused) {
+            words[pc] = RBC_ABC(op, RBC_A(inst), RBC_B(inst), RBC_C(inst) ^ REG_CMP_BRANCH_TRUE);
+            words[base] = RBC_ASBX(RBC_SUPER_DATA, RBC_A(encoded), to_loop);
+        } else {
+            RegOpcode flipped = op == RBC_JUMP_IF_FALSE ? RBC_JUMP_IF_TRUE : RBC_JUMP_IF_FALSE;
+            words[pc] = RBC_ASBX(flipped, RBC_A(inst), to_loop);
+        }
+        /* Falling into the old taken target needs no jump at all. */
+        words[jpc] = to_taken == 1 ? RBC_ABC(RBC_NOP, 0, 0, 0) : RBC_ASBX(RBC_JUMP, 0, to_taken);
+        code->superinstruction_count++;
+        pc = jpc;
+    }
+    py_free(target);
+}
+
+/*
+ * Drop the NOPs left by the peepholes: each one still costs a dispatch.
+ * Branches into a removed NOP land on the next kept instruction; fused
+ * compare-branches lose the NOP words they used to skip.
+ */
+static void compact_nops(RegCode* code) {
+    const int32_t n = code->code.length;
+    RegBytecode* words = (RegBytecode*)code->code.data;
+    int32_t* source = (int32_t*)code->source_ip.data;
+    int32_t* map = py_malloc((size_t)(n + 1) * sizeof(int32_t));
+    if(map == NULL) return;
+    int32_t kept = 0;
+    for(int32_t pc = 0; pc < n; pc++) {
+        map[pc] = kept;
+        if(RBC_OP(words[pc]) != RBC_NOP) kept++;
+    }
+    map[n] = kept;
+    if(kept == n) {
+        py_free(map);
+        return;
+    }
+    /* Every branch target must survive as a real instruction (never the end). */
+    for(int32_t pc = 0; pc < n; pc++) {
+        const RegOpcode op = RBC_OP(words[pc]);
+        int32_t t = -1;
+        if(is_relative_jump(op)) t = pc + RBC_SBX(words[pc]);
+        if((op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) && pc + 1 < n)
+            t = pc + 1 + RBC_SBX(words[pc + 1]);
+        if(t >= 0 && (t > n || map[t] >= kept)) {
+            py_free(map);
+            return;
+        }
+    }
+    for(int32_t pc = 0; pc < n; pc++) {
+        const RegBytecode inst = words[pc];
+        const RegOpcode op = RBC_OP(inst);
+        const int32_t at = map[pc];
+        if(is_relative_jump(op)) {
+            const int32_t t = map[pc + RBC_SBX(inst)];
+            words[pc] = RBC_ASBX(op, RBC_A(inst), t - at);
+        } else if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) {
+            const RegBytecode ext = words[pc + 1];
+            const int32_t t = map[pc + 1 + RBC_SBX(ext)];
+            const int32_t fallthrough = map[pc + 2 + RBC_A(ext)];
+            words[pc + 1] = RBC_ASBX(RBC_SUPER_DATA, fallthrough - (at + 2), t - (at + 1));
+            pc++; /* the payload is kept right after its branch */
+        }
+    }
+    int32_t out = 0;
+    for(int32_t pc = 0; pc < n; pc++) {
+        if(RBC_OP(words[pc]) == RBC_NOP) continue;
+        words[out] = words[pc];
+        source[out] = source[pc];
+        out++;
+    }
+    code->code.length = out;
+    code->source_ip.length = out;
+    py_free(map);
 }
 
 static void init_runtime_sites(RegCode* code) {
@@ -2003,6 +2289,8 @@ bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError
     if(!RegCode__verify(code, co, error)) return false;
     code->superinstruction_count = 0;
     optimize_superinstructions(code);
+    invert_branches_over_jumps(code);
+    compact_nops(code);
     if(!RegCode__verify(code, co, error)) return false;
     init_runtime_sites(code);
     return true;

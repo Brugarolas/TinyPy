@@ -33,7 +33,80 @@ static PK_INLINE bool reg_slow_checks(const VM* self) {
 #if PK_ENABLE_WATCHDOG
     if(self->watchdog_info.max_reset_time > 0) return true;
 #endif
-    return self->trace_info.func != NULL;
+    return self->trace_info.func != NULL || pk_regvm_opstats;
+}
+
+/*
+ * TINYPY_REGVM_OPSTATS=1: count every dispatched register instruction (as
+ * quickened, superinstructions counted once) and each pair of consecutive
+ * dispatches, then report at VM shutdown. Counting runs in the interpreter's
+ * slow mode, so it costs nothing when disabled and keeps native code out.
+ */
+bool pk_regvm_opstats = false;
+static uint64_t reg_opstats_ops[RBC__COUNT];
+static uint64_t* reg_opstats_pairs; /* [prev * RBC__COUNT + op] */
+static int reg_opstats_prev = -1;
+
+void RegVM__opstats_init(void) {
+    const char* value = getenv("TINYPY_REGVM_OPSTATS");
+    pk_regvm_opstats = value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
+    if(pk_regvm_opstats && reg_opstats_pairs == NULL) {
+        reg_opstats_pairs = calloc((size_t)RBC__COUNT * RBC__COUNT, sizeof(uint64_t));
+        if(reg_opstats_pairs == NULL) pk_regvm_opstats = false;
+    }
+}
+
+static PK_REGVM_COLD void reg_opstats_count(RegOpcode op) {
+    reg_opstats_ops[op]++;
+    if(reg_opstats_prev >= 0) reg_opstats_pairs[(size_t)reg_opstats_prev * RBC__COUNT + op]++;
+    reg_opstats_prev = (int)op;
+}
+
+typedef struct RegOpstatsEntry {
+    uint64_t count;
+    int index;
+} RegOpstatsEntry;
+
+static int reg_opstats_cmp(const void* a, const void* b) {
+    uint64_t x = ((const RegOpstatsEntry*)a)->count, y = ((const RegOpstatsEntry*)b)->count;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void RegVM__opstats_report(void) {
+    if(!pk_regvm_opstats) return;
+    uint64_t total = 0;
+    RegOpstatsEntry ops[RBC__COUNT];
+    for(int i = 0; i < RBC__COUNT; i++) {
+        total += reg_opstats_ops[i];
+        ops[i] = (RegOpstatsEntry){reg_opstats_ops[i], i};
+    }
+    qsort(ops, RBC__COUNT, sizeof(ops[0]), reg_opstats_cmp);
+    fprintf(stderr, "[TinyPy RegVM opstats] dispatched=%llu\n", (unsigned long long)total);
+    for(int i = 0; i < RBC__COUNT && i < 30 && ops[i].count; i++) {
+        fprintf(stderr, "  %-22s %12llu %6.2f%%\n", RegOpcode__name((RegOpcode)ops[i].index),
+                (unsigned long long)ops[i].count, total ? 100.0 * ops[i].count / total : 0.0);
+    }
+    const int n = RBC__COUNT * RBC__COUNT;
+    RegOpstatsEntry top[30];
+    int filled = 0;
+    for(int i = 0; i < n; i++) {
+        uint64_t c = reg_opstats_pairs[i];
+        if(c == 0 || (filled == 30 && c <= top[29].count)) continue;
+        int j = filled < 30 ? filled++ : 29;
+        while(j > 0 && top[j - 1].count < c) {
+            top[j] = top[j - 1];
+            j--;
+        }
+        top[j] = (RegOpstatsEntry){c, i};
+    }
+    fprintf(stderr, "  -- pairs --\n");
+    for(int i = 0; i < filled; i++) {
+        char pair[64];
+        snprintf(pair, sizeof(pair), "%s > %s", RegOpcode__name((RegOpcode)(top[i].index / RBC__COUNT)),
+                 RegOpcode__name((RegOpcode)(top[i].index % RBC__COUNT)));
+        fprintf(stderr, "  %-40s %12llu %6.2f%%\n", pair, (unsigned long long)top[i].count,
+                total ? 100.0 * top[i].count / total : 0.0);
+    }
 }
 
 static PK_INLINE bool reg_isnum(const py_TValue* v) {
@@ -2449,6 +2522,19 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 /* Must stay a bare `break`: it leaves the switch, not a do/while wrapper. */
 #define REG_DISPATCH_NEXT() break
 #endif
+/*
+ * `for x in ...`: the item is usually stored into the loop variable by the
+ * very next instruction. Run that MOVE here and save its dispatch; it is the
+ * same MOVE (native code and branches into it still see it).
+ */
+#define REG_FOR_STORE_ITEM()                                                                       \
+    do {                                                                                           \
+        const RegBytecode _next = code[pc];                                                        \
+        if(RBC_OP(_next) == RBC_MOVE && RBC_B(_next) == A + 1u) {                                  \
+            R[RBC_A(_next)] = R[A + 1];                                                            \
+            pc++;                                                                                  \
+        }                                                                                          \
+    } while(0)
 #define REG_SYNC_IF_DYNAMIC_TRUTH(v)                                                                \
     do {                                                                                            \
         py_Type _t = (v)->type;                                                                     \
@@ -3022,6 +3108,7 @@ reg_loop:
                 if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                 if(res) {
                     R[A + 1] = self->last_retval;
+                    REG_FOR_STORE_ITEM();
                 } else {
                     REG_BRANCH_TO(here + RBC_SBX(inst));
                 }
@@ -3055,6 +3142,7 @@ reg_loop:
                 if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                 if(res) {
                     R[A + 1] = self->last_retval;
+                    REG_FOR_STORE_ITEM();
                 } else {
                     REG_BRANCH_TO(here + RBC_SBX(inst));
                 }
@@ -3351,6 +3439,7 @@ reg_loop:
     if((uint32_t)pc < (uint32_t)code_length) {
         /* Slow mode (pc_limit == 0): trace/watchdog step, then run the instruction. */
         here = pc;
+        if(pk_regvm_opstats) reg_opstats_count(RBC_OP(code[here]));
         if(!reg_slow_step(self, frame, source_ip[here])) REG_FAIL();
         goto reg_dispatch_one;
     }
@@ -3374,6 +3463,7 @@ reg_unwind:
 #undef REG_CASE
 #undef REG_DISPATCH_NEXT
 #undef REG_SYNC_IF_DYNAMIC_TRUTH
+#undef REG_FOR_STORE_ITEM
 #undef REG_BRANCH_TO
 #undef REG_FAIL
 #undef REG_SYNC_IP

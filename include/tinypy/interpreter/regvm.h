@@ -74,6 +74,14 @@ int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc)
 /* The same, fused with the following UNPACK_SEQUENCE dst, A + 1, 2 (see regvm.c). */
 int RegVM__jit_iter_next_unpack2(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 
+/*
+ * TINYPY_REGVM_OPSTATS=1: dispatched-instruction and pair counts, reported at
+ * VM shutdown. Enabling it runs everything interpreted (slow mode).
+ */
+extern bool pk_regvm_opstats;
+void RegVM__opstats_init(void);
+void RegVM__opstats_report(void);
+
 /* Reserve stable indices so cold attribute/global sites can warm up natively. */
 void RegVM__prepare_jit_caches(RegCode* code);
 

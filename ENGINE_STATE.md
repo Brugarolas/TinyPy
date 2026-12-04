@@ -158,6 +158,7 @@ Diagnostics:
 TINYPY_JIT_STATS=1   print compile/entry/exit counters at VM shutdown
 TINYPY_JIT_TRACE=1   explain every compile decision and dump the compiled register bytecode
 TINYPY_REGVM_DUMP=1  dump every function's register bytecode when it is lowered
+TINYPY_REGVM_OPSTATS=1  count dispatched register instructions and pairs (forces interpretation)
 ```
 
 Tests: `tests/jit/*.py` (run with the JIT build) and the RegVM -> MIR frontend test:
@@ -186,6 +187,48 @@ Not done yet (in priority order):
    the native CFG and escape analyses do not model exception edges or suspension yet.
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+
+## Fewer dispatched instructions (2026-12-04)
+
+`TINYPY_REGVM_OPSTATS=1` prints, at VM shutdown, how many register instructions were
+dispatched, per opcode (as quickened) and per consecutive pair. It counts in the
+interpreter's slow mode, so it is free when disabled and runs everything interpreted.
+Before this round `MOVE` was 22-43% of the dispatches of call-heavy benchmarks, `NOP` 6-25%
+and the `JUMP` back to a loop header 12-16% of tight loops. The lowering and peepholes now:
+
+- **Build call and literal windows in place.** When the stack already holds the window's
+  values in consecutive temporaries (or the missing registers are free), `CALL`, `BUILD_*`
+  and `STORE_ATTR` use them directly instead of copying every operand. `f(1, 2, 3)` went
+  from 11 to 6 instructions.
+- **Reuse dead operand registers.** In-place instructions (`LOAD_ATTR`, `LOAD_METHOD`,
+  `FORMAT_STRING`, `AWAIT`, `BUILD_IMAG`) and binary/unary results take over an operand
+  temporary that is no longer on the stack, so `obj.m(x)` and `f(n - 1)` need no copies.
+- **Pop branch conditions before materializing** the stack for `POP_JUMP_IF_*`: the condition
+  no longer gets copied into its canonical slot before every `if`.
+- **Forward `STORE_GLOBAL x; LOAD_GLOBAL x`** (module-level loops keep their variables global).
+- **Invert loop branches:** `if c goto T; goto L` becomes `if !c goto L; goto T`, so a loop whose
+  body ends in an `if` that leaves it branches back to the header directly. Only the branch
+  sense flips (never the comparison), preserving NaN behavior.
+- **Compact `NOP`s** left by the peepholes, remapping branches, handlers and fused
+  compare-branch payloads.
+- **Run the loop variable's `MOVE` inside `FOR_ITER`** in the interpreter (the bytecode, and so
+  native code, still contains it).
+
+The conservative "later use" scan of the peepholes now decodes ABx/AsBx operands; it used to
+treat branch offsets and pool indices as registers, which silently blocked folds such as
+`num < 0` -> `CMP_I8_BRANCH` whenever an offset equalled a temporary's number.
+
+Dispatched instructions over the 34 benchmarks: 3.75 G -> 2.61 G (-30%); for example
+`function_1` -44%, `function_0` -39%, `float_branches` -38%, `fib` -30% (its body is now 20
+instructions instead of 35, with no `MOVE` or `NOP`). Median wall time of 7 runs against the
+previous step: release without JIT geomean -7.7% (`function_0` -29%, `loop_0_if` -26%,
+`loop_3` -25%, `fib` -21%, `function_1` -19%, `inline_*` -13%); release JIT geomean -6.2%
+against commit `a854de7` (`function_0` -38%, `loop_0_if` -27%, `function_1` -24%, `loop_1`
+-24%, `loop_3` -21%). Benchmarks dominated by expensive handlers gain little even with far
+fewer dispatches (`sequence_iteration` -25% instructions, unchanged time), which points at
+handler costs (iterator steps, generic arithmetic) as the next interpreter target.
+`tests/264_register_lowering.py` covers the new shapes; all 136 scripts pass with release
+JIT, debug JIT and release without JIT, and the RegVM-to-MIR test passes.
 
 ## Single interpreter: the register VM runs everything (2026-12-04)
 

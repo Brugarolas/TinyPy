@@ -301,6 +301,7 @@ void VM__ctor(VM* self) {
 #if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
     TinyJit__attach(self);
 #endif
+    RegVM__opstats_init();
 
     if(py_appcallbacks()->on_vm_ctor) {
         int index = VM__index(self);
@@ -312,6 +313,7 @@ void VM__dtor(VM* self) {
 #if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
     TinyJit__detach(self);
 #endif
+    RegVM__opstats_report();
     if(py_appcallbacks()->on_vm_dtor) {
         int index = VM__index(self);
         py_appcallbacks()->on_vm_dtor(index);

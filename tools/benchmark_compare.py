@@ -44,7 +44,7 @@ def main():
             fingerprints[name] = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
     samples = {name: {engine: [] for engine in engines} for name in args.benchmarks}
     env = os.environ.copy()
-    for key in ("TINYPY_JIT_STATS", "TINYPY_JIT_TRACE", "TINYPY_REGVM_DUMP", "TINYPY_JIT_PERFMAP"):
+    for key in ("TINYPY_JIT_STATS", "TINYPY_JIT_TRACE", "TINYPY_REGVM_DUMP", "TINYPY_REGVM_OPSTATS", "TINYPY_JIT_PERFMAP"):
         env.pop(key, None)
     # Rotate engine order to reduce drift bias, never run timed processes concurrently.
     for trial in range(args.repeat):
