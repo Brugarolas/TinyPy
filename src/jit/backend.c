@@ -490,6 +490,23 @@ static bool lower_instruction(const JitRegion* region,
     JitLirOperand use;
     JitLirStateId state;
     switch(inst->op) {
+        case JIT_OP_GUARDED_REG:
+            def = map_value(lir, inst->result);
+            jit_lir_emit(lir, block, JIT_LIR_INPUT, &def, 1, NULL, 0,
+                         inst->imm, inst->aux, inst->imm.u32, 0, JIT_LIR_FLAG_BARRIER,
+                         JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
+                         JIT_INVALID_LIR_STATE, inst->source);
+            stats->native_ops++;
+            return true;
+        case JIT_OP_STORE_REG:
+            if(!emit_simple(region, lir, block, inst_id, inst, JIT_LIR_SYNC_STATE,
+                            inst->aux, stats, error)) return false;
+            {
+                JitLirInst* store = &c11_vector__back(JitLirInst, &jit_lir_block(lir, block)->insts);
+                store->aux2 = inst->imm.u32 & 0xFFu;
+                store->imm.i64 = inst->imm.u32 >> 8;
+            }
+            return true;
         case JIT_OP_VM:
         case JIT_OP_FRAME:
             def = map_value(lir, inst->result);

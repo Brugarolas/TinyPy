@@ -228,6 +228,13 @@ typedef enum JitOpcode {
     JIT_OP_EXIT_INTERPRETER,
     JIT_OP_ERROR,
 
+    /* Active native regions: a guarded scalar read and a precise TValue write.
+     * GUARDED_REG: aux = register, imm.u32 = exact runtime type (may convert int
+     * to F64). STORE_REG: aux = register; imm.u32 low byte = int/bool/float/copy
+     * (0/1/2/3), remaining bits = copy source. Both are optimization barriers. */
+    JIT_OP_GUARDED_REG,
+    JIT_OP_STORE_REG,
+
     JIT_OP__COUNT,
 } JitOpcode;
 

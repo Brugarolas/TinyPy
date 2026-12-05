@@ -364,13 +364,17 @@ bool jit_opt_constant_fold(JitRegion* region) {
                         break;
                     case JIT_OP_DIV_I64:
                         if(bi != 0 && !(ai == INT64_MIN && bi == -1)) {
-                            make_const_i64(region, inst, ai / bi);
+                            int64_t q = ai / bi;
+                            if(ai % bi != 0 && ((ai < 0) != (bi < 0))) q--;
+                            make_const_i64(region, inst, q);
                             folded = true;
                         }
                         break;
                     case JIT_OP_MOD_I64:
                         if(bi != 0 && !(ai == INT64_MIN && bi == -1)) {
-                            make_const_i64(region, inst, ai % bi);
+                            int64_t r = ai % bi;
+                            if(r != 0 && ((ai < 0) != (bi < 0))) r += bi;
+                            make_const_i64(region, inst, r);
                             folded = true;
                         }
                         break;

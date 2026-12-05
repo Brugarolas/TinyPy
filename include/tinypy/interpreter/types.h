@@ -24,6 +24,8 @@ typedef c11_vector List;
 /* Canonical methods, also used to guard the JIT's builtin fast paths. */
 bool pk_int__neg__(int argc, py_Ref argv);
 bool pk_float__neg__(int argc, py_Ref argv);
+/* True only while all exact-number floor/mod dispatch methods are canonical. */
+bool pk_number_divmod_native(bool modulo);
 bool pk_list__getitem__(int argc, py_Ref argv);
 bool pk_list__setitem__(int argc, py_Ref argv);
 bool pk_tuple__getitem__(int argc, py_Ref argv);

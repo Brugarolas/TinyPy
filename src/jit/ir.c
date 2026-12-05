@@ -149,6 +149,9 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_RETURN:
             return JIT_EFFECT_NONE;
 
+        case JIT_OP_GUARDED_REG:
+            return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_BARRIER;
+        case JIT_OP_STORE_REG:
         case JIT_OP_SYNC_STATE:
             return JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_BARRIER;
         case JIT_OP_SAFEPOINT:
@@ -259,6 +262,8 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(BRANCH);
         CASE(SWITCH);
         CASE(SYNC_STATE);
+        CASE(GUARDED_REG);
+        CASE(STORE_REG);
         CASE(SAFEPOINT);
         CASE(POLL);
         CASE(RETURN);

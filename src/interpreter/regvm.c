@@ -2439,6 +2439,12 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
             return true;
         case RBC_DICT_ADD: return py_dict_setitem(&R[A], &R[B], &R[C]);
         case RBC_LIST_APPEND: py_list_append(&R[A], &R[B]); return true;
+        case RBC_UNPACK_EX: return RegVM__slow_unpack_ex(&R[B], &R[A], C);
+        case RBC_INVERT:
+            if(R[B].type == tp_int) { py_newint(&R[A], ~R[B]._i64); return true; }
+            if(!pk_callmagic(__invert__, 1, &R[B])) return false;
+            R[A] = self->last_retval;
+            return true;
         case RBC_NEG:
             if(!pk_callmagic(__neg__, 1, &R[B])) return false;
             R[A] = self->last_retval;
@@ -2534,7 +2540,8 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST: return reg_jit_build_sequence;
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
         case RBC_GET_ITER: case RBC_BUILD_DICT: case RBC_DICT_ADD: case RBC_LIST_APPEND:
-        case RBC_NEG: case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
+        case RBC_NEG: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
             return reg_jit_simple;
         default: return NULL;
     }

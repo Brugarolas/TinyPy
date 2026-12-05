@@ -224,6 +224,7 @@ builder.addStaticLibrary('tinypy', {
       'src/jit/ir.c',
       'src/jit/reg_frontend.c',
       'src/jit/optimizer.c',
+      'src/jit/backend.c',
       'src/jit/lir.c',
       'src/jit/regalloc.c',
       'src/jit/escape.c',

@@ -263,6 +263,18 @@ static bool float__rmod__(int argc, py_Ref argv) {
     return true;
 }
 
+bool pk_number_divmod_native(bool modulo) {
+    py_ItemRef integer = pk_tpfindmagic(pk_typeinfo(tp_int), modulo ? __mod__ : __floordiv__);
+    py_ItemRef direct = pk_tpfindmagic(pk_typeinfo(tp_float), modulo ? __mod__ : __floordiv__);
+    py_ItemRef reflected = pk_tpfindmagic(pk_typeinfo(tp_float), modulo ? __rmod__ : __rfloordiv__);
+    return integer != NULL && integer->type == tp_nativefunc &&
+           integer->_cfunc == (modulo ? int__mod__ : int__floordiv__) &&
+           direct != NULL && direct->type == tp_nativefunc &&
+           direct->_cfunc == (modulo ? float__mod__ : float__floordiv__) &&
+           reflected != NULL && reflected->type == tp_nativefunc &&
+           reflected->_cfunc == (modulo ? float__rmod__ : float__rfloordiv__);
+}
+
 static bool float__divmod__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_f64 lhs = py_tofloat(&argv[0]);
