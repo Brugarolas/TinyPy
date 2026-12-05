@@ -22,6 +22,25 @@
 #endif
 
 /*
+ * Python floor division and modulo on int64 (b != 0): one hardware division
+ * plus a sign fix-up. INT64_MIN // -1 wraps to INT64_MIN (and % -1 is 0), as
+ * TinyPy has no big integers; dividing it in hardware would trap instead.
+ */
+static PK_INLINE py_i64 pk_int_floordiv(py_i64 a, py_i64 b) {
+    if(b == -1) return (py_i64)(0 - (uint64_t)a);
+    py_i64 q = a / b;
+    if(a % b != 0 && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+
+static PK_INLINE py_i64 pk_int_mod(py_i64 a, py_i64 b) {
+    if(b == -1) return 0;
+    py_i64 r = a % b;
+    if(r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+
+/*
  * Fast truthiness path for interpreter branches.
  *
  * These four types cover the cheap cases already handled by py_bool(). Keeping

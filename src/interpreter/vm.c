@@ -100,6 +100,8 @@ void VM__ctor(VM* self) {
     self->last_retval = *py_NIL();
     self->unhandled_exc = *py_NIL();
     self->type_version = 1;  // 0 means "never resolved" in py_TypeInfo
+    self->reg_builtin_version = 0;  // never equal: computed on first use
+    self->reg_builtin_flags = 0;
 
     self->recursion_depth = 0;
     self->max_recursion_depth = 1000;
@@ -348,25 +350,6 @@ void VM__dtor(VM* self) {
     c11__foreach(ShapeArena*, &shape_arenas, arena) ShapeArena__delete(*arena);
     c11_vector__dtor(&shape_arenas);
     c11_vector__dtor(&self->types);
-}
-
-void VM__push_frame(VM* self, py_Frame* frame) {
-    frame->f_back = self->top_frame;
-    self->top_frame = frame;
-    self->recursion_depth++;
-    if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_PUSH);
-}
-
-void VM__pop_frame(VM* self) {
-    assert(self->top_frame);
-    py_Frame* frame = self->top_frame;
-    if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_POP);
-    // reset stack pointer
-    self->stack.sp = frame->p0;
-    // pop frame and delete
-    self->top_frame = frame->f_back;
-    Frame__delete(frame);
-    self->recursion_depth--;
 }
 
 static void _clip_int(int* value, int min, int max) {

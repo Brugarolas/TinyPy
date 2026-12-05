@@ -1,4 +1,5 @@
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/fastpath.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/common/dmath.h"
 #include "tinypy/common/floatconv.h"
@@ -128,28 +129,14 @@ static bool number__pow__(int argc, py_Ref argv) {
     return true;
 }
 
-static py_i64 i64_abs(py_i64 x) { return x < 0 ? -x : x; }
-
 py_i64 cpy312__int_floordiv(py_i64 a, py_i64 b) {
     assert(b != 0);
-    if(a == 0) return 0;
-    if((a < 0) == (b < 0)) {
-        return i64_abs(a) / i64_abs(b);
-    } else {
-        return -1 - (i64_abs(a) - 1) / i64_abs(b);
-    }
+    return pk_int_floordiv(a, b);
 }
 
 py_i64 cpy312__int_mod(py_i64 a, py_i64 b) {
     assert(b != 0);
-    if(a == 0) return 0;
-    py_i64 res;
-    if((a < 0) == (b < 0)) {
-        res = i64_abs(a) % i64_abs(b);
-    } else {
-        res = i64_abs(b) - 1 - (i64_abs(a) - 1) % i64_abs(b);
-    }
-    return b < 0 ? -res : res;
+    return pk_int_mod(a, b);
 }
 
 // https://github.com/python/cpython/blob/3.11/Objects/floatobject.c#L677

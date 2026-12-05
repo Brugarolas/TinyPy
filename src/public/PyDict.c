@@ -371,7 +371,7 @@ bool pk_dict__getitem__(int argc, py_Ref argv) {
     return KeyError(py_arg(1));
 }
 
-static bool dict__setitem__(int argc, py_Ref argv) {
+bool pk_dict__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     Dict* self = py_touserdata(argv);
     bool ok = Dict__set(self, py_arg(1), py_arg(2));
@@ -379,7 +379,7 @@ static bool dict__setitem__(int argc, py_Ref argv) {
     return ok;
 }
 
-static bool dict__delitem__(int argc, py_Ref argv) {
+bool pk_dict__delitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     int res = Dict__pop(self, py_arg(1));
@@ -589,8 +589,8 @@ py_Type pk_dict__register() {
     py_bindmagic(type, __new__, dict__new__);
     py_bindmagic(type, __init__, dict__init__);
     py_bindmagic(type, __getitem__, pk_dict__getitem__);
-    py_bindmagic(type, __setitem__, dict__setitem__);
-    py_bindmagic(type, __delitem__, dict__delitem__);
+    py_bindmagic(type, __setitem__, pk_dict__setitem__);
+    py_bindmagic(type, __delitem__, pk_dict__delitem__);
     py_bindmagic(type, __contains__, pk_dict__contains__);
     py_bindmagic(type, __len__, dict__len__);
     py_bindmagic(type, __repr__, dict__repr__);

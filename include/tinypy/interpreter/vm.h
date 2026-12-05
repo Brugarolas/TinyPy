@@ -10,6 +10,7 @@
 #include "tinypy/interpreter/frame.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/line_profiler.h"
+#include <assert.h>
 #include <time.h>
 
 // TODO:
@@ -96,6 +97,16 @@ typedef struct VM {
     FixedMemoryPool pool_frame;
     ManagedHeap heap;
     ValueStack stack;  // put `stack` at the end for better cache locality
+
+    /*
+     * Which builtin container methods (list/tuple/dict __getitem__, ...) are
+     * still the canonical C implementations, valid while type_version equals
+     * reg_builtin_version. Lets the register VM index exact builtins inline.
+     * Kept after the value stack so the stack's offset (and the alignment of
+     * every frame's registers) does not depend on these fields.
+     */
+    uint64_t reg_builtin_version;
+    uint32_t reg_builtin_flags;
 } VM;
 
 /*
@@ -129,8 +140,29 @@ void VM__ctor(VM* self);
 void VM__dtor(VM* self);
 int VM__index(VM* self);
 
-void VM__push_frame(VM* self, py_Frame* frame);
-void VM__pop_frame(VM* self);
+/*
+ * Frame push/pop run on every Python call: inline, with tracing hooks and the
+ * release of anything but an empty C-stack frame kept out of line.
+ */
+static inline void VM__push_frame(VM* self, py_Frame* frame) {
+    frame->f_back = self->top_frame;
+    self->top_frame = frame;
+    self->recursion_depth++;
+    if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_PUSH);
+}
+
+static inline void VM__pop_frame(VM* self) {
+    assert(self->top_frame);
+    py_Frame* frame = self->top_frame;
+    if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_POP);
+    // reset stack pointer
+    self->stack.sp = frame->p0;
+    self->top_frame = frame->f_back;
+    /* A C-stack frame owns nothing unless a try region allocated its vector. */
+    if(frame->storage_kind != FRAME_STORAGE_NATIVE || frame->exc_stack.data != NULL)
+        Frame__delete(frame);
+    self->recursion_depth--;
+}
 
 bool pk__parse_int_slice(py_Ref slice,
                          int length,

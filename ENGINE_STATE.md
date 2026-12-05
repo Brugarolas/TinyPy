@@ -188,6 +188,53 @@ Not done yet (in priority order):
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
 
+## Cheaper interpreter handlers (2026-12-05)
+
+Guided by a sampling profiler (RIP samples symbolized with `addr2line`, inlined frames
+included) on a `--relwithdebinfo` build with frame pointers:
+
+- **Iterators step in place.** `FOR_RANGE`, `FOR_LIST` and `FOR_TUPLE` advance the iterator
+  inline and write the item straight into its register. Before, each step called an
+  out-of-line `*__iternext` that went through the thread-local `py_retval()`: 55% of
+  `sequence_iteration`.
+- **Integer `%`, `//` and numeric `/`** have their own handlers (`pk_int_mod`/`pk_int_floordiv`,
+  one hardware division plus a sign fix-up, are now inline and shared with the C-API).
+  `cpy312__int_mod` alone was 28% of `simple`. `INT64_MIN // -1` keeps its old wrapped result
+  instead of trapping.
+- **Builtin subscripts.** `LOAD_SUBSCR`, `STORE_SUBSCR` and `DELETE_SUBSCR` on exact lists,
+  tuples and dicts run inline while the canonical C methods are installed. The check is a
+  per-VM bit set revalidated when `type_version` moves, so monkeypatched methods take the
+  generic path at once. The JIT's helpers for these opcodes share the same code.
+- **Global caches** identify the module by the address of its inline `NameDict` instead of
+  re-validating the object on every access; attribute and method caches no longer look up
+  the receiver's `py_TypeInfo` (attribute hooks are rejected at fill time and bump
+  `type_version` when installed).
+- **Frame push/pop** are inline; popping a C-stack frame without a try region does not call
+  `Frame__delete`. Calls reuse the callee's lowered register count directly.
+
+Bug fixed on the way: `Class.method(...)` looked the name up only in the metaclass, so
+`dict.__getitem__(d, k)` bound `type.__getitem__` (meant for `dict[int]`) and returned the
+class, and the method cache could keep that result for any class. Classes now resolve
+through their own MRO first, as `py_getattr()` does, and class receivers are not cached by
+type (`tests/265_builtin_subscripts.py`, which also covers the subscript fast paths).
+
+Tight native loops are sensitive to where their frame's registers fall in memory: a
+`py_TValue` is 24 bytes, so which registers straddle cache lines depends on the frame's
+position on the value stack. Adding 16 bytes to `VM` before the stack made
+`numeric_redundancy` 12% slower with identical native code; the new fields therefore sit
+after the stack. Some ±5% differences between builds (for example `float_arithmetic` with
+JIT, whose islands are unchanged) come from this effect rather than from code changes.
+
+Median wall time of 7 runs, all 34 benchmarks: release without JIT geomean -11.3% against the
+previous round and -17.0% against commit `a854de7` (`tuple_index` -32%, `list_sroa` -29%,
+`escape_partial` -24%, `dict_1` -23%, `sort` -22%, `simple` -20%, `function_1` -19%,
+`sequence_iteration` -16%); release JIT geomean -1.0% against the previous round
+(`dict_1` -24%, whose native code uses the shared dict helpers) and -6.6% against
+`a854de7`. All 137 scripts pass with release JIT, debug JIT and release without JIT, and the
+RegVM-to-MIR test passes. One full-suite run timed out `980_thread.py` once under parallel
+load; it did not reproduce in three further suites and 58 parallel runs of that test
+(with this build and with `a854de7`).
+
 ## Fewer dispatched instructions (2026-12-04)
 
 `TINYPY_REGVM_OPSTATS=1` prints, at VM shutdown, how many register instructions were

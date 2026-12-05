@@ -158,6 +158,33 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
 
     py_TypeInfo* ti = pk_typeinfo(type);
 
+    /*
+     * `Class.name(...)`: the class's own MRO comes before its metaclass, whose
+     * methods (e.g. type.__getitem__ for `dict[int]`) only apply when the class
+     * does not define the name. Read from a class, functions stay unbound.
+     */
+    py_Ref meta_var = type == tp_type && self_bak.type == tp_type ? pk_tpfindname(ti, name) : NULL;
+    /* ...except metaclass data descriptors (properties), as in py_getattr(). */
+    if(type == tp_type && self_bak.type == tp_type && (meta_var == NULL || !py_istype(meta_var, tp_property))) {
+        py_Ref attr = pk_tpfindname(py_touserdata(&self_bak), name);
+        if(attr != NULL) {
+            switch(attr->type) {
+                case tp_staticmethod:
+                    self[0] = *py_getslot(attr, 0);
+                    self[1] = *py_NIL();
+                    return true;
+                case tp_classmethod:
+                    self[0] = *py_getslot(attr, 0);
+                    self[1] = self_bak;
+                    return true;
+                default:
+                    self[0] = *attr;
+                    self[1] = *py_NIL();
+                    return true;
+            }
+        }
+    }
+
     if(ti->getunboundmethod) {
         bool ok = ti->getunboundmethod(self, name);
         if(ok) {
