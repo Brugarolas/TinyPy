@@ -924,6 +924,9 @@ static bool reg_call_cache_fill(py_Ref callable,
     cache->variant = fn->cfunc ? REG_CALL_CACHE_DECL_CFUNC_SIMPLE : REG_CALL_CACHE_PY_SIMPLE;
     cache->guard0 = (uintptr_t)callable->_obj;
     cache->guard1 = (uintptr_t)fn->decl;
+    if(fn->cfunc == NULL && fn->decl->regcode_state == REGCODE_READY &&
+       fn->decl->regcode->trivial_return != 0)
+        cache->flags |= REG_CALL_FLAG_RETURN;
     return true;
 }
 
@@ -934,6 +937,7 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
                                     py_Ref callbase,
                                     uint8_t argc,
                                     Function* fn,
+                                    bool lend_window,
                                     FrameResult* result) {
     const CodeObject* co = &fn->decl->code;
     bool self_is_nil = py_isnil(callbase + 1);
@@ -947,8 +951,10 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
         return true;
     }
 
-    py_StackRef p0 = frame_limit;
-    memcpy(p0, callbase, (size_t)window * sizeof(py_TValue));
+    /* Only the interpreter lends windows: native callers may have additional
+     * live spill/escape homes not represented by the lowerer's virtual stack. */
+    py_StackRef p0 = lend_window ? callbase : frame_limit;
+    if(!lend_window) memcpy(p0, callbase, (size_t)window * sizeof(py_TValue));
     py_StackRef p1 = p0 + window;
     py_StackRef argv = p0 + 1 + (int)self_is_nil;
     self->curr_function = p0;
@@ -964,9 +970,11 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
     }
 
     self->stack.sp = argv + frame_slots;
-    if(p1 < self->stack.sp) {
-        memset(p1, 0, (size_t)((char*)self->stack.sp - (char*)p1));
-    }
+    /* The caller roots its entire window again on return. Clear its dead tail
+     * as well, so collecting in a smaller callee cannot leave dangling roots. */
+    py_StackRef clear_end = lend_window && frame_limit > self->stack.sp
+                               ? frame_limit : self->stack.sp;
+    if(p1 < clear_end) memset(p1, 0, (size_t)(clear_end - p1) * sizeof(py_TValue));
 
     if(fn->cfunc != NULL) {
         bool ok = py_callcfunc(fn->cfunc, co->nlocals, argv);
@@ -1043,6 +1051,7 @@ static PK_INLINE bool reg_call_cache_apply(VM* self,
                                  uint8_t argc,
                                  uint8_t kwargc,
                                  const RegInlineCache* cache,
+                                 bool lend_window,
                                  FrameResult* result) {
     if(cache == NULL || cache->kind != REG_IC_KIND_CALL || cache->argc != argc || kwargc != 0)
         return false;
@@ -1066,8 +1075,37 @@ static PK_INLINE bool reg_call_cache_apply(VM* self,
             Function* fn = py_touserdata(callbase);
             if((uintptr_t)fn->decl != cache->guard1 || fn->decl->type != FuncType_SIMPLE)
                 return false;
-            if((cache->variant == REG_CALL_CACHE_PY_SIMPLE) != (fn->cfunc == NULL)) return false;
-            return reg_call_simple_prepare(self, frame_limit, callbase, argc, fn, result);
+            if((cache->variant != REG_CALL_CACHE_DECL_CFUNC_SIMPLE) != (fn->cfunc == NULL)) return false;
+            if((cache->flags & REG_CALL_FLAG_RETURN) &&
+               fn->decl->regcode_state == REGCODE_READY && fn->decl->regcode->trivial_return != 0 &&
+               !reg_slow_checks(self) &&
+               self->recursion_depth + 1 < self->max_recursion_depth &&
+               frame_limit + 2 + fn->decl->regcode->nregs <= self->stack.end) {
+                bool nil_self = py_isnil(callbase + 1);
+                if((int)argc + !nil_self != fn->decl->args.length) return false;
+                RegBytecode inst = fn->decl->regcode->trivial_return;
+                if(RBC_OP(inst) == RBC_RETURN && RBC_A(inst) >= fn->decl->args.length)
+                    return false;
+                /* CALL's GC safepoint ran before this guard. Nothing in these
+                 * bodies can observe a frame; tracing/limits use the normal path. */
+                switch(RBC_OP(inst)) {
+                    case RBC_RETURN:
+                        self->last_retval = callbase[1 + nil_self + RBC_A(inst)];
+                        break;
+                    case RBC_RETURN_NONE:
+                    case RBC_LOAD_NONE: py_newnone(&self->last_retval); break;
+                    case RBC_LOAD_CONST:
+                        self->last_retval = c11__getitem(py_TValue, &fn->decl->code.consts, RBC_BX(inst));
+                        break;
+                    case RBC_LOAD_BOOL: py_newbool(&self->last_retval, RBC_B(inst) != 0); break;
+                    case RBC_LOAD_I16: py_newint(&self->last_retval, RBC_SBX(inst)); break;
+                    case RBC_LOAD_ELLIPSIS: py_newellipsis(&self->last_retval); break;
+                    default: c11__unreachable();
+                }
+                *result = RES_RETURN;
+                return true;
+            }
+            return reg_call_simple_prepare(self, frame_limit, callbase, argc, fn, lend_window, result);
         }
         case REG_CALL_CACHE_CONSTRUCT:
             if(callbase->type != tp_type || (uintptr_t)callbase->_obj != cache->guard0 ||
@@ -1449,20 +1487,21 @@ static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl) {
  */
 static PK_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TValue* frame_limit,
                                     int32_t here, RegOpcode op, unsigned A, unsigned B, unsigned C,
-                                    bool profile_enabled) {
+                                    bool profile_enabled, bool interpreted) {
     /* Match the legacy CALL safepoint; the register window is rooted. */
     if(PK_REGVM_UNLIKELY(self->heap.gc_enabled &&
                         self->heap.gc_counter >= self->heap.gc_threshold)) {
         ManagedHeap__collect_hint(&self->heap);
     }
     RegRuntimeSite* site = reg_runtime_site(rc, here);
-    uintptr_t call_identity = reg_call_identity(&R[A]);
-    if(profile_enabled) RegProfile__record_call(rc, here, call_identity);
+    if(profile_enabled) RegProfile__record_call(rc, here, reg_call_identity(&R[A]));
 
     if(op == RBC_CALL_IC) {
         FrameResult cached_result;
         RegInlineCache* cache = reg_cache_at(rc, site);
         if(reg_call_cache_apply(self, frame_limit, &R[A], (uint8_t)B, (uint8_t)C, cache,
+                                interpreted && rc->inplace_calls != NULL &&
+                                    rc->inplace_calls[c11__getitem(int32_t, &rc->source_ip, here)],
                                 &cached_result)) {
             if(profile_enabled) RegProfile__record_ic_hit(rc, here);
             self->stack.sp = frame_limit;
@@ -1480,6 +1519,7 @@ static PK_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TVal
         }
     } else if(site->misses != UINT8_MAX) {
         /* misses == UINT8_MAX: a fill failed once, the call shape is not cacheable. */
+        uintptr_t call_identity = reg_call_identity(&R[A]);
         if(reg_observe(site, (uint32_t)(call_identity ^ (call_identity >> 32)))) {
             RegInlineCache* cache = reg_cache_alloc(rc, site, REG_IC_KIND_CALL);
             if(cache != NULL && reg_call_cache_fill(&R[A], (uint8_t)B, (uint8_t)C, cache)) {
@@ -2234,7 +2274,7 @@ static PK_REGVM_NOINLINE bool reg_jit_call(VM* self, py_Frame* frame, RegCode* r
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_call(self, rc, R, R + rc->nregs, pc, op, RBC_A(inst), RBC_B(inst),
-                         RBC_C(inst), false);
+                         RBC_C(inst), false, false);
 }
 
 static PK_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, RegCode* rc,
@@ -2520,8 +2560,14 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     }
 
     const bool special_frame = frame->is_locals_special;
-    Function* current_fn = special_frame ? NULL : py_touserdata(frame->p0);
-    FuncDecl* decl = special_frame ? NULL : current_fn->decl;
+    /* These tables are cold for most small callees. Loading them in their
+     * handlers avoids paying (and keeping them live) on every function entry. */
+#define REG_CURRENT_FN (special_frame ? NULL : (Function*)py_touserdata(frame->p0))
+#define REG_DECL (REG_CURRENT_FN == NULL ? NULL : REG_CURRENT_FN->decl)
+#define REG_CONSTS ((const py_TValue*)frame->co->consts.data)
+#define REG_NAMES ((const py_Name*)frame->co->names.data)
+#define REG_VARNAMES ((const py_Name*)frame->co->varnames.data)
+#define REG_FUNC_DECLS ((FuncDecl_*)frame->co->func_decls.data)
     py_TValue* R = special_frame ? frame->p0 : frame->locals;
     py_TValue* frame_limit = R + rc->nregs;
     if(PK_REGVM_UNLIKELY(frame_limit > self->stack.end)) {
@@ -2535,10 +2581,6 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     RegBytecode* code = (RegBytecode*)rc->code.data;
     RegRuntimeSite* runtime_sites = (RegRuntimeSite*)rc->runtime_sites.data;
     const int32_t* source_ip = (const int32_t*)rc->source_ip.data;
-    const py_TValue* consts = (const py_TValue*)frame->co->consts.data;
-    const py_Name* names = (const py_Name*)frame->co->names.data;
-    const py_Name* varnames = (const py_Name*)frame->co->varnames.data;
-    FuncDecl_* func_decls = (FuncDecl_*)frame->co->func_decls.data;
     /*
      * Tracing or a watchdog makes every instruction take reg_slow_step(). It is
      * re-read after CALL, through which Python code enables it; once on, it
@@ -2577,7 +2619,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 
     if(jit_enabled && start_pc < 0) {
         if(profile_enabled && RegProfile__function_entry(rc))
-            (void)RegJit__request_function(self, decl, rc);
+            (void)RegJit__request_function(self, REG_DECL, rc);
         if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED) {
             RegJitExit exit;
             if(source_ip != NULL && rc->source_ip.length > 0) frame->ip = source_ip[0];
@@ -2613,7 +2655,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             }                                                                                       \
             if(jit_enabled) {                                                                       \
                 FrameResult _jit_result;                                                            \
-                if(reg_handle_backedge(self, frame, decl, rc, here, _target_pc, &pc, &_jit_result))\
+                if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target_pc, &pc, &_jit_result))\
                     return _jit_result;                                                             \
                 profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;                 \
             }                                                                                       \
@@ -2809,42 +2851,42 @@ reg_loop:
             REG_CASE(RBC_MOVE) R[A] = R[B]; REG_DISPATCH_NEXT();
             REG_CASE(RBC_CHECK_BOUND)
                 if(PK_CEVAL_UNLIKELY(py_isnil(&R[A]))) {
-                    py_Name name = varnames[A];
+                    py_Name name = REG_VARNAMES[A];
                     UnboundLocalError(name);
                     REG_FAIL();
                 }
                 REG_DISPATCH_NEXT();
 
-            REG_CASE(RBC_LOAD_CONST) R[A] = consts[RBC_BX(inst)]; REG_DISPATCH_NEXT();
+            REG_CASE(RBC_LOAD_CONST) R[A] = REG_CONSTS[RBC_BX(inst)]; REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NONE) py_newnone(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NIL) py_newnil(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_ELLIPSIS) py_newellipsis(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_BOOL) py_newbool(&R[A], B != 0); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_I16) py_newint(&R[A], RBC_SBX(inst)); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NAME_INT) {
-                py_Name name = names[RBC_BX(inst)];
+                py_Name name = REG_NAMES[RBC_BX(inst)];
                 py_newint(&R[A], (uintptr_t)name);
                 REG_DISPATCH_NEXT();
             }
 
             REG_CASE(RBC_LOAD_GLOBAL)
             REG_CASE(RBC_LOAD_GLOBAL_IC)
-                if(!reg_exec_load_global(self, frame, rc, R, here, op, A, names[RBC_BX(inst)],
+                if(!reg_exec_load_global(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
                                          profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_LOAD_NONLOCAL)
             REG_CASE(RBC_LOAD_NONLOCAL_IC)
-                if(!reg_exec_load_nonlocal(self, frame, rc, R, here, op, A, names[RBC_BX(inst)],
-                                           current_fn == NULL || current_fn->closure == NULL,
+                if(!reg_exec_load_nonlocal(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
+                                           REG_CURRENT_FN == NULL || REG_CURRENT_FN->closure == NULL,
                                            profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_LOAD_FUNCTION) {
                 REG_SYNC_IP();
-                FuncDecl_ decl = func_decls[RBC_BX(inst)];
+                FuncDecl_ decl = REG_FUNC_DECLS[RBC_BX(inst)];
                 if(PK_REGVM_UNLIKELY(decl->nested && frame->is_locals_special)) {
                     RuntimeError("cannot create closure from special locals");
                     REG_FAIL();
@@ -2864,7 +2906,7 @@ reg_loop:
             REG_CASE(RBC_LOAD_ATTR)
             REG_CASE(RBC_LOAD_ATTR_IC)
                 REG_SYNC_IP();
-                if(!reg_exec_load_attr(self, rc, R, here, op, A, names[RBC_BX(inst)],
+                if(!reg_exec_load_attr(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
                                        profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
@@ -2872,7 +2914,7 @@ reg_loop:
             REG_CASE(RBC_LOAD_METHOD)
             REG_CASE(RBC_LOAD_METHOD_IC)
                 REG_SYNC_IP();
-                if(!reg_exec_load_method(self, rc, R, here, op, A, names[RBC_BX(inst)],
+                if(!reg_exec_load_method(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
                                          profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
@@ -2885,13 +2927,13 @@ reg_loop:
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_STORE_GLOBAL)
-                if(!reg_exec_store_global(self, frame, rc, R, here, A, names[RBC_BX(inst)]))
+                if(!reg_exec_store_global(self, frame, rc, R, here, A, REG_NAMES[RBC_BX(inst)]))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_STORE_ATTR)
             REG_CASE(RBC_STORE_ATTR_IC)
                 if(!reg_exec_store_attr(self, frame, rc, R, here, source_ip[here], op, A,
-                                        names[RBC_BX(inst)]))
+                                        REG_NAMES[RBC_BX(inst)]))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_STORE_SUBSCR)
@@ -2901,14 +2943,14 @@ reg_loop:
 
             REG_CASE(RBC_DELETE_FAST)
                 if(py_isnil(&R[A])) {
-                    py_Name name = varnames[A];
+                    py_Name name = REG_VARNAMES[A];
                     UnboundLocalError(name);
                     REG_FAIL();
                 }
                 py_newnil(&R[A]);
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_DELETE_GLOBAL) {
-                py_Name name = names[RBC_BX(inst)];
+                py_Name name = REG_NAMES[RBC_BX(inst)];
                 int res = Frame__delglobal(frame, name);
                 if(res == 1) break;
                 if(res == -1) REG_FAIL();
@@ -2917,7 +2959,7 @@ reg_loop:
             }
             REG_CASE(RBC_DELETE_ATTR) {
                 REG_SYNC_IP();
-                py_Name name = names[RBC_BX(inst)];
+                py_Name name = REG_NAMES[RBC_BX(inst)];
                 if(!py_delattr(&R[A], name)) REG_FAIL();
                 REG_DISPATCH_NEXT();
             }
@@ -2932,7 +2974,7 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_BUILD_BYTES) {
                 REG_SYNC_IP();
-                py_Ref string = (py_Ref)&consts[RBC_BX(inst)];
+                py_Ref string = (py_Ref)&REG_CONSTS[RBC_BX(inst)];
                 int size;
                 const char* data = py_tostrn(string, &size);
                 unsigned char* p = py_newbytes(&R[A], size);
@@ -3374,7 +3416,7 @@ reg_loop:
             REG_CASE(RBC_CALL)
             REG_CASE(RBC_CALL_IC)
                 REG_SYNC_IP();
-                if(!reg_exec_call(self, rc, R, frame_limit, here, op, A, B, C, profile_enabled))
+                if(!reg_exec_call(self, rc, R, frame_limit, here, op, A, B, C, profile_enabled, true))
                     REG_FAIL();
                 /* The callee may have started tracing or armed a watchdog. */
                 if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
@@ -3400,7 +3442,7 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_FORMAT_STRING) {
                 REG_SYNC_IP();
-                py_Ref spec = (py_Ref)&consts[RBC_BX(inst)];
+                py_Ref spec = (py_Ref)&REG_CONSTS[RBC_BX(inst)];
                 if(!pk_format_object(self, &R[A], py_tosv(spec))) REG_FAIL();
                 R[A] = self->last_retval;
                 REG_DISPATCH_NEXT();
@@ -3545,23 +3587,23 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NAME)
                 REG_SYNC_IP();
-                if(!reg_load_name(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_load_name(self, frame, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_STORE_NAME)
                 REG_SYNC_IP();
-                if(!reg_store_name(frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_store_name(frame, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_DELETE_NAME)
                 REG_SYNC_IP();
-                if(!reg_delete_name(frame, names[RBC_BX(inst)])) REG_FAIL();
+                if(!reg_delete_name(frame, REG_NAMES[RBC_BX(inst)])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_CLASS_GLOBAL)
                 REG_SYNC_IP();
-                if(!reg_load_class_global(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_load_class_global(self, frame, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_IMPORT_PATH)
                 REG_SYNC_IP();
-                if(!reg_import_path(self, (py_Ref)&consts[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_import_path(self, (py_Ref)&REG_CONSTS[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_IMPORT_STAR)
                 REG_SYNC_IP();
@@ -3569,20 +3611,20 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_BEGIN_CLASS)
                 REG_SYNC_IP();
-                if(!reg_begin_class(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_begin_class(self, frame, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_END_CLASS)
                 REG_SYNC_IP();
-                if(!reg_end_class(self, frame, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_end_class(self, frame, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_STORE_CLASS_ATTR)
                 c11__rtassert(self->curr_class != NULL);
                 /* R[A] can be a function, classmethod or custom decorator. */
-                py_setdict(self->curr_class, names[RBC_BX(inst)], &R[A]);
+                py_setdict(self->curr_class, REG_NAMES[RBC_BX(inst)], &R[A]);
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_ADD_CLASS_ANNOTATION)
                 REG_SYNC_IP();
-                if(!reg_add_class_annotation(self, names[RBC_BX(inst)], &R[A])) REG_FAIL();
+                if(!reg_add_class_annotation(self, REG_NAMES[RBC_BX(inst)], &R[A])) REG_FAIL();
                 REG_DISPATCH_NEXT();
 
             /*************** sets, star arguments, with ***************/
@@ -3647,6 +3689,12 @@ reg_unwind:
     }
     return RegVM__unwind_frame(self, frame);
 
+#undef REG_CURRENT_FN
+#undef REG_DECL
+#undef REG_CONSTS
+#undef REG_NAMES
+#undef REG_VARNAMES
+#undef REG_FUNC_DECLS
 #undef REG_CASE
 #undef REG_DISPATCH_NEXT
 #undef REG_SYNC_IF_DYNAMIC_TRUTH

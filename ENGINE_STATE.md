@@ -188,6 +188,57 @@ Not done yet (in priority order):
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
 
+## Cheaper interpreted calls (2026-12-05)
+
+- **Reuse argument windows.** Lowering records calls whose argument window sits
+  above all remaining live temporaries. On a simple-call cache hit the register
+  interpreter lends this storage to the callee, avoiding a second argument copy.
+  Locals, canonical stack slots and live operands stay below the borrowed window.
+  A smaller callee also clears the caller's dead tail: restoring the caller's
+  register count after a collection must not expose stale GC roots. Native callers
+  retain their separate window because their spill and escape homes require a
+  different liveness proof.
+- **Trivial returns.** Functions consisting only of a return of an argument or a
+  literal can complete directly from the call cache. Arity, recursion/value-stack
+  limits, tracing and watchdogs retain the ordinary path when required; CALL's GC
+  safepoint still runs. The return descriptor belongs to the live callee's RegCode,
+  so an IC outliving a discarded function cannot reuse its old instruction when
+  allocator addresses are recycled. The existing JIT inlining cache variant is
+  preserved.
+- **Smaller entry setup.** `reg_run` reads constants, names, nested declarations
+  and closure metadata in the handlers that need them instead of loading all
+  those tables on every function entry. Specialized calls no longer compute a
+  profiling identity when profiling is disabled.
+
+`tests/266_call_windows.py` covers nested argument evaluation, GC across differently
+sized windows, bound/unbound methods, exceptions, recursion limits, class bodies
+and function replacement through exec/GC. `tests_c/call_trace_smoke.c` links against
+the real runtime and enables tracing after warming the return caches, checking
+frame push/pop and line events. It must be built with assertions enabled.
+
+Validation: all 138 Python scripts pass with release without JIT, release JIT and
+debug JIT; the C tracing smoke test and RegVM-to-MIR test also pass. The new Python
+regression script also passes on CPython.
+
+Measured on Windows x64, MinGW GCC 16.2, release (without LTO/PGO), five serial
+runs with alternating engine order across 29 benchmarks. Timings use the workload's
+printed timer when available and process wall time otherwise. Without JIT the
+geometric mean time falls 3.3%; the two empty-call benchmarks benefit most:
+
+| Benchmark, interpreter only | Before | After | Time change |
+| --- | ---: | ---: | ---: |
+| function_0 | 736.6 ms | 450.0 ms | -38.9% |
+| function_1 | 886.9 ms | 584.6 ms | -34.1% |
+| vec | 1494.3 ms | 1438.6 ms | -3.7% |
+| primes | 1441.0 ms | 1366.7 ms | -5.2% |
+
+The other results are mixed, mostly within a few percent. With JIT enabled the
+aggregate is effectively unchanged (+0.2% time); many small calls are already
+inlined there. Raw samples and executable hashes are in the local artifact
+`tmp/perf/call-sequence/validated-benchmarks.json`. A prototype that switched
+frames inside one dispatch activation was measured and discarded because it
+slowed the call benchmarks.
+
 ## Cheaper interpreter handlers (2026-12-05)
 
 Guided by a sampling profiler (RIP samples symbolized with `addr2line`, inlined frames

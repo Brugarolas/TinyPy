@@ -595,6 +595,8 @@ void RegCode__ctor(RegCode* self) {
     self->max_stack = 0;
     self->temp_base = 0;
     self->max_call_window = 0;
+    self->inplace_calls = NULL;
+    self->trivial_return = 0;
     self->quickened_count = 0;
     self->superinstruction_count = 0;
     self->function_entries = 0;
@@ -605,6 +607,7 @@ void RegCode__ctor(RegCode* self) {
 }
 
 void RegCode__dtor(RegCode* self) {
+    if(self->inplace_calls) py_free(self->inplace_calls);
     c11_vector__dtor(&self->code);
     c11_vector__dtor(&self->source_ip);
     c11_vector__dtor(&self->runtime_sites);
@@ -1319,6 +1322,21 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             uint16_t base;
             if(!gather_window(b, start, (uint16_t)window, &base)) return false;
             if(window > b->out->max_call_window) b->out->max_call_window = (uint16_t)window;
+            bool can_lend = op == OP_CALL && kwargc == 0 && base >= b->temp_base;
+            for(int32_t i = 0; can_lend && i < start; i++)
+                if(b->vstack[i] >= base) can_lend = false;
+            if(can_lend) {
+                if(b->out->inplace_calls == NULL) {
+                    b->out->inplace_calls = py_malloc((size_t)b->co->codes.length);
+                    if(b->out->inplace_calls == NULL) {
+                        set_error(b->error, REG_LOWER_OOM, b->source_ip,
+                                  "out of memory recording call-window liveness");
+                        return false;
+                    }
+                    memset(b->out->inplace_calls, 0, (size_t)b->co->codes.length);
+                }
+                b->out->inplace_calls[b->source_ip] = 1;
+            }
             b->vdepth = start;
             RegOpcode rop = op == OP_CALL ? RBC_CALL : RBC_CALL_VARGS;
             if(!emit_def(b, RBC_ABC(rop, base, argc, kwargc), base, false)) return false;
@@ -1601,6 +1619,9 @@ static bool lower_impl(RegCode* out,
     out->nregs = 0;
     out->max_stack = (uint16_t)analysis.max_stack;
     out->max_call_window = 0;
+    if(out->inplace_calls) py_free(out->inplace_calls);
+    out->inplace_calls = NULL;
+    out->trivial_return = 0;
 
     const int32_t n = co->codes.length;
     int32_t* legacy_to_reg = py_malloc((size_t)(n + 1) * sizeof(int32_t));
@@ -2292,6 +2313,21 @@ bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError
     invert_branches_over_jumps(code);
     compact_nops(code);
     if(!RegCode__verify(code, co, error)) return false;
+    code->trivial_return = 0;
+    if(code->code.length > 0) {
+        RegBytecode first = c11__getitem(RegBytecode, &code->code, 0);
+        RegOpcode op = RBC_OP(first);
+        bool trivial = code->code.length == 1 &&
+                       (op == RBC_RETURN_NONE ||
+                        (op == RBC_RETURN && RBC_A(first) < co->nlocals));
+        if(code->code.length == 2) {
+            RegBytecode last = c11__getitem(RegBytecode, &code->code, 1);
+            trivial = RBC_OP(last) == RBC_RETURN && RBC_A(last) == RBC_A(first) &&
+                      (op == RBC_LOAD_CONST || op == RBC_LOAD_NONE || op == RBC_LOAD_BOOL ||
+                       op == RBC_LOAD_I16 || op == RBC_LOAD_ELLIPSIS);
+        }
+        if(trivial) code->trivial_return = first;
+    }
     init_runtime_sites(code);
     return true;
 }

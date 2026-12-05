@@ -376,6 +376,9 @@ typedef struct RegRuntimeSite {
     uint8_t misses;
 } RegRuntimeSite;
 
+/* CALL/PY_SIMPLE: consult the live callee's trivial_return descriptor. */
+#define REG_CALL_FLAG_RETURN 1u
+
 /*
  * Side-table cache used by global/attribute/method/call specializations.
  * Pointers into NameDict storage are always guarded by an owning dictionary
@@ -436,6 +439,12 @@ typedef struct RegCode {
     uint16_t max_stack;
     uint16_t temp_base;
     uint16_t max_call_window;
+    /* Indexed by compiler bytecode ip. The call consumes all live temporaries
+     * at or above its window; an interpreted caller may lend this storage. */
+    uint8_t* inplace_calls;
+    /* Zero, or the instruction implementing a side-effect-free return. Kept
+     * on the callee, not in an unrooted IC that can outlive the function. */
+    RegBytecode trivial_return;
     uint32_t quickened_count;
     uint32_t superinstruction_count;
     uint32_t function_entries;
