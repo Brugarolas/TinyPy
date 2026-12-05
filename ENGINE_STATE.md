@@ -23,9 +23,12 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
 
 - **When**: a function is compiled after `PK_JIT_FUNCTION_THRESHOLD` calls or when one of its loops takes
   `PK_JIT_LOOP_THRESHOLD` backedges (`regprofile.h`, both 10). Native entry happens at PC 0 or at a loop header.
-- **State**: native code works in place on the frame's RegVM registers (`py_TValue*` in `S0`). Every result is
-  written back immediately, so any guard failure resumes the interpreter at the failing bytecode with a precise
-  state, and helper calls may run arbitrary Python code (and the GC) without exposing a half-updated frame.
+- **State**: native code works in place on the frame's RegVM registers (`py_TValue*` in `S0`). Numeric islands
+  and regions defer register writes while nothing can observe them; every guard carries a resume state whose
+  out-of-line stub performs the pending writes, so a guard failure still resumes the interpreter at the failing
+  bytecode with a precise state. Islands and regions never contain helper calls and write back what is still
+  pending when they end, so helper calls may run arbitrary Python code (and the GC) without exposing a
+  half-updated frame.
 - **Native opcodes**: int `+ - *` (overflow deopts), `// %` (Python floor semantics; zero divisor and
   `INT64_MIN` operands deopt), `& | ^ << >>` (shift counts outside `[0, 63]` deopt), all int comparisons
   and fused compare-branches, int/bool truthiness branches, `for ... in range(...)` (iterates the
@@ -66,15 +69,12 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   exit (`REG_JIT_EXIT_ERROR`) and unwinds exactly like the interpreter's `REG_FAIL`, with the same traceback.
   After a helper call the per-entry state the callee may have changed (inline cache array, `type_version`) is
   refreshed.
-- **Pure leaf inlining**: simple positional calls can inline argument forwarding or up to six integer
-  additions, subtractions or multiplications per path, including bound methods. Forward comparison
-  and integer-truthiness branches support separate returns and joins. The analyzer expands paths
-  with independent symbolic environments, bounded by 64 source instructions, 32 emitted steps and
-  four branch levels. Intermediate results stay in scratch registers until the selected return;
-  each distinct arithmetic/comparison argument needs only one dominating type guard.
-  Exact declaration, arity, argument
-  types, overflow, tracing/watchdog, GC safepoint and recursion/value-stack guards retain the ordinary
-  call path when required. The callee declaration remains alive for the lifetime of the compiled caller.
+- **Call inlining**: simple positional calls, bound methods included, inline callees of up to 128
+  bytecodes: int and float arithmetic and comparisons, forward branches (including `and`/`or`),
+  `not`, negation, instance field reads, exact-list reads and one final list store. See
+  "Optimization round 7" below. Exact declaration, arity, tracing/watchdog, GC safepoint and
+  recursion/value-stack guards retain the ordinary call path when required. The callee declaration
+  remains alive for the lifetime of the compiled caller.
 - **Shared inline caches**: `LOAD_GLOBAL`, `LOAD_NONLOCAL` (closure-free functions), `LOAD_ATTR` (shape slot),
   `STORE_ATTR` (shape slot / transition) and `LOAD_METHOD` (bound method; shaped objects at the shape verified
   not to shadow it) have a native fast path that reads the RegVM's own `RegInlineCache` for the site. A failed
@@ -171,9 +171,9 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 Not done yet (in priority order):
 
 1. Extend float coverage beyond `+ - * /`, negation and comparisons (floor division, modulo).
-2. Extend inlining beyond pure leaf functions to larger bodies and object field accesses.
-   Scalar self-recursion, field-only constructors and small pure leaves bypass most call setup,
-   but remaining calls still initialize a rooted register window and Python frame.
+2. Extend inlining to callees with loops, calls, attribute stores and several fallible heap
+   writes (a write is currently allowed only after the last fallible operation of its path).
+   Remaining calls still initialize a rooted register window and Python frame.
 3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
    iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
 4. Extend partial escape analysis to more escape opcodes and dynamic-index list stores; scalar
@@ -187,6 +187,68 @@ Not done yet (in priority order):
    the native CFG and escape analyses do not model exception edges or suspension yet.
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
+8. Let numeric regions skip over non-numeric code that only exits (a `return` or call inside a
+   loop body currently ends the region, so that loop is not a loop region), iterate lists, and
+   carry locals that are written before being read in every iteration (they are still written
+   back on each backedge). Compare-and-branch pairs in regions are not fused yet.
+
+## Optimization round 7 (2026-12-05): method inlining, deferred writes, numeric regions
+
+- **Method inlining with fields, floats and larger bodies.** The pure-leaf inliner became a
+  symbolic walker over the callee's forward paths that runs twice: a dry run validates the body and
+  sizes its scratch area, then the same walk emits code. Values live in R2-R7/FR2-FR5 and a 512-byte
+  native-frame scratch area; field and list reads are 16-byte copies there. Field reads use the
+  callee's own attribute cache, or, when that site has not run yet, a slot derived from the object's
+  proven shape or from the caller's `LOAD_METHOD` receiver feedback. Either way the plan is checked
+  against the current class state with `reg_attr_cache_fill`'s rules and guarded by type, shape,
+  `type_version` and the nil slot at run time; repeated reads of a field are reused. Every failed
+  speculation runs the original call, which is only correct before any effect: a path may write
+  the heap (one exact-list store, as in `Sieve.step1`) only after its last fallible operation, and
+  the dry run rejects anything else. Negative list indices, stale method tables, other types and
+  overflow all take the original call. Truthiness facts fold repeated tests of the same value, so
+  `a and (b or c)` does not multiply paths.
+- **Deferred register writes.** Island results stay in SSA values; a write is emitted only when the
+  interpreter could observe the register after the island (named locals, canonical stack slots, and
+  temporaries that are read again before the end of their block, as register bytecode keeps them
+  block-local) and a write superseded inside the island is dropped. Each guard carries a MIR/LIR
+  resume state listing the pending writes visible at its PC; its exit stub writes them before
+  resuming the interpreter. Resume-state values interfere with the guarded instruction's result in
+  the register allocator, because a guard such as an overflow check fires after the result was
+  written. Raising operations (division, modulo, shifts) stay alive even when their result is dead.
+- **Numeric regions across branches and loops.** A region is a contiguous single-entry range built as
+  one multi-block MIR function: forward compare-branches, truthiness branches on numeric values,
+  jumps, and the backedge of a loop headed by its first PC (`FOR_ITER`/`FOR_RANGE` over a range
+  iterator, or a `while` compare). Register values flow between blocks as SSA values with phis at
+  joins; a join that cannot keep a value has its predecessors perform the pending write on the
+  edge. A loop region checks the registers that its body reads before writing, and that keep one
+  numeric type, once in a preheader and carries them around the loop in machine registers; the
+  backedge polls the fuel through a resume state. Int and float operations mix in one region (an
+  int read by a float operation is converted through its register). `CMP_BRANCH` now records operand
+  type pairs while the function is cold, so regions only keep compare-branches the profile saw as
+  numeric. Unsupported instructions end the region (it is retried shorter); a region that cannot be
+  built falls back to an ordinary island. Region interiors are never native entries.
+- **Test fix found on the way.** `tests/jit/comprehension_native.py` violated TinyPy's rule that
+  `__eq__` requires `__ne__` and failed at HEAD; its key classes now define `__ne__`.
+
+New tests: `tests/jit/inline_methods.py` (fields, floats, the final store, shape/type/method/property
+changes, deleted fields, bounds, GC), `tests/jit/deferred_writes.py` (guards failing in the middle of
+islands) and `tests/jit/numeric_regions.py` (loop-carried values, polling exits, phis, `break`/
+`continue`, int-to-float transitions, overflow, division by zero, NaN, nested loops). All three also
+pass on CPython.
+
+Validation: all 162 Python scripts except `922_py_compile.py` (needs `main.exe` on PATH) pass with the
+release JIT, the debug JIT and the release RegVM without JIT; the RegVM-to-MIR C test passes.
+
+Workload medians, 5 runs, Windows x64, GCC 16.2.0, release + mimalloc + JIT, CPython 3.15:
+
+| Benchmark | Before (s) | After (s) | Change | CPython (s) |
+| --- | ---: | ---: | ---: | ---: |
+| primes | 0.983 | 0.657 | -33% | 1.377 |
+| float_arithmetic | 0.0158 | 0.0055 | -65% | 0.0894 |
+| float_branches | 0.0073 | 0.0047 | -36% | 0.0753 |
+| numeric_redundancy | 0.0084 | 0.0068 | -19% | 0.1664 |
+
+Process wall times of the other 32 benchmarks stayed within run-to-run noise.
 
 ## Cheaper interpreted calls (2026-12-05)
 

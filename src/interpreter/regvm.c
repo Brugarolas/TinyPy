@@ -3185,6 +3185,8 @@ reg_loop:
                 c11__rtassert(RBC_OP(ext) == RBC_SUPER_DATA);
                 RegOpcode cmp = reg_compare_code_opcode(C);
                 int truth;
+                /* Operand types let the JIT keep compare-branches inside numeric regions. */
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[A].type, R[B].type);
                 if(R[A].type == tp_int && R[B].type == tp_int) {
                     truth = reg_compare_i64(cmp, R[A]._i64, R[B]._i64);
                 } else if(reg_isnum(&R[A]) && reg_isnum(&R[B])) {
@@ -3212,6 +3214,7 @@ reg_loop:
                 RegOpcode cmp = reg_compare_code_opcode(C);
                 py_i64 imm = (py_i64)(int8_t)B;
                 int truth;
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[A].type, tp_int);
                 if(R[A].type == tp_int) {
                     truth = reg_compare_i64(cmp, R[A]._i64, imm);
                 } else if(R[A].type == tp_float) {

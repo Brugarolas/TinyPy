@@ -47,6 +47,10 @@ class Key:
         gc.collect()
         return self.value == other
 
+    # TinyPy requires __ne__ alongside __eq__ (END_CLASS rejects the class otherwise).
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
 
 key = Key(42)
 result = build_dict([(key, 'first'), (42, 'last')])
@@ -59,6 +63,9 @@ class BadKey:
         return 42
 
     def __eq__(self, other):
+        raise ValueError('key comparison')
+
+    def __ne__(self, other):
         raise ValueError('key comparison')
 
 

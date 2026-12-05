@@ -492,10 +492,13 @@ static bool lower_instruction(const JitRegion* region,
     switch(inst->op) {
         case JIT_OP_GUARDED_REG:
             def = map_value(lir, inst->result);
+            /* A failed type guard resumes with the state attached by the frontend. */
             jit_lir_emit(lir, block, JIT_LIR_INPUT, &def, 1, NULL, 0,
                          inst->imm, inst->aux, inst->imm.u32, 0, JIT_LIR_FLAG_BARRIER,
                          JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK,
-                         JIT_INVALID_LIR_STATE, inst->source);
+                         inst->resume_state == JIT_INVALID_STATE ? JIT_INVALID_LIR_STATE
+                                                                 : (JitLirStateId)inst->resume_state,
+                         inst->source);
             stats->native_ops++;
             return true;
         case JIT_OP_STORE_REG:

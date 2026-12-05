@@ -448,6 +448,11 @@ static bool build_interference(JitLirFunction* lir,
             const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
             const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
 
+            /* A guard can leave after the instruction has written its result
+             * (e.g. an overflowing add): resume-state values must survive the
+             * definition, so they interfere with it. */
+            add_state_to_live(lir, inst->state, current, graph);
+
             /* Multiple results are simultaneously live after the instruction. */
             for(uint32_t i = 0; i < inst->defs.count; i++) {
                 if(!operand_allocatable(lir, defs[i])) continue;

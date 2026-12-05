@@ -54,8 +54,8 @@ These platforms are officially tested.
 | dict_lookup.py       |  80.2 ms        |  29.6 ms      | -63.1% ( 2.7x faster)  |
 | escape_partial.py    | 106.8 ms        |  18.6 ms      | -82.6% ( 5.7x faster)  |
 | fib.py               | 850.3 ms        |  60.7 ms      | -92.9% (14.0x faster)  |
-| float_arithmetic.py  | 109.7 ms        |  21.1 ms      | -80.7% ( 5.2x faster)  |
-| float_branches.py    |  95.2 ms        |  14.6 ms      | -84.7% ( 6.5x faster)  |
+| float_arithmetic.py  | 110.6 ms        |  13.0 ms      | -88.2% ( 8.5x faster)  |
+| float_branches.py    |  96.3 ms        |  11.2 ms      | -88.3% ( 8.6x faster)  |
 | function_0.py        | 680.9 ms        | 156.0 ms      | -77.1% ( 4.4x faster)  |
 | function_1.py        | 729.1 ms        | 202.5 ms      | -72.2% ( 3.6x faster)  |
 | gc_live_heap.py      | 241.5 ms        | 163.3 ms      | -32.4% ( 1.5x faster)  |
@@ -70,8 +70,8 @@ These platforms are officially tested.
 | loop_4.py            | 155.3 ms        | 135.8 ms      | -12.6%                 |
 | negation_float.py    | 123.0 ms        |  19.7 ms      | -84.0% ( 6.2x faster)  |
 | negation_int.py      |  96.0 ms        |  15.9 ms      | -83.4% ( 6.0x faster)  |
-| numeric_redundancy.py| 178.8 ms        |  16.4 ms      | -90.9% (10.9x faster)  |
-| primes.py            | 1.256  s        | 0.974  s      | -22.5%                 |
+| numeric_redundancy.py| 179.8 ms        |  14.5 ms      | -92.0% (12.4x faster)  |
+| primes.py            | 1.275  s        | 0.597  s      | -53.2% ( 2.1x faster)  |
 | recursive.py         |  19.5 ms        |   7.5 ms      | -61.5% ( 2.6x faster)  |
 | sequence_iteration.py|  92.2 ms        |  28.3 ms      | -69.3% ( 3.3x faster)  |
 | simple.py            | 100.1 ms        |  22.5 ms      | -77.5% ( 4.4x faster)  |
@@ -79,5 +79,6 @@ These platforms are officially tested.
 | sum.py               |  19.6 ms        |   8.0 ms      | -59.2% ( 2.5x faster)  |
 | tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% ( 4.4x faster)  |
 | vec.py               | 1.423  s        | 0.500  s      | -64.8% ( 2.8x faster)  |
+| TOTAL                | 9.475  s        | 2.696  s      | -71.5% ( 3.5x faster)  |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)
