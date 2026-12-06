@@ -70,7 +70,7 @@ These platforms are officially tested.
 | loop_1.py            | 248.6 ms        |  35.5 ms      | -85.7% ( 7.0x faster)  |
 | loop_2.py            | 294.4 ms        |  39.1 ms      | -86.7% ( 7.5x faster)  |
 | loop_3.py            | 1.092  s        | 0.139  s      | -87.2% ( 7.8x faster)  |
-| loop_4.py            | 155.3 ms        | 135.8 ms      | -12.6%                 |
+| loop_4.py            | 157.9 ms        | 125.6 ms      | -20.4%                 |
 | negation_float.py    | 122.3 ms        |  11.5 ms      | -90.6% (10.6x faster)  |
 | negation_int.py      |  96.7 ms        |  11.9 ms      | -87.7% ( 8.1x faster)  |
 | nested_loops.py      | 135.0 ms        |  13.5 ms      | -90.0% (10.0x faster)  |
@@ -83,6 +83,6 @@ These platforms are officially tested.
 | sum.py               |  19.6 ms        |   8.0 ms      | -59.2% ( 2.5x faster)  |
 | tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% ( 4.4x faster)  |
 | vec.py               | 1.423  s        | 0.500  s      | -64.8% ( 2.8x faster)  |
-| __TOTAL__            | 9.852  s        | 2.744  s      | -72.3% ( 3.6x faster)  |
+| __TOTAL__            | 9.852  s        | 2.734  s      | -72.5% ( 3.6x faster)  |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)
