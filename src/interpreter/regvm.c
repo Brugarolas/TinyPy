@@ -3372,6 +3372,22 @@ reg_loop:
             REG_CASE(RBC_FOR_STR)
             reg_for_specialized: {
                 if(op == RBC_FOR_GENERATOR) REG_SYNC_IP();
+                if(op == RBC_FOR_DICT && R[A].type == tp_dict_iterator) {
+                    /* `for k, v in d.items()`: the unpack that consumes the item
+                     * temporary receives key and value directly, no pair tuple. */
+                    const RegBytecode next = code[pc];
+                    if(RBC_OP(next) == RBC_UNPACK_SEQUENCE && RBC_B(next) == A + 1u && RBC_C(next) == 2) {
+                        const int res = dict_items__iternext2(&R[A], &R[RBC_A(next)]);
+                        if(res != -2) {
+                            if(res < 0) REG_FAIL();
+                            runtime_sites[here].misses = 0;
+                            if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
+                            if(res) pc++; /* the unpack is done */
+                            else REG_BRANCH_TO(here + RBC_SBX(inst));
+                            REG_DISPATCH_NEXT();
+                        }
+                    }
+                }
                 int res = reg_specialized_next(op, &R[A]);
                 if(res == -2) {
                     (void)reg_specialization_miss(rc, here, RBC_FOR_ITER);

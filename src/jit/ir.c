@@ -74,6 +74,7 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_MUL_F64:
         case JIT_OP_DIV_F64:
         case JIT_OP_NEG_F64:
+        case JIT_OP_I64_TO_F64:
         case JIT_OP_EQ_I64:
         case JIT_OP_NE_I64:
         case JIT_OP_LT_I64:
@@ -225,6 +226,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(MUL_F64);
         CASE(DIV_F64);
         CASE(NEG_F64);
+        CASE(I64_TO_F64);
         CASE(EQ_VALUE);
         CASE(NE_VALUE);
         CASE(LT_VALUE);

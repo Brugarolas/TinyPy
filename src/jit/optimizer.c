@@ -306,6 +306,7 @@ bool jit_opt_type_propagation(JitRegion* region) {
                 case JIT_OP_MUL_F64:
                 case JIT_OP_DIV_F64:
                 case JIT_OP_NEG_F64:
+                case JIT_OP_I64_TO_F64:
                     next = jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT);
                     break;
                 case JIT_OP_PHI:
@@ -416,6 +417,9 @@ bool jit_opt_constant_fold(JitRegion* region) {
             if(const_i64(region, ops[0], &ai)) {
                 if(inst->op == JIT_OP_NEG_I64 && ai != INT64_MIN) {
                     make_const_i64(region, inst, -ai);
+                    changed = true;
+                } else if(inst->op == JIT_OP_I64_TO_F64) {
+                    make_const_f64(region, inst, (double)ai);
                     changed = true;
                 } else if(inst->op == JIT_OP_NOT_I64) {
                     make_const_i64(region, inst, ~ai);

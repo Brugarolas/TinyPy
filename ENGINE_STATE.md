@@ -71,11 +71,14 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   refreshed.
 - **Call inlining**: simple positional calls, bound methods included, inline callees of up to 128
   bytecodes: int and float arithmetic and comparisons, forward branches (including `and`/`or`),
-  `while` loops, `not`, negation, instance field reads and writes, exact-list reads and writes,
-  module globals, and nested calls to methods and module functions. See "Optimization rounds 7 and
-  8" below. Exact declaration, arity, tracing/watchdog, GC safepoint and recursion/value-stack
-  guards retain the ordinary call path when required. Inlined declarations remain alive for the
-  lifetime of the compiled caller.
+  one level of `while`/`for` loops (over `range`, lists and tuples), `not`, `is`, negation, instance
+  field reads and writes, exact-list reads and writes (constant indices from the end included),
+  module globals, `len`/`abs`/`min`/`max`/`range`, and nested calls to methods and module
+  functions. Writes inside loops are performed immediately; a failed check after them rebuilds the
+  callee frame and resumes it in the interpreter. See "Optimization rounds 7, 8 and 9" below. Exact
+  declaration, arity, tracing/watchdog, GC safepoint and recursion/value-stack guards retain the
+  ordinary call path when required. Inlined declarations remain alive for the lifetime of the
+  compiled caller.
 - **Shared inline caches**: `LOAD_GLOBAL`, `LOAD_NONLOCAL` (closure-free functions), `LOAD_ATTR` (shape slot),
   `STORE_ATTR` (shape slot / transition) and `LOAD_METHOD` (bound method; shaped objects at the shape verified
   not to shadow it) have a native fast path that reads the RegVM's own `RegInlineCache` for the site. A failed
@@ -173,8 +176,9 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 Not done yet (in priority order):
 
 1. Extend float coverage beyond `+ - * /`, negation and comparisons (floor division, modulo).
-2. Extend inlining to `for` loops and heap writes inside loops of the callee, calls to native
-   functions, attribute additions (shape transitions) and identity tests (`is`). Calls that are not
+2. Inlining: attribute additions (shape transitions), tuple building, native functions other than
+   `len`/`abs`/`min`/`max`/`range`, nested loops inside callees (deliberately left to the callee's
+   compiled regions), and checks after heap writes inside nested inlined frames. Calls that are not
    inlined still initialize a rooted register window and Python frame.
 3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
    iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
@@ -189,9 +193,79 @@ Not done yet (in priority order):
    the native CFG and escape analyses do not model exception edges or suspension yet.
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
-8. Numeric regions: an inner loop is its own region (holes never contain loop headers), dict and
-   string iteration do not head loop regions, raw carrying is limited by register pressure, and
-   compare-and-branch pairs are not fused yet.
+8. Numeric regions: inner loops are members only as a whole (no holes inside them) and only in
+   loop regions; dict and string iteration do not head loop regions; raw carrying is limited by
+   register pressure; loop-invariant int-to-float conversions inside inner loops are not hoisted.
+
+## Optimization round 9 (2026-12-06): nested regions, inlined loops with writes, builtins
+
+- **Nested loop regions.** A loop region now keeps its inner loops (`while` or `for` over
+  range/list/tuple) as members when the inner loop's whole span is numeric. Each inner header is a
+  loop header of its own: registers its loop writes are carried through phis there (raw words
+  included), the other values flow through unchanged, every inner backedge writes what the header
+  does not hold the same way and polls the fuel, and values that conflict around the inner loop are
+  retried in memory. Profiled inner headers stay entries: a side entry loads (with checks) what the
+  inner loop reads before writing, so the interpreter can enter a long inner loop directly.
+  Inner blocks weigh more for the allocator. Regions that are not loops still stop before loops.
+- **Int-to-float views in registers.** `JIT_OP_I64_TO_F64`/`JIT_LIR_I64_TO_F64` convert an int held
+  in a machine register for float operations, instead of writing it back and reloading it with a
+  check. SLJIT's x86 `CVTSI2SD` now clears its destination first: the instruction only writes the
+  low lane, and the false dependency on the register's previous value serialized whole loops
+  (`float_nest`: -24%). This is a local patch in `lib/sljit`.
+- **Compare-branch fusion.** A region compare whose only use is the branch right after it jumps on
+  the condition directly (inverted when the taken block is the fall-through) instead of
+  materializing 0/1 first.
+- **`is` / `is not`.** Native everywhere: `emit_identity()` mirrors `py_isidentical()` (types first,
+  singletons, payload words, floats by value, heap pointers; strings that are not both heap
+  objects take the helper). The inliner folds statically known cases and tests `x is None` by type.
+- **Builtins.** `min`/`max` are C functions now (`min(*args, key=None)`, CPython's tie and NaN
+  behavior) instead of Python code with lambdas. Inlined callees expand `len` (exact list/tuple),
+  `abs` (int with `INT64_MIN` check, float), `min`/`max` of two numbers (mixed operands keep their
+  type) and `range` (a symbolic object, only ever iterated). Builtins are identified by their C
+  function and guarded by the builtins namespace version. Operands of unknown numeric type split
+  the expansion into an int and a float path.
+- **`for` loops in inlined callees.** Range, list and tuple iterators are symbolic, updated in place;
+  `GET_ITER` of an unknown sequence splits into list and tuple paths. Loops whose interpreter
+  profile shows long trips (more than 16 per entry, or hot within one entry) are not inlined: the
+  callee's compiled region runs them better than expanded code. Only one loop level is inlined.
+- **Heap writes inside inlined loops.** Entering a loop that writes the heap performs the pending
+  writes and switches the expansion to immediate writes; from then on every failed check (and the
+  iteration cap of a loop without pending writes) goes to an out-of-line resume stub. The stub
+  stores the callee's registers where the call would have built its frame, plus the raw state of
+  ranges and iterators, and `tinyjit_resume_inlined()` builds the frame (materializing the
+  iterators), runs the callee from that PC in the interpreter and delivers its result or exception
+  as the call's. Dead temporaries naming an iterator are dropped; temporaries are never carried
+  around inlined loops.
+- **Module globals read by inlined code.** Reads no longer bake the module namespace version: a
+  per-caller cell holds the slot of each global (and the version at which a builtin's name was
+  absent), and failed calls refresh the cells. Before, any new module global defined after a
+  function was compiled (a common pattern in scripts) made every inlined global read fail forever,
+  so the inlined body never ran.
+- **Constant indices from the end** (`items[-1]`) in inlined list reads and writes.
+- **`for k, v in d.items()` without pair tuples (regression fix).** The interpreter's `FOR_DICT`
+  now hands key and value straight to the `UNPACK_SEQUENCE` that consumes the item (module code is
+  never compiled, so `loop_4` ran this path), and the JIT's fused iterator/unpack helper also
+  applies when the unpack is a native site (before, only helper sites qualified, so compiled
+  functions allocated a tuple per item too). `loop_4`: 0.187 s -> 0.127 s (CPython 0.159 s);
+  iterating 2M items: 70 ms -> 17-20 ms. Test: `tests/jit/dict_items_unpack.py`.
+
+New tests: `tests/jit/inline_builtins_loops.py`, `tests/jit/nested_regions.py`; new benchmarks:
+`benchmarks/nested_loops.py`, `benchmarks/inline_builtins.py`. Validation: all 164 Python scripts
+except `922_py_compile.py` pass with the release JIT, the debug JIT and the release RegVM without
+JIT.
+
+Workload medians, 5 runs (round 8 = previous section's build, same machine, CPython 3.15):
+
+| Benchmark | Round 8 (s) | Round 9 (s) | Change | CPython (s) |
+| --- | ---: | ---: | ---: | ---: |
+| inline_builtins | 0.1683 | 0.0054 | -97% | 0.0384 |
+| sequence_iteration | 0.0142 | 0.0085 | -40% | 0.0717 |
+| float_branches | 0.0043 | 0.0034 | -20% | 0.0737 |
+| simple | 0.0222 | 0.0196 | -12% | 0.0990 |
+| nested_loops | 0.0068 | 0.0063 | -8% | 0.1144 |
+
+The other benchmarks stayed within run-to-run noise of round 8 (rechecked with 11 runs: sum,
+loop_4, leaf_calls, primes, fib).
 
 ## Optimization round 8 (2026-12-06): region holes, list loops, raw carrying, richer inlining
 

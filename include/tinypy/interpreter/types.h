@@ -31,6 +31,17 @@ bool pk_list__setitem__(int argc, py_Ref argv);
 bool pk_tuple__getitem__(int argc, py_Ref argv);
 bool pk_list__len__(int argc, py_Ref argv);
 bool pk_tuple__len__(int argc, py_Ref argv);
+/* Builtin functions the JIT recognizes by their C function. */
+bool pk_builtins_len(int argc, py_Ref argv);
+bool pk_builtins_abs(int argc, py_Ref argv);
+bool pk_builtins_min(int argc, py_Ref argv); /* min(*args, key=None), bound with a signature */
+bool pk_builtins_max(int argc, py_Ref argv);
+bool pk_int__abs__(int argc, py_Ref argv);
+bool pk_float__abs__(int argc, py_Ref argv);
+bool pk_list__iter__(int argc, py_Ref argv);
+bool pk_tuple__iter__(int argc, py_Ref argv);
+bool pk_range__new__(int argc, py_Ref argv);
+bool pk_range__iter__(int argc, py_Ref argv);
 
 bool pk_dict__getitem__(int argc, py_Ref argv);
 bool pk_dict__setitem__(int argc, py_Ref argv);

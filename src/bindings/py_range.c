@@ -6,7 +6,7 @@
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/objects/iterator.h"
 
-static bool range__new__(int argc, py_Ref argv) {
+bool pk_range__new__(int argc, py_Ref argv) {
     Range* ud = py_newobject(py_retval(), tp_range, 0, sizeof(Range));
     switch(argc - 1) {  // skip cls
         case 1: {
@@ -37,7 +37,7 @@ static bool range__new__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool range__iter__(int argc, py_Ref argv) {
+bool pk_range__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     RangeIterator* ud = py_newobject(py_retval(), tp_range_iterator, 0, sizeof(RangeIterator));
     ud->range = *(Range*)py_touserdata(argv);
@@ -48,8 +48,8 @@ static bool range__iter__(int argc, py_Ref argv) {
 py_Type pk_range__register() {
     py_Type type = pk_newtype("range", tp_object, NULL, NULL, false, true);
 
-    py_bindmagic(type, __new__, range__new__);
-    py_bindmagic(type, __iter__, range__iter__);
+    py_bindmagic(type, __new__, pk_range__new__);
+    py_bindmagic(type, __iter__, pk_range__iter__);
     return type;
 }
 

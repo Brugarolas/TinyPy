@@ -376,14 +376,14 @@ static bool float__hash__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool int__abs__(int argc, py_Ref argv) {
+bool pk_int__abs__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 val = py_toint(&argv[0]);
     py_newint(py_retval(), val < 0 ? -val : val);
     return true;
 }
 
-static bool float__abs__(int argc, py_Ref argv) {
+bool pk_float__abs__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
     py_newfloat(py_retval(), dmath_fabs(val));
@@ -661,8 +661,8 @@ void pk_number__register() {
     py_bindmagic(tp_float, __hash__, float__hash__);
 
     // __abs__
-    py_bindmagic(tp_int, __abs__, int__abs__);
-    py_bindmagic(tp_float, __abs__, float__abs__);
+    py_bindmagic(tp_int, __abs__, pk_int__abs__);
+    py_bindmagic(tp_float, __abs__, pk_float__abs__);
 
     // __new__
     py_bindmagic(tp_int, __new__, int__new__);

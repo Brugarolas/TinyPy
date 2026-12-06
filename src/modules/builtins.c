@@ -49,10 +49,103 @@ static bool builtins_repr(int argc, py_Ref argv) {
     return py_repr(argv);
 }
 
-static bool builtins_len(int argc, py_Ref argv) {
+bool pk_builtins_len(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     return py_len(argv);
 }
+
+/*
+ * min/max(*args, key=None) with CPython's rules: one argument is an iterable,
+ * several are the candidates; an item replaces the current one only when it
+ * compares strictly lower (min) or higher (max), so the first wins ties.
+ */
+static bool builtins_minmax(py_Ref argv, bool is_max) {
+    const char* name = is_max ? "max" : "min";
+    PY_CHECK_ARG_TYPE(0, tp_tuple);
+    py_Ref args = py_arg(0);
+    py_Ref key = py_arg(1);
+    const int n = py_tuple_len(args);
+    py_TValue* items = py_tuple_data(args);
+    const bool keyed = !py_isnone(key);
+    if(n == 0) return TypeError("%s expected at least 1 argument, got 0", name);
+    if(n == 2 && !keyed) {
+        py_TValue* a = &items[0];
+        py_TValue* b = &items[1];
+        if(a->type == tp_int && b->type == tp_int) {
+            const bool replace = is_max ? b->_i64 > a->_i64 : b->_i64 < a->_i64;
+            py_assign(py_retval(), replace ? b : a);
+            return true;
+        }
+        if(a->type == tp_float && b->type == tp_float) {
+            const bool replace = is_max ? b->_f64 > a->_f64 : b->_f64 < a->_f64;
+            py_assign(py_retval(), replace ? b : a);
+            return true;
+        }
+    }
+    /* Rooted temporaries: the iterator, the current item and both keys. */
+    py_StackRef iter = py_pushtmp();
+    py_newnil(iter);
+    py_StackRef best = py_pushtmp();
+    py_newnil(best);
+    py_StackRef best_key = py_pushtmp();
+    py_newnil(best_key);
+    py_StackRef item = py_pushtmp();
+    py_newnil(item);
+    if(n == 1) {
+        if(!py_iter(&items[0])) goto fail;
+        py_assign(iter, py_retval());
+    }
+    for(int i = 0;; i++) {
+        if(n == 1) {
+            const int res = py_next(iter);
+            if(res == -1) goto fail;
+            if(res == 0) break;
+            py_assign(item, py_retval());
+        } else {
+            if(i == n) break;
+            py_assign(item, &items[i]);
+        }
+        if(keyed) {
+            if(!py_call(key, 1, item)) goto fail;
+        } else {
+            py_assign(py_retval(), item);
+        }
+        if(py_isnil(best)) {
+            py_assign(best, item);
+            py_assign(best_key, py_retval());
+            continue;
+        }
+        py_StackRef item_key = py_pushtmp();
+        py_assign(item_key, py_retval());
+        const bool ok = is_max ? py_gt(item_key, best_key) : py_lt(item_key, best_key);
+        if(!ok) goto fail_key;
+        const int replace = py_bool(py_retval());
+        if(replace == -1) goto fail_key;
+        if(replace) {
+            py_assign(best, item);
+            py_assign(best_key, item_key);
+        }
+        py_pop();
+        continue;
+    fail_key:
+        py_pop();
+        goto fail;
+    }
+    if(py_isnil(best)) {
+        py_shrink(4);
+        return ValueError("%s() iterable argument is empty", name);
+    }
+    py_assign(py_retval(), best);
+    py_shrink(4);
+    return true;
+fail:
+    py_shrink(4);
+    return false;
+}
+
+bool pk_builtins_min(int argc, py_Ref argv) { return builtins_minmax(argv, false); }
+
+bool pk_builtins_max(int argc, py_Ref argv) { return builtins_minmax(argv, true); }
 
 static bool builtins_hex(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
@@ -141,7 +234,7 @@ static bool builtins_hash(int argc, py_Ref argv) {
     return true;
 }
 
-static bool builtins_abs(int argc, py_Ref argv) {
+bool pk_builtins_abs(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     return pk_callmagic(__abs__, 1, argv);
 }
@@ -529,13 +622,15 @@ py_GlobalRef pk_builtins__register() {
     py_bindfunc(builtins, "exit", builtins_exit);
     py_bindfunc(builtins, "input", builtins_input);
     py_bindfunc(builtins, "repr", builtins_repr);
-    py_bindfunc(builtins, "len", builtins_len);
+    py_bindfunc(builtins, "len", pk_builtins_len);
     py_bindfunc(builtins, "hex", builtins_hex);
     py_bindfunc(builtins, "bin", builtins_bin);
     py_bindfunc(builtins, "iter", builtins_iter);
     py_bindfunc(builtins, "next", builtins_next);
     py_bindfunc(builtins, "hash", builtins_hash);
-    py_bindfunc(builtins, "abs", builtins_abs);
+    py_bindfunc(builtins, "abs", pk_builtins_abs);
+    py_bind(builtins, "min(*args, key=None)", pk_builtins_min);
+    py_bind(builtins, "max(*args, key=None)", pk_builtins_max);
     py_bindfunc(builtins, "divmod", builtins_divmod);
     py_bindfunc(builtins, "round", builtins_round);
 

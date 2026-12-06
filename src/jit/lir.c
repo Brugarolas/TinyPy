@@ -769,6 +769,7 @@ const char* jit_lir_opcode_name(JitLirOpcode op) {
         CASE(MUL_F64);
         CASE(DIV_F64);
         CASE(NEG_F64);
+        CASE(I64_TO_F64);
         CASE(CMP_I64);
         CASE(CMP_F64);
         CASE(RUNTIME);

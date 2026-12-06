@@ -430,7 +430,7 @@ static bool list_sort(int argc, py_Ref argv) {
     return true;
 }
 
-static bool list__iter__(int argc, py_Ref argv) {
+bool pk_list__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     list_iterator* ud = py_newobject(py_retval(), tp_list_iterator, 1, sizeof(list_iterator));
     ud->vec = py_touserdata(argv);
@@ -459,7 +459,7 @@ py_Type pk_list__register() {
     py_bindmagic(type, __mul__, list__mul__);
     py_bindmagic(type, __rmul__, list__rmul__);
     py_bindmagic(type, __repr__, list__repr__);
-    py_bindmagic(type, __iter__, list__iter__);
+    py_bindmagic(type, __iter__, pk_list__iter__);
     py_bindmagic(type, __contains__, list__contains__);
 
     py_bindmethod(type, "append", list_append);

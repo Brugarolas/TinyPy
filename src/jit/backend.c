@@ -285,6 +285,7 @@ static JitLirOpcode simple_opcode(JitOpcode op) {
         case JIT_OP_MUL_F64: return JIT_LIR_MUL_F64;
         case JIT_OP_DIV_F64: return JIT_LIR_DIV_F64;
         case JIT_OP_NEG_F64: return JIT_LIR_NEG_F64;
+        case JIT_OP_I64_TO_F64: return JIT_LIR_I64_TO_F64;
         case JIT_OP_EQ_I64:
         case JIT_OP_NE_I64:
         case JIT_OP_LT_I64:

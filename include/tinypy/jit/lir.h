@@ -152,6 +152,7 @@ typedef enum JitLirOpcode {
     JIT_LIR_MUL_F64,
     JIT_LIR_DIV_F64,
     JIT_LIR_NEG_F64,
+    JIT_LIR_I64_TO_F64,
 
     /* Comparisons produce a GPR boolean. */
     JIT_LIR_CMP_I64,

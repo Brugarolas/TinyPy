@@ -161,7 +161,7 @@ static bool tuple__lt__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool tuple__iter__(int argc, py_Ref argv) {
+bool pk_tuple__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     tuple_iterator* ud = py_newobject(py_retval(), tp_tuple_iterator, 1, sizeof(tuple_iterator));
     ud->p = py_tuple_data(argv);
@@ -202,7 +202,7 @@ py_Type pk_tuple__register() {
     py_bindmagic(type, __eq__, tuple__eq__);
     py_bindmagic(type, __ne__, tuple__ne__);
     py_bindmagic(type, __lt__, tuple__lt__);
-    py_bindmagic(type, __iter__, tuple__iter__);
+    py_bindmagic(type, __iter__, pk_tuple__iter__);
     py_bindmagic(type, __contains__, tuple__contains__);
     py_bindmagic(type, __hash__, tuple__hash__);
     return type;
