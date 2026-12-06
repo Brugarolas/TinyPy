@@ -71,10 +71,11 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   refreshed.
 - **Call inlining**: simple positional calls, bound methods included, inline callees of up to 128
   bytecodes: int and float arithmetic and comparisons, forward branches (including `and`/`or`),
-  `not`, negation, instance field reads, exact-list reads and one final list store. See
-  "Optimization round 7" below. Exact declaration, arity, tracing/watchdog, GC safepoint and
-  recursion/value-stack guards retain the ordinary call path when required. The callee declaration
-  remains alive for the lifetime of the compiled caller.
+  `while` loops, `not`, negation, instance field reads and writes, exact-list reads and writes,
+  module globals, and nested calls to methods and module functions. See "Optimization rounds 7 and
+  8" below. Exact declaration, arity, tracing/watchdog, GC safepoint and recursion/value-stack
+  guards retain the ordinary call path when required. Inlined declarations remain alive for the
+  lifetime of the compiled caller.
 - **Shared inline caches**: `LOAD_GLOBAL`, `LOAD_NONLOCAL` (closure-free functions), `LOAD_ATTR` (shape slot),
   `STORE_ATTR` (shape slot / transition) and `LOAD_METHOD` (bound method; shaped objects at the shape verified
   not to shadow it) have a native fast path that reads the RegVM's own `RegInlineCache` for the site. A failed
@@ -157,6 +158,7 @@ Diagnostics:
 ```text
 TINYPY_JIT_STATS=1   print compile/entry/exit counters at VM shutdown
 TINYPY_JIT_TRACE=1   explain every compile decision and dump the compiled register bytecode
+TINYPY_JIT_TRACE_LIR=1  with TINYPY_JIT_TRACE, also dump each region's allocated LIR (stdout)
 TINYPY_REGVM_DUMP=1  dump every function's register bytecode when it is lowered
 TINYPY_REGVM_OPSTATS=1  count dispatched register instructions and pairs (forces interpretation)
 ```
@@ -171,9 +173,9 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 Not done yet (in priority order):
 
 1. Extend float coverage beyond `+ - * /`, negation and comparisons (floor division, modulo).
-2. Extend inlining to callees with loops, calls, attribute stores and several fallible heap
-   writes (a write is currently allowed only after the last fallible operation of its path).
-   Remaining calls still initialize a rooted register window and Python frame.
+2. Extend inlining to `for` loops and heap writes inside loops of the callee, calls to native
+   functions, attribute additions (shape transitions) and identity tests (`is`). Calls that are not
+   inlined still initialize a rooted register window and Python frame.
 3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
    iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
 4. Extend partial escape analysis to more escape opcodes and dynamic-index list stores; scalar
@@ -187,10 +189,61 @@ Not done yet (in priority order):
    the native CFG and escape analyses do not model exception edges or suspension yet.
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
-8. Let numeric regions skip over non-numeric code that only exits (a `return` or call inside a
-   loop body currently ends the region, so that loop is not a loop region), iterate lists, and
-   carry locals that are written before being read in every iteration (they are still written
-   back on each backedge). Compare-and-branch pairs in regions are not fused yet.
+8. Numeric regions: an inner loop is its own region (holes never contain loop headers), dict and
+   string iteration do not head loop regions, raw carrying is limited by register pressure, and
+   compare-and-branch pairs are not fused yet.
+
+## Optimization round 8 (2026-12-06): region holes, list loops, raw carrying, richer inlining
+
+- **Holes and side entries.** A region now covers the member PCs of a range. Non-numeric code
+  inside it (a call, a `return`, an attribute access) is a hole emitted as ordinary native code:
+  the region exits into it with its pending writes performed, and control coming back enters
+  through a side entry block that reloads the loop's checked registers (only for side entries
+  inside the loop; later ones load values on demand). Holes never contain loop headers, member
+  runs between two holes that do no numeric work become holes, and a region with holes that
+  carries no value around its loop is rebuilt without holes, since islands do the same work.
+  When side entries can reach the loop header, every checked register gets a header phi.
+- **List and tuple loops.** `FOR_LIST`/`FOR_TUPLE` head loop regions; the exact iterators advance
+  in place with R0/R1 only and reload the list's data and length on every step, so bodies that
+  resize the list stay correct. Other iterator types resume the interpreter.
+- **Raw carrying.** Locals that the loop writes before reading them in every iteration (with one
+  numeric type) travel around the loop as their first two raw `py_TValue` words: the preheader
+  loads them unchecked, the backedge passes the new header word and payload, and exits write the
+  words back. The loop no longer writes them on every backedge, and a loop that does not run
+  restores the original value exactly (the third word is never touched). Checks are hoisted only
+  for registers read before written *inside* the loop, so a value read only after the loop (even
+  an unbound one) never fails the loop's entry. Raw carrying is limited by register pressure.
+- **Negation in regions.** `NEG` records its operand type while the function is cold; regions keep
+  negations with a canonical `__neg__` native, guarded by `type_version` like `emit_neg()`.
+- **Inlining.** Heap writes (list items and existing instance slots) are checked where they occur
+  and performed when the inlined body returns, so checks may follow them; reads of a written
+  location see the pending value and reads that might alias one reject the callee. Calls inside
+  the body are expanded in place, two levels deep and never recursively: methods resolved through
+  the class (guarded by `type_version` and an instance shape that does not shadow them) and
+  functions read from the module (`LOAD_GLOBAL`/`LOAD_NONLOCAL` through the site's cache, with the
+  frame's function checked to have no closure and the caller's module). `while` loops keep the
+  registers they write in fixed locations; the backedge checks their representation and moves the
+  new values in parallel, and a loop longer than 65536 iterations falls back to the original call.
+  Loops may not write the heap.
+- **Bug found on the way.** Spill code inserted around phi copies inherited their missing source
+  PC, which made region emission fail (and the function fall back to the interpreter) whenever a
+  phi value was spilled.
+
+New tests: `tests/jit/inline_calls_loops.py`; `tests/jit/numeric_regions.py` gained list/tuple loops,
+returns and calls inside loops, raw-carried and unbound locals, list resizing and negation.
+Validation: all 163 Python scripts except `922_py_compile.py` pass with the release JIT, the debug JIT
+and the release RegVM without JIT; the RegVM-to-MIR C test passes.
+
+Workload medians, 5 runs (round 7 = previous section's build, same machine, CPython 3.15):
+
+| Benchmark | Round 7 (s) | Round 8 (s) | Change | CPython (s) |
+| --- | ---: | ---: | ---: | ---: |
+| negation_float | 0.0114 | 0.0043 | -63% | 0.1022 |
+| negation_int | 0.0072 | 0.0044 | -39% | 0.0752 |
+| sequence_iteration | 0.0192 | 0.0144 | -25% | 0.0718 |
+| primes | 0.616 | 0.605 | -2% | 1.284 |
+
+Process wall times of the other benchmarks stayed within run-to-run noise of round 7.
 
 ## Optimization round 7 (2026-12-05): method inlining, deferred writes, numeric regions
 

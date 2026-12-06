@@ -3255,6 +3255,8 @@ reg_loop:
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_NEG)
+                /* The operand type lets the JIT keep negations inside numeric regions. */
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
                 REG_SYNC_IP();
                 if(!pk_callmagic(__neg__, 1, &R[B])) REG_FAIL();
                 R[A] = self->last_retval;

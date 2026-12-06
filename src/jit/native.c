@@ -257,6 +257,7 @@ typedef struct TinyJitEmitter {
     const RegCode* code;
     const uint8_t* kind; /* TinyJitSiteKind per PC */
     const bool* entry;   /* block starts (branch targets, loop headers) */
+    const uint8_t* covered; /* PCs emitted inside an island/region other than its first */
     /*
      * Non-NULL while emitting code whose speculation failures must not resume
      * the interpreter at the current PC directly: an inlined callee (failures
@@ -266,6 +267,7 @@ typedef struct TinyJitEmitter {
     TinyJumpList* guard_sink;
     /* Island exits that write deferred registers (emitted after the body). */
     TinyJumpList island_exits; /* guard jumps of the island instruction being emitted */
+    int last_lir_op;           /* LIR opcode being emitted (diagnostics) */
     TinyBlockJump* block_jumps; /* region-internal jumps awaiting their block labels */
     uint32_t block_jump_count;
     uint32_t block_jump_capacity;
@@ -292,6 +294,13 @@ typedef struct TinyJitIsland {
     uint16_t* exit_regs;
     uint32_t* exit_offset;
     uint32_t deferred_writes; /* register writes that never reach memory on the fast path */
+    /* Regions: member[pc - first_pc] is set for the PCs this region emits (the
+     * rest of the range are holes emitted as ordinary code; NULL: every PC),
+     * and entry_pcs[k] enters at LIR block entry_blocks[k] (side entries). */
+    uint8_t* member;
+    int* entry_pcs;
+    uint32_t* entry_blocks;
+    uint32_t entry_count;
 } TinyJitIsland;
 
 /* An out-of-line island exit: write the guard's deferred registers, then resume. */
@@ -1011,7 +1020,7 @@ static bool mir_op_can_exit(JitOpcode op) {
     switch(op) {
         case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64:
         case JIT_OP_DIV_I64: case JIT_OP_MOD_I64: case JIT_OP_SHL_I64: case JIT_OP_SHR_I64:
-        case JIT_OP_DIV_F64:
+        case JIT_OP_DIV_F64: case JIT_OP_NEG_I64:
             return true;
         default: return false;
     }
@@ -1020,7 +1029,8 @@ static bool mir_op_can_exit(JitOpcode op) {
 /* ...and those whose failure raises in the interpreter even when the result
  * is dead (overflow merely wraps there): DCE must not remove them. */
 static bool mir_op_can_raise(JitOpcode op) {
-    return mir_op_can_exit(op) && op != JIT_OP_ADD_I64 && op != JIT_OP_SUB_I64 && op != JIT_OP_MUL_I64;
+    return mir_op_can_exit(op) && op != JIT_OP_ADD_I64 && op != JIT_OP_SUB_I64 && op != JIT_OP_MUL_I64 &&
+           op != JIT_OP_NEG_I64;
 }
 
 /*
@@ -1234,29 +1244,49 @@ static bool allocate_island_lir(TinyJitIsland* island, int first) {
  * ones, and register writes stay deferred until an exit, a join that cannot
  * keep the value, or a guard needs them. A loop region checks the registers
  * its body reads before writing once, in a preheader, and then carries them
- * in machine registers around the loop; its backedge polls the fuel like
- * every native loop.
+ * in machine registers around the loop; registers the body always writes
+ * before reading travel as their raw py_TValue words, so they need no check
+ * and are never written back on the backedge. The backedge polls the fuel
+ * like every native loop.
  *
- * Regions have a single entry: no jump from outside lands in the interior,
- * no profiled loop header other than the first PC lies inside, and interior
- * backward jumps only target the first PC. Register bytecode keeps
- * temporaries block-local, so only named locals and canonical stack slots
- * flow across region blocks. Anything the builder cannot keep native ends the
- * region there (it is retried shorter); a region that cannot be built at all
- * falls back to an ordinary island.
+ * A region covers the member PCs of a range. Non-numeric code in between (a
+ * call, a `return`) is a hole: it is emitted as ordinary native code, the
+ * region exits into it, and control coming back enters through a side entry
+ * that reloads the checked registers. Holes never contain loop headers.
+ * Interior backward jumps between members only target the first PC, and no
+ * profiled loop header other than the first PC is a member. Register
+ * bytecode keeps temporaries block-local, so only named locals and canonical
+ * stack slots flow across region blocks. Anything the builder cannot keep
+ * native ends the region there (it is retried shorter); a region that cannot
+ * be built at all falls back to an ordinary island.
  */
 #define TINYJIT_REGION_MAX_CODE 128
 #define TINYJIT_REGION_MAX_BLOCKS 48
+#define TINYJIT_REGION_MAX_GAP 24
 #define TINYJIT_REGION_SET_WORDS (TINYJIT_MAX_REGS / 64)
 #define TINYJIT_REGION_LOOP_FREQUENCY 8u
+/* Loop-carried registers (checked + raw words) left for raw carrying: the
+ * allocator has 6 GPRs and 4 FPRs, and the body needs some for temporaries. */
+#define TINYJIT_REGION_RAW_GPRS 4u
+#define TINYJIT_REGION_RAW_FPRS 3u
+/* GUARDED_REG immediates of unchecked raw loads (no py_Type has these values).
+ * A raw register is its first two words (header and payload). The third word
+ * of a py_TValue is only used by wide payloads; region writes (ints, floats,
+ * bools) never touch it, so while a register still holds its entry value its
+ * third word in memory is the original one and two words restore it fully. */
+#define TINYJIT_RAW_WORD0 0x10000u
+#define TINYJIT_RAW_WORD1 0x10001u
+/* GUARDED_REG immediate of a type_version check (canonical methods assumed). */
+#define TINYJIT_VERSION_CHECK 0x10002u
 
-enum { RT_NONE = 0, RT_INT, RT_FLOAT, RT_BOOL, RT_CONFLICT = 0xFF };
+enum { RT_NONE = 0, RT_INT, RT_FLOAT, RT_BOOL, RT_RAW, RT_CONFLICT = 0xFF };
 
 typedef struct RegionReg {
-    JitValueId ival; /* RT_INT/RT_BOOL value; JIT_INVALID_VALUE: an int known only in memory */
-    JitValueId fval; /* RT_FLOAT value, or the F64 view of an int */
+    JitValueId ival; /* RT_INT/RT_BOOL value (INVALID: an int known only in memory); RT_RAW: header word */
+    JitValueId fval; /* RT_FLOAT value, the F64 view of an int; RT_RAW: payload word */
     uint8_t type;
     bool pending;    /* memory is stale: the value above is the register's content */
+    uint8_t raw;     /* RT_RAW: payload class RT_INT/RT_BOOL (GPR) or RT_FLOAT (FPR) */
 } RegionReg;
 
 enum { TERM_FALL = 0, TERM_JUMP, TERM_BRANCH };
@@ -1272,10 +1302,13 @@ typedef struct RegionBlock {
     uint64_t flush[2][TINYJIT_REGION_SET_WORDS]; /* registers to write on each outgoing edge */
 } RegionBlock;
 
+enum { PHI_VALUE = 0, PHI_RAW_HEADER, PHI_RAW_PAYLOAD };
+
 typedef struct RegionPhi {
     int block;
     unsigned reg;
-    bool floating;
+    uint8_t part;     /* PHI_* */
+    bool floating;    /* PHI_VALUE: carries fval */
     JitInstId inst;
     uint32_t capacity;
 } RegionPhi;
@@ -1287,24 +1320,36 @@ typedef struct RegionBuild {
     const uint8_t* kind;
     const JitEaResult* ea;
     int first, last;
+    bool member[TINYJIT_REGION_MAX_CODE];
     JitRegion* region;
     JitBuilder* builder;
     RegionBlock blocks[TINYJIT_REGION_MAX_BLOCKS];
     int block_count;
     int8_t block_at[TINYJIT_REGION_MAX_CODE];
+    /* Side entries: members reached from holes or from outside the range. */
+    int side_pc[TINYJIT_REGION_MAX_BLOCKS];
+    JitBlockId side_mir[TINYJIT_REGION_MAX_BLOCKS];
+    RegionReg* side_out[TINYJIT_REGION_MAX_BLOCKS];
+    int side_count;
     RegionReg st[TINYJIT_MAX_REGS];
     RegionReg pre[TINYJIT_MAX_REGS];
     uint8_t hoist[TINYJIT_MAX_REGS];  /* RT_INT/RT_FLOAT: checked once in the preheader */
+    uint8_t raw[TINYJIT_MAX_REGS];    /* RT_INT/RT_BOOL/RT_FLOAT: carried as raw words */
     bool written[TINYJIT_MAX_REGS];   /* written somewhere in the region */
-    bool excluded[TINYJIT_MAX_REGS];  /* never hoist (a previous attempt conflicted) */
+    bool in_loop[TINYJIT_REGION_MAX_BLOCKS]; /* the block reaches a backedge */
+    int loop_side_entries;            /* side entries into in_loop blocks */
+    bool excluded[TINYJIT_MAX_REGS];  /* never hoist or carry (a previous attempt conflicted) */
     bool loop;
     JitValueId dummy;
+    JitValueId header_word[RT_RAW];   /* constant first words of int/float/bool values */
     c11_vector phis;        /* RegionPhi */
-    c11_vector mir_src;     /* int per MIR block: region block leaving through it, -1 preheader, -2 none */
+    c11_vector mir_src;     /* int per MIR block: region block leaving through it, -1 preheader,
+                               -2 none, -3 - k side entry k */
     c11_vector exit_regs;   /* uint16_t */
     c11_vector exit_offset; /* uint32_t */
     uint32_t deferred;
     uint32_t hoisted;
+    uint32_t carried;
     int cut;
     int conflict;
 } RegionBuild;
@@ -1335,6 +1380,36 @@ static int branch_targets(const RegCode* code, int pc, int targets[2]) {
     }
 }
 
+static int instruction_width(const RegCode* code, int pc) {
+    const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
+    return op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH ? 2 : 1;
+}
+
+/* Can execution continue at the next instruction? */
+static bool falls_through(RegOpcode op) {
+    switch(op) {
+        case RBC_JUMP: case RBC_RETURN: case RBC_RETURN_NONE: case RBC_RAISE: case RBC_RE_RAISE:
+            return false;
+        default: return true;
+    }
+}
+
+/* Inner loop headers: profiled headers and targets of backward jumps. */
+static uint8_t* region_loop_targets(const RegCode* code) {
+    uint8_t* targets = calloc((size_t)code->code.length, 1);
+    if(targets == NULL) return NULL;
+    for(int pc = 0; pc < code->code.length; pc += instruction_width(code, pc)) {
+        int t[2];
+        const int count = branch_targets(code, pc, t);
+        for(int i = 0; i < count; i++)
+            if(t[i] >= 0 && t[i] <= pc && t[i] < code->code.length) targets[t[i]] = 1;
+    }
+    c11__foreach(RegLoopProfile, &code->loop_profiles, loop) {
+        if(loop->header_pc >= 0 && loop->header_pc < code->code.length) targets[loop->header_pc] = 1;
+    }
+    return targets;
+}
+
 /* Profiled operand types of a compare-branch that a region may compare natively. */
 static bool region_compare_types(const RegCode* code, int pc, py_Type types[2]) {
     const RegProfileSite* site = RegProfile__site(code, pc);
@@ -1345,6 +1420,27 @@ static bool region_compare_types(const RegCode* code, int pc, py_Type types[2]) 
     types[0] = (py_Type)(pair & 0xFFFFu);
     types[1] = (py_Type)(pair >> 16);
     return (types[0] == tp_int || types[0] == tp_float) && (types[1] == tp_int || types[1] == tp_float);
+}
+
+/* The profiled exact operand type of a NEG whose __neg__ is still the
+ * canonical one (int or float), or 0. */
+static py_Type region_neg_type(const RegCode* code, int pc) {
+    const RegProfileSite* site = RegProfile__site(code, pc);
+    uint32_t pair = 0;
+    if(site == NULL || site->types.first_count == 0 ||
+       RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u)
+        return 0;
+    const py_Type type = (py_Type)(pair & 0xFFFFu);
+    if(type != tp_int && type != tp_float) return 0;
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(type), __neg__);
+    if(method == NULL || method->type != tp_nativefunc ||
+       method->_cfunc != (type == tp_int ? pk_int__neg__ : pk_float__neg__))
+        return 0;
+    return type;
+}
+
+static bool is_region_for(RegOpcode op) {
+    return op == RBC_FOR_ITER || op == RBC_FOR_RANGE || op == RBC_FOR_LIST || op == RBC_FOR_TUPLE;
 }
 
 static bool region_capable(const RegCode* code, const CodeObject* source, const uint8_t* kind,
@@ -1365,42 +1461,51 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
         }
         case RBC_MOVE:
             return !reg_may_alias_virtual(ea, RBC_A(word)) && !reg_may_alias_virtual(ea, RBC_B(word));
+        case RBC_NEG:
+            return RBC_A(word) < (unsigned)code->nregs && RBC_B(word) < (unsigned)code->nregs &&
+                   region_neg_type(code, pc) != 0;
         case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH: {
             py_Type types[2];
             return pc + 1 < code->code.length && region_compare_types(code, pc, types);
         }
-        case RBC_FOR_ITER: case RBC_FOR_RANGE:
+        case RBC_FOR_ITER: case RBC_FOR_RANGE: case RBC_FOR_LIST: case RBC_FOR_TUPLE:
             return pc == first && RBC_A(word) + 1u < (unsigned)code->nregs &&
                    !reg_may_alias_virtual(ea, RBC_A(word) + 1u);
         default: return false;
     }
 }
 
-/* Shrink [first, last) until it has a single entry. */
-static int region_constrain(const RegCode* code, int first, int last) {
+/*
+ * Shrink [first, last) until every member is reached from inside only
+ * through region edges or side entries, interior backward edges between
+ * members target `first`, no member is a profiled loop header, and a
+ * compare-branch keeps its payload word. Trailing holes are dropped.
+ */
+static int region_constrain(const RegCode* code, int first, int last, const bool* member) {
     bool changed = true;
     while(changed && last > first) {
         changed = false;
-        for(int pc = 0; pc < code->code.length; pc++) {
+        for(int pc = 0; pc < code->code.length; pc += instruction_width(code, pc)) {
             int targets[2];
             const int count = branch_targets(code, pc, targets);
-            const bool inside = pc >= first && pc < last;
+            const bool src_member = pc >= first && pc < last && member[pc - first];
             for(int i = 0; i < count; i++) {
                 const int t = targets[i];
-                /* An entry from outside, or an inner loop not headed by `first`. */
-                if(t > first && t < last && (!inside || t <= pc)) {
+                if(src_member && t > first && t < last && t <= pc && member[t - first]) {
                     last = t;
                     changed = true;
                 }
             }
-            const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
-            if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) pc++;
         }
         c11__foreach(RegLoopProfile, &code->loop_profiles, loop) {
-            if(loop->header_pc > first && loop->header_pc < last) {
+            if(loop->header_pc > first && loop->header_pc < last && member[loop->header_pc - first]) {
                 last = loop->header_pc;
                 changed = true;
             }
+        }
+        while(last > first && !member[last - 1 - first]) {
+            last--;
+            changed = true;
         }
         if(last > first) {
             const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, last - 1));
@@ -1416,26 +1521,53 @@ static int region_constrain(const RegCode* code, int first, int last) {
 
 /* The candidate region starting at `first`; *useful when it has control flow and numeric work. */
 static int region_form(const RegCode* code, const CodeObject* source, const uint8_t* kind,
-                       const JitEaResult* ea, int first, bool* useful) {
-    int pc = first;
-    while(pc < code->code.length && pc - first < TINYJIT_REGION_MAX_CODE &&
-          region_capable(code, source, kind, ea, first, pc)) {
+                       const JitEaResult* ea, const uint8_t* loop_targets, int first, bool holes,
+                       bool* member, bool* useful) {
+    int pc = first, last = first, gap = 0;
+    memset(member, 0, sizeof(bool) * TINYJIT_REGION_MAX_CODE);
+    *useful = false;
+    if(!region_capable(code, source, kind, ea, first, first)) return first;
+    while(pc < code->code.length) {
+        const int width = instruction_width(code, pc);
+        if(pc + width - first > TINYJIT_REGION_MAX_CODE) break;
+        if(pc > first && loop_targets[pc]) break; /* inner loops stay outside, holes included */
         const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
-        if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) {
-            if(pc + 2 - first > TINYJIT_REGION_MAX_CODE) break;
-            pc += 2;
-        } else {
-            pc++;
+        if(region_capable(code, source, kind, ea, first, pc)) {
+            for(int i = 0; i < width; i++) member[pc + i - first] = true;
+            last = pc + width;
+            gap = 0;
+        } else if(!holes || ++gap > TINYJIT_REGION_MAX_GAP || is_region_for(op) || op == RBC_FOR_DICT ||
+                  op == RBC_FOR_STR || op == RBC_FOR_GENERATOR || op == RBC_FOR_ARRAY2D) {
+            break;
         }
+        pc += width;
     }
-    const int last = region_constrain(code, first, pc);
+    /* Members between two holes that do no numeric work and transfer no
+     * control (argument moves around a call) only add region transitions. */
+    for(int p = first; p < last;) {
+        if(!member[p - first]) {
+            p += instruction_width(code, p);
+            continue;
+        }
+        int end = p;
+        bool work = false;
+        while(end < last && member[end - first]) {
+            int targets[2];
+            work |= kind[end] == TINYJIT_SITE_ISLAND || kind[end] == TINYJIT_SITE_FLOAT_ISLAND ||
+                    branch_targets(code, end, targets) != 0;
+            end += instruction_width(code, end);
+        }
+        const bool inner = p > first && end < last; /* holes on both sides */
+        if(inner && !work) memset(member + (p - first), 0, sizeof(bool) * (size_t)(end - p));
+        p = end;
+    }
+    last = region_constrain(code, first, last, member);
     bool control = false, numeric = false;
-    for(int p = first; p < last; p++) {
+    for(int p = first; p < last; p += instruction_width(code, p)) {
+        if(!member[p - first]) continue;
         int targets[2];
-        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, p));
         control |= branch_targets(code, p, targets) != 0;
         numeric |= kind[p] == TINYJIT_SITE_ISLAND || kind[p] == TINYJIT_SITE_FLOAT_ISLAND;
-        if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) p++;
     }
     *useful = control && numeric;
     return last;
@@ -1447,10 +1579,16 @@ static int region_block_of(const RegionBuild* rb, int pc) {
 }
 
 static JitValueId region_value(const RegionReg* r) {
+    if(r->type == RT_RAW) return JIT_INVALID_VALUE;
     return r->type == RT_FLOAT ? r->fval : r->ival;
 }
 
 static void region_store(RegionBuild* rb, unsigned reg, const RegionReg* r) {
+    if(r->type == RT_RAW) {
+        mir_store_register(rb->builder, r->ival, reg, 4u, 0);
+        mir_store_register(rb->builder, r->fval, reg, r->raw == RT_FLOAT ? 6u : 5u, 0);
+        return;
+    }
     mir_store_register(rb->builder, region_value(r), reg,
                        r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u, 0);
 }
@@ -1468,6 +1606,7 @@ static void region_write(RegionBuild* rb, unsigned dst, JitValueId value, uint8_
     r->ival = type == RT_FLOAT ? JIT_INVALID_VALUE : value;
     r->fval = type == RT_FLOAT ? value : JIT_INVALID_VALUE;
     r->pending = true;
+    r->raw = RT_NONE;
     if(reg_may_alias_virtual(rb->ea, dst)) region_flush(rb, dst);
 }
 
@@ -1477,13 +1616,21 @@ static bool region_observable(const RegionBuild* rb, int pc, unsigned reg) {
 
 /* Resume state for an exit at `pc`: the pending writes the interpreter can observe there. */
 static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
-    JitValueId values[TINYJIT_MAX_REGS];
-    uint16_t regs[TINYJIT_MAX_REGS];
+    JitValueId values[2 * TINYJIT_MAX_REGS];
+    uint16_t regs[2 * TINYJIT_MAX_REGS];
     uint32_t count = 0;
     for(unsigned reg = 0; reg < (unsigned)rb->code->nregs; reg++) {
-        if(!st[reg].pending || !region_observable(rb, pc, reg)) continue;
-        values[count] = region_value(&st[reg]);
-        regs[count++] = (uint16_t)(reg | ((st[reg].type == RT_FLOAT ? 2u : st[reg].type == RT_BOOL ? 1u : 0u) << 8));
+        const RegionReg* r = &st[reg];
+        if(!r->pending || !region_observable(rb, pc, reg)) continue;
+        if(r->type == RT_RAW) {
+            values[count] = r->ival;
+            regs[count++] = (uint16_t)(reg | (4u << 8));
+            values[count] = r->fval;
+            regs[count++] = (uint16_t)(reg | ((r->raw == RT_FLOAT ? 6u : 5u) << 8));
+            continue;
+        }
+        values[count] = region_value(r);
+        regs[count++] = (uint16_t)(reg | ((r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u) << 8));
     }
     if(count == 0) return JIT_INVALID_STATE;
     const JitStateId state = jit_region_add_state(rb->region, pc, values, count, NULL, 0);
@@ -1497,15 +1644,23 @@ static JitInst* region_def(RegionBuild* rb, JitValueId value) {
     return jit_region_inst(rb->region, jit_region_value(rb->region, value)->def);
 }
 
-static JitValueId region_guarded(RegionBuild* rb, unsigned reg, py_Type expected, bool f64, int pc) {
-    region_flush(rb, reg); /* the guard reads the register's memory */
-    const JitStateId state = region_state(rb, rb->st, pc);
-    JitImmediate imm = {.u32 = (uint32_t)expected};
-    const JitTypeInfo type = f64 ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
-                                 : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
-    const JitValueId value = jit_builder_emit_value(rb->builder, JIT_OP_GUARDED_REG, type, NULL, 0, imm, reg);
+static JitTypeInfo region_type(uint8_t type) {
+    return type == RT_FLOAT ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
+           : type == RT_BOOL ? jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL)
+                             : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+}
+
+static JitValueId region_load(RegionBuild* rb, unsigned reg, uint32_t expected, uint8_t type, JitStateId state) {
+    JitImmediate imm = {.u32 = expected};
+    const JitValueId value = jit_builder_emit_value(rb->builder, JIT_OP_GUARDED_REG, region_type(type),
+                                                    NULL, 0, imm, reg);
     region_def(rb, value)->resume_state = state;
     return value;
+}
+
+static JitValueId region_guarded(RegionBuild* rb, unsigned reg, py_Type expected, bool f64, int pc) {
+    region_flush(rb, reg); /* the guard reads the register's memory */
+    return region_load(rb, reg, (uint32_t)expected, f64 ? RT_FLOAT : RT_INT, region_state(rb, rb->st, pc));
 }
 
 static JitValueId region_int(RegionBuild* rb, unsigned reg, int pc) {
@@ -1513,7 +1668,7 @@ static JitValueId region_int(RegionBuild* rb, unsigned reg, int pc) {
     if(r->type == RT_INT && r->ival != JIT_INVALID_VALUE) return r->ival;
     const JitValueId f = r->type == RT_INT ? r->fval : JIT_INVALID_VALUE;
     const JitValueId value = region_guarded(rb, reg, tp_int, false, pc);
-    *r = (RegionReg){value, f, RT_INT, false};
+    *r = (RegionReg){value, f, RT_INT, false, RT_NONE};
     return value;
 }
 
@@ -1527,8 +1682,8 @@ static JitValueId region_float(RegionBuild* rb, unsigned reg, py_Type expected, 
         return r->fval;
     }
     const JitValueId value = region_guarded(rb, reg, expected, true, pc);
-    *r = expected == tp_int ? (RegionReg){JIT_INVALID_VALUE, value, RT_INT, false}
-                            : (RegionReg){JIT_INVALID_VALUE, value, RT_FLOAT, false};
+    *r = expected == tp_int ? (RegionReg){JIT_INVALID_VALUE, value, RT_INT, false, RT_NONE}
+                            : (RegionReg){JIT_INVALID_VALUE, value, RT_FLOAT, false, RT_NONE};
     return value;
 }
 
@@ -1560,14 +1715,31 @@ static bool region_numeric(RegionBuild* rb, int pc, RegBytecode word) {
         inputs[1] = floating ? region_float(rb, rhs, types[1], pc) : region_int(rb, rhs, pc);
     }
     const JitStateId state = mir_op_can_exit(mir_op) ? region_state(rb, rb->st, pc) : JIT_INVALID_STATE;
-    const JitTypeInfo result_type = is_compare(op) ? jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL)
-                                    : floating ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
-                                               : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+    const uint8_t type = is_compare(op) ? RT_BOOL : floating ? RT_FLOAT : RT_INT;
     JitImmediate zero = {0};
-    const JitValueId result = jit_builder_emit_value(rb->builder, mir_op, result_type, inputs, 2, zero, 0);
+    const JitValueId result = jit_builder_emit_value(rb->builder, mir_op, region_type(type), inputs, 2, zero, 0);
     region_def(rb, result)->resume_state = state;
     if(mir_op_can_raise(mir_op)) region_keep(rb, result);
-    region_write(rb, dst, result, is_compare(op) ? RT_BOOL : floating ? RT_FLOAT : RT_INT);
+    region_write(rb, dst, result, type);
+    return true;
+}
+
+/* NEG with a canonical __neg__: the interpreter dispatches the method, so the
+ * class state checked now is guarded by type_version (as in emit_neg()). */
+static bool region_neg(RegionBuild* rb, int pc, RegBytecode word) {
+    const unsigned dst = RBC_A(word), src = RBC_B(word);
+    const py_Type type = region_neg_type(rb->code, pc);
+    if(type == 0) return false;
+    region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, region_state(rb, rb->st, pc));
+    const bool floating = type == tp_float;
+    const JitValueId input = floating ? region_float(rb, src, tp_float, pc) : region_int(rb, src, pc);
+    /* INT64_MIN has no native negation: the interpreter handles it. */
+    const JitStateId state = floating ? JIT_INVALID_STATE : region_state(rb, rb->st, pc);
+    JitImmediate zero = {0};
+    const JitValueId result = jit_builder_emit_value(rb->builder, floating ? JIT_OP_NEG_F64 : JIT_OP_NEG_I64,
+                                                     region_type(floating ? RT_FLOAT : RT_INT), &input, 1, zero, 0);
+    region_def(rb, result)->resume_state = state;
+    region_write(rb, dst, result, floating ? RT_FLOAT : RT_INT);
     return true;
 }
 
@@ -1582,6 +1754,7 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     jit_builder_set_source(builder, pc, -1);
     switch(op) {
         case RBC_NOP: return 0;
+        case RBC_NEG: return region_neg(rb, pc, word) ? 0 : -1;
         case RBC_LOAD_I16:
             if(a >= nregs) return -1;
             region_write(rb, a, jit_builder_const_i64(builder, RBC_SBX(word)), RT_INT);
@@ -1597,12 +1770,13 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
         case RBC_MOVE: {
             if(a >= nregs || b >= nregs) return -1;
             const RegionReg src = rb->st[b];
-            if(src.type != RT_NONE && region_value(&src) != JIT_INVALID_VALUE) {
+            if(src.type != RT_NONE && src.type != RT_RAW && region_value(&src) != JIT_INVALID_VALUE) {
                 region_write(rb, a, region_value(&src), src.type);
                 if(src.type == RT_INT) rb->st[a].fval = src.fval;
                 return 0;
             }
-            /* A boxed or memory-only value: copy the register itself. */
+            /* A boxed value, or an int only in memory (a loop variable the body may
+             * not even read): copy the register itself; its type stays known. */
             region_flush(rb, b);
             mir_store_register(builder, rb->dummy, a, 3u, b);
             rb->st[a] = rb->st[b];
@@ -1623,13 +1797,11 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
                 cond = r->ival;
             } else if(r->type == RT_INT) {
                 const JitValueId inputs[2] = {region_int(rb, a, pc), jit_builder_const_i64(builder, 0)};
-                cond = jit_builder_emit_value(builder, JIT_OP_NE_I64, jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL),
-                                              inputs, 2, zero, 0);
+                cond = jit_builder_emit_value(builder, JIT_OP_NE_I64, region_type(RT_BOOL), inputs, 2, zero, 0);
             } else if(r->type == RT_FLOAT && r->fval != JIT_INVALID_VALUE) {
                 /* NaN is truthy: NE is the unordered-or-not-equal condition. */
                 const JitValueId inputs[2] = {r->fval, jit_builder_const_f64(builder, 0.0)};
-                cond = jit_builder_emit_value(builder, JIT_OP_NE_F64, jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL),
-                                              inputs, 2, zero, 0);
+                cond = jit_builder_emit_value(builder, JIT_OP_NE_F64, region_type(RT_BOOL), inputs, 2, zero, 0);
             } else {
                 return -1; /* generic truthiness */
             }
@@ -1660,8 +1832,7 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
             }
             JitImmediate zero = {0};
             const JitValueId cond = jit_builder_emit_value(builder, numeric_mir_opcode(cmp, floating),
-                                                           jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL),
-                                                           inputs, 2, zero, 0);
+                                                           region_type(RT_BOOL), inputs, 2, zero, 0);
             const bool on_true = (c & REG_CMP_BRANCH_TRUE) != 0;
             const int target = pc + 1 + RBC_SBX(ext), other = pc + 2 + RBC_A(ext);
             blk->term = TERM_BRANCH;
@@ -1670,20 +1841,21 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
             blk->succ[1] = on_true ? other : target;
             return 1;
         }
-        case RBC_FOR_ITER: case RBC_FOR_RANGE: {
+        case RBC_FOR_ITER: case RBC_FOR_RANGE: case RBC_FOR_LIST: case RBC_FOR_TUPLE: {
             if(pc != rb->first || a + 1u >= nregs) return -1;
             /* An exhausted iterator leaves the loop variable as it was. */
             region_flush(rb, a + 1u);
             const JitStateId state = region_state(rb, rb->st, pc);
-            JitImmediate zero = {0};
-            const JitValueId has = jit_builder_emit_value(builder, JIT_OP_ITER_NEXT,
-                                                          jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL),
-                                                          NULL, 0, zero, a);
+            JitImmediate kind = {.u32 = (uint32_t)op};
+            const JitValueId has = jit_builder_emit_value(builder, JIT_OP_ITER_NEXT, region_type(RT_BOOL),
+                                                          NULL, 0, kind, a);
             JitInst* inst = region_def(rb, has);
-            /* Advances a range iterator in place and writes R[a + 1]; no call. */
+            /* Advances a range/list/tuple iterator in place and writes R[a + 1]; no call. */
             inst->effects = JIT_EFFECT_READ_HEAP | JIT_EFFECT_WRITE_HEAP | JIT_EFFECT_WRITE_RUNTIME;
             inst->resume_state = state;
-            rb->st[a + 1u] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false};
+            /* Range iterators only produce ints. */
+            rb->st[a + 1u] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE,
+                                         op == RBC_FOR_RANGE || op == RBC_FOR_ITER ? RT_INT : RT_NONE, false, RT_NONE};
             blk->term = TERM_BRANCH;
             blk->cond = has;
             blk->succ[0] = pc + 1;
@@ -1697,72 +1869,107 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     }
 }
 
+/* Member blocks and side entries of [first, last). */
 static bool region_find_blocks(RegionBuild* rb) {
     const RegCode* code = rb->code;
     bool leader[TINYJIT_REGION_MAX_CODE] = {false};
+    bool side[TINYJIT_REGION_MAX_CODE] = {false};
     leader[0] = true;
     rb->loop = false;
-    for(int pc = rb->first; pc < rb->last; pc++) {
+    for(int pc = 0; pc < code->code.length; pc += instruction_width(code, pc)) {
         int targets[2];
         const int count = branch_targets(code, pc, targets);
-        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
-        const int width = op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH ? 2 : 1;
-        if(rb->entry[pc]) leader[pc - rb->first] = true;
-        if(count > 0 || op == RBC_JUMP) {
-            for(int i = 0; i < count; i++) {
-                if(targets[i] > rb->first && targets[i] < rb->last) leader[targets[i] - rb->first] = true;
-                if(targets[i] == rb->first) rb->loop = true;
+        const bool src_member = pc >= rb->first && pc < rb->last && rb->member[pc - rb->first];
+        for(int i = 0; i < count; i++) {
+            const int t = targets[i];
+            if(t < rb->first || t >= rb->last || !rb->member[t - rb->first]) continue;
+            if(t == rb->first) {
+                if(src_member) rb->loop = true;
+                continue;
             }
-            if(pc + width < rb->last) leader[pc + width - rb->first] = true;
+            leader[t - rb->first] = true;
+            if(!src_member) side[t - rb->first] = true;
         }
-        pc += width - 1;
+    }
+    for(int pc = rb->first, prev = -1; pc < rb->last; prev = pc, pc += instruction_width(code, pc)) {
+        const int at = pc - rb->first;
+        if(!rb->member[at]) continue;
+        if(rb->entry[pc]) leader[at] = true;
+        if(prev >= 0 && !rb->member[prev - rb->first]) {
+            /* Coming back from a hole. */
+            leader[at] = true;
+            if(falls_through(RBC_OP(c11__getitem(RegBytecode, &code->code, prev)))) side[at] = true;
+        }
+        int targets[2];
+        const int width = instruction_width(code, pc);
+        if(branch_targets(code, pc, targets) != 0 && pc + width < rb->last) leader[at + width] = true;
     }
     rb->block_count = 0;
-    for(int pc = rb->first; pc < rb->last; pc++) {
-        rb->block_at[pc - rb->first] = -1;
-        if(!leader[pc - rb->first]) continue;
+    rb->side_count = 0;
+    for(int pc = rb->first; pc < rb->last; pc += instruction_width(code, pc)) {
+        const int at = pc - rb->first;
+        rb->block_at[at] = -1;
+        if(instruction_width(code, pc) == 2) rb->block_at[at + 1] = -1;
+        if(!rb->member[at]) {
+            if(rb->block_count > 0 && rb->blocks[rb->block_count - 1].end > pc)
+                rb->blocks[rb->block_count - 1].end = pc;
+            continue;
+        }
+        if(!leader[at] && rb->block_count > 0 && rb->blocks[rb->block_count - 1].end > pc) continue;
         if(rb->block_count == TINYJIT_REGION_MAX_BLOCKS) return false;
-        if(rb->block_count > 0) rb->blocks[rb->block_count - 1].end = pc;
+        if(rb->block_count > 0 && rb->blocks[rb->block_count - 1].end > pc) rb->blocks[rb->block_count - 1].end = pc;
         RegionBlock* blk = &rb->blocks[rb->block_count];
         memset(blk, 0, sizeof(*blk));
         blk->start = pc;
         blk->end = rb->last;
-        rb->block_at[pc - rb->first] = (int8_t)rb->block_count++;
+        rb->block_at[at] = (int8_t)rb->block_count++;
+        if(side[at]) rb->side_pc[rb->side_count++] = pc;
     }
     return rb->block_count > 0;
 }
 
-/* A read of `reg` expecting `type` (0: any) merged into the hoisting requirements. */
+/* A read of `reg` expecting `type` (0: any) merged into the requirements. */
 static void region_need(uint8_t* need, unsigned reg, uint8_t type) {
     if(type == RT_NONE) return;
     if(need[reg] == RT_NONE) need[reg] = type;
     else if(need[reg] != type) need[reg] = RT_CONFLICT;
 }
 
+static void region_merge_type(uint8_t* types, unsigned reg, uint8_t type) {
+    if(types[reg] == RT_NONE) types[reg] = type;
+    else if(types[reg] != type) types[reg] = RT_CONFLICT;
+}
+
 /*
  * Registers a loop region checks once in its preheader: read before written
- * on some path from the header (backward liveness over the region blocks),
- * read as one numeric type and only ever written with that type.
+ * on some path from the header (backward liveness over the member blocks),
+ * read as one numeric type and only ever written with that type. Registers
+ * written with one type but never read before being written in an iteration
+ * are carried raw instead.
  */
 static void region_choose_hoists(RegionBuild* rb) {
     const RegCode* code = rb->code;
     const unsigned nregs = (unsigned)code->nregs;
     memset(rb->hoist, 0, sizeof(rb->hoist));
+    memset(rb->raw, 0, sizeof(rb->raw));
     memset(rb->written, 0, sizeof(rb->written));
-    rb->hoisted = 0;
+    memset(rb->in_loop, 0, sizeof(rb->in_loop));
+    rb->loop_side_entries = 0;
+    rb->hoisted = rb->carried = 0;
     uint8_t need[TINYJIT_MAX_REGS] = {0}, wtype[TINYJIT_MAX_REGS] = {0};
+    bool iterator[TINYJIT_MAX_REGS] = {false};
+    unsigned moves[TINYJIT_REGION_MAX_CODE][2];
+    int move_count = 0;
     uint64_t use[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
     uint64_t def[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
-    uint64_t live[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
     int succ[TINYJIT_REGION_MAX_BLOCKS][2];
     memset(use, 0, sizeof(use));
     memset(def, 0, sizeof(def));
-    memset(live, 0, sizeof(live));
     for(int b = 0; b < rb->block_count; b++) {
         const RegionBlock* blk = &rb->blocks[b];
         succ[b][0] = succ[b][1] = -1;
         bool falls = true;
-        for(int pc = blk->start; pc < blk->end; pc++) {
+        for(int pc = blk->start; pc < blk->end; pc += instruction_width(code, pc)) {
             const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
             const RegOpcode op = RBC_OP(word);
             const unsigned a = RBC_A(word), x = RBC_B(word), y = RBC_C(word);
@@ -1786,13 +1993,29 @@ static void region_choose_hoists(RegionBuild* rb) {
             } else {
                 switch(op) {
                     case RBC_LOAD_I16: written = (int)a; write_type = RT_INT; break;
+                    case RBC_NEG: {
+                        const uint8_t type = region_neg_type(code, pc) == tp_float ? RT_FLOAT : RT_INT;
+                        reads[nreads] = x;
+                        read_types[nreads++] = type;
+                        written = (int)a;
+                        write_type = type;
+                        break;
+                    }
                     case RBC_LOAD_CONST: {
                         const py_Type type = c11__at(py_TValue, &rb->source->consts, RBC_BX(word))->type;
                         written = (int)a;
                         write_type = type == tp_float ? RT_FLOAT : RT_INT;
                         break;
                     }
-                    case RBC_MOVE: reads[nreads++] = x; written = (int)a; break;
+                    case RBC_MOVE:
+                        reads[nreads++] = x;
+                        written = (int)a;
+                        write_type = RT_NONE; /* the source's type, resolved below */
+                        if(move_count < TINYJIT_REGION_MAX_CODE) {
+                            moves[move_count][0] = a;
+                            moves[move_count++][1] = x;
+                        }
+                        break;
                     case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE:
                     case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
                         reads[nreads++] = a;
@@ -1809,10 +2032,12 @@ static void region_choose_hoists(RegionBuild* rb) {
                         }
                         break;
                     }
-                    case RBC_FOR_ITER: case RBC_FOR_RANGE:
+                    case RBC_FOR_ITER: case RBC_FOR_RANGE: case RBC_FOR_LIST: case RBC_FOR_TUPLE:
                         reads[nreads] = a;
                         read_types[nreads++] = RT_CONFLICT;
                         written = (int)a + 1;
+                        write_type = op == RBC_FOR_RANGE || op == RBC_FOR_ITER ? RT_INT : RT_CONFLICT;
+                        if(a + 1u < nregs) iterator[a] = iterator[a + 1u] = true;
                         break;
                     default: break;
                 }
@@ -1825,12 +2050,11 @@ static void region_choose_hoists(RegionBuild* rb) {
             if(written >= 0 && (unsigned)written < nregs) {
                 rset_add(def[b], (unsigned)written);
                 rb->written[written] = true;
-                if(wtype[written] == RT_NONE) wtype[written] = write_type;
-                else if(wtype[written] != write_type) wtype[written] = RT_CONFLICT;
+                if(write_type != RT_NONE) region_merge_type(wtype, (unsigned)written, write_type);
             }
             int targets[2];
             const int count = branch_targets(code, pc, targets);
-            if(count > 0 || op == RBC_JUMP) {
+            if(count > 0) {
                 for(int i = 0; i < count && i < 2; i++) succ[b][i] = region_block_of(rb, targets[i]);
                 /* Conditional transfers also fall through (FOR_* and JUMP_IF_* to pc + 1). */
                 if(op != RBC_JUMP && op != RBC_CMP_BRANCH && op != RBC_CMP_I8_BRANCH)
@@ -1838,85 +2062,153 @@ static void region_choose_hoists(RegionBuild* rb) {
                 falls = false;
                 break;
             }
-            if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) pc++;
         }
         if(falls) succ[b][0] = region_block_of(rb, blk->end);
     }
-    bool changed = true;
-    while(changed) {
+    /* A move writes its source's type; sources the region never writes are
+     * unknown, and copies of an iterator's output stay in memory. */
+    for(int round = 0; round < 4; round++) {
+        for(int i = 0; i < move_count; i++) {
+            const unsigned dst = moves[i][0], src = moves[i][1];
+            if(dst >= nregs || src >= nregs) continue;
+            if(!rb->written[src] || iterator[src]) region_merge_type(wtype, dst, RT_CONFLICT);
+            else if(wtype[src] != RT_NONE) region_merge_type(wtype, dst, wtype[src]);
+        }
+    }
+    for(int i = 0; i < move_count; i++)
+        if(moves[i][0] < nregs && wtype[moves[i][0]] == RT_NONE) wtype[moves[i][0]] = RT_CONFLICT;
+    if(!rb->loop) return;
+    /* Checks are only worth hoisting for reads inside the loop: liveness over
+     * the blocks that reach a backedge. A register read only after the loop
+     * (by code still in the region) is carried raw instead, so an unbound or
+     * non-numeric value there never fails the loop's entry. */
+    bool* in_loop = rb->in_loop;
+    for(bool grew = true; grew;) {
+        grew = false;
+        for(int b = 0; b < rb->block_count; b++) {
+            if(in_loop[b]) continue;
+            for(int k = 0; k < 2; k++) {
+                const int s = succ[b][k];
+                if(s == 0 || (s > 0 && in_loop[s])) {
+                    in_loop[b] = grew = true;
+                    break;
+                }
+            }
+        }
+    }
+    for(int k = 0; k < rb->side_count; k++) {
+        const int s = region_block_of(rb, rb->side_pc[k]);
+        if(s >= 0 && in_loop[s]) rb->loop_side_entries++;
+    }
+    uint64_t loop_live[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
+    memset(loop_live, 0, sizeof(loop_live));
+    for(bool changed = true; changed;) {
         changed = false;
         for(int b = rb->block_count - 1; b >= 0; b--) {
+            if(!in_loop[b]) continue;
             uint64_t in[TINYJIT_REGION_SET_WORDS] = {0};
             for(int k = 0; k < 2; k++) {
                 const int s = succ[b][k];
-                if(s < 0) continue;
-                for(int w = 0; w < TINYJIT_REGION_SET_WORDS; w++) in[w] |= live[s][w];
+                if(s < 0 || !in_loop[s]) continue;
+                for(int w = 0; w < TINYJIT_REGION_SET_WORDS; w++) in[w] |= loop_live[s][w];
             }
             for(int w = 0; w < TINYJIT_REGION_SET_WORDS; w++) {
                 const uint64_t next = use[b][w] | (in[w] & ~def[b][w]);
-                if(next != live[b][w]) {
-                    live[b][w] = next;
+                if(next != loop_live[b][w]) {
+                    loop_live[b][w] = next;
                     changed = true;
                 }
             }
         }
     }
-    if(!rb->loop) return;
+    unsigned gprs = 0, fprs = 0;
     for(unsigned reg = 0; reg < nregs && reg < (unsigned)code->temp_base; reg++) {
-        if(!rset_test(live[0], reg) || rb->excluded[reg] || reg_may_alias_virtual(rb->ea, reg)) continue;
+        if(rb->excluded[reg] || iterator[reg] || reg_may_alias_virtual(rb->ea, reg)) continue;
+        if(!rset_test(loop_live[0], reg)) continue;
         if(need[reg] != RT_INT && need[reg] != RT_FLOAT) continue;
         if(wtype[reg] != RT_NONE && wtype[reg] != need[reg]) continue;
         rb->hoist[reg] = need[reg];
         rb->hoisted++;
+        if(need[reg] == RT_FLOAT) fprs++;
+        else gprs++;
+    }
+    /* A raw register holds two machine registers for the whole loop. It only
+     * beats writing the local back on each backedge while the loop's values
+     * and its body's temporaries still fit in registers. */
+    for(unsigned reg = 0; reg < nregs && reg < (unsigned)code->temp_base; reg++) {
+        if(rb->hoist[reg] != RT_NONE || rb->excluded[reg] || iterator[reg] || !rb->written[reg] ||
+           rset_test(loop_live[0], reg) || reg_may_alias_virtual(rb->ea, reg))
+            continue;
+        if(wtype[reg] != RT_INT && wtype[reg] != RT_BOOL && wtype[reg] != RT_FLOAT) continue;
+        const unsigned g = gprs + (wtype[reg] == RT_FLOAT ? 1u : 2u), f = fprs + (wtype[reg] == RT_FLOAT ? 1u : 0u);
+        if(g > TINYJIT_REGION_RAW_GPRS || f > TINYJIT_REGION_RAW_FPRS) continue;
+        gprs = g;
+        fprs = f;
+        rb->raw[reg] = wtype[reg];
+        rb->carried++;
     }
 }
 
-static JitValueId region_phi(RegionBuild* rb, int b, unsigned reg, uint8_t type, uint32_t capacity) {
+static JitValueId region_phi(RegionBuild* rb, int b, unsigned reg, uint8_t part, uint8_t type,
+                             uint32_t capacity) {
     JitValueId placeholder[2 * TINYJIT_REGION_MAX_BLOCKS + 2];
     for(uint32_t i = 0; i < capacity; i++) placeholder[i] = rb->dummy;
-    const JitTypeInfo t = type == RT_FLOAT ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
-                          : type == RT_BOOL ? jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL)
-                                            : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
     JitImmediate zero = {0};
-    const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_PHI, t, placeholder, capacity, zero, 0);
-    RegionPhi phi = {b, reg, type == RT_FLOAT, inst, capacity};
+    const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_PHI, region_type(type), placeholder, capacity,
+                                            zero, 0);
+    RegionPhi phi = {b, reg, part, type == RT_FLOAT, inst, capacity};
     c11_vector__push(RegionPhi, &rb->phis, phi);
     return jit_region_inst(rb->region, inst)->result;
 }
 
 /* Join the predecessors' register states at the start of block `b`. */
 static void region_merge(RegionBuild* rb, int b) {
-    int preds[2 * TINYJIT_REGION_MAX_BLOCKS], slots[2 * TINYJIT_REGION_MAX_BLOCKS];
+    const RegionReg* outs[3 * TINYJIT_REGION_MAX_BLOCKS];
+    uint64_t* flush[3 * TINYJIT_REGION_MAX_BLOCKS];
     int n = 0;
     for(int p = 0; p < b; p++) {
-        const RegionBlock* blk = &rb->blocks[p];
+        RegionBlock* blk = &rb->blocks[p];
         for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
             if(blk->succ[slot] != rb->blocks[b].start) continue;
-            preds[n] = p;
-            slots[n++] = slot;
+            outs[n] = blk->out;
+            flush[n++] = blk->flush[slot];
         }
+    }
+    for(int k = 0; k < rb->side_count; k++) {
+        if(rb->side_pc[k] != rb->blocks[b].start) continue;
+        outs[n] = rb->side_out[k];
+        flush[n++] = NULL; /* nothing is pending at a side entry */
     }
     const unsigned nregs = (unsigned)rb->code->nregs;
     for(unsigned reg = 0; reg < nregs; reg++) {
         RegionReg* m = &rb->st[reg];
-        *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false};
+        *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
         if(n == 0 || reg >= (unsigned)rb->code->temp_base) continue; /* temporaries die */
-        const RegionReg* f = &rb->blocks[preds[0]].out[reg];
+        const RegionReg* f = &outs[0][reg];
         bool same_type = f->type != RT_NONE, valid = true, same_value = true, same_view = true, pending = false;
         for(int i = 0; i < n; i++) {
-            const RegionReg* r = &rb->blocks[preds[i]].out[reg];
+            const RegionReg* r = &outs[i][reg];
             same_type &= r->type == f->type;
-            valid &= region_value(r) != JIT_INVALID_VALUE;
-            same_value &= region_value(r) == region_value(f);
-            same_view &= r->fval == f->fval;
+            if(f->type == RT_RAW) {
+                same_type &= r->raw == f->raw && r->ival == f->ival && r->fval == f->fval;
+            } else {
+                valid &= region_value(r) != JIT_INVALID_VALUE;
+                same_value &= region_value(r) == region_value(f);
+                same_view &= r->fval == f->fval;
+            }
             pending |= r->pending;
         }
         if(!same_type || !valid) {
             /* Not kept as one value: every predecessor still owing the write performs it. */
             for(int i = 0; i < n; i++)
-                if(rb->blocks[preds[i]].out[reg].pending) rset_add(rb->blocks[preds[i]].flush[slots[i]], reg);
-            if(same_type) m->type = f->type; /* an int (or float) known to be in memory */
+                if(outs[i][reg].pending && flush[i] != NULL) rset_add(flush[i], reg);
+            if(same_type && f->type != RT_RAW) m->type = f->type; /* known to be in memory */
             if(same_type && same_view && f->type == RT_INT && !pending) m->fval = f->fval;
+            continue;
+        }
+        if(f->type == RT_RAW) {
+            *m = *f;
+            m->pending = pending;
             continue;
         }
         m->type = f->type;
@@ -1925,7 +2217,7 @@ static void region_merge(RegionBuild* rb, int b) {
             m->ival = f->ival;
             m->fval = f->type == RT_FLOAT || same_view ? f->fval : JIT_INVALID_VALUE;
         } else {
-            const JitValueId phi = region_phi(rb, b, reg, f->type, (uint32_t)n);
+            const JitValueId phi = region_phi(rb, b, reg, PHI_VALUE, f->type, (uint32_t)n);
             if(f->type == RT_FLOAT) m->fval = phi;
             else m->ival = phi;
         }
@@ -1936,6 +2228,18 @@ static JitBlockId region_new_block(RegionBuild* rb, int src, uint32_t frequency)
     const JitBlockId id = jit_region_add_block(rb->region, frequency, 0);
     c11_vector__push(int, &rb->mir_src, src);
     return id;
+}
+
+/* Checked registers the loop header receives through a phi: those the loop
+ * writes, and all of them once side entries reload them (a side entry
+ * reaches the header with its own loaded value). */
+static bool region_hoist_phi(const RegionBuild* rb, unsigned reg) {
+    return rb->hoist[reg] != RT_NONE && (rb->written[reg] || rb->loop_side_entries > 0);
+}
+
+/* Registers whose value the loop header receives through a phi. */
+static bool region_header_phi(const RegionBuild* rb, unsigned reg) {
+    return region_hoist_phi(rb, reg) || rb->raw[reg] != RT_NONE;
 }
 
 /* The MIR successor of edge `slot` of block `b`, creating edge/exit blocks. */
@@ -1967,8 +2271,7 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         RegionReg carried[TINYJIT_MAX_REGS];
         for(unsigned reg = 0; reg < nregs; reg++) {
             carried[reg] = out[reg];
-            const bool phi = rb->hoist[reg] != RT_NONE && rb->written[reg];
-            if(!out[reg].pending || phi) continue;
+            if(!out[reg].pending || region_header_phi(rb, reg)) continue;
             carried[reg].pending = false;
             if(reg < (unsigned)rb->code->temp_base) region_store(rb, reg, &out[reg]);
         }
@@ -1994,10 +2297,23 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
     return exit;
 }
 
+/* The value a predecessor state contributes to one part of a phi. */
+static JitValueId region_phi_input(const RegionBuild* rb, const RegionPhi* phi, const RegionReg* r) {
+    if(phi->part == PHI_VALUE) return phi->floating ? r->fval : r->ival;
+    const uint8_t raw = rb->raw[phi->reg];
+    if(r->type == RT_RAW) return r->raw == raw ? (phi->part == PHI_RAW_HEADER ? r->ival : r->fval) : JIT_INVALID_VALUE;
+    if(r->type != raw || region_value(r) == JIT_INVALID_VALUE) return JIT_INVALID_VALUE;
+    return phi->part == PHI_RAW_HEADER ? rb->header_word[raw] : region_value(r);
+}
+
 static void region_reset(RegionBuild* rb) {
     for(int b = 0; b < rb->block_count; b++) {
         free(rb->blocks[b].out);
         rb->blocks[b].out = NULL;
+    }
+    for(int k = 0; k < rb->side_count; k++) {
+        free(rb->side_out[k]);
+        rb->side_out[k] = NULL;
     }
     c11_vector__clear(&rb->phis);
     c11_vector__clear(&rb->mir_src);
@@ -2006,6 +2322,28 @@ static void region_reset(RegionBuild* rb) {
     rb->deferred = 0;
     rb->cut = -1;
     rb->conflict = -1;
+}
+
+/* Loads of the checked registers (and raw words of carried ones) entering at
+ * `pc`. Side entries after the loop load nothing: values are read on demand. */
+static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw, bool checked) {
+    const unsigned nregs = (unsigned)rb->code->nregs;
+    jit_builder_set_source(rb->builder, pc, -1);
+    for(unsigned reg = 0; reg < nregs; reg++) {
+        out[reg] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
+        if(checked && rb->hoist[reg] != RT_NONE) {
+            /* Nothing is pending yet: a failed check resumes at the entry PC. */
+            const bool f = rb->hoist[reg] == RT_FLOAT;
+            const JitValueId value = region_load(rb, reg, (uint32_t)(f ? tp_float : tp_int), rb->hoist[reg],
+                                                 JIT_INVALID_STATE);
+            out[reg] = f ? (RegionReg){JIT_INVALID_VALUE, value, RT_FLOAT, false, RT_NONE}
+                         : (RegionReg){value, JIT_INVALID_VALUE, RT_INT, false, RT_NONE};
+        } else if(raw && rb->raw[reg] != RT_NONE) {
+            const JitValueId header = region_load(rb, reg, TINYJIT_RAW_WORD0, RT_INT, JIT_INVALID_STATE);
+            const JitValueId payload = region_load(rb, reg, TINYJIT_RAW_WORD1, rb->raw[reg], JIT_INVALID_STATE);
+            out[reg] = (RegionReg){header, payload, RT_RAW, false, rb->raw[reg]};
+        }
+    }
 }
 
 /* One attempt over [first, last). On failure rb->cut / rb->conflict say how to retry. */
@@ -2019,43 +2357,52 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     rb->region = &region;
     rb->builder = &builder;
     const unsigned nregs = (unsigned)rb->code->nregs;
+    const uint32_t frequency = rb->loop ? TINYJIT_REGION_LOOP_FREQUENCY : 1u;
     const JitBlockId preheader = region_new_block(rb, -1, 1u);
     region.entry_block = preheader;
-    for(int b = 0; b < rb->block_count; b++) {
-        rb->blocks[b].mir = region_new_block(rb, b, rb->loop ? TINYJIT_REGION_LOOP_FREQUENCY : 1u);
-    }
+    for(int b = 0; b < rb->block_count; b++) rb->blocks[b].mir = region_new_block(rb, b, frequency);
+    for(int k = 0; k < rb->side_count; k++) rb->side_mir[k] = region_new_block(rb, -3 - k, frequency);
     if(rb->loop) jit_region_block(&region, rb->blocks[0].mir)->flags |= JIT_BLOCK_LOOP_HEADER;
     jit_builder_init(&builder, &region, preheader);
     jit_builder_set_source(&builder, rb->first, -1);
     rb->dummy = jit_builder_const_i64(&builder, 0);
-    for(unsigned reg = 0; reg < nregs; reg++) {
-        rb->pre[reg] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false};
-        if(rb->hoist[reg] == RT_NONE) continue;
-        /* Nothing is pending yet: a failed check resumes at the region start. */
-        const bool f = rb->hoist[reg] == RT_FLOAT;
-        JitImmediate expected = {.u32 = (uint32_t)(f ? tp_float : tp_int)};
-        const JitValueId value = jit_builder_emit_value(&builder, JIT_OP_GUARDED_REG,
-                                                        f ? jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT)
-                                                          : jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT),
-                                                        NULL, 0, expected, reg);
-        rb->pre[reg] = f ? (RegionReg){JIT_INVALID_VALUE, value, RT_FLOAT, false}
-                         : (RegionReg){value, JIT_INVALID_VALUE, RT_INT, false};
-    }
+    rb->header_word[RT_NONE] = rb->dummy;
+    rb->header_word[RT_INT] = jit_builder_const_i64(&builder, scalar_header_word(tp_int));
+    rb->header_word[RT_FLOAT] = jit_builder_const_i64(&builder, scalar_header_word(tp_float));
+    rb->header_word[RT_BOOL] = jit_builder_const_i64(&builder, scalar_header_word(tp_bool));
+    region_entry_state(rb, rb->pre, rb->first, true, true);
     jit_builder_jump(&builder, rb->blocks[0].mir);
     bool ok = true;
+    for(int k = 0; k < rb->side_count && ok; k++) {
+        rb->side_out[k] = malloc(sizeof(RegionReg) * nregs);
+        if(rb->side_out[k] == NULL) {
+            ok = false;
+            break;
+        }
+        jit_builder_set_block(&builder, rb->side_mir[k]);
+        const int target = region_block_of(rb, rb->side_pc[k]);
+        region_entry_state(rb, rb->side_out[k], rb->side_pc[k], false, rb->in_loop[target]);
+        jit_builder_jump(&builder, rb->blocks[target].mir);
+    }
     for(int b = 0; b < rb->block_count && ok; b++) {
         RegionBlock* blk = &rb->blocks[b];
         jit_builder_set_block(&builder, blk->mir);
         jit_builder_set_source(&builder, blk->start, -1);
         if(b == 0) {
             memcpy(rb->st, rb->pre, sizeof(RegionReg) * nregs);
+            const uint32_t capacity = (uint32_t)(2 * rb->block_count + 2);
             for(unsigned reg = 0; rb->loop && reg < nregs; reg++) {
-                if(rb->hoist[reg] == RT_NONE || !rb->written[reg]) continue;
-                const JitValueId phi = region_phi(rb, 0, reg, rb->hoist[reg],
-                                                  (uint32_t)(2 * rb->block_count + 2));
-                rb->st[reg] = rb->hoist[reg] == RT_FLOAT
-                                  ? (RegionReg){JIT_INVALID_VALUE, phi, RT_FLOAT, true}
-                                  : (RegionReg){phi, JIT_INVALID_VALUE, RT_INT, true};
+                if(region_hoist_phi(rb, reg)) {
+                    const JitValueId phi = region_phi(rb, 0, reg, PHI_VALUE, rb->hoist[reg], capacity);
+                    const bool pending = rb->written[reg]; /* unwritten registers match memory */
+                    rb->st[reg] = rb->hoist[reg] == RT_FLOAT
+                                      ? (RegionReg){JIT_INVALID_VALUE, phi, RT_FLOAT, pending, RT_NONE}
+                                      : (RegionReg){phi, JIT_INVALID_VALUE, RT_INT, pending, RT_NONE};
+                } else if(rb->raw[reg] != RT_NONE) {
+                    const JitValueId header = region_phi(rb, 0, reg, PHI_RAW_HEADER, RT_INT, capacity);
+                    const JitValueId payload = region_phi(rb, 0, reg, PHI_RAW_PAYLOAD, rb->raw[reg], capacity);
+                    rb->st[reg] = (RegionReg){header, payload, RT_RAW, true, rb->raw[reg]};
+                }
             }
         } else {
             region_merge(rb, b);
@@ -2064,7 +2411,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         blk->succ[0] = blk->end;
         blk->succ[1] = -1;
         blk->branch_pc = blk->end - 1;
-        for(int pc = blk->start; pc < blk->end; pc++) {
+        for(int pc = blk->start; pc < blk->end; pc += instruction_width(rb->code, pc)) {
             const int result = region_instruction(rb, blk, pc);
             if(result < 0) {
                 rb->cut = pc;
@@ -2075,9 +2422,9 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
                 blk->branch_pc = pc;
                 break;
             }
+            blk->branch_pc = pc;
         }
         if(!ok) break;
-        if(blk->term == TERM_FALL) jit_builder_set_source(&builder, blk->branch_pc, -1);
         blk->out = malloc(sizeof(RegionReg) * nregs);
         if(blk->out == NULL) {
             ok = false;
@@ -2085,14 +2432,20 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         }
         memcpy(blk->out, rb->st, sizeof(RegionReg) * nregs);
     }
-    /* Every value a backedge brings to a header phi must have the hoisted type. */
+    /* Every value a backedge brings to a header phi must have the expected type. */
     for(int b = 0; ok && b < rb->block_count; b++) {
         const RegionBlock* blk = &rb->blocks[b];
         for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
             if(blk->succ[slot] != rb->first) continue;
             for(unsigned reg = 0; reg < nregs; reg++) {
-                if(rb->hoist[reg] == RT_NONE || !rb->written[reg]) continue;
-                if(blk->out[reg].type != rb->hoist[reg] || region_value(&blk->out[reg]) == JIT_INVALID_VALUE) {
+                const RegionReg* r = &blk->out[reg];
+                bool fits = true;
+                if(region_hoist_phi(rb, reg))
+                    fits = r->type == rb->hoist[reg] && region_value(r) != JIT_INVALID_VALUE;
+                else if(rb->raw[reg] != RT_NONE)
+                    fits = (r->type == RT_RAW && r->raw == rb->raw[reg]) ||
+                           (r->type == rb->raw[reg] && region_value(r) != JIT_INVALID_VALUE);
+                if(!fits) {
                     rb->conflict = (int)reg;
                     ok = false;
                     break;
@@ -2123,8 +2476,10 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             for(int i = 0; i < block->predecessors.length && ok; i++) {
                 const JitBlockId pred = c11__getitem(JitBlockId, &block->predecessors, i);
                 const int src = c11__getitem(int, &rb->mir_src, pred);
-                const RegionReg* r = src == -1 ? &rb->pre[phi->reg] : src >= 0 ? &rb->blocks[src].out[phi->reg] : NULL;
-                const JitValueId value = r == NULL ? JIT_INVALID_VALUE : phi->floating ? r->fval : r->ival;
+                const RegionReg* r = src == -1 ? &rb->pre[phi->reg]
+                                     : src >= 0 ? &rb->blocks[src].out[phi->reg]
+                                     : src <= -3 ? &rb->side_out[-3 - src][phi->reg] : NULL;
+                const JitValueId value = r == NULL ? JIT_INVALID_VALUE : region_phi_input(rb, phi, r);
                 if(value == JIT_INVALID_VALUE) ok = false;
                 else operands[i] = value;
             }
@@ -2157,12 +2512,12 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
 
 /*
  * Build the region starting at `first`, retrying shorter when the builder
- * stops at an instruction and without a hoisted register whose loop type was
- * inconsistent. *last receives the final end on success.
+ * stops at an instruction and without a hoisted or carried register whose
+ * loop type was inconsistent. *last receives the final end on success.
  */
 static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source,
                          const bool* entry, const uint8_t* kind, const JitEaResult* ea,
-                         int first, int* last) {
+                         const bool* member, bool holes, int first, int* last) {
     RegionBuild* rb = calloc(1, sizeof(*rb));
     if(rb == NULL) return false;
     rb->code = code;
@@ -2172,6 +2527,7 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
     rb->ea = ea;
     rb->first = first;
     rb->last = *last;
+    memcpy(rb->member, member, sizeof(rb->member));
     c11_vector__ctor(&rb->phis, sizeof(RegionPhi));
     c11_vector__ctor(&rb->mir_src, sizeof(int));
     c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
@@ -2188,22 +2544,45 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
         if(rb->conflict >= 0) {
             rb->excluded[rb->conflict] = true;
         } else if(rb->cut > first) {
-            rb->last = region_constrain(code, first, rb->cut);
+            rb->last = region_constrain(code, first, rb->cut, rb->member);
         } else {
             break;
         }
     }
+    /* Leaving and re-entering a region around holes only pays off when the
+     * loop carries values in registers; otherwise islands do the same work. */
+    if(built && holes && rb->side_count > 0 && rb->hoisted + rb->carried == 0) {
+        jit_lir_destroy(&island->lir);
+        memset(&island->lir, 0, sizeof(island->lir));
+        built = false;
+    }
+    bool stored = false;
     if(built) {
+        const int span = rb->last - first;
         island->first_pc = first;
         island->last_pc = rb->last;
         island->deferred_writes = rb->deferred;
-        island->exit_regs = (uint16_t*)rb->exit_regs.data;
-        island->exit_offset = (uint32_t*)rb->exit_offset.data;
-        c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
-        c11_vector__ctor(&rb->exit_offset, sizeof(uint32_t));
-        jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %u hoisted checks, %u deferred writes",
-                  first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", rb->hoisted, rb->deferred);
-        *last = rb->last;
+        island->member = malloc((size_t)span);
+        island->entry_pcs = malloc(sizeof(int) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
+        island->entry_blocks = malloc(sizeof(uint32_t) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
+        if(island->member != NULL && island->entry_pcs != NULL && island->entry_blocks != NULL) {
+            for(int i = 0; i < span; i++) island->member[i] = rb->member[i] ? 1u : 0u;
+            for(int k = 0; k < rb->side_count; k++) {
+                island->entry_pcs[k] = rb->side_pc[k];
+                island->entry_blocks[k] = rb->side_mir[k];
+            }
+            island->entry_count = (uint32_t)rb->side_count;
+            island->exit_regs = (uint16_t*)rb->exit_regs.data;
+            island->exit_offset = (uint32_t*)rb->exit_offset.data;
+            c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
+            c11_vector__ctor(&rb->exit_offset, sizeof(uint32_t));
+            jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d side entries, %u hoisted checks, "
+                            "%u carried raw, %u deferred writes",
+                      first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", rb->side_count,
+                      rb->hoisted, rb->carried, rb->deferred);
+            *last = rb->last;
+            stored = true;
+        }
     }
     region_reset(rb);
     c11_vector__dtor(&rb->phis);
@@ -2211,15 +2590,18 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
     c11_vector__dtor(&rb->exit_regs);
     c11_vector__dtor(&rb->exit_offset);
     free(rb);
-    if(!built) return false;
-    if(!allocate_island_lir(island, first)) {
-        jit_lir_destroy(&island->lir);
-        if(island->exit_regs != NULL) py_free(island->exit_regs);
-        if(island->exit_offset != NULL) py_free(island->exit_offset);
-        memset(island, 0, sizeof(*island));
-        return false;
+    if(stored && allocate_island_lir(island, first)) {
+        if(jit_trace_enabled() && getenv("TINYPY_JIT_TRACE_LIR") != NULL) jit_lir_dump(&island->lir, NULL, NULL);
+        return true;
     }
-    return true;
+    jit_lir_destroy(&island->lir);
+    if(island->exit_regs != NULL) py_free(island->exit_regs);
+    if(island->exit_offset != NULL) py_free(island->exit_offset);
+    free(island->member);
+    free(island->entry_pcs);
+    free(island->entry_blocks);
+    memset(island, 0, sizeof(*island));
+    return false;
 }
 
 static void free_lir_islands(TinyJitIsland* islands, int count) {
@@ -2229,6 +2611,9 @@ static void free_lir_islands(TinyJitIsland* islands, int count) {
         /* Taken over from c11_vectors: allocated with py_malloc. */
         if(islands[i].exit_regs != NULL) py_free(islands[i].exit_regs);
         if(islands[i].exit_offset != NULL) py_free(islands[i].exit_offset);
+        free(islands[i].member);
+        free(islands[i].entry_pcs);
+        free(islands[i].entry_blocks);
     }
     free(islands);
 }
@@ -2281,10 +2666,20 @@ static uint32_t lir_instruction_count(const JitLirFunction* lir) {
 /* A multi-block region starting at `first`, if one is worth building there. */
 static bool try_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source,
                        const bool* entry, const uint8_t* kind, const JitEaResult* ea,
-                       int first, int* last) {
+                       const uint8_t* loop_targets, int first, int* last) {
     bool useful = false;
-    *last = region_form(code, source, kind, ea, first, &useful);
-    return useful && *last > first && build_region(island, code, source, entry, kind, ea, first, last);
+    bool member[TINYJIT_REGION_MAX_CODE];
+    if(loop_targets == NULL) return false;
+    *last = region_form(code, source, kind, ea, loop_targets, first, true, member, &useful);
+    bool holes = false;
+    for(int pc = first; pc < *last; pc++) holes |= !member[pc - first];
+    if(useful && *last > first && build_region(island, code, source, entry, kind, ea, member, holes, first, last))
+        return true;
+    if(!holes) return false;
+    /* The same region without holes. */
+    *last = region_form(code, source, kind, ea, loop_targets, first, false, member, &useful);
+    return useful && *last > first &&
+           build_region(island, code, source, entry, kind, ea, member, false, first, last);
 }
 
 static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
@@ -2296,15 +2691,18 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
     const int length = code->code.length;
     TinyJitIsland* islands = calloc((size_t)length, sizeof(*islands));
     if(islands == NULL) return false;
+    uint8_t* loop_targets = region_loop_targets(code);
     int count = 0;
     for(int pc = 0; pc < length;) {
         RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
         int region_last;
-        /* Range loops can become loop regions headed by their FOR instruction,
-         * while loops (and joins) by the compare-branch starting their block. */
-        if(((op == RBC_FOR_ITER || op == RBC_FOR_RANGE) || op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) &&
-           entry[pc] && kind[pc] == TINYJIT_SITE_NATIVE &&
-           try_region(&islands[count], code, source, entry, kind, ea, pc, &region_last)) {
+        /* Range/list/tuple loops can become loop regions headed by their FOR
+         * instruction, while loops (and joins) by the compare-branch starting their block. */
+        const bool loop_head = op == RBC_FOR_ITER || op == RBC_FOR_RANGE || op == RBC_CMP_BRANCH ||
+                               op == RBC_CMP_I8_BRANCH || op == RBC_FOR_LIST || op == RBC_FOR_TUPLE;
+        if(loop_head && entry[pc] &&
+           (kind[pc] == TINYJIT_SITE_NATIVE || kind[pc] == TINYJIT_SITE_HELPER) &&
+           try_region(&islands[count], code, source, entry, kind, ea, loop_targets, pc, &region_last)) {
             TinyJitIsland* island = &islands[count++];
             *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
             *colored += island->physical_vregs;
@@ -2333,7 +2731,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                 first--;
         }
         /* Prefer a region spanning branches; otherwise a straight-line island. */
-        if(try_region(&islands[count], code, source, entry, kind, ea, first, &region_last)) {
+        if(try_region(&islands[count], code, source, entry, kind, ea, loop_targets, first, &region_last)) {
             TinyJitIsland* island = &islands[count++];
             *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
             *colored += island->physical_vregs;
@@ -2369,6 +2767,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         TinyJitIsland* island = &islands[count];
         if(!build_lir_island(island, code, entry, ea, first, pc, floating)) {
             free_lir_islands(islands, count + 1);
+            free(loop_targets);
             return false;
         }
         *max_stack = *max_stack > island->lir.local_stack_size
@@ -2378,6 +2777,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         *lir_instructions += (uint32_t)c11__at(JitLirBlock, &island->lir.blocks, 0)->insts.length;
         count++;
     }
+    free(loop_targets);
     *island_count = count;
     *result = islands;
     return true;
@@ -2623,17 +3023,32 @@ static bool emit_deferred_write(TinyJitEmitter* out, const JitLirFunction* lir, 
     sljit_s32 src;
     sljit_sw srcw;
     if(reg >= TINYJIT_MAX_REGS || !lir_source(lir, value, &src, &srcw)) return false;
-    if(kind == 2u) {
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(reg, 0),
-                       SLJIT_IMM, scalar_header_word(tp_float));
-        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
-                        field_offset(reg, offsetof(py_TValue, _f64)), src, srcw);
-    } else if(kind == 1u) {
-        emit_store_bool(c, reg, src, srcw);
-    } else {
-        emit_store_int(c, reg, src, srcw);
+    switch(kind) {
+        case 0u: emit_store_int(c, reg, src, srcw); return true;
+        case 1u: emit_store_bool(c, reg, src, srcw); return true;
+        case 2u:
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(reg, 0),
+                           SLJIT_IMM, scalar_header_word(tp_float));
+            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
+                            field_offset(reg, offsetof(py_TValue, _f64)), src, srcw);
+            return true;
+        /* A register carried as raw words: first word, GPR payload, FPR payload. */
+        case 4u:
+        case 5u:
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0),
+                           field_offset(reg, kind == 4u ? 0 : offsetof(py_TValue, _i64)), src, srcw);
+            return true;
+        case 6u:
+            if(src & SLJIT_MEM) {
+                sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, src, srcw);
+                src = SLJIT_FR0;
+                srcw = 0;
+            }
+            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
+                            field_offset(reg, offsetof(py_TValue, _f64)), src, srcw);
+            return true;
+        default: return false;
     }
-    return true;
 }
 
 static void free_exit_stubs(TinyJitEmitter* out) {
@@ -2688,6 +3103,51 @@ static bool emit_lir_copy(TinyJitEmitter* out, const JitLirFunction* lir, const 
 /* FOR_ITER/FOR_RANGE heading a loop region: advance a range iterator in place,
  * write R[a + 1] and set the result to 1, or 0 once exhausted. Only R0/R1 are
  * touched, so region values stay in their registers. */
+/* FOR_LIST/FOR_TUPLE heading a loop region: the exact iterators advance in
+ * place (list data and length are reloaded every step, as the body may
+ * resize the list); other iterator types resume the interpreter. */
+static bool emit_region_seq_next(TinyJitEmitter* out, unsigned a, bool list, sljit_s32 dst, sljit_sw dstw,
+                                 int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const sljit_sw ud = (sljit_sw)(offsetof(PyObject, flex) + sizeof(py_TValue));
+    const sljit_sw index = ud + (sljit_sw)(list ? offsetof(list_iterator, index) : offsetof(tuple_iterator, index));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM,
+                                        list ? tp_list_iterator : tp_tuple_iterator), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
+                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, 1), pc);
+    struct sljit_jump* exhausted;
+    if(list) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), ud + (sljit_sw)offsetof(list_iterator, vec));
+        exhausted = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0), index,
+                                   SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(List, length));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(List, data));
+    } else {
+        exhausted = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0), index,
+                                   SLJIT_MEM1(SLJIT_R0), ud + (sljit_sw)offsetof(tuple_iterator, length));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), ud + (sljit_sw)offsetof(tuple_iterator, p));
+    }
+    /* R1 = items; advance the index, then address the item it pointed at. */
+    sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), index, SLJIT_MEM1(SLJIT_R0), index, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), index);
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_R0, 0);
+    for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)i - (sljit_sw)sizeof(py_TValue));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1u, i), SLJIT_R0, 0);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, dst, dstw, SLJIT_IMM, 1);
+    struct sljit_jump* next = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* done = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, dst, dstw, SLJIT_IMM, 0);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(exhausted == NULL || next == NULL || done == NULL || after == NULL) return false;
+    sljit_set_label(exhausted, done);
+    sljit_set_label(next, after);
+    return true;
+}
+
 static bool emit_region_iter_next(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst,
                                   int pc) {
     struct sljit_compiler* c = out->compiler;
@@ -2697,6 +3157,8 @@ static bool emit_region_iter_next(TinyJitEmitter* out, const JitLirFunction* lir
     if(inst->defs.count != 1 || a + 1u >= TINYJIT_MAX_REGS ||
        !lir_source(lir, jit_lir_inst_defs(lir, inst)[0], &dst, &dstw) || dst == SLJIT_IMM)
         return false;
+    if(inst->imm.u32 == (uint32_t)RBC_FOR_LIST || inst->imm.u32 == (uint32_t)RBC_FOR_TUPLE)
+        return emit_region_seq_next(out, a, inst->imm.u32 == (uint32_t)RBC_FOR_LIST, dst, dstw, pc);
     const sljit_sw ud = (sljit_sw)offsetof(PyObject, flex);
     const sljit_sw current = ud + (sljit_sw)offsetof(RangeIterator, current);
     const sljit_sw stop = ud + (sljit_sw)offsetof(RangeIterator, range.stop);
@@ -2767,9 +3229,9 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
     const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, b);
     c11__foreach(JitLirInst, &block->insts, inst) {
         if(inst->removed || inst->op == JIT_LIR_NOP) continue;
-        /* Phi copies and split critical edges carry no source PC. */
-        const bool synthetic = inst->source.bytecode_ip < 0 &&
-                               (inst->op == JIT_LIR_COPY || inst->op == JIT_LIR_JUMP);
+        /* Phi copies, split critical edges and the spill code around them carry
+         * no source PC; none of them can fail. */
+        const bool synthetic = inst->source.bytecode_ip < 0;
         const int pc = synthetic ? island->first_pc : inst->source.bytecode_ip;
         if(pc < island->first_pc || pc >= island->last_pc) return false;
         if(!synthetic && out->blocks[pc] == NULL) {
@@ -2778,6 +3240,7 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
         }
         const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
         const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+        out->last_lir_op = (int)inst->op;
         switch(inst->op) {
             case JIT_LIR_RETURN:
                 /* aux 0: an island's end, falling through; otherwise a region exit. */
@@ -2828,6 +3291,20 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             if(inst->defs.count != 1 || inst->aux >= TINYJIT_MAX_REGS) return false;
             const sljit_s32 dst = lir_phys_reg(defs[0]);
             if(dst < 0) return false;
+            const bool fpr = defs[0].as.preg.bank == JIT_PHYS_FPR_SCRATCH;
+            if(inst->aux2 == TINYJIT_VERSION_CHECK) {
+                /* Canonical methods were checked at this type_version (compile time). */
+                emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                                                    SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+                goto instruction_done;
+            }
+            if(inst->aux2 == TINYJIT_RAW_WORD0 || inst->aux2 == TINYJIT_RAW_WORD1) {
+                /* A raw word of a register carried through a loop region: no check. */
+                const sljit_sw at = field_offset(inst->aux, inst->aux2 == TINYJIT_RAW_WORD0 ? 0 : offsetof(py_TValue, _i64));
+                if(fpr) sljit_emit_fop1(c, SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_S0), at);
+                else sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_S0), at);
+                goto instruction_done;
+            }
             /* R0/R1 are reserved emitters; they cannot hold colored values. */
             sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0,
                            SLJIT_MEM1(SLJIT_S0), field_offset(inst->aux, offsetof(py_TValue, type)));
@@ -2840,6 +3317,19 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             } else {
                 sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_S0),
                                field_offset(inst->aux, offsetof(py_TValue, _i64)));
+            }
+        } else if(inst->op == JIT_LIR_NEG_I64 || inst->op == JIT_LIR_NEG_F64) {
+            if(inst->defs.count != 1 || inst->uses.count != 1) return false;
+            const sljit_s32 dst = lir_phys_reg(defs[0]);
+            sljit_s32 src;
+            sljit_sw srcw;
+            if(dst < 0 || !lir_source(lir, uses[0], &src, &srcw)) return false;
+            if(inst->op == JIT_LIR_NEG_F64) {
+                sljit_emit_fop1(c, SLJIT_NEG_F64, dst, 0, src, srcw);
+            } else {
+                /* INT64_MIN overflows: the interpreter computes it. */
+                sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_OVERFLOW, dst, 0, SLJIT_IMM, 0, src, srcw);
+                emit_guard_exit(out, sljit_emit_jump(c, SLJIT_OVERFLOW), pc);
             }
         } else if(inst->op == JIT_LIR_CONST_F64) {
             if(inst->defs.count != 1) return false;
@@ -2906,25 +3396,13 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             sljit_set_label(done, end_label);
         } else if(inst->op == JIT_LIR_SYNC_STATE) {
             if(inst->defs.count != 0 || inst->uses.count != 1 ||
-               inst->aux >= TINYJIT_MAX_REGS || inst->aux2 > 3u) return false;
+               inst->aux >= TINYJIT_MAX_REGS || inst->aux2 > 6u) return false;
             emit_scalar_alias_clear(out, inst->aux);
             if(inst->aux2 == 3u) {
                 emit_copy_value(c, inst->aux, (unsigned)inst->imm.i64);
                 continue;
             }
-            sljit_s32 src;
-            sljit_sw srcw;
-            if(!lir_source(lir, uses[0], &src, &srcw)) return false;
-            if(inst->aux2 == 2u) {
-                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(inst->aux, 0),
-                               SLJIT_IMM, scalar_header_word(tp_float));
-                sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
-                                field_offset(inst->aux, offsetof(py_TValue, _f64)), src, srcw);
-            } else if(inst->aux2) {
-                emit_store_bool(c, inst->aux, src, srcw);
-            } else {
-                emit_store_int(c, inst->aux, src, srcw);
-            }
+            if(!emit_deferred_write(out, lir, uses[0], inst->aux, inst->aux2)) return false;
         } else if(inst->op >= JIT_LIR_ADD_F64 && inst->op <= JIT_LIR_DIV_F64) {
             if(inst->defs.count != 1 || inst->uses.count != 2) return false;
             const sljit_s32 dst = lir_phys_reg(defs[0]);
@@ -2954,6 +3432,7 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
         } else if(!emit_lir_int_binary(out, lir, inst, pc)) {
             return false;
         }
+    instruction_done:
         out->guard_sink = NULL;
         if(stubbed && !add_exit_stub(out, island, inst->state, pc)) return false;
         if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
@@ -2979,6 +3458,8 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
         labels[b] = sljit_emit_label(c);
         if(labels[b] == NULL || !emit_lir_block(out, island, b)) {
             out->guard_sink = NULL;
+            jit_trace(NULL, "island pc=%d: cannot emit LIR block b%d (%s)", island->first_pc, b,
+                      out->last_lir_op >= 0 ? jit_lir_opcode_name((JitLirOpcode)out->last_lir_op) : "?");
             return false;
         }
     }
@@ -2987,6 +3468,11 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
         const TinyBlockJump* jump = &out->block_jumps[i];
         if(jump->block >= (uint32_t)block_count) return false;
         sljit_set_label(jump->jump, labels[jump->block]);
+    }
+    /* Code reaching a side-entry PC (holes, other blocks) lands in its entry block. */
+    for(uint32_t k = 0; k < island->entry_count; k++) {
+        if(island->entry_blocks[k] >= (uint32_t)block_count) return false;
+        out->blocks[island->entry_pcs[k]] = labels[island->entry_blocks[k]];
     }
     out->block_jump_count = 0;
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
@@ -3884,23 +4370,36 @@ static void emit_helper_call(TinyJitEmitter* out, int pc);
  *
  * Unboxed values live in scratch registers (R2-R7, FR2-FR5) or, beyond those,
  * in a native-frame scratch area. Boxed values are either the caller's
- * argument registers or 16-byte copies in that area (field and list reads).
- * Every speculation (types, shapes, overflow, bounds, ...) jumps to the
- * original call, which then executes the callee from its start. That is only
- * correct while no Python-visible effect has happened, so a path may write to
- * the heap only after its last fallible operation. An inlined body never
- * allocates, calls out or reaches a GC safepoint, so raw object pointers and
- * field copies stay valid until it returns.
+ * argument registers or py_TValue copies in that area (field, list and global
+ * reads). Every speculation (types, shapes, overflow, bounds, ...) jumps to
+ * the original call, which then executes the callee from its start. Heap
+ * writes (list items, instance attributes) are checked where they occur but
+ * performed only when the body returns, so a failure anywhere still runs the
+ * original call without repeating an effect; later reads of a written
+ * location see the pending value, and reads that might alias one reject the
+ * callee. An inlined body never allocates, calls out or reaches a GC
+ * safepoint, so raw object pointers and field copies stay valid until it
+ * returns.
+ *
+ * Calls inside the body (methods resolved through the class, functions of the
+ * same module) are inlined in turn, up to TINYJIT_INLINE_FRAMES levels. A
+ * `while` loop keeps the registers it writes in fixed locations: the backedge
+ * checks that each keeps its representation and moves the new values there.
+ * Loops may not write the heap, and a loop running longer than
+ * TINYJIT_INLINE_LOOP_ITERATIONS falls back to the original call.
  */
 #define TINYJIT_INLINE_CODE 128
 #define TINYJIT_INLINE_REGS 64
-#define TINYJIT_INLINE_IDS 128
+#define TINYJIT_INLINE_IDS 192
 #define TINYJIT_INLINE_DEPTH 6
-#define TINYJIT_INLINE_VISITS 256
+#define TINYJIT_INLINE_VISITS 384
 #define TINYJIT_INLINE_GPRS (TINYJIT_LIR_GPRS - 2)
 #define TINYJIT_INLINE_FPRS (TINYJIT_LIR_FPRS - TINYJIT_LIR_RESERVED_FPRS)
-#define TINYJIT_INLINE_STACK 512
+#define TINYJIT_INLINE_STACK 1024
 #define TINYJIT_INLINE_FIELDS 8
+#define TINYJIT_INLINE_STORES 8
+#define TINYJIT_INLINE_FRAMES 2
+#define TINYJIT_INLINE_LOOP_ITERATIONS 65536
 
 typedef enum TinyIvKind {
     IV_UNKNOWN = 0,  /* unbound or unsupported: reading it rejects the callee */
@@ -3913,6 +4412,7 @@ typedef enum TinyIvKind {
     IV_CONST_FLOAT,
     IV_CONST_BOOL,
     IV_CONST_VALUE,  /* any other callee constant (None, str, ...): stored or returned only */
+    IV_FUNC,         /* a Python function found in a class (k.value: its class slot) */
 } TinyIvKind;
 
 typedef struct TinyIv {
@@ -3934,19 +4434,71 @@ typedef struct TinyInlineField {
     TinyIv value;
 } TinyInlineField;
 
+enum { STORE_LIST = 0, STORE_ATTR };
+
+/* A heap write, checked where it occurs and performed when the body returns. */
+typedef struct TinyInlineStore {
+    uint8_t kind;
+    TinyIv target; /* the list or instance */
+    TinyIv index;  /* STORE_LIST: the (checked, non-negative) index */
+    TinyIv value;
+    uint32_t slot; /* STORE_ATTR: instance slot */
+    py_Name name;
+} TinyInlineStore;
+
+/* How the current frame's module namespace is checked against the caller's. */
+enum { MODULE_OUTER = 0, MODULE_VALUE, MODULE_CONST };
+
+typedef struct TinyInlineModule {
+    uint8_t kind;      /* MODULE_OUTER: the called function in the caller's register */
+    bool checked;      /* already checked on this path */
+    TinyIv function;   /* MODULE_VALUE: the boxed function value */
+    const NameDict* dict; /* MODULE_CONST */
+    const Function* fn;   /* MODULE_CONST: the function itself */
+} TinyInlineModule;
+
+/* A caller of the frame being expanded (nested inlined call). */
+typedef struct TinyInlineFrame {
+    FuncDecl* decl;
+    RegCode* rc;
+    int return_pc;
+    unsigned result;
+    TinyInlineModule module;
+    TinyIv regs[TINYJIT_INLINE_REGS];
+} TinyInlineFrame;
+
+/* The `while` loop being expanded: its header state and backedge target. */
+typedef struct TinyInlineLoop {
+    int header, end; /* header PC and the last PC jumping back to it */
+    uint8_t depth;   /* frame depth of the loop */
+    struct sljit_label* label;
+    TinyIv counter;
+    bool carried[TINYJIT_INLINE_REGS];
+    TinyIv regs[TINYJIT_INLINE_REGS]; /* header locations of the carried registers */
+} TinyInlineLoop;
+
 typedef struct TinyInlineEnv {
+    FuncDecl* decl; /* the frame being expanded */
+    RegCode* rc;
     TinyIv regs[TINYJIT_INLINE_REGS];
     py_Type known[TINYJIT_INLINE_IDS];    /* proven exact type of a boxed value */
     int8_t truth[TINYJIT_INLINE_IDS];     /* proven truthiness, or -1 */
     uintptr_t shape[TINYJIT_INLINE_IDS];  /* proven Shape* of an instance */
-    TinyInlineField fields[TINYJIT_INLINE_FIELDS]; /* field reads, reused (no stores) */
+    TinyInlineField fields[TINYJIT_INLINE_FIELDS]; /* field reads and pending field writes */
     uint8_t field_count;
+    TinyInlineStore stores[TINYJIT_INLINE_STORES];
+    uint8_t store_count;
+    TinyInlineModule module;
+    TinyInlineFrame frames[TINYJIT_INLINE_FRAMES];
+    uint8_t depth;
+    bool in_loop;
+    TinyInlineLoop loop;
     uint8_t next_id;
     uint8_t gprs;
     uint8_t fprs;
     uint16_t stack;
+    uint16_t frame_regs;  /* registers of the nested frames being expanded */
     bool version_checked; /* the type_version guard dominates this point */
-    bool effect;          /* the heap was written: nothing may fail any more */
 } TinyInlineEnv;
 
 typedef struct TinyInlineCtx {
@@ -3958,6 +4510,12 @@ typedef struct TinyInlineCtx {
     sljit_sw stack_base;
     uint32_t visits;
     uint32_t max_stack;
+    uint32_t max_depth;      /* deepest nested frame (recursion guard) */
+    uint32_t max_frame_regs; /* registers of nested frames (value-stack guard) */
+    /* Nested callees: retained by the compiled code like the inlined callee,
+     * since guards compare their FuncDecl addresses. */
+    FuncDecl* nested[TINYJIT_MAX_INLINED];
+    uint32_t nested_count;
     uint64_t version; /* type_version every baked cache and method check assumes */
     /* Receiver type/shape seen by the caller's LOAD_METHOD cache (bound calls):
      * plans field reads whose own callee cache was never filled. */
@@ -3980,10 +4538,10 @@ static bool inline_emit_failed(TinyInlineCtx* x) {
     return false;
 }
 
-/* A fallible check. The dry run passes no jump; emission only runs for bodies
- * the dry run accepted, so no check there can follow a heap write. */
+/* A fallible check jumping to the original call. The dry run passes no jump.
+ * Heap writes are pending until the body returns, so a check may come anywhere. */
 static bool inline_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct sljit_jump* jump) {
-    if(env->effect) return inline_reject(x, "check after a heap write");
+    (void)env;
     if(!IEMIT(x)) return true;
     if(!jump_list_push(&x->fails, jump)) return inline_emit_failed(x);
     return true;
@@ -4215,14 +4773,14 @@ static bool inline_binary(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegOpcod
                           const TinyIv* lhs, const TinyIv* rhs) {
     if(!iv_is_numeric(lhs) || !iv_is_numeric(rhs)) return inline_reject(x, "non-numeric operand");
     py_Type profiled[2];
-    const bool have_profile = profile_float_inputs(x->rc, pc, op, profiled);
+    const bool have_profile = profile_float_inputs(env->rc, pc, op, profiled);
     const py_Type types[2] = {
         iv_is_boxed(lhs) ? inline_boxed_type(env, lhs, have_profile ? profiled : NULL, 0) : 0,
         iv_is_boxed(rhs) ? inline_boxed_type(env, rhs, have_profile ? profiled : NULL, 1) : 0,
     };
     const bool floating = op == RBC_TRUEDIV || iv_is_floaty(lhs, types[0]) || iv_is_floaty(rhs, types[1]);
     if(!floating && (iv_is_boxed(lhs) || iv_is_boxed(rhs)) && !have_profile &&
-       !profile_expects_int(x->rc, pc, op))
+       !profile_expects_int(env->rc, pc, op))
         return inline_reject(x, "site sees non-numeric operands");
     struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
     TinyIv result;
@@ -4343,7 +4901,6 @@ static bool inline_binary(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegOpcod
             break;
         case JIT_LIR_DIV_I64:
         case JIT_LIR_MOD_I64:
-            if(env->effect) return inline_reject(x, "check after a heap write");
             if(r == SLJIT_IMM && rw < 1) return inline_reject(x, "constant divisor below one");
             if(c != NULL) {
                 /* Zero, INT64_MIN and overflow checks go to the original call. */
@@ -4443,23 +5000,30 @@ static bool inline_truth_jump(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv
 }
 
 static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned depth);
+static bool inline_backedge(TinyInlineCtx* x, TinyInlineEnv* env, int target);
 
-/* Follow both sides of a dynamic branch: `jump` is taken towards `target`.
- * When the branch decides the truthiness of value `truth_id`, each side
- * records it, so repeated tests of the same value fold away. */
+/* Follow both sides of a dynamic branch at `from`: `jump` is taken towards
+ * `target` (a loop backedge when it lies behind). When the branch decides the
+ * truthiness of value `truth_id`, each side records it, so repeated tests of
+ * the same value fold away. */
 static bool inline_fork(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, struct sljit_jump* jump,
-                        int target, int next, int truth_id, int8_t taken_truth) {
+                        int from, int target, int next, int truth_id, int8_t taken_truth) {
     if(depth >= TINYJIT_INLINE_DEPTH) return inline_reject(x, "branches nested too deeply");
     if(IEMIT(x) && jump == NULL) return inline_emit_failed(x);
-    TinyInlineEnv fallthrough = *env;
-    if(truth_id >= 0) fallthrough.truth[truth_id] = (int8_t)!taken_truth;
-    if(!inline_walk(x, next, &fallthrough, depth + 1)) return false;
+    TinyInlineEnv* fallthrough = malloc(sizeof(*fallthrough));
+    if(fallthrough == NULL) return inline_emit_failed(x) || inline_reject(x, "out of memory");
+    *fallthrough = *env;
+    if(truth_id >= 0) fallthrough->truth[truth_id] = (int8_t)!taken_truth;
+    const bool walked = inline_walk(x, next, fallthrough, depth + 1);
+    free(fallthrough);
+    if(!walked) return false;
     if(IEMIT(x)) {
         struct sljit_label* label = sljit_emit_label(x->out->compiler);
         if(label == NULL) return inline_emit_failed(x);
         sljit_set_label(jump, label);
     }
     if(truth_id >= 0) env->truth[truth_id] = taken_truth;
+    if(target < from) return inline_backedge(x, env, target);
     return inline_walk(x, target, env, depth + 1);
 }
 
@@ -4567,6 +5131,86 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
     return cls_var == NULL || cls_var->type != tp_property; /* data descriptors win */
 }
 
+/* Candidate type and shape of an instance when its site cache says nothing:
+ * proven facts, or the caller's receiver feedback for the outer `self`. */
+static void inline_instance_hint(const TinyInlineCtx* x, const TinyInlineEnv* env, const TinyIv* object,
+                                 py_Type* type, uintptr_t* shape) {
+    if(env->shape[object->id] != 0) {
+        *type = env->known[object->id];
+        *shape = env->shape[object->id];
+    } else if(object->kind == IV_ARG && object->slot == 0 && x->hint_shape != 0) {
+        *type = x->hint_type;
+        *shape = x->hint_shape;
+    }
+}
+
+/* Check that `object` is a shaped instance of `type` at `shape` (proven facts
+ * skip the checks). Leaves R0 = its ShapeStorage* when emitting. */
+static bool inline_guard_shape(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* object, py_Type type,
+                               uintptr_t shape) {
+    if(!inline_version_guard(x, env) || !iv_guard_type(x, env, object, type)) return false;
+    struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+    sljit_s32 m;
+    sljit_sw mw;
+    if(env->shape[object->id] == shape) {
+        if(c != NULL) {
+            iv_mem(x, object, offsetof(py_TValue, _obj), &m, &mw);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+        }
+        return true;
+    }
+    struct sljit_jump *scalar = NULL, *slots = NULL, *mismatch = NULL;
+    if(c != NULL) {
+        iv_mem(x, object, offsetof(py_TValue, is_ptr), &m, &mw);
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, m, mw);
+        scalar = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    }
+    if(!inline_guard(x, env, scalar)) return false;
+    if(c != NULL) {
+        iv_mem(x, object, offsetof(py_TValue, _obj), &m, &mw);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, slots));
+        slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, PK_OBJ_SHAPED_SLOTS);
+    }
+    if(!inline_guard(x, env, slots)) return false;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+        mismatch = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape),
+                                  SLJIT_IMM, (sljit_sw)shape);
+    }
+    if(!inline_guard(x, env, mismatch)) return false;
+    env->shape[object->id] = shape;
+    return true;
+}
+
+static bool inline_name(TinyInlineCtx* x, const TinyInlineEnv* env, RegBytecode inst, py_Name* name) {
+    if(RBC_BX(inst) >= env->decl->code.names.length) return inline_reject(x, "name out of range");
+    *name = c11__getitem(py_Name, &env->decl->code.names, RBC_BX(inst));
+    return true;
+}
+
+static const RegInlineCache* inline_site(const TinyInlineEnv* env, int pc) {
+    const uint16_t index = site_cache_index(env->rc, pc);
+    return index != REG_IC_NONE && index < (uint32_t)env->rc->inline_caches.length
+               ? c11__at(RegInlineCache, &env->rc->inline_caches, index) : NULL;
+}
+
+/* Remember a field value (read or pending write) for later reads. */
+static void inline_remember_field(TinyInlineEnv* env, uint8_t object, py_Name name, const TinyIv* value) {
+    for(unsigned i = 0; i < env->field_count; i++) {
+        if(env->fields[i].object == object && env->fields[i].name == name) {
+            env->fields[i].value = *value;
+            return;
+        }
+    }
+    if(env->field_count == TINYJIT_INLINE_FIELDS) return;
+    TinyInlineField* field = &env->fields[env->field_count++];
+    field->object = object;
+    field->name = name;
+    field->value = *value;
+}
+
 /*
  * LOAD_ATTR of an instance slot. The plan comes from the callee's cache for
  * the site, or, when that site has not run yet, from the object's proven
@@ -4576,9 +5220,14 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
 static bool inline_load_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
     const unsigned a = RBC_A(inst);
     const TinyIv object = env->regs[a];
+    py_Name name;
     if(!iv_is_boxed(&object)) return inline_reject(x, "attribute of an unboxed value");
-    if(RBC_BX(inst) >= x->decl->code.names.length) return inline_reject(x, "name out of range");
-    const py_Name name = c11__getitem(py_Name, &x->decl->code.names, RBC_BX(inst));
+    if(!inline_name(x, env, inst, &name)) return false;
+    for(unsigned i = 0; i < env->store_count; i++) {
+        const TinyInlineStore* store = &env->stores[i];
+        if(store->kind == STORE_ATTR && store->name == name && store->target.id != object.id)
+            return inline_reject(x, "attribute read may alias a pending write");
+    }
     for(unsigned i = 0; i < env->field_count; i++) {
         if(env->fields[i].object == object.id && env->fields[i].name == name) {
             env->regs[a] = env->fields[i].value;
@@ -4588,61 +5237,20 @@ static bool inline_load_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBy
     py_Type type = 0;
     uintptr_t shape = 0;
     int slot_index = -1;
-    const uint16_t index = site_cache_index(x->rc, pc);
-    const RegInlineCache* site = index != REG_IC_NONE && index < (uint32_t)x->rc->inline_caches.length
-                                     ? c11__at(RegInlineCache, &x->rc->inline_caches, index) : NULL;
+    const RegInlineCache* site = inline_site(env, pc);
     if(site != NULL && site->kind == REG_IC_KIND_ATTR && site->variant == REG_ATTR_CACHE_SHAPE_SLOT) {
         type = (py_Type)site->type;
         shape = site->guard0;
         slot_index = (int)site->index0;
-    } else if(env->shape[object.id] != 0) {
-        type = env->known[object.id];
-        shape = env->shape[object.id];
-    } else if(object.kind == IV_ARG && object.slot == 0 && x->hint_shape != 0) {
-        type = x->hint_type;
-        shape = x->hint_shape;
+    } else {
+        inline_instance_hint(x, env, &object, &type, &shape);
     }
     if(slot_index < 0 && shape != 0) slot_index = Shape__lookup((const Shape*)shape, name);
     if(!inline_shape_slot_valid(type, shape, name, slot_index))
         return inline_reject(x, "no valid instance slot for the attribute");
-    RegInlineCache planned = {0};
-    planned.type = type;
-    planned.guard0 = shape;
-    planned.index0 = (uint32_t)slot_index;
-    const RegInlineCache* cache = &planned;
-    if(!inline_version_guard(x, env) || !iv_guard_type(x, env, &object, type)) return false;
+    if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
-    sljit_s32 m;
-    sljit_sw mw;
-    if(env->shape[object.id] != cache->guard0) {
-        struct sljit_jump *scalar = NULL, *slots = NULL, *shape = NULL;
-        if(c != NULL) {
-            iv_mem(x, &object, offsetof(py_TValue, is_ptr), &m, &mw);
-            sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, m, mw);
-            scalar = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
-        }
-        if(!inline_guard(x, env, scalar)) return false;
-        if(c != NULL) {
-            iv_mem(x, &object, offsetof(py_TValue, _obj), &m, &mw);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
-            sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, slots));
-            slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, PK_OBJ_SHAPED_SLOTS);
-        }
-        if(!inline_guard(x, env, slots)) return false;
-        if(c != NULL) {
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
-            shape = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape),
-                                   SLJIT_IMM, (sljit_sw)cache->guard0);
-        }
-        if(!inline_guard(x, env, shape)) return false;
-        env->shape[object.id] = cache->guard0;
-    } else if(c != NULL) {
-        iv_mem(x, &object, offsetof(py_TValue, _obj), &m, &mw);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
-    }
-    const sljit_sw slot = (sljit_sw)offsetof(ShapeStorage, values) +
-                          (sljit_sw)cache->index0 * (sljit_sw)sizeof(py_TValue);
+    const sljit_sw slot = (sljit_sw)offsetof(ShapeStorage, values) + (sljit_sw)slot_index * (sljit_sw)sizeof(py_TValue);
     struct sljit_jump* deleted = NULL;
     if(c != NULL) {
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), slot + (sljit_sw)offsetof(py_TValue, type));
@@ -4657,11 +5265,190 @@ static bool inline_load_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBy
             sljit_emit_op1(c, SLJIT_MOV, value.loc, value.locw + (sljit_sw)i, SLJIT_R1, 0);
         }
     }
-    if(env->field_count < TINYJIT_INLINE_FIELDS) {
-        TinyInlineField* field = &env->fields[env->field_count++];
-        field->object = object.id;
-        field->name = name;
-        field->value = value;
+    inline_remember_field(env, object.id, name, &value);
+    env->regs[a] = value;
+    return true;
+}
+
+static bool inline_can_store(TinyInlineCtx* x, const TinyInlineEnv* env, const TinyIv* value) {
+    if(value->kind == IV_UNKNOWN) return inline_reject(x, "stores an unknown value");
+    if(env->in_loop) return inline_reject(x, "heap write inside a loop");
+    if(env->store_count == TINYJIT_INLINE_STORES) return inline_reject(x, "too many heap writes");
+    return true;
+}
+
+/* STORE_ATTR to an existing instance slot (reg_store_attr_cache_fill's SLOT
+ * variant): checked now, written when the body returns. */
+static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+    const unsigned a = RBC_A(inst);
+    if(a + 1u >= (unsigned)env->rc->nregs) return inline_reject(x, "register out of range");
+    const TinyIv value = env->regs[a], object = env->regs[a + 1u];
+    py_Name name;
+    if(!iv_is_boxed(&object)) return inline_reject(x, "attribute write to an unboxed value");
+    if(!inline_name(x, env, inst, &name) || !inline_can_store(x, env, &value)) return false;
+    py_Type type = 0;
+    uintptr_t shape = 0;
+    int slot = -1;
+    const RegInlineCache* site = inline_site(env, pc);
+    if(site != NULL && site->kind == REG_IC_KIND_STORE_ATTR && site->variant == REG_STORE_ATTR_CACHE_SLOT) {
+        type = (py_Type)site->type;
+        shape = site->guard0;
+        slot = (int)site->index0;
+    } else {
+        inline_instance_hint(x, env, &object, &type, &shape);
+    }
+    if(slot < 0 && shape != 0) slot = Shape__lookup((const Shape*)shape, name);
+    if(type == 0 || shape == 0 || slot < 0 || type == tp_type || type == tp_super ||
+       slot >= ((const Shape*)shape)->slot_count || Shape__lookup((const Shape*)shape, name) != slot)
+        return inline_reject(x, "no valid instance slot for the attribute write");
+    py_TypeInfo* ti = pk_typeinfo(type);
+    py_Ref cls_var = ti != NULL ? pk_tpfindname(ti, name) : NULL;
+    if(ti == NULL || ti->setattribute != NULL || (cls_var != NULL && cls_var->type == tp_property))
+        return inline_reject(x, "attribute writes are customized");
+    if(!inline_guard_shape(x, env, &object, type, shape)) return false;
+    TinyInlineStore* store = &env->stores[env->store_count++];
+    memset(store, 0, sizeof(*store));
+    store->kind = STORE_ATTR;
+    store->target = object;
+    store->value = value;
+    store->slot = (uint32_t)slot;
+    store->name = name;
+    /* Reads of the same field now see the pending value; other objects' cached
+     * values of this name might alias it and are dropped. */
+    for(unsigned i = 0; i < env->field_count;) {
+        if(env->fields[i].name == name && env->fields[i].object != object.id)
+            env->fields[i] = env->fields[--env->field_count];
+        else
+            i++;
+    }
+    inline_remember_field(env, object.id, name, &value);
+    return true;
+}
+
+/* LOAD_METHOD of a Python method: resolved through the class now, guarded by
+ * type_version and by an instance shape that does not shadow it. */
+static bool inline_load_method(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+    const unsigned a = RBC_A(inst);
+    if(a + 1u >= (unsigned)env->rc->nregs) return inline_reject(x, "register out of range");
+    const TinyIv object = env->regs[a];
+    py_Name name;
+    if(!iv_is_boxed(&object)) return inline_reject(x, "method of an unboxed value");
+    if(!inline_name(x, env, inst, &name)) return false;
+    py_Type type = 0;
+    uintptr_t shape = 0;
+    const RegInlineCache* site = inline_site(env, pc);
+    if(site != NULL && site->kind == REG_IC_KIND_METHOD && site->variant == REG_METHOD_CACHE_BIND_SELF &&
+       site->guard0 != 0) {
+        type = (py_Type)site->type;
+        shape = site->guard0;
+    } else {
+        inline_instance_hint(x, env, &object, &type, &shape);
+    }
+    if(type == 0 || shape == 0 || type == tp_type || type == tp_super)
+        return inline_reject(x, "method receiver is not a known instance");
+    py_TypeInfo* ti = pk_typeinfo(type);
+    py_Ref method = ti != NULL && ti->getattribute == NULL ? pk_tpfindname(ti, name) : NULL;
+    if(method == NULL || method->type != tp_function || Shape__lookup((const Shape*)shape, name) >= 0)
+        return inline_reject(x, "method is not a plain Python function");
+    if(((Function*)py_touserdata(method))->cfunc != NULL) return inline_reject(x, "native method");
+    if(!inline_guard_shape(x, env, &object, type, shape)) return false;
+    TinyIv function;
+    if(!iv_new(x, env, IV_FUNC, &function)) return false;
+    function.k.value = method;
+    env->regs[a + 1u] = object;
+    env->regs[a] = function;
+    return true;
+}
+
+/* The current frame's function must have no closure (LOAD_NONLOCAL is then a
+ * global lookup) and the caller's module (its globals are read through the
+ * caller's run state). Checked once per frame and path. */
+static bool inline_module_guard(TinyInlineCtx* x, TinyInlineEnv* env) {
+    if(env->module.checked) return true;
+    struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+    struct sljit_jump *type = NULL, *module = NULL, *closure = NULL;
+    if(env->module.kind == MODULE_CONST) {
+        if(env->module.fn == NULL || env->module.fn->closure != NULL)
+            return inline_reject(x, "nested callee has a closure");
+        if(c != NULL)
+            module = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals),
+                                    SLJIT_IMM, (sljit_sw)(uintptr_t)env->module.dict);
+        if(!inline_guard(x, env, module)) return false;
+        env->module.checked = true;
+        return true;
+    }
+    const sljit_sw globals = (sljit_sw)(offsetof(PyObject, flex) + offsetof(Function, globals));
+    if(c != NULL) {
+        if(env->module.kind == MODULE_OUTER) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(x->dst, offsetof(py_TValue, _obj)));
+        } else {
+            sljit_s32 m;
+            sljit_sw mw;
+            iv_mem(x, &env->module.function, offsetof(py_TValue, _obj), &m, &mw);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+        }
+        closure = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                 (sljit_sw)(offsetof(PyObject, flex) + offsetof(Function, closure)), SLJIT_IMM, 0);
+    }
+    if(!inline_guard(x, env, closure)) return false;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), globals + (sljit_sw)offsetof(py_TValue, type));
+        type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_module);
+    }
+    if(!inline_guard(x, env, type)) return false;
+    if(c != NULL) {
+        /* A module's namespace is the NameDict inside the module object. */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), globals + (sljit_sw)offsetof(py_TValue, _obj));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(PyObject, flex));
+        module = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals));
+    }
+    if(!inline_guard(x, env, module)) return false;
+    env->module.checked = true;
+    return true;
+}
+
+/* LOAD_GLOBAL of a module global (the site's cache names its slot); builtins
+ * are not inlined. */
+static bool inline_load_global(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+    const unsigned a = RBC_A(inst);
+    py_Name name;
+    if(!inline_name(x, env, inst, &name)) return false;
+    const RegInlineCache* site = inline_site(env, pc);
+    if(site == NULL || site->kind != REG_IC_KIND_GLOBAL || site->variant != REG_GLOBAL_CACHE_GLOBAL ||
+       site->guard0 == 0)
+        return inline_reject(x, "global site without a module cache");
+    if(!inline_module_guard(x, env)) return false;
+    struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+    const sljit_sw kv = (sljit_sw)site->index0 * (sljit_sw)sizeof(NameDict_KV);
+    struct sljit_jump *dict = NULL, *version = NULL, *bounds = NULL, *key = NULL;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals));
+        dict = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)site->guard0);
+    }
+    if(!inline_guard(x, env, dict)) return false;
+    if(c != NULL)
+        version = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(NameDict, version),
+                                 SLJIT_IMM, (sljit_sw)site->version0);
+    if(!inline_guard(x, env, version)) return false;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(NameDict, capacity));
+        bounds = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)site->index0);
+    }
+    if(!inline_guard(x, env, bounds)) return false;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(NameDict, items));
+        key = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), kv + (sljit_sw)offsetof(NameDict_KV, key),
+                             SLJIT_IMM, (sljit_sw)(uintptr_t)name);
+    }
+    if(!inline_guard(x, env, key)) return false;
+    TinyIv value;
+    if(!iv_new(x, env, IV_TVAL, &value)) return false;
+    if(c != NULL) {
+        const sljit_sw at = kv + (sljit_sw)offsetof(NameDict_KV, value);
+        for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), at + (sljit_sw)i);
+            sljit_emit_op1(c, SLJIT_MOV, value.loc, value.locw + (sljit_sw)i, SLJIT_R0, 0);
+        }
     }
     env->regs[a] = value;
     return true;
@@ -4732,8 +5519,284 @@ static bool inline_not(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const T
     return true;
 }
 
-static bool inline_return(TinyInlineCtx* x, const TinyIv* v) {
+static bool inline_reg(TinyInlineCtx* x, const TinyInlineEnv* env, unsigned reg) {
+    return reg < (unsigned)env->rc->nregs || inline_reject(x, "register out of range");
+}
+
+/* A call inside the body: the callee is expanded in place (a nested frame). */
+static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+    const unsigned a = RBC_A(inst), argc = RBC_B(inst);
+    if(RBC_C(inst) != 0 || a + 2u + argc > (unsigned)env->rc->nregs) return inline_reject(x, "call shape");
+    if(env->depth == TINYJIT_INLINE_FRAMES) return inline_reject(x, "calls nested too deeply");
+    const TinyIv callee = env->regs[a], self = env->regs[a + 1u];
+    const bool bound = !(self.kind == IV_CONST_VALUE && self.k.value->type == tp_nil);
+    if(bound && self.kind == IV_UNKNOWN) return inline_reject(x, "unknown receiver");
+    for(unsigned i = 0; i < argc; i++)
+        if(env->regs[a + 2u + i].kind == IV_UNKNOWN) return inline_reject(x, "unknown argument");
+    FuncDecl* decl;
+    TinyInlineModule module;
+    memset(&module, 0, sizeof(module));
+    if(callee.kind == IV_FUNC) {
+        Function* fn = py_touserdata((py_Ref)callee.k.value); /* a class slot, read at compile time */
+        decl = fn->decl;
+        if(fn->globals.type != tp_module) return inline_reject(x, "callee without a module");
+        module.kind = MODULE_CONST;
+        module.dict = PyObject__dict(fn->globals._obj);
+        module.fn = fn;
+    } else if(iv_is_boxed(&callee)) {
+        const RegInlineCache* site = inline_site(env, pc);
+        if(site == NULL || site->kind != REG_IC_KIND_CALL || site->variant != REG_CALL_CACHE_PY_SIMPLE ||
+           site->argc != argc || site->guard1 == 0)
+            return inline_reject(x, "call site without a simple-call cache");
+        decl = (FuncDecl*)site->guard1;
+        if(!iv_guard_type(x, env, &callee, tp_function)) return false;
+        struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+        const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex);
+        struct sljit_jump *identity = NULL, *native = NULL;
+        if(c != NULL) {
+            sljit_s32 m;
+            sljit_sw mw;
+            iv_mem(x, &callee, offsetof(py_TValue, _obj), &m, &mw);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+            identity = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), fn + (sljit_sw)offsetof(Function, decl),
+                                      SLJIT_IMM, (sljit_sw)(uintptr_t)decl);
+        }
+        if(!inline_guard(x, env, identity)) return false;
+        if(c != NULL)
+            native = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), fn + (sljit_sw)offsetof(Function, cfunc),
+                                    SLJIT_IMM, 0);
+        if(!inline_guard(x, env, native)) return false;
+        module.kind = MODULE_VALUE;
+        module.function = callee;
+    } else {
+        return inline_reject(x, "call of an unknown callable");
+    }
+    if(decl->type != FuncType_SIMPLE || decl->args.length != (int)(argc + (bound ? 1u : 0u)))
+        return inline_reject(x, "nested callee signature");
+    if(decl == x->decl || decl == env->decl) return inline_reject(x, "recursive call");
+    for(unsigned i = 0; i < env->depth; i++)
+        if(env->frames[i].decl == decl) return inline_reject(x, "recursive call");
+    RegCode* rc = RegVM__ensure_code(decl);
+    if(rc == NULL || rc->code.length > TINYJIT_INLINE_CODE || rc->nregs > TINYJIT_INLINE_REGS)
+        return inline_reject(x, "nested callee too large");
+    bool known = false;
+    for(uint32_t i = 0; i < x->nested_count; i++) known |= x->nested[i] == decl;
+    if(!known) {
+        if(x->nested_count == TINYJIT_MAX_INLINED) return inline_reject(x, "too many nested callees");
+        x->nested[x->nested_count++] = decl;
+    }
+    TinyInlineFrame* frame = &env->frames[env->depth++];
+    frame->decl = env->decl;
+    frame->rc = env->rc;
+    frame->return_pc = pc + 1;
+    frame->result = a;
+    frame->module = env->module;
+    memcpy(frame->regs, env->regs, sizeof(frame->regs));
+    TinyIv args[TINYJIT_INLINE_REGS];
+    unsigned nargs = 0;
+    if(bound) args[nargs++] = self;
+    for(unsigned i = 0; i < argc; i++) args[nargs++] = env->regs[a + 2u + i];
+    memset(env->regs, 0, sizeof(env->regs));
+    memcpy(env->regs, args, sizeof(TinyIv) * nargs);
+    env->decl = decl;
+    env->rc = rc;
+    env->module = module;
+    env->frame_regs = (uint16_t)(env->frame_regs + rc->nregs);
+    if(env->depth > x->max_depth) x->max_depth = env->depth;
+    if(env->frame_regs > x->max_frame_regs) x->max_frame_regs = env->frame_regs;
+    return true;
+}
+
+/* Copy `from` into `to` (same representation family; `to` has a location). */
+static bool inline_move(TinyInlineCtx* x, const TinyIv* from, const TinyIv* to) {
+    if(!IEMIT(x) || from->id == to->id) return true;
+    struct sljit_compiler* c = x->out->compiler;
+    switch(to->kind) {
+        case IV_I64:
+        case IV_BOOL:
+            if(from->kind == IV_CONST_INT || from->kind == IV_CONST_BOOL)
+                sljit_emit_op1(c, SLJIT_MOV, to->loc, to->locw, SLJIT_IMM, (sljit_sw)from->k.i);
+            else
+                sljit_emit_op1(c, SLJIT_MOV, to->loc, to->locw, from->loc, from->locw);
+            return true;
+        case IV_F64:
+            if(from->kind == IV_CONST_FLOAT) {
+                sljit_emit_fset64(c, SLJIT_FR0, from->k.f);
+                sljit_emit_fop1(c, SLJIT_MOV_F64, to->loc, to->locw, SLJIT_FR0, 0);
+            } else if((to->loc & SLJIT_MEM) && (from->loc & SLJIT_MEM)) {
+                sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, from->loc, from->locw);
+                sljit_emit_fop1(c, SLJIT_MOV_F64, to->loc, to->locw, SLJIT_FR0, 0);
+            } else {
+                sljit_emit_fop1(c, SLJIT_MOV_F64, to->loc, to->locw, from->loc, from->locw);
+            }
+            return true;
+        case IV_TVAL:
+            inline_store_value(x, from, SLJIT_SP, to->locw);
+            return true;
+        default: return false;
+    }
+}
+
+/* The representation a loop keeps a register in at its header. */
+static uint8_t inline_loop_kind(const TinyIv* v) {
+    switch(v->kind) {
+        case IV_I64: case IV_CONST_INT: return IV_I64;
+        case IV_F64: case IV_CONST_FLOAT: return IV_F64;
+        case IV_BOOL: case IV_CONST_BOOL: return IV_BOOL;
+        case IV_ARG: case IV_TVAL: case IV_CONST_VALUE: return IV_TVAL;
+        case IV_FUNC: return IV_FUNC;
+        default: return IV_UNKNOWN;
+    }
+}
+
+/* The last PC jumping back to `header`, or -1 when it heads no loop. */
+static int inline_loop_end(const RegCode* rc, int header) {
+    int end = -1;
+    for(int pc = header; pc < rc->code.length; pc += instruction_width(rc, pc)) {
+        int targets[2];
+        const int count = branch_targets(rc, pc, targets);
+        for(int i = 0; i < count; i++)
+            if(targets[i] == header) end = pc;
+    }
+    return end;
+}
+
+static bool inline_writes_a(RegOpcode op) {
+    switch(op) {
+        case RBC_NOP: case RBC_SUPER_DATA: case RBC_JUMP: case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE:
+        case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP: case RBC_CMP_BRANCH:
+        case RBC_CMP_I8_BRANCH: case RBC_RETURN: case RBC_RETURN_NONE: case RBC_CHECK_BOUND:
+        case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: case RBC_STORE_SUBSCR: case RBC_STORE_GLOBAL:
+            return false;
+        default: return true;
+    }
+}
+
+/* Entering a `while` loop: the registers it writes move to fixed locations,
+ * which the backedge refills. Values it never writes stay where they are. */
+static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, int end) {
+    if(env->in_loop) return inline_reject(x, "nested loops");
+    bool written[TINYJIT_INLINE_REGS] = {false};
+    const unsigned nregs = (unsigned)env->rc->nregs;
+    for(int pc = header; pc <= end; pc += instruction_width(env->rc, pc)) {
+        const RegBytecode inst = c11__getitem(RegBytecode, &env->rc->code, pc);
+        const RegOpcode op = RBC_OP(inst);
+        if(!inline_writes_a(op)) continue;
+        if(RBC_A(inst) < nregs) written[RBC_A(inst)] = true;
+        if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC) && RBC_A(inst) + 1u < nregs)
+            written[RBC_A(inst) + 1u] = true;
+    }
+    TinyInlineLoop* loop = &env->loop;
+    memset(loop->carried, 0, sizeof(loop->carried));
+    for(unsigned reg = 0; reg < nregs; reg++) {
+        const TinyIv value = env->regs[reg];
+        const uint8_t kind = inline_loop_kind(&value);
+        if(!written[reg] || kind == IV_UNKNOWN) continue;
+        loop->carried[reg] = true;
+        if(kind == IV_FUNC) {
+            loop->regs[reg] = value; /* must stay the same function */
+            continue;
+        }
+        TinyIv header_value;
+        if(!iv_new(x, env, (TinyIvKind)kind, &header_value)) return false;
+        if(!inline_move(x, &value, &header_value)) return inline_emit_failed(x);
+        env->regs[reg] = header_value;
+        loop->regs[reg] = header_value;
+    }
+    if(!iv_new(x, env, IV_I64, &loop->counter)) return false;
+    loop->label = NULL;
+    if(IEMIT(x)) {
+        struct sljit_compiler* c = x->out->compiler;
+        sljit_emit_op1(c, SLJIT_MOV, loop->counter.loc, loop->counter.locw, SLJIT_IMM, TINYJIT_INLINE_LOOP_ITERATIONS);
+        loop->label = sljit_emit_label(c);
+        if(loop->label == NULL) return inline_emit_failed(x);
+    }
+    loop->header = header;
+    loop->end = end;
+    loop->depth = env->depth;
+    env->in_loop = true;
+    return true;
+}
+
+/* A backward jump to the loop header: refill the header locations (in
+ * parallel, through temporaries), count the iteration and jump back. */
+static bool inline_backedge(TinyInlineCtx* x, TinyInlineEnv* env, int target) {
+    if(!env->in_loop || env->loop.header != target || env->loop.depth != env->depth)
+        return inline_reject(x, "backward jump outside a known loop");
+    TinyInlineLoop* loop = &env->loop;
+    const unsigned nregs = (unsigned)env->rc->nregs;
+    TinyIv temps[TINYJIT_INLINE_REGS];
+    for(unsigned reg = 0; reg < nregs; reg++) {
+        if(!loop->carried[reg]) continue;
+        const TinyIv* now = &env->regs[reg];
+        const TinyIv* head = &loop->regs[reg];
+        if(inline_loop_kind(now) != head->kind)
+            return inline_reject(x, "loop changes a value's representation");
+        if(head->kind == IV_FUNC) {
+            if(now->k.value != head->k.value) return inline_reject(x, "loop changes a called function");
+            continue;
+        }
+        if(now->id == head->id) continue;
+        if(!iv_new(x, env, (TinyIvKind)head->kind, &temps[reg]) || !inline_move(x, now, &temps[reg])) return false;
+    }
+    for(unsigned reg = 0; reg < nregs; reg++) {
+        if(!loop->carried[reg] || loop->regs[reg].kind == IV_FUNC || env->regs[reg].id == loop->regs[reg].id)
+            continue;
+        if(!inline_move(x, &temps[reg], &loop->regs[reg])) return false;
+    }
+    struct sljit_jump* exhausted = NULL;
+    if(IEMIT(x)) {
+        struct sljit_compiler* c = x->out->compiler;
+        sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, loop->counter.loc, loop->counter.locw,
+                       loop->counter.loc, loop->counter.locw, SLJIT_IMM, 1);
+        exhausted = sljit_emit_jump(c, SLJIT_ZERO);
+    }
+    if(!inline_guard(x, env, exhausted)) return false; /* long loops: the original call */
+    if(IEMIT(x)) {
+        struct sljit_jump* back = sljit_emit_jump(x->out->compiler, SLJIT_JUMP);
+        if(back == NULL || loop->label == NULL) return inline_emit_failed(x);
+        sljit_set_label(back, loop->label);
+    }
+    return true;
+}
+
+/* Perform the pending heap writes in program order (nothing can fail now). */
+static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
+    for(unsigned i = 0; i < env->store_count; i++) {
+        const TinyInlineStore* store = &env->stores[i];
+        sljit_s32 s;
+        sljit_sw sw;
+        if(store->kind == STORE_LIST && !iv_int_src(x, env, &store->index, &s, &sw)) return false;
+        if(!IEMIT(x)) continue;
+        struct sljit_compiler* c = x->out->compiler;
+        sljit_s32 m;
+        sljit_sw mw;
+        iv_mem(x, &store->target, offsetof(py_TValue, _obj), &m, &mw);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+        if(store->kind == STORE_ATTR) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+            inline_store_value(x, &store->value, SLJIT_R0,
+                               (sljit_sw)offsetof(ShapeStorage, values) + (sljit_sw)store->slot * (sljit_sw)sizeof(py_TValue));
+            continue;
+        }
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
+                       (sljit_sw)(offsetof(PyObject, flex) + offsetof(List, data)));
+        if(s == SLJIT_IMM) {
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, sw * (sljit_sw)sizeof(py_TValue));
+        } else {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, s, sw);
+            sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+        }
+        inline_store_value(x, &store->value, SLJIT_R0, 0);
+    }
+    return true;
+}
+
+/* The outermost return: perform the pending writes, then produce the result. */
+static bool inline_finish(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* v) {
     if(v->kind == IV_UNKNOWN) return inline_reject(x, "returns an unknown value");
+    if(!inline_commit(x, env)) return false;
     if(!IEMIT(x)) return true;
     struct sljit_compiler* c = x->out->compiler;
     inline_store_value(x, v, SLJIT_S0, field_offset(x->dst, 0));
@@ -4741,44 +5804,64 @@ static bool inline_return(TinyInlineCtx* x, const TinyIv* v) {
     return true;
 }
 
-static bool inline_reg(TinyInlineCtx* x, unsigned reg) {
-    return reg < (unsigned)x->rc->nregs || inline_reject(x, "register out of range");
+/* A nested frame returns `v`: resume its caller after the call. */
+static int inline_pop_frame(TinyInlineEnv* env, const TinyIv* v) {
+    TinyInlineFrame* frame = &env->frames[--env->depth];
+    env->frame_regs = (uint16_t)(env->frame_regs - env->rc->nregs);
+    env->decl = frame->decl;
+    env->rc = frame->rc;
+    env->module = frame->module;
+    memcpy(env->regs, frame->regs, sizeof(env->regs));
+    env->regs[frame->result] = *v;
+    if(env->in_loop && env->loop.depth > env->depth) env->in_loop = false;
+    return frame->return_pc;
 }
 
 static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned depth) {
-    RegCode* rc = x->rc;
-    for(; pc < rc->code.length; pc++) {
+    for(;;) {
+        RegCode* rc = env->rc;
+        if(pc < 0 || pc >= rc->code.length) return inline_reject(x, "falls off the end of the body");
         if(++x->visits > TINYJIT_INLINE_VISITS) return inline_reject(x, "body too large");
         if(IEMIT(x) && (x->out->failed || sljit_get_compiler_error(x->out->compiler) != SLJIT_SUCCESS))
             return false;
+        if(env->in_loop && env->loop.depth == env->depth) {
+            if(pc == env->loop.header) return inline_reject(x, "loop header reached without a backedge");
+            if(pc < env->loop.header || pc > env->loop.end) env->in_loop = false; /* left the loop */
+        }
+        if(!env->in_loop || env->loop.depth != env->depth) {
+            const int end = inline_loop_end(rc, pc);
+            if(end >= 0 && !inline_enter_loop(x, env, pc, end)) return false;
+        }
         const RegBytecode inst = c11__getitem(RegBytecode, &rc->code, pc);
         const RegOpcode op = RBC_OP(inst);
         const unsigned a = RBC_A(inst), b = RBC_B(inst), d = RBC_C(inst);
         switch(op) {
             case RBC_NOP: break;
             case RBC_CHECK_BOUND:
-                if(!inline_reg(x, a)) return false;
+                if(!inline_reg(x, env, a)) return false;
                 if(env->regs[a].kind == IV_UNKNOWN) return inline_reject(x, "possibly unbound local");
                 break;
             case RBC_MOVE:
-                if(!inline_reg(x, a) || !inline_reg(x, b)) return false;
+                if(!inline_reg(x, env, a) || !inline_reg(x, env, b)) return false;
                 env->regs[a] = env->regs[b];
                 break;
             case RBC_LOAD_I16:
-                if(!inline_reg(x, a) || !iv_const(x, env, IV_CONST_INT, RBC_SBX(inst), 0, &env->regs[a]))
+                if(!inline_reg(x, env, a) || !iv_const(x, env, IV_CONST_INT, RBC_SBX(inst), 0, &env->regs[a]))
                     return false;
                 break;
             case RBC_LOAD_BOOL:
-                if(!inline_reg(x, a) || !iv_const(x, env, IV_CONST_BOOL, b != 0, 0, &env->regs[a])) return false;
+                if(!inline_reg(x, env, a) || !iv_const(x, env, IV_CONST_BOOL, b != 0, 0, &env->regs[a]))
+                    return false;
                 break;
             case RBC_LOAD_NONE:
-                if(!inline_reg(x, a) || !iv_new(x, env, IV_CONST_VALUE, &env->regs[a])) return false;
-                env->regs[a].k.value = py_None();
+            case RBC_LOAD_NIL:
+                if(!inline_reg(x, env, a) || !iv_new(x, env, IV_CONST_VALUE, &env->regs[a])) return false;
+                env->regs[a].k.value = op == RBC_LOAD_NONE ? py_None() : py_NIL();
                 break;
             case RBC_LOAD_CONST: {
-                if(!inline_reg(x, a)) return false;
-                if(RBC_BX(inst) >= x->decl->code.consts.length) return inline_reject(x, "constant out of range");
-                const py_TValue* value = c11__at(py_TValue, &x->decl->code.consts, RBC_BX(inst));
+                if(!inline_reg(x, env, a)) return false;
+                if(RBC_BX(inst) >= env->decl->code.consts.length) return inline_reject(x, "constant out of range");
+                const py_TValue* value = c11__at(py_TValue, &env->decl->code.consts, RBC_BX(inst));
                 bool ok;
                 if(value->type == tp_int) ok = iv_const(x, env, IV_CONST_INT, value->_i64, 0, &env->regs[a]);
                 else if(value->type == tp_float) ok = iv_const(x, env, IV_CONST_FLOAT, 0, value->_f64, &env->regs[a]);
@@ -4791,35 +5874,44 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 break;
             }
             case RBC_RETURN:
-                if(!inline_reg(x, a)) return false;
-                return inline_return(x, &env->regs[a]);
             case RBC_RETURN_NONE: {
-                TinyIv none;
-                if(!iv_new(x, env, IV_CONST_VALUE, &none)) return false;
-                none.k.value = py_None();
-                return inline_return(x, &none);
+                TinyIv result;
+                if(op == RBC_RETURN) {
+                    if(!inline_reg(x, env, a)) return false;
+                    result = env->regs[a];
+                } else {
+                    if(!iv_new(x, env, IV_CONST_VALUE, &result)) return false;
+                    result.k.value = py_None();
+                }
+                if(result.kind == IV_UNKNOWN) return inline_reject(x, "returns an unknown value");
+                if(env->depth == 0) return inline_finish(x, env, &result);
+                pc = inline_pop_frame(env, &result);
+                continue;
             }
             case RBC_JUMP: {
                 const int next = pc + RBC_SBX(inst);
-                if(next <= pc || next >= rc->code.length) return inline_reject(x, "backward jump");
-                pc = next - 1;
-                break;
+                if(next < 0 || next >= rc->code.length) return inline_reject(x, "jump out of range");
+                if(next <= pc) return inline_backedge(x, env, next);
+                pc = next;
+                continue;
             }
             case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE:
             case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP: {
-                if(!inline_reg(x, a)) return false;
+                if(!inline_reg(x, env, a)) return false;
                 const int target = pc + RBC_SBX(inst);
-                if(target <= pc || target >= rc->code.length) return inline_reject(x, "backward branch");
+                if(target < 0 || target == pc || target >= rc->code.length) return inline_reject(x, "branch out of range");
                 const bool when = op == RBC_JUMP_IF_TRUE || op == RBC_JUMP_IF_TRUE_OR_POP;
                 const TinyIv value = env->regs[a];
                 int known;
                 struct sljit_jump* jump;
                 if(!inline_truth_jump(x, env, &value, when, &known, &jump)) return false;
                 if(known >= 0) {
-                    if((known != 0) == when) pc = target - 1;
-                    break;
+                    if((known != 0) != when) break;
+                    if(target < pc) return inline_backedge(x, env, target);
+                    pc = target;
+                    continue;
                 }
-                return inline_fork(x, env, depth, jump, target, pc + 1, value.id, (int8_t)when);
+                return inline_fork(x, env, depth, jump, pc, target, pc + 1, value.id, (int8_t)when);
             }
             case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH: {
                 if(pc + 1 >= rc->code.length) return inline_reject(x, "truncated branch");
@@ -4827,9 +5919,9 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 const RegOpcode cmp = compare_from_code(d);
                 if(RBC_OP(ext) != RBC_SUPER_DATA || cmp == RBC_NOP) return inline_reject(x, "malformed branch");
                 const int target = pc + 1 + RBC_SBX(ext), next = pc + 2 + RBC_A(ext);
-                if(target <= pc || next <= pc || target >= rc->code.length || next >= rc->code.length)
-                    return inline_reject(x, "backward branch");
-                if(!inline_reg(x, a) || (op == RBC_CMP_BRANCH && !inline_reg(x, b))) return false;
+                if(target < 0 || target == pc || next <= pc || target >= rc->code.length || next >= rc->code.length)
+                    return inline_reject(x, "branch out of range");
+                if(!inline_reg(x, env, a) || (op == RBC_CMP_BRANCH && !inline_reg(x, env, b))) return false;
                 const bool on_true = (d & REG_CMP_BRANCH_TRUE) != 0;
                 TinyIv lhs = env->regs[a], rhs;
                 if(op == RBC_CMP_I8_BRANCH) {
@@ -4848,9 +5940,10 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 if(!floating) {
                     const sljit_s32 condition = compare_condition(cmp);
                     if(lhs.kind == IV_CONST_INT && rhs.kind == IV_CONST_INT) {
-                        if(inline_compare_i64(condition, lhs.k.i, rhs.k.i) == on_true) pc = target - 1;
-                        else pc = next - 1;
-                        break;
+                        const bool taken = inline_compare_i64(condition, lhs.k.i, rhs.k.i) == on_true;
+                        if(taken && target < pc) return inline_backedge(x, env, target);
+                        pc = taken ? target : next;
+                        continue;
                     }
                     if(!iv_int_src(x, env, &lhs, &l, &lw) || !iv_int_src(x, env, &rhs, &r, &rw)) return false;
                     if(c != NULL) {
@@ -4868,24 +5961,48 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                     const sljit_s32 condition = float_compare_condition(cmp);
                     if(c != NULL) jump = sljit_emit_fcmp(c, on_true ? condition : (condition ^ 1), l, lw, r, rw);
                 }
-                return inline_fork(x, env, depth, jump, target, next, -1, 0);
+                return inline_fork(x, env, depth, jump, pc, target, next, -1, 0);
             }
             case RBC_NOT:
-                if(!inline_reg(x, a) || !inline_reg(x, b)) return false;
+                if(!inline_reg(x, env, a) || !inline_reg(x, env, b)) return false;
                 if(!inline_not(x, env, a, &env->regs[b])) return false;
                 break;
             case RBC_NEG: {
-                if(!inline_reg(x, a) || !inline_reg(x, b)) return false;
+                if(!inline_reg(x, env, a) || !inline_reg(x, env, b)) return false;
                 const TinyIv value = env->regs[b];
                 if(!inline_neg(x, env, a, &value)) return false;
                 break;
             }
             case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
-                if(!inline_reg(x, a) || !inline_load_attr(x, env, pc, inst)) return false;
+                if(!inline_reg(x, env, a) || !inline_load_attr(x, env, pc, inst)) return false;
                 break;
+            case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
+                if(!inline_store_attr(x, env, pc, inst)) return false;
+                break;
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+                if(!inline_load_method(x, env, pc, inst)) return false;
+                break;
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: /* closure-free frames only */
+                if(!inline_reg(x, env, a) || !inline_load_global(x, env, pc, inst)) return false;
+                break;
+            case RBC_CALL: case RBC_CALL_IC:
+                if(!inline_call(x, env, pc, inst)) return false;
+                pc = 0;
+                continue;
             case RBC_LOAD_SUBSCR: {
-                if(!inline_reg(x, a) || !inline_reg(x, b) || !inline_reg(x, d)) return false;
+                if(!inline_reg(x, env, a) || !inline_reg(x, env, b) || !inline_reg(x, env, d)) return false;
                 const TinyIv list = env->regs[b], index = env->regs[d];
+                bool forwarded = false;
+                for(unsigned i = env->store_count; i-- > 0 && !forwarded;) {
+                    const TinyInlineStore* store = &env->stores[i];
+                    if(store->kind != STORE_LIST) continue;
+                    if(store->target.id != list.id || store->index.id != index.id)
+                        return inline_reject(x, "list read may alias a pending write");
+                    env->regs[a] = store->value;
+                    forwarded = true;
+                }
+                if(forwarded) break;
                 TinyIv item;
                 if(!inline_list_item(x, env, &list, &index, false) || !iv_new(x, env, IV_TVAL, &item)) return false;
                 if(IEMIT(x)) {
@@ -4899,18 +6016,22 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 break;
             }
             case RBC_STORE_SUBSCR: {
-                if(!inline_reg(x, a) || !inline_reg(x, b) || !inline_reg(x, d)) return false;
+                if(!inline_reg(x, env, a) || !inline_reg(x, env, b) || !inline_reg(x, env, d)) return false;
                 const TinyIv value = env->regs[a], list = env->regs[b], index = env->regs[d];
-                if(value.kind == IV_UNKNOWN) return inline_reject(x, "stores an unknown value");
-                if(!inline_list_item(x, env, &list, &index, true)) return false;
-                if(IEMIT(x)) inline_store_value(x, &value, SLJIT_R0, 0);
-                env->effect = true;
+                if(!inline_can_store(x, env, &value) || !inline_list_item(x, env, &list, &index, true)) return false;
+                TinyInlineStore* store = &env->stores[env->store_count++];
+                memset(store, 0, sizeof(*store));
+                store->kind = STORE_LIST;
+                store->target = list;
+                store->index = index;
+                store->value = value;
                 break;
             }
             default:
                 if(is_island_op(op) || op == RBC_TRUEDIV) {
                     const bool immediate = is_arith_i8(op) || is_compare_i8(op);
-                    if(!inline_reg(x, a) || !inline_reg(x, b) || (!immediate && !inline_reg(x, d))) return false;
+                    if(!inline_reg(x, env, a) || !inline_reg(x, env, b) || (!immediate && !inline_reg(x, env, d)))
+                        return false;
                     const TinyIv lhs = env->regs[b];
                     TinyIv rhs;
                     if(immediate) {
@@ -4923,8 +6044,8 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 }
                 return inline_reject(x, "unsupported opcode");
         }
+        pc += instruction_width(rc, pc);
     }
-    return inline_reject(x, "falls off the end of the body");
 }
 
 /* The LOAD_METHOD that produced this bound call's receiver, in the same block:
@@ -4950,15 +6071,18 @@ static void inline_receiver_hint(const TinyJitEmitter* out, int pc, unsigned a, 
     }
 }
 
-static void inline_env_init(TinyInlineEnv* env, int argc) {
+static void inline_env_init(TinyInlineEnv* env, FuncDecl* decl, RegCode* rc) {
     memset(env, 0, sizeof(*env));
     memset(env->truth, -1, sizeof(env->truth));
-    for(int i = 0; i < argc; i++) {
+    env->decl = decl;
+    env->rc = rc;
+    env->module.kind = MODULE_OUTER;
+    for(int i = 0; i < decl->args.length; i++) {
         env->regs[i].kind = IV_ARG;
         env->regs[i].id = (uint8_t)i;
         env->regs[i].slot = (uint16_t)i;
     }
-    env->next_id = (uint8_t)argc;
+    env->next_id = (uint8_t)decl->args.length;
 }
 
 /*
@@ -5007,10 +6131,11 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
         x.rc = rc;
         env = malloc(sizeof(*env));
         if(env == NULL) return false;
-        inline_env_init(env, decl->args.length);
-        if(!inline_walk(&x, 0, env, 0) || x.max_stack > out->inline_stack_size) {
+        inline_env_init(env, decl, rc);
+        if(!inline_walk(&x, 0, env, 0) || x.max_stack > out->inline_stack_size ||
+           target->inlined_count + 1u + x.nested_count > TINYJIT_MAX_INLINED) {
             jit_trace(decl, "not inlined at caller pc=%d: %s", pc,
-                      x.reason != NULL ? x.reason : "scratch area too small");
+                      x.reason != NULL ? x.reason : "scratch area or inlining budget exhausted");
             free(env);
             return false;
         }
@@ -5044,13 +6169,15 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0));
-        /* Inlining must still respect the call's recursion/value-stack limits. */
+        /* Inlining must still respect the calls' recursion/value-stack limits,
+         * nested inlined calls included. */
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
-        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1 + (sljit_sw)x.max_depth);
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0));
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
-                       (code->nregs + (bound ? 1 : 2) + x.rc->nregs) * sizeof(py_TValue));
+                       (code->nregs + (bound ? 1 : 2) + x.rc->nregs + 2 * x.max_depth + x.max_frame_regs) *
+                           sizeof(py_TValue));
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                                       SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
 #if PK_ENABLE_WATCHDOG
@@ -5061,7 +6188,7 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
             x.out = out;
             x.visits = 0;
             x.max_stack = 0;
-            inline_env_init(env, decl->args.length);
+            inline_env_init(env, decl, x.rc);
             TinyJumpList* saved_sink = out->guard_sink;
             out->guard_sink = &x.fails;
             ok = inline_walk(&x, 0, env, 0);
@@ -5081,7 +6208,12 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
     }
     PK_INCREF(decl);
     target->inlined[target->inlined_count++] = decl;
-    jit_trace(decl, "inlined at caller pc=%d (%u instructions expanded)", pc, constant ? 0u : x.visits);
+    for(uint32_t i = 0; i < x.nested_count && target->inlined_count < TINYJIT_MAX_INLINED; i++) {
+        PK_INCREF(x.nested[i]);
+        target->inlined[target->inlined_count++] = x.nested[i];
+    }
+    jit_trace(decl, "inlined at caller pc=%d (%u instructions expanded, %u nested callees)", pc,
+              constant ? 0u : x.visits, x.nested_count);
     return true;
 }
 
@@ -6097,14 +7229,22 @@ static bool emit_instructions(TinyJitEmitter* out,
                               const TinyJitIsland* islands, int island_count) {
     struct sljit_compiler* c = out->compiler;
     int island_index = 0;
+    bool falls_into = false; /* the previous PC was emitted here and may fall through */
     for(int pc = 0; pc < code->code.length; pc++) {
         if(island_index < island_count && islands[island_index].first_pc == pc) {
             const TinyJitIsland* island = &islands[island_index];
             if(!emit_lir_island(out, island)) return false;
-            pc = island->last_pc - 1;
             island_index++;
+            falls_into = false;
             continue;
         }
+        if(out->covered != NULL && out->covered[pc]) {
+            /* A region hole falling back into the region: its side entry. */
+            if(falls_into) remember(out, sljit_emit_jump(c, SLJIT_JUMP), pc, false);
+            falls_into = false;
+            continue;
+        }
+        falls_into = true;
         const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         const RegOpcode op = RBC_OP(inst);
         const unsigned a = RBC_A(inst);
@@ -6454,6 +7594,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     uint32_t lir_instructions = 0;
     TinyJitCode* result = NULL;
     TinyJitEmitter out = {0};
+    uint8_t* covered = NULL;
     bool* entry = calloc((size_t)code->code.length, sizeof(bool));
     if(entry == NULL || !native_entry_points(code, entry)) {
         jit_trace(decl, "rejected: invalid control flow");
@@ -6466,9 +7607,20 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         island_count = 0;
         goto failure;
     }
-    /* A region's interior is reachable only from inside it: never a native entry. */
-    for(int i = 0; i < island_count; i++)
-        for(int pc = islands[i].first_pc + 1; pc < islands[i].last_pc; pc++) entry[pc] = false;
+    /* PCs emitted by an island or region other than its first. Their interior
+     * is never a native entry, except side entries (which own a label). */
+    covered = calloc((size_t)code->code.length, 1);
+    if(covered == NULL) goto failure;
+    for(int i = 0; i < island_count; i++) {
+        const TinyJitIsland* island = &islands[i];
+        for(int pc = island->first_pc + 1; pc < island->last_pc; pc++) {
+            if(island->member != NULL && !island->member[pc - island->first_pc]) continue;
+            covered[pc] = 1;
+            bool side = false;
+            for(uint32_t k = 0; k < island->entry_count; k++) side |= island->entry_pcs[k] == pc;
+            if(!side) entry[pc] = false; /* side entries keep their block-start status */
+        }
+    }
     /* Inlined callees keep extra values in a scratch area above the island slots. */
     for(int pc = 0; pc < code->code.length; pc++) {
         const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
@@ -6491,6 +7643,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     out.ea = &ea;
     out.target = result;
     out.entry = entry;
+    out.covered = covered;
     out.code_length = code->code.length;
     out.fix_capacity = (size_t)out.code_length * 16u;
     out.blocks = calloc((size_t)out.code_length, sizeof(*out.blocks));
@@ -6580,6 +7733,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     }
     sljit_free_compiler(out.compiler);
     free(entry);
+    free(covered);
     free(kind);
     free(out.blocks);
     free(out.resume);
@@ -6603,6 +7757,7 @@ failure:
     if(result != NULL) release_inlined(result);
     free(result);
     free(entry);
+    free(covered);
     free(kind);
     free(out.blocks);
     free(out.resume);

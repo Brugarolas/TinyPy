@@ -68,17 +68,19 @@ These platforms are officially tested.
 | loop_2.py            | 294.4 ms        |  39.1 ms      | -86.7% ( 7.5x faster)  |
 | loop_3.py            | 1.092  s        | 0.139  s      | -87.2% ( 7.8x faster)  |
 | loop_4.py            | 155.3 ms        | 135.8 ms      | -12.6%                 |
-| negation_float.py    | 123.0 ms        |  19.7 ms      | -84.0% ( 6.2x faster)  |
-| negation_int.py      |  96.0 ms        |  15.9 ms      | -83.4% ( 6.0x faster)  |
+| negation_float.py    | 122.3 ms        |  11.5 ms      | -90.6% (10.6x faster)  |
+| negation_int.py      |  96.7 ms        |  11.9 ms      | -87.7% ( 8.1x faster)  |
 | numeric_redundancy.py| 179.8 ms        |  14.5 ms      | -92.0% (12.4x faster)  |
 | primes.py            | 1.275  s        | 0.597  s      | -53.2% ( 2.1x faster)  |
 | recursive.py         |  19.5 ms        |   7.5 ms      | -61.5% ( 2.6x faster)  |
-| sequence_iteration.py|  92.2 ms        |  28.3 ms      | -69.3% ( 3.3x faster)  |
+| sequence_iteration.py|  91.8 ms        |  23.1 ms      | -74.8% ( 4.0x faster)  |
 | simple.py            | 100.1 ms        |  22.5 ms      | -77.5% ( 4.4x faster)  |
 | sort.py              |  92.4 ms        |  34.9 ms      | -62.2% ( 2.6x faster)  |
 | sum.py               |  19.6 ms        |   8.0 ms      | -59.2% ( 2.5x faster)  |
 | tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% ( 4.4x faster)  |
 | vec.py               | 1.423  s        | 0.500  s      | -64.8% ( 2.8x faster)  |
-| TOTAL                | 9.475  s        | 2.696  s      | -71.5% ( 3.5x faster)  |
+| __TOTAL__            | 9.475  s        | 2.696  s      | -71.5% ( 3.5x faster)  |
+
+(TODO: Update __TOTAL__ after we finish with the easy optimizations)
 
 (All benchmarks are measured with `hyperfine --warmup 2`)

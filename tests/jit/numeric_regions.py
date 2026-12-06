@@ -237,6 +237,105 @@ def reassign(n):
 assert reassign(100) == (9900, 198)
 
 
+# Loops over lists and tuples are loop regions too; a `return` inside the body
+# is a hole the region exits into.
+def squares_until_negative(xs):
+    total = 0
+    for x in xs:
+        if x < 0:
+            return -total
+        total += x * x
+    return total
+
+
+data = list(range(300))
+assert squares_until_negative(data) == sum([x * x for x in data])
+assert squares_until_negative([1, 2, -1, 5]) == -5
+assert squares_until_negative(tuple(data)) == sum([x * x for x in data])
+assert squares_until_negative(iter([3, 4])) == 25
+assert squares_until_negative([1.5, 2]) == 6.25
+
+
+# The body resizes the list it iterates (a call: hole and side entry).
+def grow_while_iterating(xs):
+    total = 0
+    for x in xs:
+        if x == 3:
+            xs.append(100)
+        total += x
+    return total
+
+
+assert grow_while_iterating([1, 2, 3, 4]) == 110
+for _ in range(50):
+    assert grow_while_iterating([1, 2, 3, 4, 5, 6]) == 121
+
+
+# Calls in the body: the accumulator is written before the call and reloaded after.
+def with_calls(n):
+    acc = 0
+    for i in range(n):
+        acc += abs(i - 5)
+        acc = acc + 1
+    return acc
+
+
+assert with_calls(1000) == sum([abs(i - 5) + 1 for i in range(1000)])
+
+
+# Locals written in every iteration and read only after the loop travel raw:
+# their entry value is restored exactly when the loop does not run.
+def last_of(n):
+    last = 'unset'
+    flag = None
+    ratio = 'x'
+    for i in range(n):
+        last = i * 3
+        flag = i < 5
+        ratio = i / 2
+    return last, flag, ratio
+
+
+assert last_of(0) == ('unset', None, 'x')
+assert last_of(3) == (6, True, 1.0)
+assert last_of(9000) == (26997, False, 4499.5)
+
+
+def unbound_after(n):
+    for i in range(n):
+        result = i + 1
+    return result
+
+
+assert unbound_after(10) == 10
+assert unbound_after(5000) == 5000
+raised = False
+try:
+    unbound_after(0)
+except Exception:   # UnboundLocalError in CPython; TinyPy reports its own error
+    raised = True
+assert raised
+
+
+# Negation inside loop regions (canonical __neg__, guarded by type_version),
+# including the int that has no native negation.
+def oscillate(n, x, y):
+    total = 0
+    for i in range(n):
+        x = -x + 3
+        y = -y
+        total += x + y
+    return x, y, total
+
+
+assert oscillate(1001, 1, 7) == (2, -7, 3 * 500 + 2 - 7)
+assert oscillate(1000, 0.25, 0.5) == (0.25, 0.5, 1500.0)
+min_int = -9223372036854775807 - 1
+expected_min = oscillate(3, 1, min_int)
+for _ in range(20):
+    assert oscillate(3, 1, min_int) == expected_min
+
+
 # Exits to code that reads values computed in the region.
 def then_call(n):
     acc = 0
