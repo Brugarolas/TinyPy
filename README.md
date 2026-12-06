@@ -44,6 +44,7 @@ These platforms are officially tested.
 | Generator       | `yield i`                       | ✅       |
 | Decorator       | `@cache`                        | ✅       |
 | Match Case      | `match code: case 200:`         | ✅       |
+| Async/Await     | `async def... await`            | ✅       |
 
 ## Performance
 
