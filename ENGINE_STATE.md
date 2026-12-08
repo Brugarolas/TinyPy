@@ -287,6 +287,27 @@ suite (7 repetitions), `loop_4` had the largest nominal decrease (-7.9%), but it
 loop rather than the new JIT path; a 21-run focused check reduced that difference to -3.4%, so it
 is not attributed to this change.
 
+## Follow-up: `loop_4` global forwarding
+
+The register lowering can reuse the value stored by a global assignment for consecutive reads of
+the same name on the same line, provided the reads are not jump targets. This removes a global
+load from the `{k: k for k in ...}` construction in `loop_4`; it does not change the benchmark.
+Further forwarding across a line boundary is avoided because tracing can rebind globals.
+`tests/jit/global_forwarding.py` covers repeated reads, branching and rebinding.
+
+On Windows, release MinGW + mimalloc + JIT, 21 serial process-wall measurements with rotating
+engine order gave the following medians (including startup):
+
+| Benchmark | Before (ms) | After (ms) | CPython 3.15.2 (ms) |
+| --- | ---: | ---: | ---: |
+| loop_4 | 124.820 | 123.605 | 158.794 |
+| comprehension_build | 43.244 | 42.748 | 48.207 |
+| dict_1 | 149.241 | 149.831 | 308.713 |
+
+The 1.0% nominal `loop_4` improvement is small relative to run-to-run variation; it is not
+evidence of a substantial speedup. Separately timed phases identified dictionary construction as
+the main cost, while iteration was faster than CPython in this setup.
+
 ## Optimization round 8 (2026-12-06): region holes, list loops, raw carrying, richer inlining
 
 - **Holes and side entries.** A region now covers the member PCs of a range. Non-numeric code

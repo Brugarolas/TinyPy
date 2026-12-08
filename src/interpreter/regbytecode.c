@@ -46,8 +46,9 @@ typedef struct RegBuilder {
     uint16_t max_reg_plus_one;
 
     int32_t source_ip;
-    /* The previous instruction stored R[stored_global_reg] into global `stored_global_name`. */
+    /* A preceding store or forwarded load left this global's value in a register. */
     int32_t stored_global_ip;
+    int32_t stored_global_line;
     uint16_t stored_global_name;
     uint16_t stored_global_reg;
     uint16_t last_def;
@@ -1051,12 +1052,17 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_IMPORT_PATH:
         case OP_BUILD_BYTES: {
             /*
-             * `x = ...` directly followed by a read of `x` (module-level loops
-             * keep their variables global): the stored register still holds
-             * the value, nothing ran in between.
+             * Further consecutive reads can share the stored register only
+             * when the entire chain is on one line: tracing may rebind it.
              */
             if(op == OP_LOAD_GLOBAL && b->stored_global_ip == b->source_ip - 1 &&
-               b->stored_global_name == bc->arg && !b->analysis.leader[b->source_ip]) {
+               b->stored_global_name == bc->arg && !b->analysis.leader[b->source_ip] &&
+               (c11__getitem(Bytecode, &b->co->codes, b->stored_global_ip).op == OP_STORE_GLOBAL ||
+                (b->stored_global_line ==
+                     c11__getitem(BytecodeEx, &b->co->codes_ex, b->stored_global_ip).lineno &&
+                 b->stored_global_line ==
+                     c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).lineno))) {
+                b->stored_global_ip = b->source_ip;
                 return vpush(b, b->stored_global_reg);
             }
             uint16_t dst;
@@ -1132,6 +1138,8 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             if(!vpop(b, &value)) return false;
             if(op == OP_STORE_GLOBAL) {
                 b->stored_global_ip = b->source_ip;
+                b->stored_global_line =
+                    c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).lineno;
                 b->stored_global_name = bc->arg;
                 b->stored_global_reg = value;
             }
