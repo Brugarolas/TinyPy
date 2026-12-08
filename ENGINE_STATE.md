@@ -26,9 +26,8 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
 - **State**: native code works in place on the frame's RegVM registers (`py_TValue*` in `S0`). Numeric islands
   and regions defer register writes while nothing can observe them; every guard carries a resume state whose
   out-of-line stub performs the pending writes, so a guard failure still resumes the interpreter at the failing
-  bytecode with a precise state. Islands and regions never contain helper calls and write back what is still
-  pending when they end, so helper calls may run arbitrary Python code (and the GC) without exposing a
-  half-updated frame.
+  bytecode with a precise state. Regions may call non-allocating native leaf helpers; pending writes are
+  materialized before helpers that can run Python or the GC, so those calls never observe a half-updated frame.
 - **Native opcodes**: int `+ - *` (overflow deopts), `// %` (Python floor semantics; zero divisor and
   `INT64_MIN` operands deopt), `& | ^ << >>` (shift counts outside `[0, 63]` deopt), all int comparisons
   and fused compare-branches, int/bool truthiness branches, `for ... in range(...)` (iterates the
@@ -36,12 +35,16 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
 - **Sequence iteration**: exact list/tuple iterators advance directly in native code. Lists reload their
   backing buffer and length on every step, preserving mutations and reallocations in the loop body.
   Other iterator types use the shared helper; loop polling remains active.
+- **Dictionary iteration**: exact dict iterators advance keys and values directly in native code;
+  fused `for key, value in d.items()` avoids pair-tuple allocation. Modified dictionaries and
+  unsupported iterator states fall back to the existing helper. Test: `tests/jit/dict_items_unpack.py`.
 - **Floating point**: profiled exact int/float pairs compile `+ - * /` and comparisons to F64 LIR,
-  with integer conversion, FPR graph coloring and spill loads/stores. Guards preserve generic operators
-  and result types; division by either signed zero resumes at the original instruction. Comparisons
-  use explicit ordered/unordered conditions, including fused branches, to preserve NaN semantics.
+  with integer conversion, FPR graph coloring and spill loads/stores. `//` and `%` use the existing
+  exact float-divmod helpers from LIR regions; guards preserve generic operators and result types,
+  including method changes. Zero divisors resume at the original instruction. Comparisons use
+  explicit ordered/unordered conditions, including fused branches, to preserve NaN semantics.
   Integer-only comparisons retain their full 64-bit precision. No floating-point reassociation or
-  algebraic identities are applied.
+  algebraic identities are applied. Test: `tests/jit/float_divmod.py`.
 - **Numeric negation**: `NEG` emits integer subtraction from zero and SLJIT F64 sign negation
   directly, with both exact-type paths available at the same site. Canonical `__neg__` methods
   and the VM type version guard these paths. Other types, modified methods and `INT64_MIN`
@@ -175,13 +178,14 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 
 Not done yet (in priority order):
 
-1. Extend float coverage beyond `+ - * /`, negation and comparisons (floor division, modulo).
+1. Float `//` / `%` showed no measurable gain over the existing native helper path; profile the
+   LIR path before deciding whether to tune it further or prefer the helper path.
 2. Inlining: attribute additions (shape transitions), tuple building, native functions other than
    `len`/`abs`/`min`/`max`/`range`, nested loops inside callees (deliberately left to the callee's
    compiled regions), and checks after heap writes inside nested inlined frames. Calls that are not
    inlined still initialize a rooted register window and Python frame.
-3. Native fast paths for the opcodes that now run through RegVM helpers (`DICT_ADD`, `CONTAINS`,
-   iteration over dicts/strings, generic binary operators); they no longer side-exit, but still pay a call.
+3. Native fast paths for the remaining helper-driven opcodes (`DICT_ADD`, string iteration and
+   generic binary operators); they no longer side-exit, but still pay a call.
 4. Extend partial escape analysis to more escape opcodes and dynamic-index list stores; scalar
    replacement still excludes field additions/deletions and virtual-to-virtual references.
    A nested virtual object is materialized before it is stored into another object's scalar slots.
@@ -266,6 +270,22 @@ Workload medians, 5 runs (round 8 = previous section's build, same machine, CPyt
 
 The other benchmarks stayed within run-to-run noise of round 8 (rechecked with 11 runs: sum,
 loop_4, leaf_calls, primes, fib).
+
+## Follow-up measurement (2026-12-08): dictionary iteration and float div/mod
+
+Compared clean `HEAD` (`6866cd0`) with the working tree using release MinGW + mimalloc + JIT builds.
+The benchmark runner rotated engine order and used 21 repetitions with workload timing:
+
+| Benchmark | HEAD (s) | Working tree (s) | Change |
+| --- | ---: | ---: | ---: |
+| dict_iteration | 0.042633 | 0.029654 | -30.4% |
+| float_divmod | 0.041482 | 0.041737 | +0.6% |
+
+`dict_iteration.py` warms and measures JIT-compiled key, value and fused `.items()` loops. The
+float result is within run-to-run noise and does not show a material gain. In the 38-workload
+suite (7 repetitions), `loop_4` had the largest nominal decrease (-7.9%), but it is a module-level
+loop rather than the new JIT path; a 21-run focused check reduced that difference to -3.4%, so it
+is not attributed to this change.
 
 ## Optimization round 8 (2026-12-06): region holes, list loops, raw carrying, richer inlining
 

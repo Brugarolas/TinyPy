@@ -6,14 +6,6 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/bindings.h"
 
-typedef struct {
-    Dict* dict;  // weakref for slot 0
-    Dict dict_backup;
-    DictEntry* curr;
-    DictEntry* end;
-    int mode;  // 0: keys, 1: values, 2: items
-} DictIterator;
-
 /*
  * The index table has a power-of-two capacity and stores raw hashes (an int's
  * hash is its value, as in CPython). The slot folds the bits above the table

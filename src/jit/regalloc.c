@@ -443,10 +443,17 @@ static bool build_interference(JitLirFunction* lir,
             const JitLirInst* inst = c11__at(JitLirInst, &block->insts, ii);
             if(inst->removed || inst->op == JIT_LIR_NOP) continue;
 
-            if((inst->flags & JIT_LIR_FLAG_CALL) != 0u) mark_live_crosses_call(graph, current);
-
             const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
             const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+
+            if((inst->flags & JIT_LIR_FLAG_CALL) != 0u) {
+                /* Call results are born after the call and need not survive it. */
+                for(uint32_t i = 0; i < inst->defs.count; i++) {
+                    if(operand_allocatable(lir, defs[i]))
+                        bitset_clear(current, defs[i].as.vreg);
+                }
+                mark_live_crosses_call(graph, current);
+            }
 
             /* A guard can leave after the instruction has written its result
              * (e.g. an overflowing add): resume-state values must survive the

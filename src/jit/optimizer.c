@@ -305,6 +305,8 @@ bool jit_opt_type_propagation(JitRegion* region) {
                 case JIT_OP_SUB_F64:
                 case JIT_OP_MUL_F64:
                 case JIT_OP_DIV_F64:
+                case JIT_OP_FLOORDIV_F64:
+                case JIT_OP_MOD_F64:
                 case JIT_OP_NEG_F64:
                 case JIT_OP_I64_TO_F64:
                     next = jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT);

@@ -161,6 +161,8 @@ typedef enum JitOpcode {
     JIT_OP_SUB_F64,
     JIT_OP_MUL_F64,
     JIT_OP_DIV_F64,
+    JIT_OP_FLOORDIV_F64,
+    JIT_OP_MOD_F64,
     JIT_OP_NEG_F64,
     JIT_OP_I64_TO_F64, /* exact conversion of an int to a float (Python's int + float) */
 

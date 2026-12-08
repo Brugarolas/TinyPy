@@ -19,6 +19,15 @@ typedef struct {
     c11_vector /*T=DictEntry*/ entries;
 } Dict;
 
+/* Internal layout used by dict iteration and the native JIT fast step. */
+typedef struct {
+    Dict* dict; /* weak reference for slot 0 */
+    Dict dict_backup;
+    DictEntry* curr;
+    DictEntry* end;
+    int mode; /* 0: keys, 1: values, 2: items */
+} DictIterator;
+
 typedef c11_vector List;
 
 /* Canonical methods, also used to guard the JIT's builtin fast paths. */

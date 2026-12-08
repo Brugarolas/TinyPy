@@ -18,11 +18,29 @@ def mixed_right(a, b):
     return a // b, a % b
 
 
+def hot_loop(a, b):
+    total = 0.0
+    for i in range(40):
+        x = a + i * 0.25
+        total += x // b
+        total += x % b
+    return total
+
+
 for i in range(100):
     assert floor(7.5, 2.0) == 3.0
     assert mod(7.5, 2.0) == 1.5
     assert mixed_left(7, 2.5) == (2.0, 2.0)
     assert mixed_right(7.5, 2) == (3.0, 1.5)
+
+for a, b in [(7.5, 2.0), (-7.5, 2.0), (7.5, -2.0)]:
+    expected = 0.0
+    for i in range(40):
+        x = a + i * 0.25
+        expected += x // b
+        expected += x % b
+    for _ in range(20):
+        assert hot_loop(a, b) == expected
 
 
 def same(actual, expected):
@@ -66,6 +84,11 @@ for f in [floor, mod]:
             assert False
         except ZeroDivisionError:
             pass
+try:
+    hot_loop(7.5, 0.0)
+    assert False
+except ZeroDivisionError:
+    pass
 
 
 class Number:

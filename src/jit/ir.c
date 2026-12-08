@@ -89,6 +89,10 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_GE_F64:
             return JIT_EFFECT_NONE;
 
+        case JIT_OP_FLOORDIV_F64:
+        case JIT_OP_MOD_F64:
+            return JIT_EFFECT_CALL | JIT_EFFECT_RAISE;
+
         case JIT_OP_LOAD_LOCAL:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_RAISE;
         case JIT_OP_STORE_LOCAL:
@@ -225,6 +229,8 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(SUB_F64);
         CASE(MUL_F64);
         CASE(DIV_F64);
+        CASE(FLOORDIV_F64);
+        CASE(MOD_F64);
         CASE(NEG_F64);
         CASE(I64_TO_F64);
         CASE(EQ_VALUE);

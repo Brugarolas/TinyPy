@@ -95,6 +95,9 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define RUN_FIELD(field) ((sljit_sw)offsetof(TinyJitRun, field))
 #define RUN_MASK(index) (RUN_FIELD(masks) + (sljit_sw)(index) * (sljit_sw)sizeof(sljit_sw))
 
+static double SLJIT_FUNC tinyjit_float_floor(double a, double b);
+static double SLJIT_FUNC tinyjit_float_mod(double a, double b);
+
 /*
  * Per-entry state shared with native code through SLJIT_S1. The inline caches
  * are read live, so whatever the interpreter fills in is used by native code
@@ -565,8 +568,9 @@ static bool profile_cache_usable(const RegCode* code, int pc) {
 
 static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) {
     py_Type numeric_types[2];
-    if(profile_float_inputs(code, pc, op, numeric_types))
-        return op == RBC_FLOORDIV || op == RBC_MOD ? TINYJIT_SITE_NATIVE : TINYJIT_SITE_FLOAT_ISLAND;
+    if(profile_float_inputs(code, pc, op, numeric_types) &&
+       ((op != RBC_FLOORDIV && op != RBC_MOD) || pk_number_divmod_native(op == RBC_MOD)))
+        return TINYJIT_SITE_FLOAT_ISLAND;
     if(op == RBC_TRUEDIV) return TINYJIT_SITE_HELPER;
     if(op == RBC_LOAD_SUBSCR || op == RBC_STORE_SUBSCR) return TINYJIT_SITE_NATIVE;
     if(op == RBC_INVERT || op == RBC_UNPACK_SEQUENCE || op == RBC_LIST_APPEND || op == RBC_DICT_ADD)
@@ -872,6 +876,8 @@ static bool island_const_divisor(const RegCode* code, const bool* entry, int fir
  * are SSA; a register write is emitted only where the interpreter could
  * observe it, and resume states describe the writes still pending at guards. */
 static JitOpcode numeric_mir_opcode(RegOpcode op, bool floating) {
+    if(floating && op == RBC_FLOORDIV) return JIT_OP_FLOORDIV_F64;
+    if(floating && op == RBC_MOD) return JIT_OP_MOD_F64;
     if(is_compare(op)) {
         switch(compare_condition(op)) {
             case SLJIT_EQUAL: return floating ? JIT_OP_EQ_F64 : JIT_OP_EQ_I64;
@@ -1078,7 +1084,8 @@ static bool mir_op_can_exit(JitOpcode op) {
     switch(op) {
         case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64:
         case JIT_OP_DIV_I64: case JIT_OP_MOD_I64: case JIT_OP_SHL_I64: case JIT_OP_SHR_I64:
-        case JIT_OP_DIV_F64: case JIT_OP_NEG_I64:
+        case JIT_OP_DIV_F64: case JIT_OP_FLOORDIV_F64: case JIT_OP_MOD_F64:
+        case JIT_OP_NEG_I64:
             return true;
         default: return false;
     }
@@ -3594,6 +3601,37 @@ static bool emit_region_iter_next(TinyJitEmitter* out, const JitLirFunction* lir
     return true;
 }
 
+static bool emit_region_float_divmod(TinyJitEmitter* out, const JitLirFunction* lir,
+                                     const JitLirInst* inst, int pc) {
+    if(inst->defs.count != 1 || inst->uses.count != 2 ||
+       (inst->aux3 != (uint32_t)JIT_OP_FLOORDIV_F64 && inst->aux3 != (uint32_t)JIT_OP_MOD_F64))
+        return false;
+
+    const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    sljit_s32 lhs, rhs;
+    sljit_sw lhsw, rhsw;
+    const sljit_s32 dst = lir_phys_reg(defs[0]);
+    if(dst < 0 || !lir_source(lir, uses[0], &lhs, &lhsw) ||
+       !lir_source(lir, uses[1], &rhs, &rhsw))
+        return false;
+
+    struct sljit_compiler* c = out->compiler;
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+                                        SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                                        SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+    sljit_emit_fset64(c, SLJIT_FR0, 0.0);
+    emit_guard_exit(out, sljit_emit_fcmp(c, SLJIT_ORDERED_EQUAL, rhs, rhsw, SLJIT_FR0, 0), pc);
+    sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, lhs, lhsw);
+    sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, rhs, rhsw);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(F64, F64, F64), SLJIT_IMM,
+                     inst->aux3 == (uint32_t)JIT_OP_MOD_F64
+                         ? SLJIT_FUNC_ADDR(tinyjit_float_mod)
+                         : SLJIT_FUNC_ADDR(tinyjit_float_floor));
+    sljit_emit_fop1(c, SLJIT_MOV_F64, dst, 0, SLJIT_FR0, 0);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* Exit stubs run with the guard's register assignment still intact. */
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
@@ -3681,8 +3719,14 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                            SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel), SLJIT_IMM, 1);
             emit_guard_exit(out, sljit_emit_jump(c, SLJIT_ZERO), pc);
         } else if(inst->op == JIT_LIR_RUNTIME) {
-            if(inst->aux3 != (uint32_t)JIT_OP_ITER_NEXT || !emit_region_iter_next(out, lir, inst, pc))
+            if(inst->aux3 == (uint32_t)JIT_OP_ITER_NEXT) {
+                if(!emit_region_iter_next(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_FLOORDIV_F64 ||
+                      inst->aux3 == (uint32_t)JIT_OP_MOD_F64) {
+                if(!emit_region_float_divmod(out, lir, inst, pc)) return false;
+            } else {
                 return false;
+            }
         } else if(inst->op == JIT_LIR_INPUT) {
             if(inst->defs.count != 1 || inst->aux >= TINYJIT_MAX_REGS) return false;
             const sljit_s32 dst = lir_phys_reg(defs[0]);
@@ -7703,6 +7747,40 @@ static sljit_sw SLJIT_FUNC tinyjit_iter_step(TinyJitRun* run, sljit_sw pc) {
     return result;
 }
 
+/* Exact dict iterators need no VM work for keys, values, or fused items.
+ * Return 3 to retry through the interpreter bridge when semantics need it. */
+static sljit_sw SLJIT_FUNC tinyjit_dict_iter_step(TinyJitRun* run, sljit_sw pc, sljit_sw unpack) {
+    const RegBytecode inst = c11__getitem(RegBytecode, &run->code->code, pc);
+    const unsigned iterator_reg = RBC_A(inst);
+    py_TValue* R = run->frame->locals;
+    if(R[iterator_reg].type != tp_dict_iterator ||
+       ((PyObject*)R[iterator_reg]._obj)->slots != 1)
+        return 3;
+
+    DictIterator* iter = py_touserdata(&R[iterator_reg]);
+    if(iter->dict == NULL || memcmp(iter->dict, &iter->dict_backup, sizeof(Dict)) != 0)
+        return 3;
+    if(unpack ? iter->mode != 2 : (iter->mode != 0 && iter->mode != 1)) return 3;
+
+    DictEntry* entry;
+    do {
+        if(iter->curr == iter->end) return 2;
+        entry = iter->curr++;
+    } while(py_isnil(&entry->key));
+
+    if(unpack) {
+        const RegBytecode next = c11__getitem(RegBytecode, &run->code->code, pc + 1);
+        const unsigned dst = RBC_A(next);
+        const py_TValue key = entry->key;
+        const py_TValue value = entry->val;
+        R[dst] = key;
+        R[dst + 1u] = value;
+    } else {
+        R[iterator_reg + 1u] = iter->mode == 0 ? entry->key : entry->val;
+    }
+    return 1;
+}
+
 /* FOR_LIST/TUPLE/DICT/STR/GENERATOR/ARRAY2D A, sBx through RegVM__jit_iter_next(). */
 static void emit_iter_helper(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
@@ -7794,6 +7872,31 @@ static void emit_iter_unpack_helper(TinyJitEmitter* out, RegBytecode inst, int p
                     pc, TINYJIT_TARGET_ERROR);
     emit_conditionally_branch(out, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2,
                               pc, pc + RBC_SBX(inst));
+}
+
+static void emit_dict_iter_step(TinyJitEmitter* out, RegBytecode inst, int pc, bool unpack) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, unpack ? 1 : 0);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, W, W), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(tinyjit_dict_iter_step));
+
+    struct sljit_jump* fallback = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 3);
+    emit_conditionally_branch(out, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2,
+                              pc, pc + RBC_SBX(inst));
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(fallback == NULL || done == NULL || slow == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(fallback, slow);
+    if(unpack) emit_iter_unpack_helper(out, inst, pc);
+    else emit_iter_helper(out, inst, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
 }
 
 static void release_inlined(TinyJitCode* code) {
@@ -8863,7 +8966,8 @@ static bool emit_instructions(TinyJitEmitter* out,
                 continue;
             }
             if(is_iter_helper_op(op) && can_fuse_iter_unpack(out, inst, pc)) {
-                emit_iter_unpack_helper(out, inst, pc);
+                if(op == RBC_FOR_DICT) emit_dict_iter_step(out, inst, pc, true);
+                else emit_iter_unpack_helper(out, inst, pc);
                 /* The unpack at pc + 1 is done: keep its block label and alias bookkeeping. */
                 out->blocks[pc + 1] = sljit_emit_label(c);
                 if(out->blocks[pc + 1] == NULL) return false;
@@ -8873,6 +8977,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 continue;
             }
             if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) emit_sequence_iteration(out, inst, pc);
+            else if(op == RBC_FOR_DICT) emit_dict_iter_step(out, inst, pc, false);
             else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
             else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) emit_dict_lookup(out, inst, pc);
             else if(op == RBC_IS || op == RBC_IS_NOT) emit_is(out, inst, pc);
