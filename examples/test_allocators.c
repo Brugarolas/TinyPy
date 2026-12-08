@@ -23,9 +23,15 @@ typedef union Allocation {
 
 static const uint64_t allocation_magic = UINT64_C(0x58df376bac2401e9);
 static size_t malloc_calls, realloc_calls, free_calls, live_allocations;
+static size_t fail_next_malloc_size, rejected_mallocs;
 
 static void* tracked_malloc(size_t size) {
     malloc_calls++;
+    if(fail_next_malloc_size != 0 && size == fail_next_malloc_size) {
+        fail_next_malloc_size = 0;
+        rejected_mallocs++;
+        return NULL;
+    }
     if(size > SIZE_MAX - sizeof(Allocation)) return NULL;
     Allocation* block = malloc(sizeof(Allocation) + size);
     if(!block) return NULL;
@@ -100,6 +106,15 @@ int main(void) {
                   "mapping = {i: values[i] for i in range(1000)}\n"
                   "assert len(mapping) == 1000\n",
                   "<allocator_test>", EXEC_MODE, NULL));
+
+    fail_next_malloc_size = 4 * 1024 * 1024;
+    CHECK(py_exec("mapping = {i: i for i in range(131073)}\n"
+                  "assert len(mapping) == 131073\n"
+                  "assert mapping[0] == 0 and mapping[131072] == 131072\n"
+                  "for i in range(131073, 262145): mapping[i] = i\n"
+                  "assert len(mapping) == 262145 and mapping[262144] == 262144\n",
+                  "<dict_reserve_fallback>", EXEC_MODE, NULL));
+    CHECK(rejected_mallocs == 1 && fail_next_malloc_size == 0);
 
     CHECK(!py_exec("raise ValueError('allocator test')", "<allocator_error>", EXEC_MODE, NULL));
     char* message = py_formatexc();

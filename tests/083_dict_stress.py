@@ -88,4 +88,27 @@ for i in range(0, 100000, 3):
     big[i] = -i
 assert len(big) == 100000 and big[3] == -3
 
+# Cross the large-table growth boundary, then exercise deletion and reinsertion.
+n = 131100
+big = {i: i for i in range(n)}
+assert len(big) == n
+assert big[0] == 0 and big[n - 1] == n - 1
+for i in range(0, n, 3):
+    del big[i]
+for i in range(0, n, 3):
+    big[i] = -i
+assert len(big) == n
+assert list(big.keys()) == [i for i in range(n) if i % 3 != 0] + list(range(0, n, 3))
+assert big[3] == -3 and big[n - 1] == n - 1
+
+# Grow across the same boundary after deletions, retaining live entries.
+big = {i: i for i in range(131072)}
+for i in range(10000):
+    del big[i]
+for i in range(131072, 141072):
+    big[i] = i
+assert len(big) == 131072
+assert 0 not in big and big[10000] == 10000 and big[141071] == 141071
+assert list(big.keys()) == list(range(10000, 141072))
+
 print('ok')

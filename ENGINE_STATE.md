@@ -308,6 +308,31 @@ The 1.0% nominal `loop_4` improvement is small relative to run-to-run variation;
 evidence of a substantial speedup. Separately timed phases identified dictionary construction as
 the main cost, while iteration was faster than CPython in this setup.
 
+## Follow-up: bounded large-dictionary growth
+
+Dense dictionaries with an index capacity between 2^18 and 2^21 now try reserving one extra
+growth step when rebuilding. If that optional allocation fails, they use the normal capacity;
+dictionaries with deleted entries retain the normal policy. The extra index allocation is capped
+at 16 MiB over the normal next capacity. It does not estimate iterable lengths or alter the
+dictionary's insertion semantics. `tests/083_dict_stress.py` exercises growth and deletion;
+`examples/test_allocators.c` forces the speculative allocation to fail and checks later growth.
+
+An instrumented `loop_4` run showed 18 index rebuilds before this change. The new growth sequence
+needs 16 for two million distinct keys. On Windows, release MinGW + mimalloc + JIT, 21 serial
+process-wall measurements with rotating engine order gave these medians (including startup):
+
+| Benchmark | Before (ms) | After (ms) | CPython 3.15.2 (ms) |
+| --- | ---: | ---: | ---: |
+| loop_4 | 125.523 | 120.583 | 159.895 |
+| dict_0 | 113.289 | 114.607 | 214.945 |
+| dict_1 | 149.804 | 150.197 | 316.616 |
+| comprehension_build | 44.896 | 44.438 | 49.209 |
+
+`loop_4` was nominally 3.9% faster; differences of this size are sensitive to machine noise.
+For a separate two-million-entry comprehension, seven alternating process runs sampled at 1 ms
+intervals gave median peak working sets of 281.4 MiB before and 283.4 MiB after. The reserved
+index capacity and the process working-set peak are different measures.
+
 ## Optimization round 8 (2026-12-06): region holes, list loops, raw carrying, richer inlining
 
 - **Holes and side entries.** A region now covers the member PCs of a range. Non-numeric code

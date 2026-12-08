@@ -16,6 +16,8 @@
  */
 #define Dict__step(x) (((x) + 1) & mask)
 #define Dict__INITIAL_CAPACITY 16
+#define Dict__LARGE_CAPACITY (UINT32_C(1) << 18)
+#define Dict__MAX_RESERVE_CAPACITY (UINT32_C(1) << 21)
 
 static PK_INLINE unsigned Dict__log2(uint32_t pow2) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -39,22 +41,21 @@ static uint32_t Dict__next_cap(uint32_t cap) {
 }
 
 // Allocate an empty index array for the given capacity. `entries` is not touched.
-static void Dict__alloc_indices(Dict* self, uint32_t capacity) {
+static bool Dict__try_alloc_indices(Dict* self, uint32_t capacity) {
+    bool is_short = capacity < UINT16_MAX;
+    size_t indices_size = (size_t)capacity * (is_short ? sizeof(uint16_t) : sizeof(uint32_t));
+    void* indices = py_malloc(indices_size);
+    if(indices == NULL) return false;
     self->capacity = capacity;
-
-    size_t indices_size;
-    if(self->capacity < UINT16_MAX) {
-        self->index_is_short = true;
-        indices_size = self->capacity * sizeof(uint16_t);
-        self->null_index_value = UINT16_MAX;
-    } else {
-        self->index_is_short = false;
-        indices_size = self->capacity * sizeof(uint32_t);
-        self->null_index_value = UINT32_MAX;
-    }
-
-    self->indices = py_malloc(indices_size);
+    self->index_is_short = is_short;
+    self->null_index_value = is_short ? UINT16_MAX : UINT32_MAX;
+    self->indices = indices;
     memset(self->indices, -1, indices_size);
+    return true;
+}
+
+static void Dict__alloc_indices(Dict* self, uint32_t capacity) {
+    if(!Dict__try_alloc_indices(self, capacity)) c11__abort("dict index allocation failed");
 }
 
 static void Dict__ctor(Dict* self, uint32_t capacity, int entries_capacity) {
@@ -204,9 +205,7 @@ static void Dict__clear(Dict* self) {
 }
 
 /* Squeeze deleted entries out (keeping order) and rebuild the index at `new_capacity`. */
-static void Dict__rebuild(Dict* self, uint32_t new_capacity) {
-    uint32_t mask = new_capacity - 1;
-
+static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) {
     // squeeze out deleted entries in place; the old indices are discarded anyway
     if(self->length != self->entries.length) {
         int n = 0;
@@ -223,7 +222,12 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity) {
     // `entries` is already dense, so it keeps its buffer and its layout;
     // only the index array has to be rebuilt for the new capacity
     py_free(self->indices);
-    Dict__alloc_indices(self, new_capacity);
+    if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
+        new_capacity *= 2;
+    } else {
+        Dict__alloc_indices(self, new_capacity);
+    }
+    uint32_t mask = new_capacity - 1;
     for(int i = 0; i < self->entries.length; i++) {
         DictEntry* entry = c11__at(DictEntry, &self->entries, i);
         uint32_t idx = Dict__slot(entry->hash, mask);
@@ -258,7 +262,12 @@ static bool Dict__set(Dict* self, py_TValue* key, py_TValue* val) {
     const float max_load = self->index_is_short ? 0.4f : 0.5f;
     if((float)self->entries.length / self->capacity > max_load) {
         bool grow = (float)self->length / self->capacity > max_load * 0.5f;
-        Dict__rebuild(self, grow ? Dict__next_cap(self->capacity) : self->capacity);
+        /* Bound speculative memory and avoid it for tombstone-heavy dicts. */
+        bool reserve_more = grow && self->length == self->entries.length &&
+                            self->capacity >= Dict__LARGE_CAPACITY &&
+                            self->capacity <= Dict__MAX_RESERVE_CAPACITY;
+        uint32_t capacity = grow ? Dict__next_cap(self->capacity) : self->capacity;
+        Dict__rebuild(self, capacity, reserve_more);
     }
     return true;
 }
@@ -282,7 +291,7 @@ static int Dict__pop(Dict* self, py_Ref key) {
 
     // compact entries (and drop tombstones) when most of them are deleted
     if(self->entries.length > 16 && (self->length < self->entries.length >> 1)) {
-        Dict__rebuild(self, self->capacity);
+        Dict__rebuild(self, self->capacity, false);
     }    // Dict__log_index(self, "after pop");
     return 1;
 }
