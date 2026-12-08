@@ -2744,6 +2744,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     for(int k = 0; k < rb->side_count; k++) {
         const int target = region_block_of(rb, rb->side_pc[k]);
         rb->side_mir[k] = region_new_block(rb, -3 - k, target >= 0 ? region_frequency(rb, target) : frequency);
+        jit_region_block(&region, rb->side_mir[k])->flags |= JIT_BLOCK_ENTRY;
     }
     if(rb->loop) jit_region_block(&region, rb->blocks[0].mir)->flags |= JIT_BLOCK_LOOP_HEADER;
     for(int b = 1; b < rb->block_count; b++)

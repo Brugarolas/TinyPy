@@ -138,3 +138,43 @@ for i in range(100):
     assert copy_paths(3, 5, True) == (10, 5, 8)
     assert copy_paths(3, 5, False) == (6, 3, 6)
 assert copy_paths("a", "b", True) == ("bb", "b", "ba")
+
+
+def masked_loop(value, count):
+    total = 0
+    for i in range(count):
+        masked = value & 15
+        if masked < 16 and masked >= 0:
+            total += value % 1
+        else:
+            total += 100
+    return total
+
+
+for i in range(100):
+    for value in [-1000, -16, -1, 0, 15, 16, 1000]:
+        assert masked_loop(value, 20) == 0
+assert masked_loop(7, 0) == 0
+
+
+def multiply_zero_and_mod_one(value):
+    return value * 0, value % 1
+
+
+for i in range(100):
+    assert multiply_zero_and_mod_one(i - 50) == (0, 0)
+
+
+class Effects:
+    def __mul__(self, value):
+        events.append(("mul", value))
+        return 12
+
+    def __mod__(self, value):
+        events.append(("mod", value))
+        return 13
+
+
+events = []
+assert multiply_zero_and_mod_one(Effects()) == (12, 13)
+assert events == [("mul", 0), ("mod", 1)]

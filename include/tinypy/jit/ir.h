@@ -284,7 +284,7 @@ typedef enum JitBlockFlags {
     JIT_BLOCK_LOOP_HEADER = 1u << 0,
     JIT_BLOCK_LOOP_LATCH = 1u << 1,
     JIT_BLOCK_COLD = 1u << 2,
-    JIT_BLOCK_ENTRY = 1u << 3,
+    JIT_BLOCK_ENTRY = 1u << 3, /* Includes independently entered side blocks. */
 } JitBlockFlags;
 
 typedef struct JitBlock {

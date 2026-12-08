@@ -151,9 +151,14 @@ void jit_optimizer_add_default_pipeline(JitOptimizer* optimizer) {
     jit_optimizer_add(optimizer, "type-propagation", jit_opt_type_propagation);
     jit_optimizer_add(optimizer, "constant-fold", jit_opt_constant_fold);
     jit_optimizer_add(optimizer, "peephole", jit_opt_peephole);
+    jit_optimizer_add(optimizer, "integer-ranges", jit_opt_integer_ranges);
+    jit_optimizer_add(optimizer, "conditional-constants", jit_opt_conditional_constants);
     jit_optimizer_add(optimizer, "phi-simplify", jit_opt_phi_simplify);
     jit_optimizer_add(optimizer, "gvn", jit_opt_gvn);
+    jit_optimizer_add(optimizer, "licm", jit_opt_licm);
+    jit_optimizer_add(optimizer, "redundant-guards", jit_opt_redundant_guards);
     jit_optimizer_add(optimizer, "branch-fold", jit_opt_branch_fold);
+    jit_optimizer_add(optimizer, "cfg-cleanup", jit_opt_cfg_cleanup);
     jit_optimizer_add(optimizer, "dce", jit_opt_dce);
 }
 
@@ -454,13 +459,82 @@ bool jit_opt_peephole(JitRegion* region) {
                 break;
             case JIT_OP_MUL_I64:
                 if(rhs == 1) changed |= replace_and_remove(region, inst, ops[0]);
+                else if(rhs == 0 && inst->effects == JIT_EFFECT_NONE)
+                    changed |= replace_and_remove(region, inst, ops[1]);
                 break;
             case JIT_OP_AND_I64:
                 if(rhs == -1) changed |= replace_and_remove(region, inst, ops[0]);
+                else if(rhs == 0 && inst->effects == JIT_EFFECT_NONE)
+                    changed |= replace_and_remove(region, inst, ops[1]);
+                break;
+            case JIT_OP_MOD_I64:
+                if(rhs == 1 && inst->effects == JIT_EFFECT_NONE) {
+                    JitValueId* operands = c11__at(JitValueId, &region->operands, inst->operands.offset);
+                    operands[1] = operands[0];
+                    inst->op = JIT_OP_SUB_I64;
+                    changed = true;
+                }
                 break;
             default: break;
         }
     }
+    return changed;
+}
+
+bool jit_opt_integer_ranges(JitRegion* region) {
+    bool changed = false;
+    c11__foreach(JitInst, &region->insts, inst) {
+        if(inst->removed || inst->result == JIT_INVALID_VALUE || inst->operands.count != 2 ||
+           inst->effects != JIT_EFFECT_NONE)
+            continue;
+        const JitValueId* ops = jit_inst_operands(region, inst);
+        const JitInst* masked = defining_inst(region, ops[0]);
+        int64_t bound, mask;
+        if(masked == NULL || masked->op != JIT_OP_AND_I64 || masked->operands.count != 2 ||
+           masked->effects != JIT_EFFECT_NONE ||
+           !const_i64(region, ops[1], &bound))
+            continue;
+        const JitValueId* masked_ops = jit_inst_operands(region, masked);
+        if(!const_i64(region, masked_ops[1], &mask) || mask < 0) continue;
+
+        bool known = true, result = false;
+        switch(inst->op) {
+            case JIT_OP_LT_I64:
+                if(bound <= 0) result = false;
+                else if(bound > mask) result = true;
+                else known = false;
+                break;
+            case JIT_OP_LE_I64:
+                if(bound < 0) result = false;
+                else if(bound >= mask) result = true;
+                else known = false;
+                break;
+            case JIT_OP_GT_I64:
+                if(bound < 0) result = true;
+                else if(bound >= mask) result = false;
+                else known = false;
+                break;
+            case JIT_OP_GE_I64:
+                if(bound <= 0) result = true;
+                else if(bound > mask) result = false;
+                else known = false;
+                break;
+            case JIT_OP_EQ_I64:
+            case JIT_OP_NE_I64:
+                if(bound < 0 || (bound & ~mask) != 0)
+                    result = inst->op == JIT_OP_NE_I64;
+                else known = false;
+                break;
+            default:
+                known = false;
+                break;
+        }
+        if(known) {
+            make_const_bool(region, inst, result);
+            changed = true;
+        }
+    }
+    if(changed) jit_region_recompute_uses(region);
     return changed;
 }
 
@@ -501,6 +575,293 @@ static bool same_expression(const JitRegion* region, const JitInst* a, const Jit
     return true;
 }
 
+#define JIT_OPT_MAX_BLOCKS 256
+#define JIT_OPT_DOM_WORDS (JIT_OPT_MAX_BLOCKS / 64)
+#define JIT_OPT_MAX_LICM_INSTS 2048
+#define JIT_OPT_MAX_SCCP_VALUES 2048
+
+typedef struct JitOptFlow {
+    bool reachable[JIT_OPT_MAX_BLOCKS];
+    bool root[JIT_OPT_MAX_BLOCKS];
+    uint64_t dom[JIT_OPT_MAX_BLOCKS][JIT_OPT_DOM_WORDS];
+} JitOptFlow;
+
+static bool opt_dominates(const JitOptFlow* flow, JitBlockId a, JitBlockId b) {
+    return (flow->dom[b][a / 64] & (UINT64_C(1) << (a % 64))) != 0;
+}
+
+static bool opt_flow_init(const JitRegion* region, JitOptFlow* flow) {
+    if(region->blocks.length > JIT_OPT_MAX_BLOCKS) return false;
+    memset(flow, 0, sizeof(*flow));
+    for(int i = 0; i < region->blocks.length; i++) {
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)i);
+        flow->root[i] = block->id == region->entry_block ||
+                        (block->flags & JIT_BLOCK_ENTRY) != 0 || block->predecessors.length == 0;
+        flow->reachable[i] = flow->root[i];
+    }
+    bool changed;
+    do {
+        changed = false;
+        for(int i = 0; i < region->blocks.length; i++) {
+            if(!flow->reachable[i]) continue;
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)i);
+            c11__foreach(JitBlockId, &block->successors, successor) {
+                if(!flow->reachable[*successor]) {
+                    flow->reachable[*successor] = true;
+                    changed = true;
+                }
+            }
+        }
+    } while(changed);
+
+    for(int i = 0; i < region->blocks.length; i++) {
+        if(!flow->reachable[i]) continue;
+        if(flow->root[i])
+            flow->dom[i][i / 64] = UINT64_C(1) << (i % 64);
+        else
+            for(int w = 0; w < JIT_OPT_DOM_WORDS; w++) flow->dom[i][w] = UINT64_MAX;
+    }
+    do {
+        changed = false;
+        for(int i = 0; i < region->blocks.length; i++) {
+            if(!flow->reachable[i] || flow->root[i]) continue;
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)i);
+            uint64_t next[JIT_OPT_DOM_WORDS];
+            for(int w = 0; w < JIT_OPT_DOM_WORDS; w++) next[w] = UINT64_MAX;
+            c11__foreach(JitBlockId, &block->predecessors, pred) {
+                if(!flow->reachable[*pred]) continue;
+                for(int w = 0; w < JIT_OPT_DOM_WORDS; w++) next[w] &= flow->dom[*pred][w];
+            }
+            next[i / 64] |= UINT64_C(1) << (i % 64);
+            if(memcmp(next, flow->dom[i], sizeof(next)) != 0) {
+                memcpy(flow->dom[i], next, sizeof(next));
+                changed = true;
+            }
+        }
+    } while(changed);
+    return true;
+}
+
+static bool scalar_expression(const JitRegion* region, const JitInst* inst) {
+    if(inst->removed || inst->result == JIT_INVALID_VALUE || inst->effects != JIT_EFFECT_NONE ||
+       !jit_opcode_is_pure(inst->op) ||
+       inst->op == JIT_OP_PHI)
+        return false;
+    JitType type = inst->type.representation;
+    if(type != JIT_TYPE_I64 && type != JIT_TYPE_F64 && type != JIT_TYPE_BOOL) return false;
+    const JitValueId* operands = jit_inst_operands(region, inst);
+    for(uint32_t i = 0; i < inst->operands.count; i++) {
+        type = jit_region_value_const(region, operands[i])->type.representation;
+        if(type != JIT_TYPE_I64 && type != JIT_TYPE_F64 && type != JIT_TYPE_BOOL) return false;
+    }
+    return true;
+}
+
+typedef enum SccpKind {
+    SCCP_UNKNOWN,
+    SCCP_CONSTANT,
+    SCCP_OVERDEFINED,
+} SccpKind;
+
+typedef struct SccpValue {
+    SccpKind kind;
+    JitOpcode op;
+    JitImmediate imm;
+} SccpValue;
+
+static bool sccp_merge(SccpValue* into, SccpValue value) {
+    if(value.kind == SCCP_UNKNOWN || into->kind == SCCP_OVERDEFINED) return false;
+    if(into->kind == SCCP_UNKNOWN) {
+        *into = value;
+        return true;
+    }
+    if(value.kind == SCCP_OVERDEFINED || into->op != value.op ||
+       (into->op == JIT_OP_CONST_BOOL ? into->imm.u32 != value.imm.u32
+                                      : into->imm.u64 != value.imm.u64)) {
+        into->kind = SCCP_OVERDEFINED;
+        return true;
+    }
+    return false;
+}
+
+static SccpValue sccp_evaluate(const JitRegion* region, const JitInst* inst,
+                               const SccpValue* values) {
+    SccpValue out = {SCCP_OVERDEFINED, JIT_OP_NOP, {0}};
+    if(inst->effects != JIT_EFFECT_NONE) return out;
+    if(inst->op == JIT_OP_CONST_I64 || inst->op == JIT_OP_CONST_F64 || inst->op == JIT_OP_CONST_BOOL) {
+        out.kind = SCCP_CONSTANT;
+        out.op = inst->op;
+        out.imm = inst->imm;
+        if(out.op == JIT_OP_CONST_BOOL) {
+            const bool value = out.imm.u32 != 0;
+            out.imm.u64 = 0;
+            out.imm.u32 = value;
+        }
+        return out;
+    }
+    switch(inst->op) {
+        case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64:
+        case JIT_OP_AND_I64: case JIT_OP_OR_I64: case JIT_OP_XOR_I64:
+        case JIT_OP_EQ_I64: case JIT_OP_NE_I64: case JIT_OP_LT_I64:
+        case JIT_OP_LE_I64: case JIT_OP_GT_I64: case JIT_OP_GE_I64:
+        case JIT_OP_NEG_I64: case JIT_OP_NOT_I64: case JIT_OP_NOT_BOOL:
+            break;
+        default: return out;
+    }
+    const uint32_t count = inst->op == JIT_OP_NEG_I64 || inst->op == JIT_OP_NOT_I64 ||
+                           inst->op == JIT_OP_NOT_BOOL ? 1u : 2u;
+    if(inst->operands.count != count) return out;
+    const JitValueId* operands = jit_inst_operands(region, inst);
+    bool unknown = false;
+    for(uint32_t i = 0; i < count; i++) {
+        if(values[operands[i]].kind == SCCP_OVERDEFINED) return out;
+        unknown |= values[operands[i]].kind == SCCP_UNKNOWN;
+    }
+    if(unknown) {
+        out.kind = SCCP_UNKNOWN;
+        return out;
+    }
+    if(inst->op == JIT_OP_NOT_BOOL) {
+        if(values[operands[0]].op != JIT_OP_CONST_BOOL) return out;
+        out.kind = SCCP_CONSTANT;
+        out.op = JIT_OP_CONST_BOOL;
+        out.imm.u32 = !values[operands[0]].imm.u32;
+        return out;
+    }
+    if(values[operands[0]].op != JIT_OP_CONST_I64 ||
+       (count == 2 && values[operands[1]].op != JIT_OP_CONST_I64))
+        return out;
+    const int64_t a = values[operands[0]].imm.i64;
+    const int64_t b = count == 2 ? values[operands[1]].imm.i64 : 0;
+    int64_t result = 0;
+    bool boolean = false;
+    bool is_boolean = false;
+    switch(inst->op) {
+        case JIT_OP_ADD_I64: if(!safe_add_i64(a, b, &result)) return out; break;
+        case JIT_OP_SUB_I64: if(!safe_sub_i64(a, b, &result)) return out; break;
+        case JIT_OP_MUL_I64: if(!safe_mul_i64(a, b, &result)) return out; break;
+        case JIT_OP_AND_I64: result = a & b; break;
+        case JIT_OP_OR_I64: result = a | b; break;
+        case JIT_OP_XOR_I64: result = a ^ b; break;
+        case JIT_OP_NEG_I64: if(a == INT64_MIN) return out; result = -a; break;
+        case JIT_OP_NOT_I64: result = ~a; break;
+        case JIT_OP_EQ_I64: is_boolean = true; boolean = a == b; break;
+        case JIT_OP_NE_I64: is_boolean = true; boolean = a != b; break;
+        case JIT_OP_LT_I64: is_boolean = true; boolean = a < b; break;
+        case JIT_OP_LE_I64: is_boolean = true; boolean = a <= b; break;
+        case JIT_OP_GT_I64: is_boolean = true; boolean = a > b; break;
+        case JIT_OP_GE_I64: is_boolean = true; boolean = a >= b; break;
+        default: return out;
+    }
+    out.kind = SCCP_CONSTANT;
+    out.op = is_boolean ? JIT_OP_CONST_BOOL : JIT_OP_CONST_I64;
+    if(is_boolean) out.imm.u32 = boolean;
+    else out.imm.i64 = result;
+    return out;
+}
+
+bool jit_opt_conditional_constants(JitRegion* region) {
+    if(region->blocks.length <= 1 || region->blocks.length > JIT_OPT_MAX_BLOCKS ||
+       region->values.length > JIT_OPT_MAX_SCCP_VALUES)
+        return false;
+    bool has_phi = false;
+    c11__foreach(JitInst, &region->insts, inst) {
+        if(!inst->removed && inst->op == JIT_OP_PHI) {
+            has_phi = true;
+            break;
+        }
+    }
+    if(!has_phi) return false;
+    bool reachable[JIT_OPT_MAX_BLOCKS] = {false};
+    uint64_t edges[JIT_OPT_MAX_BLOCKS][JIT_OPT_DOM_WORDS] = {{0}};
+    SccpValue values[JIT_OPT_MAX_SCCP_VALUES];
+    memset(values, 0, (size_t)region->values.length * sizeof(*values));
+    for(int b = 0; b < region->blocks.length; b++) {
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        reachable[b] = block->id == region->entry_block || (block->flags & JIT_BLOCK_ENTRY) != 0;
+    }
+    bool progress = false;
+    unsigned iteration = 0;
+    do {
+        progress = false;
+        for(int b = 0; b < region->blocks.length; b++) {
+            if(!reachable[b]) continue;
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+            c11__foreach(JitInstId, &block->insts, id) {
+                const JitInst* inst = jit_region_inst_const(region, *id);
+                if(inst->removed || inst->result == JIT_INVALID_VALUE) continue;
+                SccpValue next = {SCCP_UNKNOWN, JIT_OP_NOP, {0}};
+                if(inst->op == JIT_OP_PHI) {
+                    if(inst->effects != JIT_EFFECT_NONE || block->id == region->entry_block ||
+                       (block->flags & JIT_BLOCK_ENTRY) != 0 ||
+                       inst->operands.count != (uint32_t)block->predecessors.length) {
+                        next.kind = SCCP_OVERDEFINED;
+                    } else {
+                        const JitValueId* operands = jit_inst_operands(region, inst);
+                        for(uint32_t i = 0; i < inst->operands.count; i++) {
+                            JitBlockId pred = c11__getitem(JitBlockId, &block->predecessors, i);
+                            if(edges[pred][b / 64] & (UINT64_C(1) << (b % 64)))
+                                sccp_merge(&next, values[operands[i]]);
+                        }
+                    }
+                } else {
+                    next = sccp_evaluate(region, inst, values);
+                }
+                progress |= sccp_merge(&values[inst->result], next);
+            }
+            if(block->insts.length == 0) continue;
+            const JitInst* term = jit_region_inst_const(region, c11_vector__back(JitInstId, &block->insts));
+            const SccpValue* condition = NULL;
+            if(term->op == JIT_OP_BRANCH && term->operands.count == 1)
+                condition = &values[jit_inst_operands(region, term)[0]];
+            c11__foreach(JitBlockId, &block->successors, succ) {
+                if(condition != NULL && condition->kind == SCCP_UNKNOWN) continue;
+                if(condition != NULL && condition->kind == SCCP_CONSTANT &&
+                   condition->op == JIT_OP_CONST_BOOL &&
+                   *succ != (condition->imm.u32 ? term->imm.u32 : term->aux))
+                    continue;
+                const uint64_t bit = UINT64_C(1) << (*succ % 64);
+                if((edges[b][*succ / 64] & bit) == 0) {
+                    edges[b][*succ / 64] |= bit;
+                    progress = true;
+                }
+                if(!reachable[*succ]) {
+                    reachable[*succ] = true;
+                    progress = true;
+                }
+            }
+        }
+    } while(progress && ++iteration < 128);
+    if(progress) return false;
+
+    bool changed = false;
+    for(int b = 0; b < region->blocks.length; b++) {
+        if(!reachable[b]) continue;
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        c11__foreach(JitInstId, &block->insts, id) {
+            JitInst* inst = jit_region_inst(region, *id);
+            if(inst->removed || inst->result == JIT_INVALID_VALUE ||
+               inst->op == JIT_OP_CONST_I64 || inst->op == JIT_OP_CONST_BOOL || inst->op == JIT_OP_CONST_F64)
+                continue;
+            const SccpValue* value = &values[inst->result];
+            if(value->kind != SCCP_CONSTANT) continue;
+            if(value->op == JIT_OP_CONST_I64 && inst->type.representation == JIT_TYPE_I64)
+                make_const_i64(region, inst, value->imm.i64);
+            else if(value->op == JIT_OP_CONST_BOOL && inst->type.representation == JIT_TYPE_BOOL)
+                make_const_bool(region, inst, value->imm.u32 != 0);
+            else if(value->op == JIT_OP_CONST_F64 && inst->type.representation == JIT_TYPE_F64) {
+                make_const_f64(region, inst, value->imm.f64);
+                inst->imm.u64 = value->imm.u64;
+            }
+            else
+                continue;
+            changed = true;
+        }
+    }
+    if(changed) jit_region_recompute_uses(region);
+    return changed;
+}
+
 bool jit_opt_gvn(JitRegion* region) {
     bool changed = false;
     /* Deliberately local and quadratic. Regions are small and this keeps compile latency tiny. */
@@ -522,28 +883,388 @@ bool jit_opt_gvn(JitRegion* region) {
             }
         }
     }
+    if(region->blocks.length <= 1) return changed;
+    JitOptFlow flow;
+    if(!opt_flow_init(region, &flow)) return changed;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        if(!flow.reachable[block->id]) continue;
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* inst = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(!scalar_expression(region, inst)) continue;
+            bool replaced = false;
+            for(int b = 0; b < region->blocks.length && !replaced; b++) {
+                if((JitBlockId)b == block->id || !flow.reachable[b] ||
+                   !opt_dominates(&flow, (JitBlockId)b, block->id))
+                    continue;
+                const JitBlock* dom = jit_region_block_const(region, (JitBlockId)b);
+                c11__foreach(JitInstId, &dom->insts, prev_id) {
+                    const JitInst* prev = jit_region_inst_const(region, *prev_id);
+                    if(!prev->removed && prev->result != JIT_INVALID_VALUE && prev->effects == JIT_EFFECT_NONE &&
+                       same_expression(region, inst, prev)) {
+                        changed |= replace_and_remove(region, inst, prev->result);
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     return changed;
+}
+
+static bool licm_safe(const JitInst* inst) {
+    if(inst->removed || inst->result == JIT_INVALID_VALUE || inst->effects != JIT_EFFECT_NONE ||
+       inst->resume_state != JIT_INVALID_STATE)
+        return false;
+    switch(inst->op) {
+        case JIT_OP_CONST_I64: case JIT_OP_CONST_BOOL:
+        case JIT_OP_AND_I64: case JIT_OP_OR_I64: case JIT_OP_XOR_I64:
+        case JIT_OP_NOT_I64: case JIT_OP_NOT_BOOL:
+        case JIT_OP_EQ_I64: case JIT_OP_NE_I64: case JIT_OP_LT_I64:
+        case JIT_OP_LE_I64: case JIT_OP_GT_I64: case JIT_OP_GE_I64:
+            return true;
+        default: return false;
+    }
+}
+
+bool jit_opt_licm(JitRegion* region) {
+    if(region->blocks.length <= 1 || region->insts.length > JIT_OPT_MAX_LICM_INSTS) return false;
+    JitOptFlow flow;
+    if(!opt_flow_init(region, &flow)) return false;
+    JitBlockId owner[JIT_OPT_MAX_LICM_INSTS];
+    for(int i = 0; i < region->insts.length; i++) owner[i] = JIT_INVALID_BLOCK;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        c11__foreach(JitInstId, &block->insts, id) owner[*id] = block->id;
+    }
+    bool changed = false;
+    for(int latch = 0; latch < region->blocks.length; latch++) {
+        if(!flow.reachable[latch]) continue;
+        const JitBlock* latch_block = jit_region_block_const(region, (JitBlockId)latch);
+        c11__foreach(JitBlockId, &latch_block->successors, header_ptr) {
+            const JitBlockId header = *header_ptr;
+            if(!opt_dominates(&flow, header, (JitBlockId)latch)) continue;
+            bool member[JIT_OPT_MAX_BLOCKS] = {false};
+            JitBlockId work[JIT_OPT_MAX_BLOCKS];
+            int count = 0;
+            member[header] = true;
+            if((JitBlockId)latch != header) {
+                member[latch] = true;
+                work[count++] = (JitBlockId)latch;
+            }
+            bool valid = true;
+            while(count > 0 && valid) {
+                const JitBlock* block = jit_region_block_const(region, work[--count]);
+                c11__foreach(JitBlockId, &block->predecessors, pred) {
+                    if(!flow.reachable[*pred] || member[*pred]) continue;
+                    if(!opt_dominates(&flow, header, *pred)) {
+                        valid = false;
+                        break;
+                    }
+                    member[*pred] = true;
+                    work[count++] = *pred;
+                }
+            }
+            if(!valid) continue;
+            JitBlockId preheader = JIT_INVALID_BLOCK;
+            const JitBlock* head = jit_region_block_const(region, header);
+            c11__foreach(JitBlockId, &head->predecessors, pred) {
+                if(member[*pred]) continue;
+                if(preheader != JIT_INVALID_BLOCK) {
+                    valid = false;
+                    break;
+                }
+                preheader = *pred;
+            }
+            if(!valid || preheader == JIT_INVALID_BLOCK || flow.root[header]) continue;
+            JitBlock* pre = jit_region_block(region, preheader);
+            if(pre->successors.length != 1 || pre->insts.length == 0) continue;
+            bool progress;
+            do {
+                progress = false;
+                for(int b = 0; b < region->blocks.length; b++) {
+                    if(!member[b]) continue;
+                    JitBlock* block = jit_region_block(region, (JitBlockId)b);
+                    for(int i = 0; i < block->insts.length; i++) {
+                        const JitInstId id = c11__getitem(JitInstId, &block->insts, i);
+                        const JitInst* inst = jit_region_inst_const(region, id);
+                        if(!licm_safe(inst)) continue;
+                        const JitValueId* operands = jit_inst_operands(region, inst);
+                        bool invariant = true;
+                        for(uint32_t n = 0; n < inst->operands.count && invariant; n++) {
+                            const JitInstId def = jit_region_value_const(region, operands[n])->def;
+                            if(def >= (JitInstId)region->insts.length || owner[def] == JIT_INVALID_BLOCK ||
+                               jit_region_inst_const(region, def)->removed ||
+                               member[owner[def]] || !opt_dominates(&flow, owner[def], preheader))
+                                invariant = false;
+                        }
+                        if(!invariant) continue;
+                        c11_vector__erase(JitInstId, &block->insts, i);
+                        c11_vector__insert(JitInstId, &pre->insts, pre->insts.length - 1, id);
+                        owner[id] = preheader;
+                        i--;
+                        changed = true;
+                        progress = true;
+                    }
+                }
+            } while(progress);
+        }
+    }
+    return changed;
+}
+
+static bool guard_invalidates(const JitInst* inst) {
+    if(inst->removed) return false;
+    const uint32_t writes = JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_WRITE_HEAP |
+                            JIT_EFFECT_CALL | JIT_EFFECT_ALLOCATE;
+    return (inst->effects & writes) != 0 ||
+           (inst->op != JIT_OP_GUARDED_REG && (inst->effects & JIT_EFFECT_BARRIER) != 0);
+}
+
+static bool guard_paths_clean(const JitRegion* region, JitBlockId source, int source_index,
+                              JitBlockId target, int target_index) {
+    bool visited[JIT_OPT_MAX_BLOCKS][2] = {{false}};
+    JitBlockId queue_block[JIT_OPT_MAX_BLOCKS * 2];
+    bool queue_dirty[JIT_OPT_MAX_BLOCKS * 2];
+    int front = 0, back = 0;
+    bool dirty = false;
+    const JitBlock* first = jit_region_block_const(region, source);
+    for(int i = source_index + 1; i < first->insts.length; i++)
+        dirty |= guard_invalidates(jit_region_inst_const(region, c11__getitem(JitInstId, &first->insts, i)));
+    c11__foreach(JitBlockId, &first->successors, succ) {
+        if(!visited[*succ][dirty]) {
+            visited[*succ][dirty] = true;
+            queue_block[back] = *succ;
+            queue_dirty[back++] = dirty;
+        }
+    }
+    while(front < back) {
+        const JitBlockId id = queue_block[front];
+        dirty = queue_dirty[front++];
+        const JitBlock* block = jit_region_block_const(region, id);
+        for(int i = 0; i < block->insts.length; i++) {
+            if(id == source && i == source_index) dirty = false;
+            if(id == target && i == target_index && dirty) return false;
+            dirty |= guard_invalidates(jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, i)));
+        }
+        c11__foreach(JitBlockId, &block->successors, succ) {
+            if(!visited[*succ][dirty]) {
+                visited[*succ][dirty] = true;
+                queue_block[back] = *succ;
+                queue_dirty[back++] = dirty;
+            }
+        }
+    }
+    return true;
+}
+
+bool jit_opt_redundant_guards(JitRegion* region) {
+    bool changed = false;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* inst = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(inst->removed || inst->op != JIT_OP_GUARDED_REG || inst->result == JIT_INVALID_VALUE ||
+               inst->imm.u32 > INT16_MAX ||
+               (inst->effects & (JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_WRITE_HEAP |
+                                 JIT_EFFECT_CALL | JIT_EFFECT_ALLOCATE)) != 0)
+                continue;
+            for(int j = i - 1; j >= 0; j--) {
+                const JitInst* prev = jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, j));
+                if(prev->removed) continue;
+                if(prev->op == JIT_OP_GUARDED_REG) {
+                    if(prev->effects & (JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_WRITE_HEAP |
+                                        JIT_EFFECT_CALL | JIT_EFFECT_ALLOCATE))
+                        break;
+                    if(prev->result != JIT_INVALID_VALUE && prev->aux == inst->aux &&
+                       prev->imm.u32 == inst->imm.u32 && jit_type_equal(prev->type, inst->type)) {
+                        changed |= replace_and_remove(region, inst, prev->result);
+                        break;
+                    }
+                    continue;
+                }
+                if(guard_invalidates(prev)) break;
+            }
+        }
+    }
+    if(region->blocks.length <= 1) return changed;
+    JitOptFlow flow;
+    if(!opt_flow_init(region, &flow)) return changed;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        if(!flow.reachable[block->id]) continue;
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* inst = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(inst->removed || inst->op != JIT_OP_GUARDED_REG || inst->result == JIT_INVALID_VALUE ||
+               inst->imm.u32 > INT16_MAX || guard_invalidates(inst))
+                continue;
+            bool replaced = false;
+            for(int b = 0; b < region->blocks.length && !replaced; b++) {
+                if((JitBlockId)b == block->id || !flow.reachable[b] ||
+                   !opt_dominates(&flow, (JitBlockId)b, block->id))
+                    continue;
+                const JitBlock* dom = jit_region_block_const(region, (JitBlockId)b);
+                for(int j = 0; j < dom->insts.length; j++) {
+                    const JitInst* prev = jit_region_inst_const(region, c11__getitem(JitInstId, &dom->insts, j));
+                    if(prev->removed || prev->op != JIT_OP_GUARDED_REG || prev->result == JIT_INVALID_VALUE ||
+                       prev->aux != inst->aux || prev->imm.u32 != inst->imm.u32 ||
+                       !jit_type_equal(prev->type, inst->type) || guard_invalidates(prev))
+                        continue;
+                    if(guard_paths_clean(region, (JitBlockId)b, j, block->id, i)) {
+                        changed |= replace_and_remove(region, inst, prev->result);
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+static int phi_edge_index(const JitRegion* region, JitBlockId from, JitBlockId to) {
+    const JitBlock* block = jit_region_block_const(region, to);
+    int index = -1;
+    for(int i = 0; i < block->predecessors.length; i++)
+        if(c11__getitem(JitBlockId, &block->predecessors, i) == from) index = i;
+    if(index < 0) return -1;
+    c11__foreach(JitInstId, &block->insts, id) {
+        const JitInst* inst = jit_region_inst_const(region, *id);
+        if(!inst->removed && inst->op == JIT_OP_PHI &&
+           inst->operands.count != (uint32_t)block->predecessors.length)
+            return -1;
+    }
+    return index;
+}
+
+static void phi_remove_edge(JitRegion* region, JitBlockId to, int index) {
+    const JitBlock* block = jit_region_block_const(region, to);
+    c11__foreach(JitInstId, &block->insts, id) {
+        JitInst* inst = jit_region_inst(region, *id);
+        if(inst->removed || inst->op != JIT_OP_PHI) continue;
+        JitValueId* values = c11__at(JitValueId, &region->operands, inst->operands.offset);
+        memmove(values + index, values + index + 1,
+                (inst->operands.count - (uint32_t)index - 1) * sizeof(*values));
+        inst->operands.count--;
+    }
 }
 
 bool jit_opt_branch_fold(JitRegion* region) {
     bool changed = false;
-    c11__foreach(JitInst, &region->insts, inst) {
+    c11__foreach(JitBlock, &region->blocks, block) {
+        if(block->insts.length == 0) continue;
+        JitInst* inst = jit_region_inst(region, c11_vector__back(JitInstId, &block->insts));
         if(inst->removed || inst->op != JIT_OP_BRANCH || inst->operands.count != 1) continue;
-        const JitValueId* ops = jit_inst_operands(region, inst);
         bool condition;
-        if(!const_bool(region, ops[0], &condition)) continue;
-        JitBlockId target = condition ? inst->imm.u32 : inst->aux;
+        if(!const_bool(region, jit_inst_operands(region, inst)[0], &condition)) continue;
+        const JitBlockId target = condition ? inst->imm.u32 : inst->aux;
+        const JitBlockId dead_edge = condition ? inst->aux : inst->imm.u32;
+        if(dead_edge != target) {
+            const int index = phi_edge_index(region, block->id, dead_edge);
+            if(index < 0) continue;
+            phi_remove_edge(region, dead_edge, index);
+        }
         inst->op = JIT_OP_JUMP;
         inst->operands.count = 0;
         inst->imm.u64 = 0;
         inst->aux = target;
         inst->effects = JIT_EFFECT_NONE;
+        jit_region_rebuild_cfg(region);
         changed = true;
     }
-    if(changed) {
-        jit_region_rebuild_cfg(region);
-        jit_region_recompute_uses(region);
+    if(changed) jit_region_recompute_uses(region);
+    return changed;
+}
+
+static bool dead_block_removable(const JitRegion* region, const JitBlock* block) {
+    c11__foreach(JitLoop, &region->loops, loop) {
+        if(loop->header == block->id || loop->latch == block->id) return false;
+        c11__foreach(JitBlockId, &loop->blocks, id) if(*id == block->id) return false;
     }
+    c11__foreach(JitInstId, &block->insts, id) {
+        const JitInst* def = jit_region_inst_const(region, *id);
+        if(def->removed || def->result == JIT_INVALID_VALUE) continue;
+        c11__foreach(JitState, &region->states, state) {
+            const JitValueId* locals = jit_state_locals(region, state);
+            const JitValueId* stack = jit_state_stack(region, state);
+            for(uint32_t i = 0; i < state->locals.count; i++) if(locals[i] == def->result) return false;
+            for(uint32_t i = 0; i < state->stack.count; i++) if(stack[i] == def->result) return false;
+        }
+        c11__foreach(JitBlock, &region->blocks, other) {
+            if(other->id == block->id) continue;
+            c11__foreach(JitInstId, &other->insts, use_id) {
+                const JitInst* use = jit_region_inst_const(region, *use_id);
+                if(use->removed) continue;
+                const JitValueId* operands = jit_inst_operands(region, use);
+                for(uint32_t i = 0; i < use->operands.count; i++) {
+                    if(operands[i] != def->result) continue;
+                    if(use->op == JIT_OP_PHI && i < (uint32_t)other->predecessors.length &&
+                       c11__getitem(JitBlockId, &other->predecessors, i) == block->id)
+                        continue;
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool jit_opt_cfg_cleanup(JitRegion* region) {
+    if(region->blocks.length <= 1 || region->blocks.length > JIT_OPT_MAX_BLOCKS) return false;
+    bool reachable[JIT_OPT_MAX_BLOCKS] = {false};
+    for(int b = 0; b < region->blocks.length; b++) {
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        reachable[b] = block->id == region->entry_block || (block->flags & JIT_BLOCK_ENTRY) != 0;
+    }
+    bool progress;
+    do {
+        progress = false;
+        for(int b = 0; b < region->blocks.length; b++) {
+            if(!reachable[b]) continue;
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+            c11__foreach(JitBlockId, &block->successors, succ) {
+                if(!reachable[*succ]) {
+                    reachable[*succ] = true;
+                    progress = true;
+                }
+            }
+        }
+    } while(progress);
+    bool changed = false;
+    do {
+        progress = false;
+        for(int b = 0; b < region->blocks.length; b++) {
+            JitBlock* block = jit_region_block(region, (JitBlockId)b);
+            if(reachable[b] || block->insts.length == 0 || !dead_block_removable(region, block))
+                continue;
+            JitInst* term = jit_region_inst(region, c11_vector__back(JitInstId, &block->insts));
+            bool already_empty = term->op == JIT_OP_JUMP && term->aux == block->id;
+            for(int i = 0; i + 1 < block->insts.length; i++)
+                if(!jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, i))->removed)
+                    already_empty = false;
+            if(already_empty) continue;
+            bool valid = true;
+            c11__foreach(JitBlockId, &block->successors, succ) {
+                if(*succ != block->id && phi_edge_index(region, block->id, *succ) < 0) valid = false;
+            }
+            if(!valid) continue;
+            c11__foreach(JitBlockId, &block->successors, succ) {
+                if(*succ != block->id)
+                    phi_remove_edge(region, *succ, phi_edge_index(region, block->id, *succ));
+            }
+            for(int i = 0; i + 1 < block->insts.length; i++)
+                jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i))->removed = true;
+            term->op = JIT_OP_JUMP;
+            term->operands.count = 0;
+            term->imm.u64 = 0;
+            term->aux = block->id;
+            term->effects = JIT_EFFECT_NONE;
+            term->resume_state = JIT_INVALID_STATE;
+            block->flags &= ~(JIT_BLOCK_LOOP_HEADER | JIT_BLOCK_LOOP_LATCH);
+            block->flags |= JIT_BLOCK_COLD;
+            jit_region_rebuild_cfg(region);
+            progress = true;
+            changed = true;
+        }
+    } while(progress);
+    if(changed) jit_region_recompute_uses(region);
     return changed;
 }
 

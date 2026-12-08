@@ -8,7 +8,43 @@ This is the JIT that actually runs today. Build it with `--jit on`:
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
 ```
 
-Pipeline: `RegVM register bytecode -> numeric LIR islands -> graph coloring -> SLJIT`.
+Numeric pipeline: `RegVM register bytecode -> MIR islands/regions -> LIR -> graph coloring -> SLJIT`.
+Other native instructions can bypass MIR and be emitted directly to SLJIT.
+
+The MIR optimizer uses constant folding, integer identities and mask-range
+reasoning, local and dominance-based scalar value numbering, conditional
+constant propagation through phis, conservative loop-invariant code motion,
+local redundant type-guard elimination, branch folding, CFG cleanup and DCE.
+Conditional propagation tracks executable edges and a constant/unknown/
+overdefined lattice through phis and integer/boolean operations. It uses
+bounded iteration rather than a sparse worklist; unsupported operations remain
+overdefined. Loop motion is restricted to total
+integer/boolean operations with operands available at a unique preheader;
+checked arithmetic, calls and memory reads are not moved. Guard elimination
+requires dominance and checks all paths, including backedges, for writes, calls
+and other barriers. The range pass
+currently reasons about nonnegative constant bit masks, and the strength
+reductions cover integer `* 0`, `& 0` and `% 1`.
+
+CFG-aware passes consider independently entered side blocks as roots. Dead
+blocks retain stable IDs as unreachable self-loops, and are kept when removing
+them would invalidate resume states or loop metadata. Graph-based passes are
+bounded to 256 blocks, conditional propagation to 2048 values and 128
+iterations, and loop motion to 2048 instructions; larger regions retain the
+existing optimizer. Tests: `tests/reg_frontend_test.c` and
+`tests/jit/numeric_optimizations.py`.
+
+Alternating A/B runs against the same release build before these passes found
+no clear throughput improvement across `numeric_redundancy`, `nested_loops`,
+`float_branches`, `float_arithmetic` and `inline_builtins`. A second run of
+the first two and `inline_builtins` (31 repetitions) put the median change
+within 0.7%, after an earlier 11-run sample showed a 5.5% slowdown for
+`nested_loops`. With JIT statistics enabled (seven runs), median total
+compilation was 0.194 -> 0.213 ms for `numeric_redundancy` and
+1.152 -> 1.263 ms for the ten `inline_builtins` requests; median MIR optimizer
+time was 0.012 -> 0.039 ms and 0.082 -> 0.210 ms respectively. These
+measurements include machine noise and do not establish the benefit for
+workloads that exercise the new transformations more often.
 
 The optional scalar-recursion entry (`src/jit/scalar.c`) performs forward type
 dataflow on acyclic bytecode paths and emits direct native self calls with
