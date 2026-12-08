@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/common/hash.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/common/utils.h"
 
@@ -203,12 +204,7 @@ bool c11_sv__endswith(c11_sv self, c11_sv suffix) {
 }
 
 uint64_t c11_sv__hash(c11_sv self) {
-    uint64_t hash = 5381;
-    for(int i = 0; i < self.size; i++) {
-        // hash * 33 + c
-        hash = ((hash << 5) + hash) + (unsigned char)self.data[i];
-    }
-    return hash;
+    return pk_hash_bytes(self.data, (size_t)self.size);
 }
 
 c11_vector /* T=c11_sv */ c11_sv__splitwhitespace(c11_sv self) {

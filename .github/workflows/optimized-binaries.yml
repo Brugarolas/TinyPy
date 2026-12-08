@@ -113,6 +113,22 @@ jobs:
           "TINYPY_TOOLCHAIN_DIR=$llvmBin" >> $env:GITHUB_ENV
           $llvmBin >> $env:GITHUB_PATH
 
+      - name: Verify xxHash runtime dispatch on the native architecture
+        run: >-
+          bun run build/tinypy.build.ts --release --hash-test --run
+          --compiler "${{ matrix.compiler }}" --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
+
+      - name: Exercise ARM64 NEON and SVE vector lengths under QEMU
+        if: runner.os == 'Linux' && matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          sudo apt-get install --no-install-recommends -y qemu-user
+          hash_test=build-ts-mimalloc/release-gcc-arm64/bin/tinypy-hash-test
+          qemu-aarch64 -cpu max,sve=off "$hash_test" 4
+          for bytes in 16 32 64 128 256; do
+            qemu-aarch64 -cpu "max,sve-default-vector-length=$bytes" "$hash_test" 6
+          done
+
       - name: Build, train PGO, and rebuild with the profile
         run: >-
           bun run build/tinypy.build.ts --release

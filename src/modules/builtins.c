@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/common/hash.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/objects/codeobject.h"
 #include "tinypy/tinypy.h"
@@ -581,7 +582,7 @@ static bool NoneType__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_NoneType);
     // None is an immediate singleton, so its hash must not depend on an address.
-    py_newint(py_retval(), 0xFCA86420);
+    py_newint(py_retval(), (py_i64)pk_hash_bytes("None", 4));
     return true;
 }
 

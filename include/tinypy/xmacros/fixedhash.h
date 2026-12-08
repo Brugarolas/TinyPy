@@ -13,8 +13,9 @@
 #endif
 
 /* Optional Input */
+#include "tinypy/common/hash.h"
 #ifndef hash
-#define hash(a) ((uint64_t)(a))
+#define hash(a) pk_hash_uint64((uint64_t)(a))
 #endif
 
 #ifndef equal

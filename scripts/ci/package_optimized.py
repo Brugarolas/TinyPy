@@ -167,7 +167,7 @@ def main():
         shutil.copy2(original, exe)
         exe.chmod(0o755)
         shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
-        for library in ('mimalloc', 'sljit'):
+        for library in ('mimalloc', 'sljit', 'xxhash'):
             shutil.copy2(ROOT / 'lib' / library / 'LICENSE', package / 'licenses' / f'{library}.txt')
         if args.platform == 'windows':
             bundle_windows_dlls(exe, toolchain, args.arch)

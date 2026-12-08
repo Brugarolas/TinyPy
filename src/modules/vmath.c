@@ -3,6 +3,8 @@
 
 #include "tinypy/common/sstream.h"
 #include "tinypy/common/utils.h"
+#include "tinypy/common/hash.h"
+#include "tinypy/common/xxhash.h"
 #include "tinypy/common/dmath.h"
 #include "tinypy/interpreter/vm.h"
 
@@ -364,33 +366,33 @@ static bool vec2i_max_norm(int argc, py_Ref argv) {
 static bool vec2i__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_vec2i v = py_tovec2i(argv);
-    uint64_t x_part = (uint32_t)v.x & 0xFFFFFFFF;
-    uint64_t y_part = (uint32_t)v.y & 0xFFFFFFFF;
-    uint64_t hash = (x_part << 32) | y_part;
-    py_newint(py_retval(), (py_i64)hash);
+    XXH32_canonical_t parts[2];
+    XXH32_canonicalFromHash(&parts[0], (uint32_t)v.x);
+    XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
+    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
 static bool vec3i__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_vec3i v = py_tovec3i(argv);
-    uint64_t x_part = (uint32_t)v.x & 0xFFFFFF;
-    uint64_t y_part = (uint32_t)v.y & 0xFFFFFF;
-    uint64_t z_part = (uint32_t)v.z & 0xFFFF;
-    uint64_t hash = (x_part << 40) | (y_part << 16) | z_part;
-    py_newint(py_retval(), (py_i64)hash);
+    XXH32_canonical_t parts[3];
+    XXH32_canonicalFromHash(&parts[0], (uint32_t)v.x);
+    XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
+    XXH32_canonicalFromHash(&parts[2], (uint32_t)v.z);
+    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
 static bool vec4i__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_vec4i v = py_tovec4i(argv);
-    uint64_t x_part = (uint32_t)v.x & 0xFFFF;
-    uint64_t y_part = (uint32_t)v.y & 0xFFFF;
-    uint64_t z_part = (uint32_t)v.z & 0xFFFF;
-    uint64_t w_part = (uint32_t)v.w & 0xFFFF;
-    uint64_t hash = (x_part << 48) | (y_part << 32) | (z_part << 16) | w_part;
-    py_newint(py_retval(), (py_i64)hash);
+    XXH32_canonical_t parts[4];
+    XXH32_canonicalFromHash(&parts[0], (uint32_t)v.x);
+    XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
+    XXH32_canonicalFromHash(&parts[2], (uint32_t)v.z);
+    XXH32_canonicalFromHash(&parts[3], (uint32_t)v.w);
+    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
@@ -1104,8 +1106,8 @@ static bool color32__repr__(int argc, py_Ref argv) {
 static bool color32__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_color32 color = py_tocolor32(argv);
-    uint32_t* color_int = (uint32_t*)&color;
-    py_newint(py_retval(), *color_int);
+    const unsigned char bytes[] = {color.r, color.g, color.b, color.a};
+    py_newint(py_retval(), (py_i64)pk_hash_bytes(bytes, sizeof(bytes)));
     return true;
 }
 

@@ -90,6 +90,53 @@ likewise has no `libzstd.so` dependency. This does **not** statically link
 all system libraries or the CRT; that is an independent ABI/redistribution
 choice.
 
+## TinyPy xxHash integration
+
+`tinypy.build.ts` builds the vendored `lib/xxhash` as `libxxhash.a` (or
+`xxhash.lib`) and links it transitively through `tinypy`. The wrappers in
+`build/xxhash_*.c` compile the upstream implementation without editing it.
+
+TinyPy uses XXH3-64 for strings, bytes, interned names, object identities,
+tuples, integer vectors/colors, hashmap helpers and JIT code signatures.
+Numeric hashes (`int`, `float`, `bool`) and Python-defined `__hash__` methods
+retain their existing behavior. The old `hashmap_sip` and `hashmap_murmur`
+symbols remain compatibility aliases, but now return XXH3 hashes.
+
+SIMD selection is automatic and cached:
+
+| Target | Selection | OS detection |
+| --- | --- | --- |
+| x86 / x86-64 | AVX-512, AVX2, SSE2, scalar where needed | Upstream dispatcher, CPUID and XGETBV |
+| ARM64 Linux | SVE, NEON, scalar | `getauxval(AT_HWCAP)` |
+| ARM64 Windows | SVE, NEON, scalar | `IsProcessorFeaturePresent` |
+| ARM64 macOS | SVE if reported, NEON, scalar | `sysctlbyname` |
+| Other targets | Scalar | No runtime probe |
+
+SVE is compiled when the compiler supplies ARM SVE intrinsics (GCC 8+ or
+recent Clang, including LLVM-MinGW). MSVC uses NEON/scalar. Windows SVE
+detection also needs SDK headers exposing `PF_ARM_SVE_INSTRUCTIONS_AVAILABLE`;
+older headers safely retain NEON/scalar. Unknown OS capabilities select scalar.
+SVE code uses the runtime vector length, with no fixed vector-width assumption.
+All variants produce identical hashes. SIMD mainly benefits long inputs;
+XXH3 has specialized short-input paths.
+
+Do not pass global `-march=native`, `-mavx*`, `+sve` or `/arch:AVX*` flags
+when building a portable binary. Per-function target attributes isolate SIMD
+implementations, but global flags can also affect the dispatcher and VM.
+
+Run the C regression test (known answers, scalar/SIMD agreement, streaming,
+unaligned inputs, seeds, concurrent first use and ARM capability selection):
+
+```sh
+bun run build/tinypy.build.ts --release --hash-test --run
+```
+
+The Python regression suite includes `tests/084_xxhash.py`. Hash values of
+the migrated types change; code should not persist or hard-code them.
+The binary workflow also runs the C test on every native target and, on
+Linux ARM64, under QEMU with SVE disabled and with 128–2048-bit SVE vectors.
+The emulated runs assert which backend was actually selected.
+
 ## Optimized GitHub Actions binaries
 
 [`optimized-binaries.yml`](../.github/workflows/optimized-binaries.yml) builds six

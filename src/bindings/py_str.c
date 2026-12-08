@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/common/hash.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/tinypy.h"
 
@@ -798,10 +799,7 @@ static bool bytes__ne__(int argc, py_Ref argv) {
 static bool bytes__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_bytes* self = py_touserdata(&argv[0]);
-    uint64_t res = 0;
-    for(int i = 0; i < self->size; i++) {
-        res = res * 31 + self->data[i];
-    }
+    uint64_t res = pk_hash_bytes(self->data, (size_t)self->size);
     py_newint(py_retval(), res);
     return true;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tinypy/tinypy.h"
+#include "tinypy/common/hash.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,12 +32,7 @@ const char* py_name2str(py_Name index);
 uint64_t pk_name_hash(py_Name index);
 #else
 static inline uint64_t pk_name_hash(py_Name index) {
-    uintptr_t x = (uintptr_t)index;
-    x >>= 3;
-    x ^= x >> 11;
-    x *= (uintptr_t)0x9E3779B1u;
-    x ^= x >> 7;
-    return (uint64_t)x;
+    return pk_hash_uint64((uint64_t)(uintptr_t)index);
 }
 #endif
 

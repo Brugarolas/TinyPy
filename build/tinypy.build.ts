@@ -21,6 +21,7 @@ interface TinyPyOptions {
   readonly allocator: AllocatorMode;
   readonly jit: JitMode;
   readonly mirTest: boolean;
+  readonly hashTest: boolean;
   readonly pgoTrain: boolean;
   readonly cliArgs: string[];
 }
@@ -30,6 +31,7 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   let allocator: AllocatorMode = 'mimalloc';
   let jit: JitMode = 'off';
   let mirTest = false;
+  let hashTest = false;
   let pgoTrain = false;
   let allocatorSelected = false;
   let jitSelected = false;
@@ -45,6 +47,12 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     if (arg === '--mir-test') {
       if (mirTest) throw new Error('Specify --mir-test only once.');
       mirTest = true;
+      continue;
+    }
+
+    if (arg === '--hash-test') {
+      if (hashTest) throw new Error('Specify --hash-test only once.');
+      hashTest = true;
       continue;
     }
 
@@ -99,10 +107,13 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   if (pgoTrain && mirTest) {
     throw new Error('--pgo-train builds the interpreter; do not combine it with --mir-test.');
   }
-  return { allocator, jit, mirTest, pgoTrain, cliArgs };
+  if (hashTest && (mirTest || pgoTrain)) {
+    throw new Error('--hash-test cannot be combined with --mir-test or --pgo-train.');
+  }
+  return { allocator, jit, mirTest, hashTest, pgoTrain, cliArgs };
 }
 
-const { allocator, jit, mirTest, pgoTrain, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
+const { allocator, jit, mirTest, hashTest, pgoTrain, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
 
 const cwd = process.cwd();
 const hasProjectLayout = (path: string): boolean =>
@@ -121,8 +132,21 @@ const sljitSource = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.c');
 const sljitHeader = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.h');
 const nativeSource = join(root, 'src', 'jit', 'native.c');
 const nativeHeader = join(root, 'include', 'tinypy', 'jit', 'native.h');
+const xxhashSources = [
+  'build/xxhash_scalar.c', 'build/xxhash_dispatch.c',
+  'build/xxhash_arm64_dispatch.c', 'build/xxhash_arm64_neon.c', 'build/xxhash_arm64_sve.c',
+];
 const inspectionOnly = cliArgs.some(arg =>
   arg === '--doctor' || arg === '--help' || arg === '-h' || arg === '--clean');
+
+if (!inspectionOnly) {
+  for (const filename of [...xxhashSources, 'lib/xxhash/xxhash.c', 'lib/xxhash/xxhash.h',
+    'lib/xxhash/xxh_x86dispatch.c', 'lib/xxhash/xxh_x86dispatch.h']) {
+    if (!existsSync(join(root, filename))) {
+      throw new Error(`xxHash integration requires ${filename}. Check lib/xxhash.`);
+    }
+  }
+}
 
 if (useMimalloc && !inspectionOnly) {
   for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap]) {
@@ -167,6 +191,14 @@ const builder = new ProjectBuilder({
   },
   libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
   linkFlags: windows ? ['-static'] : [],
+});
+
+builder.addStaticLibrary('xxhash', {
+  sources: xxhashSources,
+  // SIMD variants opt in locally; the baseline is scalar.
+  defines: { XXH_VECTOR: 0 },
+  includeDirs: ['lib/xxhash', 'lib/xxhash/lib'],
+  pic: true,
 });
 
 if (jit === 'on') {
@@ -235,6 +267,7 @@ builder.addStaticLibrary('tinypy', {
   ],
   includeDirs: [
     'include',
+    'lib/xxhash',
     ...(useMimalloc ? ['lib/mimalloc/include'] : []),
     ...(jit === 'on' ? ['lib/sljit/sljit_src'] : []),
   ],
@@ -242,7 +275,7 @@ builder.addStaticLibrary('tinypy', {
   defines: {
     PK_ENABLE_JIT: jit === 'on' ? 1 : 0,
   },
-  dependencies: [...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
+  dependencies: ['xxhash', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
   pic: true,
 });
 
@@ -266,6 +299,15 @@ if (mirTest) {
     includeDirs: ['include'],
     dependencies: ['tinypy'],
     outputName: 'tinypy-mir-test',
+  });
+}
+
+if (hashTest) {
+  builder.addExecutable('tinypy-hash-test', {
+    sources: ['tests/hash_test.c'],
+    includeDirs: ['include', 'lib/xxhash'],
+    dependencies: ['tinypy'],
+    outputName: 'tinypy-hash-test',
   });
 }
 
@@ -345,11 +387,12 @@ const tinypyHelp =
   '  --allocator MODE         mimalloc | system (default: mimalloc)\n' +
   '  --jit MODE               on | off (default: off)\n' +
   '  --mir-test               build the standalone RegVM -> MIR C test\n' +
+  '  --hash-test              build the xxHash runtime dispatch C test\n' +
   '  --pgo-train              instrumented build, training run, then PGO build\n';
 
 (pgoTrain
   ? trainPgo(cliArgs)
-  : runBuildCli(builder, mirTest ? 'tinypy-mir-test' : 'tinypy-cli', cliArgs, tinypyHelp)
+  : runBuildCli(builder, hashTest ? 'tinypy-hash-test' : mirTest ? 'tinypy-mir-test' : 'tinypy-cli', cliArgs, tinypyHelp)
 ).catch(error => {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

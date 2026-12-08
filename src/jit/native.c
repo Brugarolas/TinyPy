@@ -35,6 +35,7 @@
  * Native entries happen at PC 0 (function entry) or at loop headers. Entries
  * that repeatedly return without doing native work are disabled at runtime.
  */
+#include "tinypy/common/xxhash.h"
 #include "tinypy/jit/native.h"
 
 #include "tinypy/interpreter/jitbridge.h"
@@ -9490,26 +9491,19 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
     free(code);
 }
 
-static uint64_t hash_bytes(uint64_t hash, const void* data, size_t length) {
-    const unsigned char* bytes = data;
-    for(size_t i = 0; i < length; i++) {
-        hash ^= bytes[i];
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
-
 static uint64_t code_signature(const FuncDecl* decl, const RegCode* code) {
-    uint64_t hash = UINT64_C(14695981039346656037);
-    hash = hash_bytes(hash, &code->nregs, sizeof(code->nregs));
-    hash = hash_bytes(hash, &code->code.length, sizeof(code->code.length));
-    hash = hash_bytes(hash, code->code.data,
+    XXH3_state_t state;
+    XXH3_INITSTATE(&state);
+    XXH3_64bits_reset(&state);
+    XXH3_64bits_update(&state, &code->nregs, sizeof(code->nregs));
+    XXH3_64bits_update(&state, &code->code.length, sizeof(code->code.length));
+    XXH3_64bits_update(&state, code->code.data,
                       (size_t)code->code.length * sizeof(RegBytecode));
-    hash = hash_bytes(hash, &decl->code.consts.length,
+    XXH3_64bits_update(&state, &decl->code.consts.length,
                       sizeof(decl->code.consts.length));
-    hash = hash_bytes(hash, decl->code.consts.data,
+    XXH3_64bits_update(&state, decl->code.consts.data,
                       (size_t)decl->code.consts.length * sizeof(py_TValue));
-    return hash;
+    return XXH3_64bits_digest(&state);
 }
 
 static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* userdata) {

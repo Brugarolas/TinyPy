@@ -12,17 +12,8 @@ static inline void NameDict__bump_version(NameDict* self) {
 }
 
 static inline uintptr_t NameDict__hash_key(py_Name key) {
-    /*
-     * Reuse the hash computed when the name was interned, but mix in the
-     * interned-name address as well. This keeps lookup cheap while avoiding
-     * making NameDict distribution depend solely on the deterministic string
-     * hash (important for collision-heavy/adversarial identifier sets).
-     */
-    uint64_t hash = pk_name_hash(key);
-    uint64_t ptr = (uint64_t)((uintptr_t)key >> 3);
-    uint64_t mixed = hash ^ (ptr * UINT64_C(0x9E3779B97F4A7C15));
-    mixed ^= mixed >> 32;
-    return (uintptr_t)mixed;
+    /* Names already cache a full XXH3 hash at interning time. */
+    return (uintptr_t)pk_name_hash(key);
 }
 
 #define HASH_KEY(__k) NameDict__hash_key(__k)

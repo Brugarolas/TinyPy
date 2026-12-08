@@ -1,6 +1,7 @@
 #include "tinypy/tinypy.h"
 
 #include "tinypy/common/utils.h"
+#include "tinypy/common/xxhash.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/objects/object.h"
 #include "tinypy/objects/iterator.h"
@@ -180,14 +181,17 @@ static bool tuple__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     int length = py_tuple_len(argv);
     py_TValue* data = py_tuple_data(argv);
-    uint64_t x = 1000003;
+    XXH3_state_t state;
+    XXH3_INITSTATE(&state);
+    XXH3_64bits_reset(&state);
     for(int i = 0; i < length; i++) {
         py_i64 y;
         if(!py_hash(&data[i], &y)) return false;
-        // recommended by Github Copilot
-        x = x ^ (y + 0x9e3779b9 + (x << 6) + (x >> 2));
+        XXH64_canonical_t bytes;
+        XXH64_canonicalFromHash(&bytes, (uint64_t)y);
+        XXH3_64bits_update(&state, &bytes, sizeof(bytes));
     }
-    py_newint(py_retval(), x);
+    py_newint(py_retval(), (py_i64)XXH3_64bits_digest(&state));
     return true;
 }
 
