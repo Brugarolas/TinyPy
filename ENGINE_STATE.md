@@ -346,12 +346,14 @@ Not done yet (in priority order):
   functions allocated a tuple per item too). `loop_4`: 0.187 s -> 0.127 s (CPython 0.159 s);
   iterating 2M items: 70 ms -> 17-20 ms. Test: `tests/jit/dict_items_unpack.py`.
 
-The adaptive `FOR_UNPACK` opcode fuses iterator advancement with an
+Register-bytecode preparation emits `FOR_UNPACK` for applicable Python `for`
+loops before their first execution; the adaptive path still specializes dict
+items and handles later iterator-type changes. `FOR_UNPACK` fuses iterator advancement with an
 `UNPACK_SEQUENCE` of any supported arity, either adjacent or separated by up
 to three `NOP`, `MOVE`, `LOAD_I16`, or `LOAD_CONST` instructions that do not
 overwrite the item register. The intermediate instructions execute in order.
-Non-adjacent candidates are marked during register-bytecode preparation, so
-ordinary single-target loops do not repeatedly scan for them. Lists and tuples keep their direct
+Candidates are marked during register-bytecode preparation, so ordinary
+single-target loops do not repeatedly scan for them. Lists and tuples keep their direct
 iterator paths; dict items can still avoid allocating a pair, and other iterator
 types use the ordinary iterator and unpack helpers. `FOR_DICT_UNPACK` retains
 its existing specialized adjacent path; non-adjacent dict items materialize
@@ -363,7 +365,10 @@ Synthetic register-bytecode integration tests exercise these cases in the
 interpreter and JIT, including aliasing, side entries and tracing.
 Starred targets are not supported by the current `for` target parser.
 
-`LOAD_SUBSCR_OP` fuses an adjacent binary arithmetic operation in the interpreter,
+Register-bytecode preparation also emits `LOAD_SUBSCR_OP` for supported
+subscript/arithmetic patterns before their first execution. It keeps the
+arithmetic/store fusion's priority and does not cross calls. Resetting adaptive
+state restores these static fusions. `LOAD_SUBSCR_OP` fuses an adjacent binary arithmetic operation in the interpreter,
 including division, shifts, bitwise operations, power and matrix multiplication.
 The arithmetic instruction remains available for tracing and fallback. The JIT
 can put the load and adjacent numeric operation or generic helper in the same
@@ -382,7 +387,16 @@ The tested nested and subscript `for` targets are rejected by the current
 parser, so they cannot produce a non-adjacent iterator/unpack sequence.
 `LOAD_ATTR_OP_IC` remains limited to its existing add/subtract/multiply cases.
 Tests: `tests/jit/iter_unpack_fusion.py` and
-`tests/jit/superinstruction_semantics.py`.
+`tests/jit/superinstruction_semantics.py`. The register-frontend C tests check
+the emitted opcodes before execution and after resetting adaptive state.
+
+In 21 alternating runs against the previous release builds, JIT medians were
+119.756 -> 119.028 ms for `loop_4`, 29.419 -> 29.352 ms for `dict_iteration`,
+8.633 -> 8.659 ms for `sequence_iteration`, 5.613 -> 5.592 ms for `tuple_index`,
+and 6.785 -> 6.793 ms for `numeric_redundancy`. Interpreter-only medians were
+139.854 -> 139.706, 63.160 -> 63.829, 62.891 -> 62.593, 36.515 -> 36.385,
+and 63.958 -> 62.279 ms respectively. These measurements do not show a clear
+speedup from static selection.
 
 For the non-adjacent iterator change, 25 alternating interpreter-only runs
 against the immediately preceding build gave medians of 140.715 -> 141.019 ms

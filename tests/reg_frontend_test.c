@@ -786,8 +786,78 @@ static bool enable_iter_trace(int argc, py_Ref argv) {
     return true;
 }
 
+static RegCode* frontend_code(const char* name) {
+    py_Ref value = py_getglobal(py_name(name));
+    CHECK(value != NULL && value->type == tp_function);
+    RegCode* code = RegVM__ensure_code(((Function*)py_touserdata(value))->decl);
+    CHECK(code != NULL);
+    return code;
+}
+
+static int count_opcode(const RegCode* code, RegOpcode op) {
+    int count = 0;
+    for(int pc = 0; pc < code->code.length; pc++)
+        count += RBC_OP(c11__getitem(RegBytecode, &code->code, pc)) == op;
+    return count;
+}
+
+static void test_static_frontend_fusions(void) {
+    CHECK(py_exec(
+        "def frontend_iter(items):\n"
+        "    total = 0\n"
+        "    for left, right in items:\n"
+        "        total += left + right\n"
+        "    return total\n"
+        "def frontend_subscript(items, index): return items[index] + 1\n"
+        "def frontend_prep(items, index): return items[index] + 12345\n"
+        "def frontend_power(items, index): return items[index] ** 123\n"
+        "def frontend_nested(items, index, value): return items[index] + (value + 12345)\n"
+        "def frontend_call(items, index, function): return items[index] + function()\n"
+        "def frontend_commit(items):\n"
+        "    items[0] += 1\n"
+        "    return items[0]\n",
+        "<static-fusion-test>", EXEC_MODE, NULL));
+    RegCode* iter = frontend_code("frontend_iter");
+    RegCode* subscript = frontend_code("frontend_subscript");
+    RegCode* prep = frontend_code("frontend_prep");
+    RegCode* power = frontend_code("frontend_power");
+    RegCode* nested = frontend_code("frontend_nested");
+    RegCode* call = frontend_code("frontend_call");
+    RegCode* commit = frontend_code("frontend_commit");
+    CHECK(count_opcode(iter, RBC_FOR_UNPACK) == 1);
+    CHECK(count_opcode(subscript, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(count_opcode(prep, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(count_opcode(power, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(count_opcode(nested, RBC_LOAD_SUBSCR_OP) == 0);
+    CHECK(count_opcode(call, RBC_LOAD_SUBSCR_OP) == 0);
+    CHECK(count_opcode(commit, RBC_LOAD_SUBSCR_OP) == 0);
+    CHECK(py_exec("assert frontend_iter({1: 2}.items()) == 3\n",
+                  "<static-fusion-test>", EXEC_MODE, NULL));
+    CHECK(count_opcode(iter, RBC_FOR_DICT_UNPACK) == 1);
+    RegCode__reset_runtime(iter);
+    RegCode__reset_runtime(subscript);
+    RegCode__reset_runtime(prep);
+    RegCode__reset_runtime(power);
+    CHECK(count_opcode(iter, RBC_FOR_UNPACK) == 1);
+    CHECK(count_opcode(subscript, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(count_opcode(prep, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(count_opcode(power, RBC_LOAD_SUBSCR_OP) == 1);
+    CHECK(py_exec(
+        "assert frontend_iter([(1, 2), [3, 4]]) == 10\n"
+        "assert frontend_subscript([4], 0) == 5\n"
+        "assert frontend_subscript([2.5], 0) == 3.5\n"
+        "assert frontend_prep([5], 0) == 12350\n"
+        "assert frontend_power([1], 0) == 1\n"
+        "assert frontend_nested([5], 0, 4) == 12354\n"
+        "assert frontend_call([2], 0, lambda: 3) == 5\n"
+        "values = [1]\n"
+        "assert frontend_commit(values) == 2 and values == [2]\n",
+        "<static-fusion-test>", EXEC_MODE, NULL));
+}
+
 static void test_nonadjacent_iter_unpack(void) {
     py_initialize();
+    test_static_frontend_fusions();
     CHECK(py_exec("def iter_copy_interp(items): return 0\n"
                   "def iter_copy_jit(items): return 0\n"
                   "def iter_prep_jit(items): return 'prepared'\n"

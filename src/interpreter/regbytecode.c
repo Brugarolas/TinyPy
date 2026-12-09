@@ -1,4 +1,5 @@
 #include "tinypy/interpreter/regbytecode.h"
+#include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/regprofile.h"
 
 #include "tinypy/common/utils.h"
@@ -2321,12 +2322,24 @@ static RegOpcode adaptive_base_opcode(RegOpcode op) {
     }
 }
 
-static void specialize_nonadjacent_iter_unpack(RegCode* code) {
+static uint32_t specialize_static_fusions(RegCode* code) {
+    uint32_t count = 0;
     for(int32_t pc = 0; pc < code->code.length; pc++) {
         RegBytecode* word = c11__at(RegBytecode, &code->code, pc);
-        if(RBC_OP(*word) == RBC_FOR_ITER && RegCode__iter_unpack_offset(code, pc) > 1)
+        const RegOpcode op = RBC_OP(*word);
+        if(op == RBC_FOR_ITER && RegCode__iter_unpack_offset(code, pc) > 0) {
             *word = (*word & ~UINT32_C(0xFF)) | (uint32_t)RBC_FOR_UNPACK;
+            count++;
+        } else if(op == RBC_LOAD_SUBSCR) {
+            const RegBytecode* words = (const RegBytecode*)code->code.data;
+            const int offset = reg_subscr_binary_offset(words, code->code.length, pc + 1, RBC_A(*word));
+            if(offset >= 0 && !reg_binary_feeds_commit(words, code->code.length, pc + 1 + offset)) {
+                *word = (*word & ~UINT32_C(0xFF)) | (uint32_t)RBC_LOAD_SUBSCR_OP;
+                count++;
+            }
+        }
     }
+    return count;
 }
 
 void RegCode__reset_runtime(RegCode* code) {
@@ -2337,7 +2350,7 @@ void RegCode__reset_runtime(RegCode* code) {
         RegOpcode base = adaptive_base_opcode(op);
         if(base != op) words[pc] = (words[pc] & ~UINT32_C(0xFF)) | (uint32_t)base;
     }
-    specialize_nonadjacent_iter_unpack(code);
+    (void)specialize_static_fusions(code);
     init_runtime_sites(code);
 }
 
@@ -2353,7 +2366,7 @@ bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError
     optimize_superinstructions(code);
     invert_branches_over_jumps(code);
     compact_nops(code);
-    specialize_nonadjacent_iter_unpack(code);
+    code->superinstruction_count += specialize_static_fusions(code);
     if(!RegCode__verify(code, co, error)) return false;
     code->trivial_return = 0;
     if(code->code.length > 0) {
