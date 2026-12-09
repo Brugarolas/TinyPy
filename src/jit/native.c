@@ -96,6 +96,7 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 /* GUARDED_REG immediate of a type_version check (canonical methods assumed). */
 #define TINYJIT_VERSION_CHECK 0x10002u
 #define TINYJIT_EFFECT_SITE UINT64_C(0x544a495445464654)
+#define TINYJIT_TRUTH_SITE UINT64_C(0x544a495454525448)
 #define TINYJIT_INLINE_SITE UINT64_C(0x544a4954494e4c4e)
 #define TINYJIT_MIR_INLINE_REGS 16
 #define TINYJIT_INLINE_OBJECTS 4
@@ -225,11 +226,7 @@ enum {
 static int64_t tinyjit_phase_ns[PHASE__COUNT];
 static bool optimize_mir(JitRegion* region, char* reason, uint32_t reason_size) {
     const int64_t t0 = time_monotonic_ns();
-    JitOptimizer optimizer;
-    jit_optimizer_init(&optimizer);
-    jit_optimizer_add_default_pipeline(&optimizer);
-    const bool ok = jit_optimizer_run(&optimizer, region, reason, reason_size);
-    jit_optimizer_destroy(&optimizer);
+    const bool ok = jit_optimizer_run_default(region, reason, reason_size);
     tinyjit_phase_ns[PHASE_OPTIMIZE] += time_monotonic_ns() - t0;
     return ok;
 }
@@ -410,7 +407,8 @@ static void jit_trace(const FuncDecl* decl, const char* fmt, ...) {
 /* ------------------------------------------------------------------------ */
 
 static bool is_arith_i8(RegOpcode op) {
-    return op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8;
+    return op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8 ||
+           op == RBC_ADD_I8_COMMIT || op == RBC_SUB_I8_COMMIT || op == RBC_MUL_I8_COMMIT;
 }
 
 static bool is_compare_i8(RegOpcode op) {
@@ -430,9 +428,9 @@ static bool is_compare(RegOpcode op) {
 /* Integer operations lowered into LIR islands (comparisons excluded). */
 static JitLirOpcode int_binary_lir(RegOpcode op) {
     switch(op) {
-        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: case RBC_ADD_I8: return JIT_LIR_ADD_I64;
-        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: case RBC_SUB_I8: return JIT_LIR_SUB_I64;
-        case RBC_MUL: case RBC_MUL_INT: case RBC_MUL_NUM: case RBC_MUL_I8: return JIT_LIR_MUL_I64;
+        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: case RBC_ADD_I8: case RBC_ADD_I8_COMMIT: return JIT_LIR_ADD_I64;
+        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: case RBC_SUB_I8: case RBC_SUB_I8_COMMIT: return JIT_LIR_SUB_I64;
+        case RBC_MUL: case RBC_MUL_INT: case RBC_MUL_NUM: case RBC_MUL_I8: case RBC_MUL_I8_COMMIT: return JIT_LIR_MUL_I64;
         case RBC_FLOORDIV: return JIT_LIR_DIV_I64;
         case RBC_MOD: return JIT_LIR_MOD_I64;
         case RBC_BITAND: return JIT_LIR_AND_I64;
@@ -448,6 +446,11 @@ static bool is_island_op(RegOpcode op) {
     return int_binary_lir(op) != JIT_LIR__COUNT || is_compare(op);
 }
 
+static bool is_subscript_arithmetic(RegOpcode op) {
+    return (op >= RBC_ADD && op <= RBC_MATMUL) ||
+           (op >= RBC_ADD_INT && op <= RBC_MUL_NUM) || is_arith_i8(op);
+}
+
 static bool is_range_iteration(RegOpcode op) {
     return op == RBC_FOR_ITER || op == RBC_FOR_RANGE;
 }
@@ -455,7 +458,7 @@ static bool is_range_iteration(RegOpcode op) {
 /* Container iteration: a RegVM helper advances the iterator, native code branches. */
 static bool is_iter_helper_op(RegOpcode op) {
     switch(op) {
-        case RBC_FOR_LIST: case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_STR:
+        case RBC_FOR_LIST: case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_STR:
         case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D:
             return true;
         default: return false;
@@ -466,8 +469,9 @@ static bool is_iter_helper_op(RegOpcode op) {
 static bool is_helper_op(RegOpcode op) {
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC:
-        case RBC_POW: case RBC_INVERT: case RBC_UNPACK_EX:
-        case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR: case RBC_UNPACK_SEQUENCE:
+        case RBC_POW: case RBC_MATMUL: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:
+        case RBC_STORE_SUBSCR: case RBC_UNPACK_SEQUENCE:
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST:
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
         case RBC_GET_ITER: case RBC_BUILD_DICT: case RBC_DICT_ADD: case RBC_LIST_APPEND:
@@ -502,12 +506,12 @@ static bool is_native_work(RegOpcode op) {
 /* Opcodes executed natively through the interpreter's own inline caches. */
 static bool is_cached_op(RegOpcode op) {
     switch(op) {
-        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
         case RBC_STORE_GLOBAL:
-        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
         case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
-        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
             return true;
         default: return false;
     }
@@ -546,9 +550,9 @@ static bool profile_expects_int(const RegCode* code, int pc, RegOpcode op) {
 
 static JitLirOpcode float_binary_lir(RegOpcode op) {
     switch(op) {
-        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: case RBC_ADD_I8: return JIT_LIR_ADD_F64;
-        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: case RBC_SUB_I8: return JIT_LIR_SUB_F64;
-        case RBC_MUL: case RBC_MUL_INT: case RBC_MUL_NUM: case RBC_MUL_I8: return JIT_LIR_MUL_F64;
+        case RBC_ADD: case RBC_ADD_INT: case RBC_ADD_NUM: case RBC_ADD_I8: case RBC_ADD_I8_COMMIT: return JIT_LIR_ADD_F64;
+        case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: case RBC_SUB_I8: case RBC_SUB_I8_COMMIT: return JIT_LIR_SUB_F64;
+        case RBC_MUL: case RBC_MUL_INT: case RBC_MUL_NUM: case RBC_MUL_I8: case RBC_MUL_I8_COMMIT: return JIT_LIR_MUL_F64;
         case RBC_TRUEDIV: return JIT_LIR_DIV_F64;
         default: return is_compare(op) ? JIT_LIR_CMP_F64 : JIT_LIR__COUNT;
     }
@@ -597,16 +601,18 @@ static bool is_boolean_result(RegOpcode op) {
 
 static JitOpcode effect_site_opcode(RegOpcode op) {
     switch(op) {
-        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: return JIT_OP_LOAD_GLOBAL;
-        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: return JIT_OP_LOAD_NONLOCAL;
+        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC: return JIT_OP_LOAD_GLOBAL;
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC: return JIT_OP_LOAD_NONLOCAL;
         case RBC_STORE_GLOBAL: return JIT_OP_STORE_GLOBAL;
-        case RBC_LOAD_SUBSCR: return JIT_OP_LOAD_SUBSCR;
+        case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: return JIT_OP_LOAD_SUBSCR;
         case RBC_STORE_SUBSCR: case RBC_LIST_APPEND: case RBC_DICT_ADD:
             return JIT_OP_STORE_SUBSCR;
-        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: return JIT_OP_LOAD_ATTR;
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+            return JIT_OP_LOAD_ATTR;
         case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: return JIT_OP_STORE_ATTR;
-        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: return JIT_OP_LOAD_METHOD;
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC: return JIT_OP_LOAD_METHOD;
         case RBC_CALL: case RBC_CALL_IC: return JIT_OP_CALL_HELPER;
+        case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: return JIT_OP_CALL_HELPER;
         default: return JIT_OP_NOP;
     }
 }
@@ -614,7 +620,8 @@ static JitOpcode effect_site_opcode(RegOpcode op) {
 static int global_update_end(const RegCode* code, int pc) {
     const RegBytecode load = c11__getitem(RegBytecode, &code->code, pc);
     const RegOpcode op = RBC_OP(load);
-    if(op != RBC_LOAD_GLOBAL && op != RBC_LOAD_GLOBAL_IC) return -1;
+    if(op != RBC_LOAD_GLOBAL && op != RBC_LOAD_GLOBAL_IC &&
+       op != RBC_LOAD_NONLOCAL && op != RBC_LOAD_NONLOCAL_IC) return -1;
     int arith_pc = pc + 1;
     while(arith_pc < code->code.length &&
           RBC_OP(c11__getitem(RegBytecode, &code->code, arith_pc)) == RBC_NOP)
@@ -636,9 +643,7 @@ static bool island_effect_site(const RegCode* code, const uint8_t* kind,
        (kind[pc] != TINYJIT_SITE_NATIVE && kind[pc] != TINYJIT_SITE_HELPER))
         return false;
     const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
-    if(op == RBC_LOAD_GLOBAL || op == RBC_LOAD_GLOBAL_IC) {
-        if(global_update_end(code, pc) >= 0) return false;
-    } else if(op == RBC_STORE_GLOBAL) {
+    if(op == RBC_STORE_GLOBAL) {
         int start = pc - 2;
         while(start >= 0 && RBC_OP(c11__getitem(RegBytecode, &code->code, start)) == RBC_NOP) start--;
         if(start >= 0 && global_update_end(code, start) == pc) return false;
@@ -667,7 +672,8 @@ static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) 
        ((op != RBC_FLOORDIV && op != RBC_MOD) || pk_number_divmod_native(op == RBC_MOD)))
         return TINYJIT_SITE_FLOAT_ISLAND;
     if(op == RBC_TRUEDIV) return TINYJIT_SITE_HELPER;
-    if(op == RBC_LOAD_SUBSCR || op == RBC_STORE_SUBSCR) return TINYJIT_SITE_NATIVE;
+    if(op == RBC_LOAD_SUBSCR || op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_SUBSCR_BRANCH ||
+       op == RBC_STORE_SUBSCR) return TINYJIT_SITE_NATIVE;
     if(op == RBC_INVERT || op == RBC_UNPACK_SEQUENCE || op == RBC_LIST_APPEND || op == RBC_DICT_ADD)
         return TINYJIT_SITE_NATIVE;
     if(is_island_op(op)) {
@@ -1064,14 +1070,16 @@ static bool temp_read_later(const RegCode* code, const bool* entry, int pc, unsi
                     break;
                 case RBC_LOAD_I16: case RBC_LOAD_CONST: case RBC_LOAD_BOOL:
                 case RBC_LOAD_NONE: case RBC_LOAD_NIL:
-                case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
+                case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+                case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
                     writes = a == reg;
                     break;
-                case RBC_LOAD_SUBSCR:
+                case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:
                     reads = b == reg || c == reg;
                     writes = a == reg;
                     break;
-                case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: /* reads and replaces A */
+                case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC:
+                case RBC_LOAD_ATTR_BRANCH_IC: /* reads and replaces A */
                 case RBC_STORE_GLOBAL: case RBC_CHECK_BOUND:
                     reads = a == reg;
                     break;
@@ -1278,6 +1286,61 @@ static JitValueId mir_inline_body(IslandBuilder* ib, const MirInlinePlan* plan) 
 
 static bool allocate_island_lir(TinyJitIsland* island, int first);
 
+static bool build_truth_island(TinyJitIsland* island, const RegCode* code, int first) {
+    const RegBytecode load = c11__getitem(RegBytecode, &code->code, first);
+    const RegBytecode branch = c11__getitem(RegBytecode, &code->code, first + 1);
+    const RegOpcode op = RBC_OP(branch);
+    island->first_pc = first;
+    island->last_pc = first + 2;
+    JitRegion region;
+    jit_region_init(&region, JIT_REGION_FUNCTION, code, first, -1);
+    const JitBlockId entry = jit_region_add_block(&region, 1u, JIT_BLOCK_ENTRY);
+    const JitBlockId taken = jit_region_add_block(&region, 1u, 0);
+    const JitBlockId fallthrough = jit_region_add_block(&region, 1u, 0);
+    region.entry_block = entry;
+    JitBuilder builder;
+    jit_builder_init(&builder, &region, entry);
+    jit_builder_set_source(&builder, first, -1);
+    JitImmediate effect_marker = {.u64 = TINYJIT_EFFECT_SITE};
+    JitInstId effect = jit_builder_emit(&builder, effect_site_opcode(RBC_OP(load)),
+                                        jit_type_unknown(JIT_TYPE_VOID), NULL, 0, effect_marker,
+                                        (uint32_t)RBC_OP(load));
+    jit_region_inst(&region, effect)->effects |= JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_CALL |
+                                                  JIT_EFFECT_RAISE | JIT_EFFECT_BARRIER;
+    jit_builder_set_source(&builder, first + 1, -1);
+    JitImmediate truth_marker = {.u64 = TINYJIT_TRUTH_SITE};
+    const JitValueId truth = jit_builder_emit_value(&builder, JIT_OP_CALL_HELPER,
+        jit_type_exact(JIT_TYPE_BOOL, JIT_KNOWN_BOOL), NULL, 0, truth_marker, RBC_A(branch));
+    jit_builder_branch(&builder, truth, op == RBC_JUMP_IF_TRUE ? taken : fallthrough,
+                       op == RBC_JUMP_IF_TRUE ? fallthrough : taken);
+    JitImmediate zero = {0};
+    jit_builder_set_block(&builder, taken);
+    jit_builder_emit(&builder, JIT_OP_RETURN, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, zero,
+                     (uint32_t)(first + 1 + RBC_SBX(branch)) + 1u);
+    jit_builder_set_block(&builder, fallthrough);
+    jit_builder_emit(&builder, JIT_OP_RETURN, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, zero,
+                     (uint32_t)(first + 2) + 1u);
+    char reason[256];
+    jit_region_rebuild_cfg(&region);
+    bool ok = optimize_mir(&region, reason, sizeof(reason));
+    if(!ok) {
+        jit_trace(NULL, "MIR truth pc=%d optimization failed: %s", first, reason);
+    } else {
+        JitBackendError error;
+        ok = lower_mir(&region, &island->lir, &error);
+        if(!ok) jit_trace(NULL, "MIR truth pc=%d lowering failed: %s", first, error.message);
+    }
+    jit_region_destroy(&region);
+    if(!ok) return false;
+    jit_trace(NULL, "MIR pc=%d..%d fused load/truth/branch", first, first + 2);
+    if(!allocate_island_lir(island, first)) return false;
+    if(jit_trace_enabled() && getenv("TINYPY_JIT_TRACE_LIR") != NULL) {
+        jit_lir_dump(&island->lir, NULL, NULL);
+        fflush(stdout);
+    }
+    return true;
+}
+
 /* Operations whose guard can fail after their inputs were checked. */
 static bool mir_op_can_exit(JitOpcode op) {
     switch(op) {
@@ -1306,7 +1369,7 @@ static bool mir_op_can_raise(JitOpcode op) {
  * stub performs before the interpreter resumes, so the state the interpreter
  * sees is still exactly the unoptimized one.
  */
-static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const bool* entry,
+static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const CodeObject* source, const bool* entry,
                              const uint8_t* kind, const JitEaResult* ea,
                              int first, int last, bool floating) {
     island->first_pc = first;
@@ -1344,7 +1407,11 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
         unsigned dst = RBC_A(word), lhs = RBC_B(word), rhs = RBC_C(word);
         jit_builder_set_source(&builder, pc, -1);
         if(op == RBC_NOP) continue;
-        if(island_effect_site(code, kind, ea, pc)) {
+        const bool subscript_binary_helper = pc > first &&
+            RBC_OP(c11__getitem(RegBytecode, &code->code, first)) == RBC_LOAD_SUBSCR_OP &&
+            kind[pc] == TINYJIT_SITE_HELPER && is_subscript_arithmetic(op) &&
+            RegVM__jit_step_fn(op) != NULL;
+        if(island_effect_site(code, kind, ea, pc) || subscript_binary_helper) {
             for(unsigned reg = 0; reg < (unsigned)code->nregs; reg++) {
                 island_flush(ib, reg);
                 cache[reg] = JIT_INVALID_VALUE;
@@ -1376,17 +1443,36 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
                 continue;
             }
             JitImmediate marker = {.u64 = TINYJIT_EFFECT_SITE};
-            JitInstId effect = jit_builder_emit(&builder, effect_site_opcode(op), jit_type_unknown(JIT_TYPE_VOID),
+            JitOpcode effect_op = subscript_binary_helper ? JIT_OP_CALL_HELPER : effect_site_opcode(op);
+            JitInstId effect = jit_builder_emit(&builder, effect_op, jit_type_unknown(JIT_TYPE_VOID),
                                                 NULL, 0, marker, (uint32_t)op);
             jit_region_inst(&region, effect)->effects |= JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_CALL |
                                                          JIT_EFFECT_RAISE | JIT_EFFECT_BARRIER;
-            jit_trace(NULL, "MIR pc=%d effect=%s", pc, RegOpcode__name(op));
+            if(jit_trace_enabled()) jit_trace(NULL, "MIR pc=%d effect=%s", pc, RegOpcode__name(op));
             continue;
         }
-        if(op == RBC_LOAD_I16 && !floating) {
-            cache[dst] = jit_builder_const_i64(&builder, RBC_SBX(word));
-            cache_types[dst] = tp_int;
-            island_write(ib, cache[dst], dst, 0);
+        if(op == RBC_LOAD_I16 || op == RBC_LOAD_CONST) {
+            py_Type constant_type = tp_int;
+            int64_t integer = RBC_SBX(word);
+            double real = 0;
+            if(op == RBC_LOAD_CONST) {
+                if(RBC_BX(word) >= source->consts.length) goto mir_done;
+                const py_TValue* constant = c11__at(py_TValue, &source->consts, RBC_BX(word));
+                constant_type = constant->type;
+                if(constant_type == tp_int) integer = constant->_i64;
+                else if(constant_type == tp_float) real = constant->_f64;
+                else goto mir_done;
+            }
+            JitValueId value = constant_type == tp_int ? jit_builder_const_i64(&builder, integer)
+                                                       : jit_builder_const_f64(&builder, real);
+            island_write(ib, value, dst, constant_type == tp_int ? 0u : 2u);
+            if((constant_type == tp_float) == floating) {
+                cache[dst] = value;
+                cache_types[dst] = constant_type;
+            } else {
+                cache[dst] = JIT_INVALID_VALUE;
+                cache_types[dst] = 0;
+            }
             continue;
         }
         if(op == RBC_LOAD_NIL) {
@@ -1493,10 +1579,12 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const b
             jit_trace(NULL, "MIR pc=%d optimization failed: %s", first, reason);
             goto mir_done;
         }
-        unsigned remaining = 0;
-        c11__foreach(JitInst, &region.insts, inst) if(!inst->removed) remaining++;
-        jit_trace(NULL, "MIR pc=%d..%d: %d -> %u instructions, %u deferred writes", first, last,
-                  region.insts.length, remaining, ib->deferred);
+        if(jit_trace_enabled()) {
+            unsigned remaining = 0;
+            c11__foreach(JitInst, &region.insts, inst) if(!inst->removed) remaining++;
+            jit_trace(NULL, "MIR pc=%d..%d: %d -> %u instructions, %u deferred writes", first, last,
+                      region.insts.length, remaining, ib->deferred);
+        }
         JitBackendError error;
         built = lower_mir(&region, &island->lir, &error);
         if(!built) jit_trace(NULL, "MIR pc=%d lowering failed: %s", first, error.message);
@@ -1758,7 +1846,7 @@ static int branch_targets(const RegCode* code, int pc, int targets[2]) {
     const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
     switch(RBC_OP(inst)) {
         case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
-        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_RANGE: case RBC_FOR_STR:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE: case RBC_FOR_STR:
         case RBC_JUMP: case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
         case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
         case RBC_SHORTCUT_IF_FALSE_OR_POP: case RBC_JUMP_IF_NOT_MATCH:
@@ -1950,6 +2038,7 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
             last = pc + width;
             gap = 0;
         } else if(!holes || ++gap > TINYJIT_REGION_MAX_GAP || is_region_for(op) || op == RBC_FOR_DICT ||
+                  op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK ||
                   op == RBC_FOR_STR || op == RBC_FOR_GENERATOR || op == RBC_FOR_ARRAY2D) {
             break;
         }
@@ -3278,12 +3367,14 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
             island->exit_offset = (uint32_t*)rb->exit_offset.data;
             c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
             c11_vector__ctor(&rb->exit_offset, sizeof(uint32_t));
-            int inner = 0;
-            for(int b = 1; b < rb->block_count; b++) inner += rb->inner_header[b] ? 1 : 0;
-            jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d inner loops, %d side entries, %u hoisted checks, "
-                            "%u carried raw, %u deferred writes",
-                      first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", inner, rb->side_count,
-                      rb->hoisted, rb->carried, rb->deferred);
+            if(jit_trace_enabled()) {
+                int inner = 0;
+                for(int b = 1; b < rb->block_count; b++) inner += rb->inner_header[b] ? 1 : 0;
+                jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d inner loops, %d side entries, %u hoisted checks, "
+                                "%u carried raw, %u deferred writes",
+                          first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", inner, rb->side_count,
+                          rb->hoisted, rb->carried, rb->deferred);
+            }
             *last = rb->last;
             stored = true;
         }
@@ -3388,7 +3479,7 @@ static bool try_region(TinyJitIsland* island, const RegCode* code, const CodeObj
 }
 
 static bool add_region_effect_islands(TinyJitIsland* islands, int parent_index, int* count,
-                                      const RegCode* code, const bool* entry, const uint8_t* kind,
+                                      const RegCode* code, const CodeObject* source, const bool* entry, const uint8_t* kind,
                                       const JitEaResult* ea, uint32_t* max_stack, uint32_t* colored,
                                       uint32_t* spilled, uint32_t* lir_instructions) {
     const TinyJitIsland* parent = &islands[parent_index];
@@ -3396,7 +3487,7 @@ static bool add_region_effect_islands(TinyJitIsland* islands, int parent_index, 
     for(int pc = parent->first_pc + 1; pc < parent->last_pc; pc++) {
         if(parent->member[pc - parent->first_pc] || !island_effect_site(code, kind, ea, pc)) continue;
         TinyJitIsland* island = &islands[*count];
-        if(!build_lir_island(island, code, entry, kind, ea, pc, pc + 1, false)) return false;
+        if(!build_lir_island(island, code, source, entry, kind, ea, pc, pc + 1, false)) return false;
         island->hole_island = true;
         *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
         *colored += island->physical_vregs;
@@ -3434,7 +3525,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
             *colored += island->physical_vregs;
             *spilled += island->stats.spilled_vregs;
             *lir_instructions += lir_instruction_count(&island->lir);
-            if(!add_region_effect_islands(islands, count - 1, &count, code, entry, kind, ea,
+            if(!add_region_effect_islands(islands, count - 1, &count, code, source, entry, kind, ea,
                                           max_stack, colored, spilled, lir_instructions)) {
                 free_lir_islands(islands, count + 1);
                 free(loop_targets);
@@ -3450,7 +3541,113 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         }
         if(island_effect_site(code, kind, ea, pc)) {
             TinyJitIsland* island = &islands[count];
-            if(!build_lir_island(island, code, entry, kind, ea, pc, pc + 1, false)) {
+            if((op == RBC_LOAD_ATTR_BRANCH_IC || op == RBC_LOAD_SUBSCR_BRANCH) &&
+               pc + 1 < code->code.length && !entry[pc + 1]) {
+                const RegBytecode branch = c11__getitem(RegBytecode, &code->code, pc + 1);
+                const RegOpcode branch_op = RBC_OP(branch);
+                if((branch_op == RBC_JUMP_IF_TRUE || branch_op == RBC_JUMP_IF_FALSE) &&
+                   RBC_A(branch) == RBC_A(c11__getitem(RegBytecode, &code->code, pc))) {
+                    if(!build_truth_island(island, code, pc)) {
+                        free_lir_islands(islands, count + 1);
+                        free(loop_targets);
+                        return false;
+                    }
+                    *max_stack = *max_stack > island->lir.local_stack_size
+                                     ? *max_stack : island->lir.local_stack_size;
+                    *colored += island->physical_vregs;
+                    *spilled += island->stats.spilled_vregs;
+                    *lir_instructions += lir_instruction_count(&island->lir);
+                    count++;
+                    pc += 2;
+                    floor = pc;
+                    continue;
+                }
+            }
+            int last = pc + 1;
+            bool floating = false;
+            if((op == RBC_LOAD_GLOBAL || op == RBC_LOAD_GLOBAL_IC ||
+                op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC) &&
+               global_update_end(code, pc) == pc + 2 && !entry[pc + 1] &&
+               kind[pc + 1] == TINYJIT_SITE_ISLAND)
+                last++;
+            if((op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_ATTR_OP_IC) &&
+               pc + 1 < code->code.length && !entry[pc + 1] &&
+               (kind[pc + 1] == TINYJIT_SITE_ISLAND ||
+                kind[pc + 1] == TINYJIT_SITE_FLOAT_ISLAND ||
+                (op == RBC_LOAD_SUBSCR_OP && kind[pc + 1] == TINYJIT_SITE_HELPER &&
+                 RegVM__jit_step_fn(RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1))) != NULL))) {
+                const RegBytecode arithmetic = c11__getitem(RegBytecode, &code->code, pc + 1);
+                const unsigned result = RBC_A(c11__getitem(RegBytecode, &code->code, pc));
+                const bool uses_result = RBC_B(arithmetic) == result ||
+                    (!is_arith_i8(RBC_OP(arithmetic)) && RBC_C(arithmetic) == result);
+                const bool attr_return = pc + 2 < code->code.length &&
+                    RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_RETURN;
+                if(uses_result && (op == RBC_LOAD_ATTR_OP_IC ? attr_return
+                                   : is_subscript_arithmetic(RBC_OP(arithmetic)))) {
+                    last++;
+                    floating = kind[pc + 1] == TINYJIT_SITE_FLOAT_ISLAND;
+                }
+            }
+            if(op == RBC_LOAD_SUBSCR_OP && last == pc + 1 && pc + 2 < code->code.length &&
+               !entry[pc + 1] && !entry[pc + 2] &&
+               (ea->materialize == NULL || (!ea->materialize[pc + 1] && !ea->materialize[pc + 2]))) {
+                const RegBytecode load = c11__getitem(RegBytecode, &code->code, pc);
+                const RegBytecode prep = c11__getitem(RegBytecode, &code->code, pc + 1);
+                const RegBytecode arithmetic = c11__getitem(RegBytecode, &code->code, pc + 2);
+                const RegOpcode prep_op = RBC_OP(prep), arith_op = RBC_OP(arithmetic);
+                bool supported_prep = prep_op == RBC_MOVE || prep_op == RBC_LOAD_I16;
+                if(prep_op == RBC_LOAD_CONST && RBC_BX(prep) < (uint32_t)source->consts.length) {
+                    const py_Type t = c11__at(py_TValue, &source->consts, RBC_BX(prep))->type;
+                    supported_prep = t == tp_int || t == tp_float;
+                }
+                const bool uses_result = RBC_B(arithmetic) == RBC_A(load) ||
+                    (!is_arith_i8(arith_op) && RBC_C(arithmetic) == RBC_A(load));
+                const bool numeric = kind[pc + 2] == TINYJIT_SITE_ISLAND ||
+                                     kind[pc + 2] == TINYJIT_SITE_FLOAT_ISLAND;
+                const bool helper = kind[pc + 2] == TINYJIT_SITE_HELPER &&
+                                    RegVM__jit_step_fn(arith_op) != NULL;
+                if(supported_prep && RBC_A(prep) != RBC_A(load) &&
+                   is_subscript_arithmetic(arith_op) && uses_result && (numeric || helper)) {
+                    last = pc + 3;
+                    floating = kind[pc + 2] == TINYJIT_SITE_FLOAT_ISLAND;
+                }
+            }
+            if(op == RBC_LOAD_SUBSCR && last == pc + 1) {
+                const unsigned result = RBC_A(c11__getitem(RegBytecode, &code->code, pc));
+                bool intermediate_arithmetic = false;
+                for(int next = pc + 1; next < code->code.length && next <= pc + 4; next++) {
+                    if(entry[next] || (ea->materialize != NULL && ea->materialize[next])) break;
+                    const RegBytecode word = c11__getitem(RegBytecode, &code->code, next);
+                    const RegOpcode next_op = RBC_OP(word);
+                    if(next_op == RBC_NOP) continue;
+                    if(next_op == RBC_MOVE || next_op == RBC_LOAD_I16) {
+                        if(RBC_A(word) == result) break;
+                        continue;
+                    }
+                    if(kind[next] != TINYJIT_SITE_ISLAND || !is_subscript_arithmetic(next_op)) break;
+                    const bool uses_result = RBC_B(word) == result ||
+                        (!is_arith_i8(next_op) && RBC_C(word) == result);
+                    if(uses_result) {
+                        if(intermediate_arithmetic) last = next + 1;
+                        break;
+                    }
+                    if(RBC_A(word) == result) break;
+                    intermediate_arithmetic = true;
+                }
+            }
+            if(op == RBC_LOAD_METHOD_CALL_IC && pc + 1 < code->code.length && !entry[pc + 1] &&
+               (RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_CALL ||
+                RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_CALL_IC) &&
+               kind[pc + 1] == TINYJIT_SITE_HELPER)
+                last++;
+            if((op == RBC_LOAD_GLOBAL_CALL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC) &&
+               pc + 2 < code->code.length && !entry[pc + 1] && !entry[pc + 2] &&
+               RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_LOAD_NIL &&
+               (RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_CALL ||
+                RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_CALL_IC) &&
+               kind[pc + 2] == TINYJIT_SITE_HELPER)
+                last += 2;
+            if(!build_lir_island(island, code, source, entry, kind, ea, pc, last, floating)) {
                 free_lir_islands(islands, count + 1);
                 free(loop_targets);
                 return false;
@@ -3460,7 +3657,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
             *spilled += island->stats.spilled_vregs;
             *lir_instructions += lir_instruction_count(&island->lir);
             count++;
-            pc++;
+            pc = last;
             floor = pc;
             continue;
         }
@@ -3485,7 +3682,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
             *colored += island->physical_vregs;
             *spilled += island->stats.spilled_vregs;
             *lir_instructions += lir_instruction_count(&island->lir);
-            if(!add_region_effect_islands(islands, count - 1, &count, code, entry, kind, ea,
+            if(!add_region_effect_islands(islands, count - 1, &count, code, source, entry, kind, ea,
                                           max_stack, colored, spilled, lir_instructions)) {
                 free_lir_islands(islands, count + 1);
                 free(loop_targets);
@@ -3530,7 +3727,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                   (ea->virtual_count == 0 && (ea->materialize == NULL || !ea->materialize[pc]))))) break;
         } while(true);
         TinyJitIsland* island = &islands[count];
-        if(!build_lir_island(island, code, entry, kind, ea, first, pc, floating)) {
+        if(!build_lir_island(island, code, source, entry, kind, ea, first, pc, floating)) {
             free_lir_islands(islands, count + 1);
             free(loop_targets);
             return false;
@@ -4023,6 +4220,7 @@ static bool emit_exit_stubs(TinyJitEmitter* out) {
 
 static void emit_branch(TinyJitEmitter* out, int from, int target);
 static bool emit_lir_effect(TinyJitEmitter* out, int pc);
+static void emit_truthy_input(TinyJitEmitter* out, unsigned reg, int pc);
 
 static bool emit_mir_inline_guard(TinyJitEmitter* out, const TinyJitIsland* island, int pc) {
     if(island->inline_decls == NULL) return false;
@@ -4146,6 +4344,12 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             } else if(inst->imm.u64 == TINYJIT_EFFECT_SITE) {
                 if(inst->defs.count != 0 || inst->uses.count != 0 ||
                    !emit_lir_effect(out, pc)) return false;
+            } else if(inst->imm.u64 == TINYJIT_TRUTH_SITE) {
+                if(inst->defs.count != 1 || inst->uses.count != 0) return false;
+                const sljit_s32 dst = lir_phys_reg(defs[0]);
+                if(dst < 0) return false;
+                emit_truthy_input(out, inst->aux, pc);
+                sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_R0, 0);
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITER_NEXT) {
                 if(!emit_region_iter_next(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_FLOORDIV_F64 ||
@@ -4983,8 +5187,8 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
             case RBC_CHECK_BOUND:
                 if(values[a].kind == F_UNKNOWN) return NULL;
                 break;
-            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
                 if(RBC_BX(inst) >= decl->code.names.length) return NULL;
                 /* Only the constructor binding may be read globally. */
                 if(plan.global != NULL) return NULL;
@@ -4992,7 +5196,7 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
                 values[a] = (Value){F_GLOBAL, 0};
                 break;
             case RBC_LOAD_NIL: values[a] = (Value){F_NIL, 0}; break;
-            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: {
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC: {
                 const RegInlineCache* cache = RegProfile__inline_cache(code, pc);
                 if(values[a].kind != F_ARGUMENT || plan.field_count == TINYJIT_FACTORY_FIELDS ||
                    cache == NULL || cache->kind != REG_IC_KIND_ATTR ||
@@ -7398,7 +7602,8 @@ static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, 
         }
         if(!inline_writes_a(op)) continue;
         if(RBC_A(inst) < nregs) written[RBC_A(inst)] = true;
-        if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC) && RBC_A(inst) + 1u < nregs)
+        if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD_CALL_IC) &&
+           RBC_A(inst) + 1u < nregs)
             written[RBC_A(inst) + 1u] = true;
     }
     if(heap_writes) {
@@ -7902,17 +8107,17 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 if(!inline_neg(x, env, a, &value)) return false;
                 break;
             }
-            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
                 if(!inline_reg(x, env, a) || !inline_load_attr(x, env, pc, inst)) return false;
                 break;
             case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
                 if(!inline_store_attr(x, env, pc, inst)) return false;
                 break;
-            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
                 if(!inline_load_method(x, env, pc, inst)) return false;
                 break;
-            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: /* closure-free frames only */
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
                 if(!inline_reg(x, env, a) || !inline_load_global(x, env, pc, inst)) return false;
                 break;
             case RBC_CALL: case RBC_CALL_IC:
@@ -7927,7 +8132,7 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 if(!inline_call(x, env, pc, inst)) return false;
                 pc = 0;
                 continue;
-            case RBC_LOAD_SUBSCR: {
+            case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: {
                 if(!inline_reg(x, env, a) || !inline_reg(x, env, b) || !inline_reg(x, env, d)) return false;
                 const TinyIv list = env->regs[b], index = env->regs[d];
                 bool forwarded = false;
@@ -7997,7 +8202,8 @@ static void inline_receiver_hint(const TinyJitEmitter* out, int pc, unsigned a, 
     for(int p = pc - 1; p >= 0 && !out->entry[p + 1]; p--) {
         const RegBytecode inst = c11__getitem(RegBytecode, &code->code, p);
         const RegOpcode op = RBC_OP(inst);
-        if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC) && RBC_A(inst) == a) {
+        if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD_CALL_IC) &&
+           RBC_A(inst) == a) {
             const uint16_t index = site_cache_index(code, p);
             if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) return;
             const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
@@ -8281,25 +8487,33 @@ static void emit_sequence_iteration(TinyJitEmitter* out, RegBytecode inst, int p
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_iter_unpack_step(TinyJitRun* run, sljit_sw pc) {
-    const int result = RegVM__jit_iter_next_unpack2(run->vm, run->frame, run->code, (int32_t)pc);
+    const int result = RegVM__jit_iter_next_unpack(run->vm, run->frame, run->code, (int32_t)pc);
     run->caches = (RegInlineCache*)run->code->inline_caches.data;
     run->type_version = run->vm->type_version;
     run->helper_calls++;
     return result;
 }
 
-/* FOR_* A then UNPACK_SEQUENCE dst, A + 1, 2 in the same block: one fused helper. */
-static bool can_fuse_iter_unpack(const TinyJitEmitter* out, RegBytecode inst, int pc) {
+/* FOR_* A then an unpack of A + 1 in the same block: one fused helper. */
+static int iter_unpack_offset(const TinyJitEmitter* out, int pc) {
     const RegCode* code = out->code;
+    const int offset = RegCode__iter_unpack_offset(code, pc);
+    if(offset == 0 || out->entry == NULL) return 0;
+    if(offset > 1) {
+        if(out->ea->virtual_count != 0 || pc + offset + 1 >= code->code.length ||
+           (out->covered != NULL && out->covered[pc + offset + 1])) return 0;
+        for(int p = pc + 1; p <= pc + offset; p++) {
+            if(out->entry[p] || (out->covered != NULL && out->covered[p]) ||
+               (out->ea->materialize != NULL && out->ea->materialize[p])) return 0;
+        }
+    }
     /* The unpack may be a helper or a native site; virtual (scalar-replaced)
      * sites keep their own handling. */
-    if(pc + 1 >= code->code.length || out->entry == NULL || out->entry[pc + 1] ||
-       (out->kind[pc + 1] != TINYJIT_SITE_HELPER && out->kind[pc + 1] != TINYJIT_SITE_NATIVE) ||
-       (out->ea != NULL && out->ea->materialize != NULL && out->ea->materialize[pc + 1]))
-        return false;
-    const RegBytecode next = c11__getitem(RegBytecode, &code->code, pc + 1);
-    return RBC_OP(next) == RBC_UNPACK_SEQUENCE && RBC_B(next) == RBC_A(inst) + 1u &&
-           RBC_C(next) == 2 && RBC_A(next) + 1u < code->nregs;
+    if(out->entry[pc + offset] ||
+       (out->kind[pc + offset] != TINYJIT_SITE_HELPER && out->kind[pc + offset] != TINYJIT_SITE_NATIVE) ||
+       (out->ea->materialize != NULL && out->ea->materialize[pc + offset]))
+        return 0;
+    return offset;
 }
 
 static void emit_iter_unpack_helper(TinyJitEmitter* out, RegBytecode inst, int pc) {
@@ -8310,6 +8524,9 @@ static void emit_iter_unpack_helper(TinyJitEmitter* out, RegBytecode inst, int p
                      SLJIT_FUNC_ADDR(tinyjit_iter_unpack_step));
     remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0),
                     pc, TINYJIT_TARGET_ERROR);
+    remember(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 3), pc + 1, true);
+    remember(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 4),
+             pc + RBC_SBX(inst), true);
     emit_conditionally_branch(out, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2,
                               pc, pc + RBC_SBX(inst));
 }
@@ -8682,7 +8899,8 @@ static sljit_sw SLJIT_FUNC tinyjit_dict_lookup(TinyJitRun* run, sljit_sw word) {
     py_TValue* R = run->frame->locals;
     DictEntry* entry;
     if(!pk_dict_lookup_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &entry)) return 0;
-    if(RBC_OP(inst) == RBC_LOAD_SUBSCR) {
+    if(RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
+       RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH) {
         if(entry == NULL) return 0; /* Preserve __missing__ and KeyError. */
         R[RBC_A(inst)] = entry->val;
     } else {
@@ -8792,7 +9010,8 @@ static void emit_is(TinyJitEmitter* out, RegBytecode inst, int pc) {
 
 static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
-    const bool load = RBC_OP(inst) == RBC_LOAD_SUBSCR;
+    const bool load = RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
+                      RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH;
     py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), load ? __getitem__ : __contains__);
     if(method == NULL || method->type != tp_nativefunc ||
        method->_cfunc != (load ? pk_dict__getitem__ : pk_dict__contains__)) {
@@ -9337,7 +9556,8 @@ static void emit_slow_path(TinyJitEmitter* out, int pc) {
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
     out->slow[pc] = sljit_emit_label(c);
     const RegBytecode inst = c11__getitem(RegBytecode, &out->code->code, pc);
-    if(RBC_OP(inst) == RBC_LOAD_SUBSCR) emit_tuple_load(out, inst, pc);
+    if(RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
+       RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH) emit_tuple_load(out, inst, pc);
     else emit_helper_call(out, pc);
     struct sljit_label* after = sljit_emit_label(c);
     if(done == NULL || out->slow[pc] == NULL || after == NULL) {
@@ -9353,27 +9573,51 @@ static bool emit_lir_effect(TinyJitEmitter* out, int pc) {
     if(out->kind[pc] == TINYJIT_SITE_HELPER) {
         if((op == RBC_CALL || op == RBC_CALL_IC) && emit_trivial_call(out, word, pc))
             return !out->failed;
+        if(op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK) {
+            const int offset = iter_unpack_offset(out, pc);
+            if(offset) {
+                const RegBytecode unpack = c11__getitem(RegBytecode, &out->code->code, pc + offset);
+                if(offset == 1 && op == RBC_FOR_DICT_UNPACK && RBC_C(unpack) == 2)
+                    emit_dict_iter_step(out, word, pc, true);
+                else
+                    emit_iter_unpack_helper(out, word, pc);
+                emit_branch(out, pc, pc + offset + 1);
+                if(offset > 1) jit_trace(NULL, "MIR pc=%d fused nonadjacent iterator/unpack", pc);
+            } else {
+                emit_iter_helper(out, word, pc);
+            }
+            return !out->failed;
+        }
         emit_helper_call(out, pc);
         return !out->failed;
     }
     if(out->kind[pc] != TINYJIT_SITE_NATIVE) return false;
     const CodeObject* source = ((const TinyJitCode*)out->target)->source;
     switch(op) {
-        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-            emit_load_global(out, source, word, pc);
+        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+            if(emit_global_update(out, source, word, pc))
+                jit_trace(NULL, "MIR pc=%d fused global update", pc);
+            else
+                emit_load_global(out, source, word, pc);
             break;
-        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
             ic_miss(out, sljit_emit_cmp(out->compiler, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                         RUN_FIELD(has_closure), SLJIT_IMM, 0), pc);
-            emit_load_global(out, source, word, pc);
+            if(emit_global_update(out, source, word, pc))
+                jit_trace(NULL, "MIR pc=%d fused global update", pc);
+            else
+                emit_load_global(out, source, word, pc);
             break;
         case RBC_STORE_GLOBAL: emit_store_global(out, source, word, pc); break;
-        case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR: emit_list_subscr(out, word, pc); break;
+        case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: case RBC_STORE_SUBSCR:
+            emit_list_subscr(out, word, pc); break;
         case RBC_LIST_APPEND: emit_list_append(out, word, pc); break;
         case RBC_DICT_ADD: emit_dict_add(out, word, pc); break;
-        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: emit_load_attr(out, word, pc); break;
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+            emit_load_attr(out, word, pc); break;
         case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: emit_store_attr(out, word, pc); break;
-        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: emit_load_method(out, word, pc); break;
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
+            emit_load_method(out, word, pc); break;
         default: return false;
     }
     emit_slow_path(out, pc);
@@ -9438,9 +9682,18 @@ static bool emit_instructions(TinyJitEmitter* out,
                 if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
                 continue;
             }
-            if(is_iter_helper_op(op) && can_fuse_iter_unpack(out, inst, pc)) {
-                if(op == RBC_FOR_DICT) emit_dict_iter_step(out, inst, pc, true);
-                else emit_iter_unpack_helper(out, inst, pc);
+            const int unpack_offset = is_iter_helper_op(op) ? iter_unpack_offset(out, pc) : 0;
+            if(unpack_offset) {
+                const RegBytecode unpack = c11__getitem(RegBytecode, &code->code, pc + unpack_offset);
+                if(unpack_offset == 1 && (op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK) && RBC_C(unpack) == 2)
+                    emit_dict_iter_step(out, inst, pc, true);
+                else
+                    emit_iter_unpack_helper(out, inst, pc);
+                if(unpack_offset > 1) {
+                    emit_branch(out, pc, pc + unpack_offset + 1);
+                    if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
+                    continue;
+                }
                 /* The unpack at pc + 1 is done: keep its block label and alias bookkeeping. */
                 out->blocks[pc + 1] = sljit_emit_label(c);
                 if(out->blocks[pc + 1] == NULL) return false;
@@ -9450,7 +9703,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 continue;
             }
             if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) emit_sequence_iteration(out, inst, pc);
-            else if(op == RBC_FOR_DICT) emit_dict_iter_step(out, inst, pc, false);
+            else if(op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK) emit_dict_iter_step(out, inst, pc, false);
             else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
             else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) emit_dict_lookup(out, inst, pc);
             else if(op == RBC_IS || op == RBC_IS_NOT) emit_is(out, inst, pc);
@@ -9483,7 +9736,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 sljit_emit_op_flags(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_EQUAL);
                 emit_store_bool(c, a, SLJIT_R0, 0);
                 break;
-            case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR:
+            case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: case RBC_STORE_SUBSCR:
                 emit_list_subscr(out, inst, pc);
                 emit_slow_path(out, pc);
                 break;
@@ -9526,11 +9779,11 @@ static bool emit_instructions(TinyJitEmitter* out,
             case RBC_FOR_ITER: case RBC_FOR_RANGE:
                 emit_range_iteration(out, inst, pc);
                 break;
-            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
                 if(!emit_global_update(out, source, inst, pc)) emit_load_global(out, source, inst, pc);
                 emit_slow_path(out, pc);
                 break;
-            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
                 /* Only a closure-free function makes this a plain global lookup. */
                 ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                             RUN_FIELD(has_closure), SLJIT_IMM, 0), pc);
@@ -9541,7 +9794,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 emit_store_global(out, source, inst, pc);
                 emit_slow_path(out, pc);
                 break;
-            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
                 emit_load_attr(out, inst, pc);
                 emit_slow_path(out, pc);
                 break;
@@ -9549,7 +9802,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 emit_store_attr(out, inst, pc);
                 emit_slow_path(out, pc);
                 break;
-            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
                 emit_load_method(out, inst, pc);
                 emit_slow_path(out, pc);
                 break;
@@ -9682,7 +9935,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         const char* problem = NULL;
         if((is_range_iteration(op) || is_iter_helper_op(op)) && RBC_A(word) + 1u >= code->nregs) {
             problem = "FOR_ITER result register out of range";
-        } else if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC) &&
+        } else if((op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD_CALL_IC) &&
                   (RBC_A(word) + 1u >= code->nregs || RBC_BX(word) >= decl->code.names.length)) {
             problem = "LOAD_METHOD operand out of range";
         } else if((op == RBC_CALL || op == RBC_CALL_IC) &&
@@ -9691,8 +9944,8 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         } else if((op == RBC_STORE_ATTR || op == RBC_STORE_ATTR_IC) &&
                   RBC_A(word) + 1u >= code->nregs) {
             problem = "STORE_ATTR object register out of range";
-        } else if((op == RBC_LOAD_GLOBAL || op == RBC_LOAD_GLOBAL_IC ||
-                   op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC ||
+        } else if((op == RBC_LOAD_GLOBAL || op == RBC_LOAD_GLOBAL_IC || op == RBC_LOAD_GLOBAL_CALL_IC ||
+                   op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC ||
                    op == RBC_STORE_GLOBAL) &&
                   RBC_BX(word) >= decl->code.names.length) {
             problem = "name index out of range";
@@ -9729,7 +9982,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         }
     }
     jit_trace_dump(decl, code, kind, &ea);
-    for(int i = 0; i < ea.virtual_count; i++) {
+    for(int i = 0; jit_trace_enabled() && i < ea.virtual_count; i++) {
         static const char* const names[] = {"tuple", "list", "object"};
         const JitEaVirtual* v = &ea.virtuals[i];
         int uses = 0;

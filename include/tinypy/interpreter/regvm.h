@@ -71,8 +71,8 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op);
 int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 /* CMP_BRANCH / CMP_I8_BRANCH at pc on any operand types: 1 = true, 0 = false, -1 = exception. */
 int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
-/* The same, fused with the following UNPACK_SEQUENCE dst, A + 1, 2 (see regvm.c). */
-int RegVM__jit_iter_next_unpack2(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
+/* The same, fused with a following UNPACK_SEQUENCE. */
+int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 
 /*
  * TINYPY_REGVM_OPSTATS=1: dispatched-instruction and pair counts, reported at

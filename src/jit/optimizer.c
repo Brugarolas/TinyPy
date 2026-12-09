@@ -146,32 +146,39 @@ void jit_optimizer_add(JitOptimizer* optimizer, const char* name, JitOptimizatio
     c11_vector__push(JitOptimizationPass, &optimizer->passes, pass);
 }
 
+static const JitOptimizationPass default_pipeline[] = {
+    {"canonicalize", jit_opt_canonicalize},
+    {"type-propagation", jit_opt_type_propagation},
+    {"constant-fold", jit_opt_constant_fold},
+    {"peephole", jit_opt_peephole},
+    {"integer-ranges", jit_opt_integer_ranges},
+    {"conditional-constants", jit_opt_conditional_constants},
+    {"phi-simplify", jit_opt_phi_simplify},
+    {"gvn", jit_opt_gvn},
+    {"licm", jit_opt_licm},
+    {"redundant-guards", jit_opt_redundant_guards},
+    {"branch-fold", jit_opt_branch_fold},
+    {"cfg-cleanup", jit_opt_cfg_cleanup},
+    {"dce", jit_opt_dce},
+};
+
 void jit_optimizer_add_default_pipeline(JitOptimizer* optimizer) {
-    jit_optimizer_add(optimizer, "canonicalize", jit_opt_canonicalize);
-    jit_optimizer_add(optimizer, "type-propagation", jit_opt_type_propagation);
-    jit_optimizer_add(optimizer, "constant-fold", jit_opt_constant_fold);
-    jit_optimizer_add(optimizer, "peephole", jit_opt_peephole);
-    jit_optimizer_add(optimizer, "integer-ranges", jit_opt_integer_ranges);
-    jit_optimizer_add(optimizer, "conditional-constants", jit_opt_conditional_constants);
-    jit_optimizer_add(optimizer, "phi-simplify", jit_opt_phi_simplify);
-    jit_optimizer_add(optimizer, "gvn", jit_opt_gvn);
-    jit_optimizer_add(optimizer, "licm", jit_opt_licm);
-    jit_optimizer_add(optimizer, "redundant-guards", jit_opt_redundant_guards);
-    jit_optimizer_add(optimizer, "branch-fold", jit_opt_branch_fold);
-    jit_optimizer_add(optimizer, "cfg-cleanup", jit_opt_cfg_cleanup);
-    jit_optimizer_add(optimizer, "dce", jit_opt_dce);
+    for(size_t i = 0; i < sizeof(default_pipeline) / sizeof(default_pipeline[0]); i++)
+        jit_optimizer_add(optimizer, default_pipeline[i].name, default_pipeline[i].run);
 }
 
-bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, uint32_t error_size) {
+static bool optimizer_run(const JitOptimizationPass* passes, int pass_count, bool verify_after_each_pass,
+                          uint32_t max_rounds, JitRegion* region, char* error, uint32_t error_size) {
     if(!jit_region_verify(region, error, error_size)) return false;
 
-    uint32_t max_rounds = optimizer->max_rounds == 0 ? 1 : optimizer->max_rounds;
+    if(max_rounds == 0) max_rounds = 1;
     for(uint32_t round = 0; round < max_rounds; round++) {
         bool round_changed = false;
-        c11__foreach(JitOptimizationPass, &optimizer->passes, pass) {
+        for(int i = 0; i < pass_count; i++) {
+            const JitOptimizationPass* pass = &passes[i];
             bool changed = pass->run(region);
             round_changed |= changed;
-            if(optimizer->verify_after_each_pass) {
+            if(verify_after_each_pass) {
                 jit_region_rebuild_cfg(region);
                 jit_region_recompute_uses(region);
                 if(!jit_region_verify(region, error, error_size)) {
@@ -192,6 +199,18 @@ bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, 
     jit_region_rebuild_cfg(region);
     jit_region_recompute_uses(region);
     return jit_region_verify(region, error, error_size);
+}
+
+bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, uint32_t error_size) {
+    return optimizer_run(optimizer->passes.data, optimizer->passes.length, optimizer->verify_after_each_pass,
+                         optimizer->max_rounds, region, error, error_size);
+}
+
+bool jit_optimizer_run_default(JitRegion* region, char* error, uint32_t error_size) {
+    JitOptimizer optimizer;
+    jit_optimizer_init(&optimizer);
+    return optimizer_run(default_pipeline, (int)(sizeof(default_pipeline) / sizeof(default_pipeline[0])),
+                         optimizer.verify_after_each_pass, optimizer.max_rounds, region, error, error_size);
 }
 
 bool jit_opt_canonicalize(JitRegion* region) {

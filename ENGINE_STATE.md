@@ -23,8 +23,11 @@ Selected global/nonlocal loads, global stores, attribute and subscript access,
 method lookup, calls, list appends and dictionary insertions pass through MIR
 as effect barriers, including standalone sites and holes in numeric regions.
 They flush deferred writes and reuse the existing native fast and slow paths.
-Sites involving virtual objects or materialization and fused global updates
-retain their previous direct path. Simple, unbound, straight-line integer
+Eligible global-update loads, including closure-free nonlocal loads, and their
+following profiled integer arithmetic also share a MIR island; emission uses the
+fused namespace-update fast path and its ordinary fallback. Sites involving
+virtual objects or materialization retain their previous direct path. Simple,
+unbound, straight-line integer
 callee bodies with monomorphic profiles can instead be inlined into the
 caller's MIR; guards restart the original call when assumptions fail.
 Other callees, including bound methods, floats, branches, loops and bodies
@@ -54,6 +57,23 @@ bounded to 256 blocks, conditional propagation to 2048 values and 128
 iterations, and loop motion to 2048 instructions; larger regions retain the
 existing optimizer. Tests: `tests/reg_frontend_test.c` and
 `tests/jit/numeric_optimizations.py`.
+
+The active JIT runs the shared default pass table directly instead of
+allocating and filling a pass vector for each island. The customizable
+optimizer API still uses the same table, and both paths retain the same
+round limit and verification. Expensive trace-only counts are computed only
+when JIT tracing is enabled.
+
+With JIT statistics enabled, 51 alternating release comparisons against the
+build immediately before this change gave median total compilation times of
+1.264 -> 1.246 ms for `inline_builtins`, 0.231 -> 0.230 ms for
+`numeric_redundancy`, and 0.247 -> 0.240 ms for `loop_4`. A previous 25-run
+sample showed a 5.1% increase for `inline_builtins`, so these small
+differences are sensitive to noise. The 25-run sample found median process
+times within 1.8% for six workloads and identical JIT counters; this does not
+establish a throughput improvement. With statistics disabled, a separate
+25-run comparison found median changes from -0.3% to -1.7% in four workloads;
+these small differences are also within the range of measurement noise.
 
 Alternating A/B runs against the same release build before these passes found
 no clear throughput improvement across `numeric_redundancy`, `nested_loops`,
@@ -325,6 +345,78 @@ Not done yet (in priority order):
   applies when the unpack is a native site (before, only helper sites qualified, so compiled
   functions allocated a tuple per item too). `loop_4`: 0.187 s -> 0.127 s (CPython 0.159 s);
   iterating 2M items: 70 ms -> 17-20 ms. Test: `tests/jit/dict_items_unpack.py`.
+
+The adaptive `FOR_UNPACK` opcode fuses iterator advancement with an
+`UNPACK_SEQUENCE` of any supported arity, either adjacent or separated by up
+to three `NOP`, `MOVE`, `LOAD_I16`, or `LOAD_CONST` instructions that do not
+overwrite the item register. The intermediate instructions execute in order.
+Non-adjacent candidates are marked during register-bytecode preparation, so
+ordinary single-target loops do not repeatedly scan for them. Lists and tuples keep their direct
+iterator paths; dict items can still avoid allocating a pair, and other iterator
+types use the ordinary iterator and unpack helpers. `FOR_DICT_UNPACK` retains
+its existing specialized adjacent path; non-adjacent dict items materialize
+the tuple so intermediate moves can observe it. These operations lower through
+an effectful MIR site; the JIT refuses fusion across side entries or escape
+materialization, and tracing resumes at the first unexecuted instruction.
+The intermediate instructions and unpack remain independently addressable.
+Synthetic register-bytecode integration tests exercise these cases in the
+interpreter and JIT, including aliasing, side entries and tracing.
+Starred targets are not supported by the current `for` target parser.
+
+`LOAD_SUBSCR_OP` fuses an adjacent binary arithmetic operation in the interpreter,
+including division, shifts, bitwise operations, power and matrix multiplication.
+The arithmetic instruction remains available for tracing and fallback. The JIT
+can put the load and adjacent numeric operation or generic helper in the same
+MIR island, including when the result is not immediately returned.
+The interpreter also fuses one intervening `MOVE`, `LOAD_I16`, or `LOAD_CONST`
+that does not overwrite the loaded value, executing it in its original order.
+The active MIR path supports the same pattern for numeric constants; other
+constants retain the separate JIT paths. Calls and other effects are not crossed.
+For integer-profiled code, the JIT also combines a plain subscript load with
+up to four following instructions when an intermediate arithmetic expression
+prepares an operand for a final operation using the loaded value. The
+intermediate arithmetic stays in MIR with its own guards and resume states;
+side entries and escape materialization prevent the combination. This is a
+JIT-only island, not a new interpreter superinstruction.
+The tested nested and subscript `for` targets are rejected by the current
+parser, so they cannot produce a non-adjacent iterator/unpack sequence.
+`LOAD_ATTR_OP_IC` remains limited to its existing add/subtract/multiply cases.
+Tests: `tests/jit/iter_unpack_fusion.py` and
+`tests/jit/superinstruction_semantics.py`.
+
+For the non-adjacent iterator change, 25 alternating interpreter-only runs
+against the immediately preceding build gave medians of 140.715 -> 141.019 ms
+for `loop_4`, 62.080 -> 63.292 ms for `dict_iteration`, and 62.691 -> 62.684 ms
+for `sequence_iteration`. These workloads do not contain the new pattern and
+the results do not demonstrate a speedup.
+
+In 15 alternating runs against the immediately preceding release build, median
+times were 121.146 -> 122.836 ms for `loop_4`, 29.931 -> 29.745 ms for
+`dict_iteration`, 8.782 -> 8.786 ms for `sequence_iteration`, and 6.831 ->
+7.006 ms for `numeric_redundancy`. These short measurements show no clear
+speedup from the nested-arithmetic island.
+
+In 41 alternating runs of a synthetic loop with `items[0] + 12345`, release
+JIT medians were 1.831 -> 1.866 ms and interpreter-only medians were
+12.761 -> 12.897 ms versus the immediately preceding builds. The JIT formed a
+loop region with a separate subscript effect island rather than the new
+straight-line three-instruction island; this measurement shows no clear speedup.
+
+In 31 alternating release runs against an executable from before the previous
+JIT pipeline change, median times were 119.837 -> 119.677 ms for `loop_4`,
+30.366 -> 29.413 ms for `dict_iteration`, and 8.728 -> 8.778 ms for
+`sequence_iteration`. This baseline includes the intervening pipeline change,
+so it does not isolate these fusions; small differences may be noise.
+
+Cached method calls can fuse an immediately following call; cached global/nonlocal calls fuse
+the adjacent nil receiver and call. Argument preparation is never moved across the lookup.
+Immediate add/subtract/multiply can fuse a subsequent attribute/subscript store, list append or
+dict add, including the receiver move before an attribute store. Attribute and subscript truth
+branches lower to a multi-block MIR region with an effectful truth test and explicit branch.
+Original instructions remain addressable for side entries and fallback. These are deliberately
+limited patterns, not general fusion across intervening argument evaluation.
+Preliminary interpreter-only measurements showed a slowdown on a synthetic mixed workload;
+these fusions should not be assumed to improve performance without further profiling.
 
 New tests: `tests/jit/inline_builtins_loops.py`, `tests/jit/nested_regions.py`; new benchmarks:
 `benchmarks/nested_loops.py`, `benchmarks/inline_builtins.py`. Validation: all 164 Python scripts

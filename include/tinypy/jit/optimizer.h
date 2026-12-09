@@ -27,6 +27,7 @@ void jit_optimizer_destroy(JitOptimizer* optimizer);
 void jit_optimizer_add(JitOptimizer* optimizer, const char* name, JitOptimizationFn run);
 void jit_optimizer_add_default_pipeline(JitOptimizer* optimizer);
 bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, uint32_t error_size);
+bool jit_optimizer_run_default(JitRegion* region, char* error, uint32_t error_size);
 
 bool jit_opt_canonicalize(JitRegion* region);
 bool jit_opt_type_propagation(JitRegion* region);

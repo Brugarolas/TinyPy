@@ -196,12 +196,14 @@ void RegVM__prepare_jit_caches(RegCode* code) {
         if(site->cache_index != REG_IC_NONE) continue;
         RegInlineCacheKind kind;
         switch(RBC_OP(c11__getitem(RegBytecode, &code->code, pc))) {
-            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+            case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+            case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
             case RBC_STORE_GLOBAL: kind = REG_IC_KIND_GLOBAL; break;
-            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: kind = REG_IC_KIND_ATTR; break;
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+                kind = REG_IC_KIND_ATTR; break;
             case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: kind = REG_IC_KIND_STORE_ATTR; break;
-            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: kind = REG_IC_KIND_METHOD; break;
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
+                kind = REG_IC_KIND_METHOD; break;
             default: continue;
         }
         (void)reg_cache_alloc(code, site, kind);
@@ -1143,6 +1145,8 @@ static RegOpcode reg_iterator_specialization(py_Type type) {
 
 static int reg_specialized_next(RegOpcode op, py_Ref iterator) {
     switch(op) {
+        case RBC_FOR_UNPACK:
+            return reg_specialized_next(reg_iterator_specialization(iterator->type), iterator);
         case RBC_FOR_GENERATOR:
             if(iterator->type != tp_generator) return -2;
             return generator__iternext(iterator);
@@ -1156,6 +1160,7 @@ static int reg_specialized_next(RegOpcode op, py_Ref iterator) {
             if(iterator->type != tp_tuple_iterator) return -2;
             return tuple_iterator__iternext(iterator);
         case RBC_FOR_DICT:
+        case RBC_FOR_DICT_UNPACK:
             if(iterator->type != tp_dict_iterator) return -2;
             return dict_items__iternext(iterator);
         case RBC_FOR_RANGE:
@@ -1409,6 +1414,100 @@ static bool reg_binary(VM* self,
     (void)self;
     frame->ip = source_ip;
     return RegVM__slow_binary(op, out, lhs, rhs);
+}
+
+static bool reg_fusible_binary(RegBytecode inst, unsigned result) {
+    RegOpcode op = RBC_OP(inst);
+    if(op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8)
+        return RBC_B(inst) == result;
+    RegOpcode base = reg_specialized_base(op);
+    if(base == RBC_NOP) base = op;
+    return (base == RBC_ADD || base == RBC_SUB || base == RBC_MUL) &&
+           (RBC_B(inst) == result || RBC_C(inst) == result);
+}
+
+static bool reg_fusible_subscr_binary(RegBytecode inst, unsigned result) {
+    RegOpcode op = RBC_OP(inst);
+    if(reg_fusible_binary(inst, result)) return true;
+    return op >= RBC_TRUEDIV && op <= RBC_MATMUL &&
+           (RBC_B(inst) == result || RBC_C(inst) == result);
+}
+
+static int reg_subscr_binary_offset(const RegBytecode* code, int length, int pc, unsigned result) {
+    if(pc >= length) return -1;
+    if(reg_fusible_subscr_binary(code[pc], result)) return 0;
+    if(pc + 1 >= length || RBC_A(code[pc]) == result) return -1;
+    switch(RBC_OP(code[pc])) {
+        case RBC_MOVE: case RBC_LOAD_I16: case RBC_LOAD_CONST:
+            return reg_fusible_subscr_binary(code[pc + 1], result) ? 1 : -1;
+        default: return -1;
+    }
+}
+
+static bool reg_fusible_branch(RegBytecode inst, unsigned result) {
+    RegOpcode op = RBC_OP(inst);
+    return (op == RBC_JUMP_IF_TRUE || op == RBC_JUMP_IF_FALSE) && RBC_A(inst) == result;
+}
+
+static bool reg_fusible_commit(RegBytecode inst, unsigned result) {
+    switch(RBC_OP(inst)) {
+        case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: case RBC_STORE_SUBSCR:
+            return RBC_A(inst) == result;
+        case RBC_LIST_APPEND:
+            return RBC_B(inst) == result;
+        case RBC_DICT_ADD:
+            return RBC_B(inst) == result || RBC_C(inst) == result;
+        default: return false;
+    }
+}
+
+static int reg_commit_offset(const RegBytecode* code, int length, int pc, unsigned result) {
+    if(pc >= length) return -1;
+    if(reg_fusible_commit(code[pc], result)) return 0;
+    if(pc + 1 < length && RBC_OP(code[pc]) == RBC_MOVE &&
+       (RBC_OP(code[pc + 1]) == RBC_STORE_ATTR || RBC_OP(code[pc + 1]) == RBC_STORE_ATTR_IC) &&
+       RBC_A(code[pc]) == RBC_A(code[pc + 1]) + 1u &&
+       reg_fusible_commit(code[pc + 1], result))
+        return 1;
+    return -1;
+}
+
+static bool reg_binary_feeds_commit(const RegBytecode* code, int length, int pc) {
+    RegOpcode op = RBC_OP(code[pc]);
+    return (op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8) &&
+           reg_commit_offset(code, length, pc + 1, RBC_A(code[pc])) >= 0;
+}
+
+static bool reg_exec_fused_binary(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+                                  int32_t pc, int32_t source_ip, RegBytecode inst,
+                                  bool profile_enabled) {
+    RegOpcode op = RBC_OP(inst);
+    RegOpcode base = reg_specialized_base(op);
+    bool immediate = op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8;
+    py_TValue imm;
+    py_Ref rhs;
+    if(immediate) {
+        base = op == RBC_ADD_I8 ? RBC_ADD : op == RBC_SUB_I8 ? RBC_SUB : RBC_MUL;
+        py_newint(&imm, (int8_t)RBC_C(inst));
+        rhs = &imm;
+    } else if(base == RBC_NOP) {
+        base = op;
+    }
+    if(!immediate) rhs = &R[RBC_C(inst)];
+    py_Ref lhs = &R[RBC_B(inst)];
+    py_Type lhs_type = lhs->type, rhs_type = rhs->type;
+    if(profile_enabled) RegProfile__record_type_pair(rc, pc, lhs_type, rhs_type);
+    if(!immediate && op != base) {
+        bool valid = (op == RBC_ADD_INT || op == RBC_SUB_INT || op == RBC_MUL_INT)
+                     ? lhs_type == tp_int && rhs_type == tp_int
+                     : reg_isnum(lhs) && reg_isnum(rhs) &&
+                       (lhs_type == tp_float || rhs_type == tp_float);
+        if(valid) reg_runtime_site(rc, pc)->misses = 0;
+        else (void)reg_specialization_miss(rc, pc, base);
+    }
+    if(!reg_binary(self, frame, source_ip, base, &R[RBC_A(inst)], lhs, rhs)) return false;
+    if(!immediate && op == base) reg_maybe_quicken_binary(rc, pc, op, lhs_type, rhs_type);
+    return true;
 }
 
 static FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc, RegResume* resume);
@@ -2026,7 +2125,7 @@ static PK_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, 
     if(profile_enabled)
         RegProfile__record_shape(rc, here, object.type, reg_shape_identity(&object));
 
-    if(op == RBC_LOAD_METHOD_IC) {
+    if(op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD_CALL_IC) {
         RegInlineCache* cache = reg_cache_at(rc, site);
         if(reg_method_cache_apply(self, &object, name, cache, &R[A], &R[A + 1])) {
             site->misses = 0;
@@ -2069,7 +2168,7 @@ static PK_INLINE bool reg_exec_load_global(VM* self, py_Frame* frame, RegCode* r
     RegRuntimeSite* site = reg_runtime_site(rc, here);
     bool dequickened = false;
 
-    if(op == RBC_LOAD_GLOBAL_IC) {
+    if(op == RBC_LOAD_GLOBAL_IC || op == RBC_LOAD_GLOBAL_CALL_IC) {
         RegInlineCache* cache = reg_cache_at(rc, site);
         if(reg_global_cache_apply(self, frame, name, cache, &R[A])) {
             site->misses = 0;
@@ -2147,7 +2246,7 @@ static PK_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegCode*
                                              int32_t here, RegOpcode op, unsigned A, py_Name name,
                                              bool no_closure, bool profile_enabled) {
     RegRuntimeSite* site = reg_runtime_site(rc, here);
-    if(op == RBC_LOAD_NONLOCAL_IC) {
+    if(op == RBC_LOAD_NONLOCAL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC) {
         RegInlineCache* cache = reg_cache_at(rc, site);
         if(no_closure && reg_global_cache_apply(self, frame, name, cache, &R[A])) {
             site->misses = 0;
@@ -2195,7 +2294,7 @@ static PK_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, in
     if(profile_enabled)
         RegProfile__record_shape(rc, here, object.type, reg_shape_identity(&object));
 
-    if(op == RBC_LOAD_ATTR_IC) {
+    if(op == RBC_LOAD_ATTR_IC || op == RBC_LOAD_ATTR_OP_IC || op == RBC_LOAD_ATTR_BRANCH_IC) {
         RegInlineCache* cache = reg_cache_at(rc, site);
         int cached = reg_attr_cache_apply(self, &object, name, cache, &R[A]);
         if(cached > 0) {
@@ -2379,9 +2478,9 @@ static PK_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, 
 
 static RegOpcode reg_i8_base(RegOpcode op) {
     switch(op) {
-        case RBC_ADD_I8: return RBC_ADD;
-        case RBC_SUB_I8: return RBC_SUB;
-        case RBC_MUL_I8: return RBC_MUL;
+        case RBC_ADD_I8: case RBC_ADD_I8_COMMIT: return RBC_ADD;
+        case RBC_SUB_I8: case RBC_SUB_I8_COMMIT: return RBC_SUB;
+        case RBC_MUL_I8: case RBC_MUL_I8_COMMIT: return RBC_MUL;
         case RBC_CMP_LT_I8: return RBC_CMP_LT;
         case RBC_CMP_LE_I8: return RBC_CMP_LE;
         case RBC_CMP_EQ_I8: return RBC_CMP_EQ;
@@ -2474,28 +2573,47 @@ int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
 }
 
 /*
- * FOR_* A at `pc` immediately followed by UNPACK_SEQUENCE dst, A + 1, 2 (the
- * item register is a temporary consumed by the unpack): items() of a dict
- * yields key and value straight into R[dst], R[dst + 1] without allocating the
- * pair. Other iterators take the ordinary steps. Same results as
- * RegVM__jit_iter_next().
+ * Advance and unpack, executing any intervening preparation in order. Only
+ * the adjacent dict.items() case can avoid materializing the item tuple.
  */
-int RegVM__jit_iter_next_unpack2(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+static void reg_iter_unpack_prep(py_Frame* frame, py_TValue* R, const RegBytecode* code,
+                                 int32_t first, int32_t last) {
+    for(int32_t pc = first; pc < last; pc++) {
+        const RegBytecode word = code[pc];
+        switch(RBC_OP(word)) {
+            case RBC_NOP: break;
+            case RBC_MOVE: R[RBC_A(word)] = R[RBC_B(word)]; break;
+            case RBC_LOAD_I16: py_newint(&R[RBC_A(word)], RBC_SBX(word)); break;
+            case RBC_LOAD_CONST:
+                R[RBC_A(word)] = c11__getitem(py_TValue, &frame->co->consts, RBC_BX(word));
+                break;
+            default: c11__unreachable();
+        }
+    }
+}
+
+int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst);
-    const unsigned dst = RBC_A(c11__getitem(RegBytecode, &rc->code, pc + 1));
+    const int offset = RegCode__iter_unpack_offset(rc, pc);
+    c11__rtassert(offset > 0);
+    const RegBytecode unpack = c11__getitem(RegBytecode, &rc->code, pc + offset);
+    const unsigned dst = RBC_A(unpack);
     frame->ip = ip;
-    if(R[A].type == tp_dict_iterator) {
+    if(offset == 1 && RBC_C(unpack) == 2 &&
+       R[A].type == tp_dict_iterator) {
         int res = dict_items__iternext2(&R[A], &R[dst]);
         if(res != -2) return res < 0 ? 0 : res == 0 ? 2 : 1;
     }
     int res = op == RBC_FOR_ITER ? -2 : reg_specialized_next(op, &R[A]);
     if(res == -2) res = pk_ceval_next(&R[A]);
     if(res < 0) return 0;
-    if(res == 0) return 2;
+    if(res == 0) return reg_slow_checks(self) ? 4 : 2;
     R[A + 1] = self->last_retval;
-    frame->ip = c11__getitem(int32_t, &rc->source_ip, pc + 1);
-    return RegVM__slow_unpack_sequence(&R[A + 1], &R[dst], 2) ? 1 : 0;
+    if(reg_slow_checks(self)) return 3;
+    reg_iter_unpack_prep(frame, R, (const RegBytecode*)rc->code.data, pc + 1, pc + offset);
+    frame->ip = c11__getitem(int32_t, &rc->source_ip, pc + offset);
+    return RegVM__slow_unpack_sequence(&R[A + 1], &R[dst], RBC_C(unpack)) ? 1 : 0;
 }
 
 int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
@@ -2528,13 +2646,17 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
         return reg_jit_binary;
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC: return reg_jit_call;
-        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: return reg_jit_load_method;
-        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: return reg_jit_load_global;
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
+            return reg_jit_load_method;
+        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+            return reg_jit_load_global;
         case RBC_STORE_GLOBAL: return reg_jit_store_global;
-        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: return reg_jit_load_nonlocal;
-        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: return reg_jit_load_attr;
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
+            return reg_jit_load_nonlocal;
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+            return reg_jit_load_attr;
         case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: return reg_jit_store_attr;
-        case RBC_LOAD_SUBSCR: return reg_jit_load_subscr;
+        case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: return reg_jit_load_subscr;
         case RBC_STORE_SUBSCR: return reg_jit_store_subscr;
         case RBC_UNPACK_SEQUENCE: return reg_jit_unpack_sequence;
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST: return reg_jit_build_sequence;
@@ -2633,9 +2755,12 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             if(RegJit__enter_function(self, frame, rc, &exit)) {
                 FrameResult jit_result;
                 if(reg_apply_jit_exit(self, frame, rc, &exit, &pc, &jit_result)) return jit_result;
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {
+                    slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;
+                }
             }
         }
-        profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;
+        if(jit_enabled) profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;
     }
 
 #define REG_SYNC_IP() do { frame->ip = source_ip[here]; } while(0)
@@ -2664,7 +2789,9 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
                 FrameResult _jit_result;                                                            \
                 if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target_pc, &pc, &_jit_result))\
                     return _jit_result;                                                             \
-                profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;                 \
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {                                    \
+                    slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;       \
+                } else profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;          \
             }                                                                                       \
         }                                                                                           \
     } while(0)
@@ -2699,10 +2826,54 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             pc++;                                                                                  \
         }                                                                                          \
     } while(0)
+#define REG_FOR_UNPACK_ITEM()                                                                      \
+    do {                                                                                           \
+        const RegBytecode _first = code[pc];                                                       \
+        const RegOpcode _first_op = RBC_OP(_first);                                                \
+        int _offset = _first_op == RBC_UNPACK_SEQUENCE && RBC_B(_first) == A + 1u ? 1 : 0;       \
+        if(!_offset && op == RBC_FOR_UNPACK)                                                       \
+            _offset = RegCode__iter_unpack_offset(rc, here);                                       \
+        const bool _candidate = _offset != 0;                                                       \
+        if(_candidate && PK_REGVM_UNLIKELY(!slow_checks && reg_slow_checks(self))) {               \
+            slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;                \
+        }                                                                                          \
+        if(_candidate && !slow_checks) {                                                           \
+            const int32_t _for_pc = here;                                                          \
+            const RegBytecode _next = code[_for_pc + _offset];                                    \
+            const RegOpcode _fused = R[A].type == tp_dict_iterator && RBC_C(_next) == 2           \
+                && _offset == 1 ? RBC_FOR_DICT_UNPACK : RBC_FOR_UNPACK;                           \
+            if(RBC_OP(code[_for_pc]) == RBC_FOR_ITER)                                             \
+                reg_mark_quickened(rc, _for_pc, _fused);                                          \
+            else if(RBC_OP(code[_for_pc]) != RBC_FOR_UNPACK &&                                    \
+                    RBC_OP(code[_for_pc]) != RBC_FOR_DICT_UNPACK)                                 \
+                reg_rewrite_opcode(rc, _for_pc, _fused);                                          \
+            reg_iter_unpack_prep(frame, R, code, pc, _for_pc + _offset);                          \
+            here = _for_pc + _offset; pc = here + 1;                                             \
+            REG_SYNC_IP();                                                                         \
+            if(!RegVM__slow_unpack_sequence(&R[A + 1], &R[RBC_A(_next)], RBC_C(_next))) REG_FAIL();\
+            here = _for_pc;                                                                        \
+            if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {                                         \
+                slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;           \
+            }                                                                                      \
+        } else {                                                                                   \
+            if(!slow_checks) REG_FOR_STORE_ITEM();                                                 \
+        }                                                                                          \
+    } while(0)
 #define REG_SYNC_IF_DYNAMIC_TRUTH(v)                                                                \
     do {                                                                                            \
         py_Type _t = (v)->type;                                                                     \
         if(_t != tp_bool && _t != tp_int && _t != tp_float && _t != tp_NoneType) REG_SYNC_IP();    \
+    } while(0)
+#define REG_EXEC_FUSED_BRANCH(branch)                                                              \
+    do {                                                                                           \
+        const RegBytecode _branch = (branch);                                                      \
+        here = pc++;                                                                               \
+        REG_SYNC_IF_DYNAMIC_TRUTH(&R[RBC_A(_branch)]);                                              \
+        const int _truth = pk_ceval_bool(&R[RBC_A(_branch)]);                                      \
+        if(_truth < 0) REG_FAIL();                                                                 \
+        const bool _take = RBC_OP(_branch) == RBC_JUMP_IF_TRUE ? _truth != 0 : _truth == 0;       \
+        if(profile_enabled) RegProfile__record_branch(rc, here, _take);                            \
+        if(_take) REG_BRANCH_TO(here + RBC_SBX(_branch));                                          \
     } while(0)
 
 #if PK_REGVM_DISPATCH_THREADED
@@ -2733,14 +2904,21 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
         [RBC_LOAD_NAME_INT] = &&reg_op_RBC_LOAD_NAME_INT,
         [RBC_LOAD_GLOBAL] = &&reg_op_RBC_LOAD_GLOBAL,
         [RBC_LOAD_GLOBAL_IC] = &&reg_op_RBC_LOAD_GLOBAL_IC,
+        [RBC_LOAD_GLOBAL_CALL_IC] = &&reg_op_RBC_LOAD_GLOBAL_CALL_IC,
         [RBC_LOAD_NONLOCAL] = &&reg_op_RBC_LOAD_NONLOCAL,
         [RBC_LOAD_NONLOCAL_IC] = &&reg_op_RBC_LOAD_NONLOCAL_IC,
+        [RBC_LOAD_NONLOCAL_CALL_IC] = &&reg_op_RBC_LOAD_NONLOCAL_CALL_IC,
         [RBC_LOAD_FUNCTION] = &&reg_op_RBC_LOAD_FUNCTION,
         [RBC_LOAD_ATTR] = &&reg_op_RBC_LOAD_ATTR,
         [RBC_LOAD_ATTR_IC] = &&reg_op_RBC_LOAD_ATTR_IC,
+        [RBC_LOAD_ATTR_OP_IC] = &&reg_op_RBC_LOAD_ATTR_OP_IC,
+        [RBC_LOAD_ATTR_BRANCH_IC] = &&reg_op_RBC_LOAD_ATTR_BRANCH_IC,
         [RBC_LOAD_METHOD] = &&reg_op_RBC_LOAD_METHOD,
         [RBC_LOAD_METHOD_IC] = &&reg_op_RBC_LOAD_METHOD_IC,
+        [RBC_LOAD_METHOD_CALL_IC] = &&reg_op_RBC_LOAD_METHOD_CALL_IC,
         [RBC_LOAD_SUBSCR] = &&reg_op_RBC_LOAD_SUBSCR,
+        [RBC_LOAD_SUBSCR_OP] = &&reg_op_RBC_LOAD_SUBSCR_OP,
+        [RBC_LOAD_SUBSCR_BRANCH] = &&reg_op_RBC_LOAD_SUBSCR_BRANCH,
         [RBC_STORE_GLOBAL] = &&reg_op_RBC_STORE_GLOBAL,
         [RBC_STORE_ATTR] = &&reg_op_RBC_STORE_ATTR,
         [RBC_STORE_ATTR_IC] = &&reg_op_RBC_STORE_ATTR_IC,
@@ -2794,6 +2972,9 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
         [RBC_CMP_GT_NUM] = &&reg_op_RBC_CMP_GT_NUM,
         [RBC_CMP_GE_NUM] = &&reg_op_RBC_CMP_GE_NUM,
         [RBC_ADD_I8] = &&reg_op_RBC_ADD_I8,
+        [RBC_ADD_I8_COMMIT] = &&reg_op_RBC_ADD_I8_COMMIT,
+        [RBC_SUB_I8_COMMIT] = &&reg_op_RBC_SUB_I8_COMMIT,
+        [RBC_MUL_I8_COMMIT] = &&reg_op_RBC_MUL_I8_COMMIT,
         [RBC_SUB_I8] = &&reg_op_RBC_SUB_I8,
         [RBC_MUL_I8] = &&reg_op_RBC_MUL_I8,
         [RBC_CMP_LT_I8] = &&reg_op_RBC_CMP_LT_I8,
@@ -2819,6 +3000,8 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
         [RBC_FOR_LIST] = &&reg_op_RBC_FOR_LIST,
         [RBC_FOR_TUPLE] = &&reg_op_RBC_FOR_TUPLE,
         [RBC_FOR_DICT] = &&reg_op_RBC_FOR_DICT,
+        [RBC_FOR_DICT_UNPACK] = &&reg_op_RBC_FOR_DICT_UNPACK,
+        [RBC_FOR_UNPACK] = &&reg_op_RBC_FOR_UNPACK,
         [RBC_FOR_RANGE] = &&reg_op_RBC_FOR_RANGE,
         [RBC_FOR_STR] = &&reg_op_RBC_FOR_STR,
         [RBC_JUMP] = &&reg_op_RBC_JUMP,
@@ -2878,18 +3061,47 @@ reg_loop:
 
             REG_CASE(RBC_LOAD_GLOBAL)
             REG_CASE(RBC_LOAD_GLOBAL_IC)
-                if(!reg_exec_load_global(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
-                                         profile_enabled))
-                    REG_FAIL();
-                REG_DISPATCH_NEXT();
-
+            REG_CASE(RBC_LOAD_GLOBAL_CALL_IC)
             REG_CASE(RBC_LOAD_NONLOCAL)
             REG_CASE(RBC_LOAD_NONLOCAL_IC)
-                if(!reg_exec_load_nonlocal(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
-                                           REG_CURRENT_FN == NULL || REG_CURRENT_FN->closure == NULL,
-                                           profile_enabled))
-                    REG_FAIL();
+            REG_CASE(RBC_LOAD_NONLOCAL_CALL_IC) {
+                bool nonlocal = op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC ||
+                                op == RBC_LOAD_NONLOCAL_CALL_IC;
+                bool loaded = nonlocal
+                    ? reg_exec_load_nonlocal(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
+                                             REG_CURRENT_FN == NULL || REG_CURRENT_FN->closure == NULL,
+                                             profile_enabled)
+                    : reg_exec_load_global(self, frame, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
+                                           profile_enabled);
+                if(!loaded) REG_FAIL();
+                if(!slow_checks && pc + 1 < rc->code.length &&
+                   RBC_OP(code[pc]) == RBC_LOAD_NIL && RBC_A(code[pc]) == A + 1u &&
+                   !reg_slow_checks(self)) {
+                    RegBytecode call = code[pc + 1];
+                    RegOpcode call_op = RBC_OP(call);
+                    if((call_op == RBC_CALL || call_op == RBC_CALL_IC) && RBC_A(call) == A) {
+                        RegOpcode current = RBC_OP(code[here]);
+                        RegOpcode cached = nonlocal ? RBC_LOAD_NONLOCAL_IC : RBC_LOAD_GLOBAL_IC;
+                        RegOpcode fused = nonlocal ? RBC_LOAD_NONLOCAL_CALL_IC : RBC_LOAD_GLOBAL_CALL_IC;
+                        if(current == cached) reg_rewrite_opcode(rc, here, fused);
+                        if(RBC_OP(code[here]) == fused) {
+                            py_newnil(&R[A + 1]);
+                            pc++;
+                            here = pc++;
+                            REG_SYNC_IP();
+                            if(!reg_exec_call(self, rc, R, frame_limit, here, call_op, RBC_A(call),
+                                              RBC_B(call), RBC_C(call), profile_enabled, true))
+                                REG_FAIL();
+                        }
+                    }
+                }
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
+            }
 
             REG_CASE(RBC_LOAD_FUNCTION) {
                 REG_SYNC_IP();
@@ -2912,26 +3124,133 @@ reg_loop:
 
             REG_CASE(RBC_LOAD_ATTR)
             REG_CASE(RBC_LOAD_ATTR_IC)
+            REG_CASE(RBC_LOAD_ATTR_OP_IC)
+            REG_CASE(RBC_LOAD_ATTR_BRANCH_IC) {
+                const int32_t load_pc = here;
                 REG_SYNC_IP();
                 if(!reg_exec_load_attr(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
                                        profile_enabled))
                     REG_FAIL();
+                if(op != RBC_LOAD_ATTR_BRANCH_IC && !slow_checks && pc < rc->code.length &&
+                   reg_fusible_binary(code[pc], A) &&
+                   (op == RBC_LOAD_ATTR_OP_IC ||
+                    !reg_binary_feeds_commit(code, rc->code.length, pc)) &&
+                   !reg_slow_checks(self)) {
+                    if(RBC_OP(code[here]) == RBC_LOAD_ATTR_IC)
+                        reg_rewrite_opcode(rc, here, RBC_LOAD_ATTR_OP_IC);
+                    if(RBC_OP(code[here]) == RBC_LOAD_ATTR_OP_IC) {
+                        int32_t binary_pc = pc++;
+                        here = binary_pc;
+                        if(!reg_exec_fused_binary(self, frame, rc, R, binary_pc,
+                                                  source_ip[binary_pc], code[binary_pc],
+                                                  profile_enabled)) REG_FAIL();
+                    }
+                }
+                if(op != RBC_LOAD_ATTR_OP_IC && here == load_pc && !slow_checks && pc < rc->code.length &&
+                   reg_fusible_branch(code[pc], A) &&
+                   !reg_slow_checks(self)) {
+                    if(RBC_OP(code[here]) == RBC_LOAD_ATTR_IC)
+                        reg_rewrite_opcode(rc, here, RBC_LOAD_ATTR_BRANCH_IC);
+                    if(RBC_OP(code[here]) == RBC_LOAD_ATTR_BRANCH_IC)
+                        REG_EXEC_FUSED_BRANCH(code[pc]);
+                }
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
+            }
 
             REG_CASE(RBC_LOAD_METHOD)
             REG_CASE(RBC_LOAD_METHOD_IC)
+            REG_CASE(RBC_LOAD_METHOD_CALL_IC) {
                 REG_SYNC_IP();
                 if(!reg_exec_load_method(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
                                          profile_enabled))
                     REG_FAIL();
+                if(!slow_checks && pc < rc->code.length && !reg_slow_checks(self)) {
+                    RegBytecode call = code[pc];
+                    RegOpcode call_op = RBC_OP(call);
+                    if((call_op == RBC_CALL || call_op == RBC_CALL_IC) && RBC_A(call) == A) {
+                        if(RBC_OP(code[here]) == RBC_LOAD_METHOD_IC)
+                            reg_rewrite_opcode(rc, here, RBC_LOAD_METHOD_CALL_IC);
+                        if(RBC_OP(code[here]) == RBC_LOAD_METHOD_CALL_IC) {
+                            here = pc++;
+                            REG_SYNC_IP();
+                            if(!reg_exec_call(self, rc, R, frame_limit, here, call_op, RBC_A(call),
+                                              RBC_B(call), RBC_C(call), profile_enabled, true))
+                                REG_FAIL();
+                        }
+                    }
+                }
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
+            }
 
             REG_CASE(RBC_LOAD_SUBSCR)
-                if(reg_fast_getitem(self, &R[B], &R[C], &R[A])) REG_DISPATCH_NEXT();
-                REG_SYNC_IP();
-                if(!py_getitem(&R[B], &R[C])) REG_FAIL();
-                R[A] = self->last_retval;
+            REG_CASE(RBC_LOAD_SUBSCR_OP)
+            REG_CASE(RBC_LOAD_SUBSCR_BRANCH) {
+                const int32_t load_pc = here;
+                if(!reg_fast_getitem(self, &R[B], &R[C], &R[A])) {
+                    REG_SYNC_IP();
+                    if(!py_getitem(&R[B], &R[C])) REG_FAIL();
+                    R[A] = self->last_retval;
+                }
+                const int binary_offset = !slow_checks && !reg_slow_checks(self)
+                    ? reg_subscr_binary_offset(code, rc->code.length, pc, A) : -1;
+                if(binary_offset >= 0 &&
+                   (op == RBC_LOAD_SUBSCR_OP ||
+                    !reg_binary_feeds_commit(code, rc->code.length, pc + binary_offset))) {
+                    if(op == RBC_LOAD_SUBSCR)
+                        reg_mark_quickened(rc, here, RBC_LOAD_SUBSCR_OP);
+                    if(binary_offset != 0) {
+                        const RegBytecode prep = code[pc++];
+                        const unsigned dest = RBC_A(prep);
+                        switch(RBC_OP(prep)) {
+                            case RBC_MOVE: R[dest] = R[RBC_B(prep)]; break;
+                            case RBC_LOAD_I16: py_newint(&R[dest], RBC_SBX(prep)); break;
+                            case RBC_LOAD_CONST: R[dest] = REG_CONSTS[RBC_BX(prep)]; break;
+                            default: c11__unreachable();
+                        }
+                    }
+                    int32_t binary_pc = pc++;
+                    here = binary_pc;
+                    const RegBytecode binary = code[binary_pc];
+                    const RegOpcode binary_op = RBC_OP(binary);
+                    const unsigned left = RBC_B(binary), right = RBC_C(binary);
+                    if(binary_offset != 0 &&
+                       (binary_op == RBC_ADD_INT || binary_op == RBC_SUB_INT || binary_op == RBC_MUL_INT) &&
+                       R[left].type == tp_int && R[right].type == tp_int) {
+                        const py_i64 lhs = R[left]._i64, rhs = R[right]._i64;
+                        if(profile_enabled) RegProfile__record_type_pair(rc, binary_pc, tp_int, tp_int);
+                        reg_runtime_site(rc, binary_pc)->misses = 0;
+                        py_newint(&R[RBC_A(binary)], binary_op == RBC_ADD_INT ? lhs + rhs :
+                                  binary_op == RBC_SUB_INT ? lhs - rhs : lhs * rhs);
+                    } else if(!reg_exec_fused_binary(self, frame, rc, R, binary_pc,
+                                                     source_ip[binary_pc], binary,
+                                                     profile_enabled)) REG_FAIL();
+                }
+                if(here == load_pc && !slow_checks && pc < rc->code.length &&
+                   reg_fusible_branch(code[pc], A) &&
+                   !reg_slow_checks(self)) {
+                    if(op == RBC_LOAD_SUBSCR)
+                        reg_mark_quickened(rc, here, RBC_LOAD_SUBSCR_BRANCH);
+                    if(RBC_OP(code[here]) == RBC_LOAD_SUBSCR_BRANCH)
+                        REG_EXEC_FUSED_BRANCH(code[pc]);
+                }
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    profile_enabled = false;
+                    jit_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
+            }
 
             REG_CASE(RBC_STORE_GLOBAL)
                 if(!reg_exec_store_global(self, frame, rc, R, here, A, REG_NAMES[RBC_BX(inst)]))
@@ -3137,6 +3456,15 @@ reg_loop:
             REG_CASE(RBC_CMP_NE_I8)
             REG_CASE(RBC_CMP_GT_I8)
             REG_CASE(RBC_CMP_GE_I8) {
+                if((op == RBC_ADD_I8 || op == RBC_SUB_I8 || op == RBC_MUL_I8) &&
+                   !slow_checks && reg_commit_offset(code, rc->code.length, pc, A) >= 0 &&
+                   !reg_slow_checks(self)) {
+                    RegOpcode fused = op == RBC_ADD_I8 ? RBC_ADD_I8_COMMIT
+                                      : op == RBC_SUB_I8 ? RBC_SUB_I8_COMMIT : RBC_MUL_I8_COMMIT;
+                    reg_mark_quickened(rc, here, fused);
+                    op = fused;
+                    goto reg_i8_commit;
+                }
                 py_i64 imm = (py_i64)RBC_I8(inst);
                 if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, tp_int);
                 if(R[B].type == tp_int) {
@@ -3177,6 +3505,66 @@ reg_loop:
                     default: c11__unreachable();
                 }
                 if(!reg_binary(self, frame, source_ip[here], base, &R[A], &R[B], &rhs)) REG_FAIL();
+                REG_DISPATCH_NEXT();
+            }
+
+            REG_CASE(RBC_ADD_I8_COMMIT)
+            REG_CASE(RBC_SUB_I8_COMMIT)
+            REG_CASE(RBC_MUL_I8_COMMIT)
+            reg_i8_commit: {
+                RegOpcode base = op == RBC_ADD_I8_COMMIT ? RBC_ADD_I8
+                                 : op == RBC_SUB_I8_COMMIT ? RBC_SUB_I8 : RBC_MUL_I8;
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, tp_int);
+                if(R[B].type == tp_int) {
+                    py_i64 lhs = R[B]._i64, rhs = RBC_I8(inst);
+                    py_newint(&R[A], base == RBC_ADD_I8 ? lhs + rhs
+                                     : base == RBC_SUB_I8 ? lhs - rhs : lhs * rhs);
+                } else if(R[B].type == tp_float) {
+                    py_f64 lhs = R[B]._f64, rhs = (py_f64)RBC_I8(inst);
+                    py_newfloat(&R[A], base == RBC_ADD_I8 ? lhs + rhs
+                                       : base == RBC_SUB_I8 ? lhs - rhs : lhs * rhs);
+                } else {
+                    py_TValue rhs;
+                    py_newint(&rhs, RBC_I8(inst));
+                    RegOpcode generic = base == RBC_ADD_I8 ? RBC_ADD
+                                        : base == RBC_SUB_I8 ? RBC_SUB : RBC_MUL;
+                    if(!reg_binary(self, frame, source_ip[here], generic, &R[A], &R[B], &rhs)) REG_FAIL();
+                }
+                int commit_offset = reg_commit_offset(code, rc->code.length, pc, A);
+                if(!slow_checks && commit_offset >= 0 && !reg_slow_checks(self)) {
+                    if(commit_offset != 0) {
+                        RegBytecode move = code[pc++];
+                        R[RBC_A(move)] = R[RBC_B(move)];
+                    }
+                    RegBytecode commit = code[pc++];
+                    RegOpcode commit_op = RBC_OP(commit);
+                    here = pc - 1;
+                    REG_SYNC_IP();
+                    switch(commit_op) {
+                        case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
+                            if(!reg_exec_store_attr(self, frame, rc, R, here, source_ip[here],
+                                                    commit_op, RBC_A(commit),
+                                                    REG_NAMES[RBC_BX(commit)])) REG_FAIL();
+                            break;
+                        case RBC_STORE_SUBSCR:
+                            if(!reg_exec_store_subscr(self, &R[RBC_B(commit)], &R[RBC_C(commit)],
+                                                      &R[RBC_A(commit)])) REG_FAIL();
+                            break;
+                        case RBC_LIST_APPEND:
+                            py_list_append(&R[RBC_A(commit)], &R[RBC_B(commit)]);
+                            break;
+                        case RBC_DICT_ADD:
+                            if(!py_dict_setitem(&R[RBC_A(commit)], &R[RBC_B(commit)],
+                                                &R[RBC_C(commit)])) REG_FAIL();
+                            break;
+                        default: c11__unreachable();
+                    }
+                }
+                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                    slow_checks = true;
+                    pc_limit = 0;
+                    jit_enabled = profile_enabled = false;
+                }
                 REG_DISPATCH_NEXT();
             }
 
@@ -3300,13 +3688,13 @@ reg_loop:
                 if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                 if(res) {
                     R[A + 1] = self->last_retval;
-                    REG_FOR_STORE_ITEM();
+                    REG_FOR_UNPACK_ITEM();
                 } else {
                     REG_BRANCH_TO(here + RBC_SBX(inst));
                 }
 
                 RegOpcode specialized = reg_iterator_specialization(iterator_type);
-                if(specialized != RBC_NOP) {
+                if(specialized != RBC_NOP && RBC_OP(code[here]) == RBC_FOR_ITER) {
                     RegRuntimeSite* site = &runtime_sites[here];
                     if(reg_observe(site, (uint32_t)(uint16_t)iterator_type)) {
                         reg_mark_quickened(rc, here, specialized);
@@ -3322,6 +3710,7 @@ reg_loop:
              * counts the specialization miss.
              */
             REG_CASE(RBC_FOR_RANGE)
+            reg_for_range:
                 if(PK_REGVM_LIKELY(R[A].type == tp_range_iterator)) {
                     RangeIterator* it = py_touserdata(&R[A]);
                     const py_i64 current = it->current;
@@ -3332,7 +3721,7 @@ reg_loop:
                     if(more) {
                         it->current = current + it->range.step;
                         py_newint(&R[A + 1], current);
-                        REG_FOR_STORE_ITEM();
+                        REG_FOR_UNPACK_ITEM();
                     } else {
                         REG_BRANCH_TO(here + RBC_SBX(inst));
                     }
@@ -3340,6 +3729,7 @@ reg_loop:
                 }
                 goto reg_for_specialized;
             REG_CASE(RBC_FOR_LIST)
+            reg_for_list:
                 if(PK_REGVM_LIKELY(R[A].type == tp_list_iterator)) {
                     list_iterator* it = py_touserdata(&R[A]);
                     const bool more = it->index < it->vec->length;
@@ -3347,7 +3737,7 @@ reg_loop:
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
                         R[A + 1] = ((py_TValue*)it->vec->data)[it->index++];
-                        REG_FOR_STORE_ITEM();
+                        REG_FOR_UNPACK_ITEM();
                     } else {
                         REG_BRANCH_TO(here + RBC_SBX(inst));
                     }
@@ -3355,6 +3745,7 @@ reg_loop:
                 }
                 goto reg_for_specialized;
             REG_CASE(RBC_FOR_TUPLE)
+            reg_for_tuple:
                 if(PK_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {
                     tuple_iterator* it = py_touserdata(&R[A]);
                     const bool more = it->index < it->length;
@@ -3362,7 +3753,7 @@ reg_loop:
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
                         R[A + 1] = it->p[it->index++];
-                        REG_FOR_STORE_ITEM();
+                        REG_FOR_UNPACK_ITEM();
                     } else {
                         REG_BRANCH_TO(here + RBC_SBX(inst));
                     }
@@ -3372,10 +3763,18 @@ reg_loop:
             REG_CASE(RBC_FOR_GENERATOR)
             REG_CASE(RBC_FOR_ARRAY2D)
             REG_CASE(RBC_FOR_DICT)
+            REG_CASE(RBC_FOR_DICT_UNPACK)
+            REG_CASE(RBC_FOR_UNPACK)
             REG_CASE(RBC_FOR_STR)
             reg_for_specialized: {
-                if(op == RBC_FOR_GENERATOR) REG_SYNC_IP();
-                if(op == RBC_FOR_DICT && R[A].type == tp_dict_iterator) {
+                if(op == RBC_FOR_UNPACK) {
+                    if(R[A].type == tp_list_iterator) goto reg_for_list;
+                    if(R[A].type == tp_tuple_iterator) goto reg_for_tuple;
+                    if(R[A].type == tp_range_iterator) goto reg_for_range;
+                }
+                if(op == RBC_FOR_GENERATOR || op == RBC_FOR_UNPACK) REG_SYNC_IP();
+                if((op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK) &&
+                   R[A].type == tp_dict_iterator && !slow_checks && !reg_slow_checks(self)) {
                     /* `for k, v in d.items()`: the unpack that consumes the item
                      * temporary receives key and value directly, no pair tuple. */
                     const RegBytecode next = code[pc];
@@ -3383,6 +3782,8 @@ reg_loop:
                         const int res = dict_items__iternext2(&R[A], &R[RBC_A(next)]);
                         if(res != -2) {
                             if(res < 0) REG_FAIL();
+                            if(op == RBC_FOR_DICT)
+                                reg_rewrite_opcode(rc, here, RBC_FOR_DICT_UNPACK);
                             runtime_sites[here].misses = 0;
                             if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                             if(res) pc++; /* the unpack is done */
@@ -3393,7 +3794,8 @@ reg_loop:
                 }
                 int res = reg_specialized_next(op, &R[A]);
                 if(res == -2) {
-                    (void)reg_specialization_miss(rc, here, RBC_FOR_ITER);
+                    if(op != RBC_FOR_UNPACK) (void)reg_specialization_miss(rc, here, RBC_FOR_ITER);
+                    REG_SYNC_IP();
                     res = pk_ceval_next(&R[A]);
                 } else {
                     runtime_sites[here].misses = 0;
@@ -3402,7 +3804,7 @@ reg_loop:
                 if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                 if(res) {
                     R[A + 1] = self->last_retval;
-                    REG_FOR_STORE_ITEM();
+                    REG_FOR_UNPACK_ITEM();
                 } else {
                     REG_BRANCH_TO(here + RBC_SBX(inst));
                 }
@@ -3728,8 +4130,10 @@ reg_unwind:
 #undef REG_FUNC_DECLS
 #undef REG_CASE
 #undef REG_DISPATCH_NEXT
+#undef REG_EXEC_FUSED_BRANCH
 #undef REG_SYNC_IF_DYNAMIC_TRUTH
 #undef REG_FOR_STORE_ITEM
+#undef REG_FOR_UNPACK_ITEM
 #undef REG_BRANCH_TO
 #undef REG_FAIL
 #undef REG_SYNC_IP

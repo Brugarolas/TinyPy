@@ -102,3 +102,39 @@ assert sum([1, 2, 3]) == 6
 counter = 0
 assert increment(10000) == 10000
 assert counter == 10000
+
+# Module-level updates use LOAD_GLOBAL rather than LOAD_NONLOCAL.
+counter = 0
+for i in range(10000):
+    counter += 1
+assert counter == 10000
+
+events.clear()
+counter = 0
+for i in range(1000):
+    if i == 500:
+        counter = Number()
+    if i == 750:
+        counter = 1.5
+    counter += 1
+assert counter == 251.5
+assert events == [True]
+
+
+def make_closed_increment():
+    marker = 7
+
+    def closed_increment(n):
+        global counter
+        for i in range(n):
+            counter += 1
+        return marker
+
+    return closed_increment
+
+
+closed_increment = make_closed_increment()
+counter = 0
+for i in range(50):
+    assert closed_increment(10) == 7
+assert counter == 500

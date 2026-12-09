@@ -1819,6 +1819,8 @@ static void mark_jump_targets(const RegCode* code, uint8_t* target) {
             case RBC_FOR_LIST:
             case RBC_FOR_TUPLE:
             case RBC_FOR_DICT:
+            case RBC_FOR_DICT_UNPACK:
+            case RBC_FOR_UNPACK:
             case RBC_FOR_RANGE:
             case RBC_FOR_STR:
             case RBC_JUMP:
@@ -1853,6 +1855,8 @@ static bool is_reg_control_terminator(RegOpcode op) {
         case RBC_FOR_LIST:
         case RBC_FOR_TUPLE:
         case RBC_FOR_DICT:
+        case RBC_FOR_DICT_UNPACK:
+        case RBC_FOR_UNPACK:
         case RBC_FOR_RANGE:
         case RBC_FOR_STR:
         case RBC_JUMP:
@@ -1888,6 +1892,7 @@ static bool writes_a_only(RegOpcode op) {
     if(op >= RBC_ADD && op <= RBC_NOT_CONTAINS) return true;
     if(op >= RBC_ADD_INT && op <= RBC_CMP_GE_NUM) return true;
     if(op >= RBC_ADD_I8 && op <= RBC_CMP_GE_I8) return true;
+    if(op == RBC_ADD_I8_COMMIT || op == RBC_SUB_I8_COMMIT || op == RBC_MUL_I8_COMMIT) return true;
     switch(op) {
         case RBC_MOVE:
         case RBC_LOAD_CONST:
@@ -1899,10 +1904,14 @@ static bool writes_a_only(RegOpcode op) {
         case RBC_LOAD_NAME_INT:
         case RBC_LOAD_GLOBAL:
         case RBC_LOAD_GLOBAL_IC:
+        case RBC_LOAD_GLOBAL_CALL_IC:
         case RBC_LOAD_NONLOCAL:
         case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_NONLOCAL_CALL_IC:
         case RBC_LOAD_FUNCTION:
         case RBC_LOAD_SUBSCR:
+        case RBC_LOAD_SUBSCR_OP:
+        case RBC_LOAD_SUBSCR_BRANCH:
         case RBC_LOAD_NAME:
         case RBC_LOAD_CLASS_GLOBAL:
         case RBC_IMPORT_PATH:
@@ -1929,11 +1938,15 @@ static int bx_register_count(RegOpcode op) {
         case RBC_LOAD_NAME_INT:
         case RBC_LOAD_GLOBAL:
         case RBC_LOAD_GLOBAL_IC:
+        case RBC_LOAD_GLOBAL_CALL_IC:
         case RBC_LOAD_NONLOCAL:
         case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_NONLOCAL_CALL_IC:
         case RBC_LOAD_FUNCTION:
         case RBC_LOAD_ATTR:
         case RBC_LOAD_ATTR_IC:
+        case RBC_LOAD_ATTR_OP_IC:
+        case RBC_LOAD_ATTR_BRANCH_IC:
         case RBC_STORE_GLOBAL:
         case RBC_DELETE_FAST:
         case RBC_DELETE_GLOBAL:
@@ -1951,6 +1964,7 @@ static int bx_register_count(RegOpcode op) {
         case RBC_ADD_CLASS_ANNOTATION: return 1;
         case RBC_LOAD_METHOD:
         case RBC_LOAD_METHOD_IC:
+        case RBC_LOAD_METHOD_CALL_IC:
         case RBC_STORE_ATTR:
         case RBC_STORE_ATTR_IC: return 2;
         default: return 0; /* ABC: A, B and C may all be registers */
@@ -2125,6 +2139,8 @@ static bool is_relative_jump(RegOpcode op) {
         case RBC_FOR_LIST:
         case RBC_FOR_TUPLE:
         case RBC_FOR_DICT:
+        case RBC_FOR_DICT_UNPACK:
+        case RBC_FOR_UNPACK:
         case RBC_FOR_RANGE:
         case RBC_FOR_STR:
         case RBC_JUMP:
@@ -2280,20 +2296,36 @@ static RegOpcode adaptive_base_opcode(RegOpcode op) {
         case RBC_CMP_GT_NUM: return RBC_CMP_GT;
         case RBC_CMP_GE_INT:
         case RBC_CMP_GE_NUM: return RBC_CMP_GE;
-        case RBC_LOAD_GLOBAL_IC: return RBC_LOAD_GLOBAL;
-        case RBC_LOAD_ATTR_IC: return RBC_LOAD_ATTR;
-        case RBC_LOAD_METHOD_IC: return RBC_LOAD_METHOD;
+        case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC: return RBC_LOAD_GLOBAL;
+        case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+            return RBC_LOAD_ATTR;
+        case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC: return RBC_LOAD_METHOD;
         case RBC_CALL_IC: return RBC_CALL;
         case RBC_STORE_ATTR_IC: return RBC_STORE_ATTR;
-        case RBC_LOAD_NONLOCAL_IC: return RBC_LOAD_NONLOCAL;
+        case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC: return RBC_LOAD_NONLOCAL;
+        case RBC_LOAD_SUBSCR_OP: return RBC_LOAD_SUBSCR;
+        case RBC_LOAD_SUBSCR_BRANCH: return RBC_LOAD_SUBSCR;
+        case RBC_ADD_I8_COMMIT: return RBC_ADD_I8;
+        case RBC_SUB_I8_COMMIT: return RBC_SUB_I8;
+        case RBC_MUL_I8_COMMIT: return RBC_MUL_I8;
         case RBC_FOR_GENERATOR:
         case RBC_FOR_ARRAY2D:
         case RBC_FOR_LIST:
         case RBC_FOR_TUPLE:
         case RBC_FOR_DICT:
+        case RBC_FOR_DICT_UNPACK:
+        case RBC_FOR_UNPACK:
         case RBC_FOR_RANGE:
         case RBC_FOR_STR: return RBC_FOR_ITER;
         default: return op;
+    }
+}
+
+static void specialize_nonadjacent_iter_unpack(RegCode* code) {
+    for(int32_t pc = 0; pc < code->code.length; pc++) {
+        RegBytecode* word = c11__at(RegBytecode, &code->code, pc);
+        if(RBC_OP(*word) == RBC_FOR_ITER && RegCode__iter_unpack_offset(code, pc) > 1)
+            *word = (*word & ~UINT32_C(0xFF)) | (uint32_t)RBC_FOR_UNPACK;
     }
 }
 
@@ -2305,6 +2337,7 @@ void RegCode__reset_runtime(RegCode* code) {
         RegOpcode base = adaptive_base_opcode(op);
         if(base != op) words[pc] = (words[pc] & ~UINT32_C(0xFF)) | (uint32_t)base;
     }
+    specialize_nonadjacent_iter_unpack(code);
     init_runtime_sites(code);
 }
 
@@ -2320,6 +2353,7 @@ bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError
     optimize_superinstructions(code);
     invert_branches_over_jumps(code);
     compact_nops(code);
+    specialize_nonadjacent_iter_unpack(code);
     if(!RegCode__verify(code, co, error)) return false;
     code->trivial_return = 0;
     if(code->code.length > 0) {
@@ -2377,20 +2411,25 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_LOAD_NAME_INT:
             case RBC_LOAD_GLOBAL:
             case RBC_LOAD_GLOBAL_IC:
+            case RBC_LOAD_GLOBAL_CALL_IC:
             case RBC_LOAD_NONLOCAL:
             case RBC_LOAD_NONLOCAL_IC:
+            case RBC_LOAD_NONLOCAL_CALL_IC:
             case RBC_LOAD_ATTR:
             case RBC_LOAD_ATTR_IC:
+            case RBC_LOAD_ATTR_OP_IC:
+            case RBC_LOAD_ATTR_BRANCH_IC:
             case RBC_LOAD_METHOD:
             case RBC_LOAD_METHOD_IC:
+            case RBC_LOAD_METHOD_CALL_IC:
             case RBC_STORE_GLOBAL:
             case RBC_STORE_ATTR:
             case RBC_STORE_ATTR_IC:
             case RBC_DELETE_GLOBAL:
             case RBC_DELETE_ATTR:
                 ok = verify_reg(code, a) && bx < (uint32_t)co->names.length;
-                if(op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC || op == RBC_STORE_ATTR ||
-                   op == RBC_STORE_ATTR_IC)
+                if(op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC ||
+                   op == RBC_LOAD_METHOD_CALL_IC || op == RBC_STORE_ATTR || op == RBC_STORE_ATTR_IC)
                     ok = ok && verify_reg(code, a + 1u);
                 break;
             case RBC_LOAD_FUNCTION:
@@ -2401,6 +2440,8 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
                 ok = verify_reg(code, a) && bx < (uint32_t)co->consts.length;
                 break;
             case RBC_LOAD_SUBSCR:
+            case RBC_LOAD_SUBSCR_OP:
+            case RBC_LOAD_SUBSCR_BRANCH:
             case RBC_STORE_SUBSCR:
             case RBC_ADD:
             case RBC_SUB:
@@ -2476,6 +2517,8 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_FOR_LIST:
             case RBC_FOR_TUPLE:
             case RBC_FOR_DICT:
+            case RBC_FOR_DICT_UNPACK:
+            case RBC_FOR_UNPACK:
             case RBC_FOR_RANGE:
             case RBC_FOR_STR: {
                 int32_t target = pc + RBC_SBX(inst);
@@ -2510,6 +2553,9 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_ADD_I8:
             case RBC_SUB_I8:
             case RBC_MUL_I8:
+            case RBC_ADD_I8_COMMIT:
+            case RBC_SUB_I8_COMMIT:
+            case RBC_MUL_I8_COMMIT:
             case RBC_CMP_LT_I8:
             case RBC_CMP_LE_I8:
             case RBC_CMP_EQ_I8:
@@ -2610,6 +2656,21 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
     return true;
 }
 
+int RegCode__iter_unpack_offset(const RegCode* code, int32_t pc) {
+    if(pc < 0 || pc >= code->code.length) return 0;
+    const unsigned item = RBC_A(c11__getitem(RegBytecode, &code->code, pc)) + 1u;
+    for(int offset = 1; offset <= 4 && pc + offset < code->code.length; offset++) {
+        const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc + offset);
+        const RegOpcode op = RBC_OP(word);
+        if(op == RBC_UNPACK_SEQUENCE)
+            return RBC_B(word) == item && RBC_A(word) + RBC_C(word) <= code->nregs ? offset : 0;
+        if(op == RBC_NOP) continue;
+        if((op != RBC_MOVE && op != RBC_LOAD_I16 && op != RBC_LOAD_CONST) || RBC_A(word) == item)
+            return 0;
+    }
+    return 0;
+}
+
 bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
     /* Module, class-body and exec/eval code runs once per execution: never compiled. */
     if(out) out->no_jit = true;
@@ -2683,8 +2744,13 @@ const char* RegOpcode__name(RegOpcode op) {
         [RBC_LOAD_NONLOCAL] = "LOAD_NONLOCAL",
         [RBC_LOAD_FUNCTION] = "LOAD_FUNCTION",
         [RBC_LOAD_ATTR] = "LOAD_ATTR",
+        [RBC_LOAD_ATTR_OP_IC] = "LOAD_ATTR_OP_IC",
+        [RBC_LOAD_ATTR_BRANCH_IC] = "LOAD_ATTR_BRANCH_IC",
         [RBC_LOAD_METHOD] = "LOAD_METHOD",
+        [RBC_LOAD_METHOD_CALL_IC] = "LOAD_METHOD_CALL_IC",
         [RBC_LOAD_SUBSCR] = "LOAD_SUBSCR",
+        [RBC_LOAD_SUBSCR_OP] = "LOAD_SUBSCR_OP",
+        [RBC_LOAD_SUBSCR_BRANCH] = "LOAD_SUBSCR_BRANCH",
         [RBC_STORE_GLOBAL] = "STORE_GLOBAL",
         [RBC_STORE_ATTR] = "STORE_ATTR",
         [RBC_STORE_SUBSCR] = "STORE_SUBSCR",
@@ -2762,19 +2828,26 @@ const char* RegOpcode__name(RegOpcode op) {
         [RBC_CMP_GT_NUM] = "CMP_GT_NUM",
         [RBC_CMP_GE_NUM] = "CMP_GE_NUM",
         [RBC_LOAD_GLOBAL_IC] = "LOAD_GLOBAL_IC",
+        [RBC_LOAD_GLOBAL_CALL_IC] = "LOAD_GLOBAL_CALL_IC",
         [RBC_LOAD_ATTR_IC] = "LOAD_ATTR_IC",
         [RBC_LOAD_METHOD_IC] = "LOAD_METHOD_IC",
         [RBC_CALL_IC] = "CALL_IC",
         [RBC_STORE_ATTR_IC] = "STORE_ATTR_IC",
         [RBC_LOAD_NONLOCAL_IC] = "LOAD_NONLOCAL_IC",
+        [RBC_LOAD_NONLOCAL_CALL_IC] = "LOAD_NONLOCAL_CALL_IC",
         [RBC_FOR_GENERATOR] = "FOR_GENERATOR",
         [RBC_FOR_ARRAY2D] = "FOR_ARRAY2D",
         [RBC_FOR_LIST] = "FOR_LIST",
         [RBC_FOR_TUPLE] = "FOR_TUPLE",
         [RBC_FOR_DICT] = "FOR_DICT",
+        [RBC_FOR_DICT_UNPACK] = "FOR_DICT_UNPACK",
+        [RBC_FOR_UNPACK] = "FOR_UNPACK",
         [RBC_FOR_RANGE] = "FOR_RANGE",
         [RBC_FOR_STR] = "FOR_STR",
         [RBC_ADD_I8] = "ADD_I8",
+        [RBC_ADD_I8_COMMIT] = "ADD_I8_COMMIT",
+        [RBC_SUB_I8_COMMIT] = "SUB_I8_COMMIT",
+        [RBC_MUL_I8_COMMIT] = "MUL_I8_COMMIT",
         [RBC_SUB_I8] = "SUB_I8",
         [RBC_MUL_I8] = "MUL_I8",
         [RBC_CMP_LT_I8] = "CMP_LT_I8",

@@ -166,6 +166,17 @@ typedef enum RegOpcode {
     RBC_CMP_BRANCH,
     RBC_CMP_I8_BRANCH,
     RBC_SUPER_DATA,
+    RBC_FOR_DICT_UNPACK,
+    RBC_LOAD_SUBSCR_OP,
+    RBC_LOAD_ATTR_OP_IC,
+    RBC_LOAD_METHOD_CALL_IC,
+    RBC_LOAD_GLOBAL_CALL_IC,
+    RBC_LOAD_NONLOCAL_CALL_IC,
+    RBC_ADD_I8_COMMIT,
+    RBC_SUB_I8_COMMIT,
+    RBC_MUL_I8_COMMIT,
+    RBC_LOAD_ATTR_BRANCH_IC,
+    RBC_LOAD_SUBSCR_BRANCH,
 
     /* RAISE A, B: B = 0 raises R[A]; B = 1 fails an assert with message R[A]; B = 2 without one. */
     RBC_RAISE,
@@ -252,6 +263,7 @@ typedef enum RegOpcode {
     RBC_WITH_ENTER,
     RBC_WITH_EXIT,
 
+    RBC_FOR_UNPACK,
     RBC__COUNT,
 } RegOpcode;
 
@@ -476,6 +488,9 @@ bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* 
 
 /* Validate register bounds, pool indices and control-flow targets. */
 bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* error);
+
+/* Distance from FOR_* to an unpack of its item, or zero when not fusible. */
+int RegCode__iter_unpack_offset(const RegCode* code, int32_t pc);
 
 /* Build compact runtime-site state and run static register-bytecode peepholes. */
 bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error);

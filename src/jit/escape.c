@@ -84,8 +84,8 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
         case RBC_CMP_BRANCH: regs_add(&e->reads, a); regs_add(&e->reads, b); break;
         case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_NIL: case RBC_LOAD_ELLIPSIS:
         case RBC_LOAD_BOOL: case RBC_LOAD_I16: case RBC_LOAD_NAME_INT:
-        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
-        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+        case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
         case RBC_BUILD_IMAG: case RBC_BUILD_BYTES:
             regs_add(&e->writes, a);
             break;
@@ -94,16 +94,17 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
             regs_add_range(&e->reads, 0, 256);
             regs_add(&e->writes, a);
             break;
-        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_FORMAT_STRING:
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC:
+        case RBC_LOAD_ATTR_BRANCH_IC: case RBC_FORMAT_STRING:
             regs_add(&e->reads, a);
             regs_add(&e->writes, a);
             break;
-        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
             regs_add(&e->reads, a);
             regs_add(&e->writes, a);
             regs_add(&e->writes, a + 1);
             break;
-        case RBC_LOAD_SUBSCR:
+        case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:
             regs_add(&e->reads, b);
             regs_add(&e->reads, c);
             regs_add(&e->writes, a);
@@ -147,6 +148,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
             regs_add(&e->writes, a);
             break;
         case RBC_ADD_I8: case RBC_SUB_I8: case RBC_MUL_I8:
+        case RBC_ADD_I8_COMMIT: case RBC_SUB_I8_COMMIT: case RBC_MUL_I8_COMMIT:
         case RBC_CMP_LT_I8: case RBC_CMP_LE_I8: case RBC_CMP_EQ_I8:
         case RBC_CMP_NE_I8: case RBC_CMP_GT_I8: case RBC_CMP_GE_I8:
         case RBC_NEG: case RBC_NOT: case RBC_INVERT: case RBC_GET_ITER:
@@ -154,7 +156,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
             regs_add(&e->writes, a);
             break;
         case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
-        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_RANGE: case RBC_FOR_STR:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE: case RBC_FOR_STR:
             /* A+1 is only written when an item is produced. */
             regs_add(&e->reads, a);
             break;
@@ -172,7 +174,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
     e->may_writes = e->writes;
     switch(RBC_OP(inst)) {
         case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
-        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_RANGE: case RBC_FOR_STR:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE: case RBC_FOR_STR:
             regs_add(&e->may_writes, a + 1);
             break;
         case RBC_SHORTCUT_IF_FALSE_OR_POP: regs_add(&e->may_writes, a); break;
@@ -198,7 +200,7 @@ static int successors(const RegCode* code, int pc, int out[2]) {
         case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
         case RBC_SHORTCUT_IF_FALSE_OR_POP: case RBC_JUMP_IF_NOT_MATCH:
         case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
-        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_RANGE: case RBC_FOR_STR:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE: case RBC_FOR_STR:
             out[0] = pc + 1;
             out[1] = pc + RBC_SBX(inst);
             return 2;
@@ -219,7 +221,7 @@ static bool is_terminator(RegOpcode op) {
         case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
         case RBC_SHORTCUT_IF_FALSE_OR_POP: case RBC_JUMP_IF_NOT_MATCH:
         case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
-        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_RANGE: case RBC_FOR_STR:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE: case RBC_FOR_STR:
         case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH:
             return true;
         default: return false;
@@ -638,7 +640,9 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
         regs_del(out, a);
         return true;
     }
-    if((op == RBC_LOAD_ATTR || op == RBC_LOAD_ATTR_IC) && !items && JitEaRegs__has(in, a) &&
+    if((op == RBC_LOAD_ATTR || op == RBC_LOAD_ATTR_IC || op == RBC_LOAD_ATTR_OP_IC ||
+        op == RBC_LOAD_ATTR_BRANCH_IC) &&
+       !items && JitEaRegs__has(in, a) &&
        RBC_BX(inst) < ctx->co->names.length) {
         const int f = field_index(v, c11__getitem(py_Name, &ctx->co->names, RBC_BX(inst)));
         if(f >= 0) {
@@ -672,10 +676,10 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
          * scratch registers safely. Other opcodes remain conservative. */
         switch(op) {
             case RBC_CALL: case RBC_CALL_IC: case RBC_RETURN: case RBC_STORE_GLOBAL:
-            case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR:
-            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC:
+            case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: case RBC_STORE_SUBSCR:
+            case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
             case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
-            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC:
+            case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
             case RBC_BUILD_TUPLE: case RBC_BUILD_LIST: case RBC_BUILD_DICT:
                 escapes[pc] = 1;
                 memset(&sites[pc], 0, sizeof(sites[pc]));

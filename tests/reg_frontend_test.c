@@ -1,6 +1,8 @@
 #include "tinypy/jit/reg_frontend.h"
 #include "tinypy/jit/backend.h"
 #include "tinypy/jit/optimizer.h"
+#include "tinypy/interpreter/regvm.h"
+#include "tinypy/objects/codeobject.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +92,30 @@ static void test_optimizer_round_limit(void) {
     CHECK(jit_optimizer_run(&optimizer, &region, reason, sizeof(reason)));
     CHECK(round_test_calls == 1);
     jit_optimizer_destroy(&optimizer);
+    jit_region_destroy(&region);
+}
+
+static void test_default_optimizer(void) {
+    JitRegion region;
+    jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
+    JitBlockId entry = jit_region_add_block(&region, 1, JIT_BLOCK_ENTRY);
+    JitBuilder builder;
+    jit_builder_init(&builder, &region, entry);
+    JitValueId args[] = {jit_builder_const_i64(&builder, 37), jit_builder_const_i64(&builder, 5)};
+    JitImmediate zero = {0};
+    JitValueId sum = jit_builder_emit_value(&builder, JIT_OP_ADD_I64,
+        jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT), args, 2, zero, 0);
+    jit_builder_return(&builder, sum);
+    char reason[256];
+    CHECK(jit_optimizer_run_default(&region, reason, sizeof(reason)));
+    const JitInst* result = jit_region_inst_const(&region, jit_region_value_const(&region, sum)->def);
+    CHECK(result->op == JIT_OP_CONST_I64);
+    CHECK(result->imm.i64 == 42);
+    jit_region_destroy(&region);
+
+    jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
+    CHECK(!jit_optimizer_run_default(&region, reason, sizeof(reason)));
+    CHECK(reason[0] != '\0');
     jit_region_destroy(&region);
 }
 
@@ -656,8 +682,192 @@ static void test_conditional_overflow(void) {
     jit_region_destroy(&region);
 }
 
+static RegCode* install_iter_unpack_test(const char* name, bool copy_item, bool no_jit) {
+    py_Ref value = py_getglobal(py_name(name));
+    CHECK(value != NULL && value->type == tp_function);
+    Function* fn = py_touserdata(value);
+    RegCode* code = RegVM__ensure_code(fn->decl);
+    CHECK(code != NULL);
+    c11_vector__clear(&code->code);
+    c11_vector__clear(&code->source_ip);
+    code->nregs = 10;
+    code->no_jit = no_jit;
+    code->trivial_return = 0;
+    code_add(code, RBC_ABC(RBC_GET_ITER, 1, 0, 0));
+    code_add(code, RBC_ASBX(RBC_LOAD_I16, 7, 0));
+    const int loop = code->code.length;
+    code_add(code, RBC_ASBX(RBC_FOR_ITER, 1, 0));
+    if(copy_item) {
+        code_add(code, RBC_ABC(RBC_MOVE, 4, 2, 0));
+    } else {
+        code_add(code, RBC_ASBX(RBC_LOAD_I16, 4, 7));
+        code_add(code, RBC_ABC(RBC_MOVE, 8, 4, 0));
+        code_add(code, RBC_ABX(RBC_LOAD_CONST, 9, 0));
+    }
+    code_add(code, RBC_ABC(RBC_UNPACK_SEQUENCE, 5, 2, 2));
+    if(copy_item) {
+        code_add(code, RBC_ASBX(RBC_LOAD_I16, 9, 0));
+        code_add(code, RBC_ABC(RBC_LOAD_SUBSCR, 8, 4, 9));
+    }
+    code_add(code, RBC_ABC(RBC_ADD, 7, 7, 8));
+    code_add(code, RBC_ABC(RBC_ADD, 7, 7, 5));
+    code_add(code, RBC_ABC(RBC_ADD, 7, 7, 6));
+    code_add(code, RBC_ASBX(RBC_JUMP, 0, loop - code->code.length));
+    const int end = code->code.length;
+    code_add(code, RBC_ABC(RBC_RETURN, 7, 0, 0));
+    c11__setitem(RegBytecode, &code->code, loop, RBC_ASBX(RBC_FOR_ITER, 1, end - loop));
+    for(int pc = 0; pc < code->source_ip.length; pc++)
+        c11__setitem(int32_t, &code->source_ip, pc, 0);
+    RegLowerError error;
+    CHECK(RegCode__verify(code, &fn->decl->code, &error));
+    RegCode__reset_runtime(code);
+    CHECK(RegCode__iter_unpack_offset(code, loop) == (copy_item ? 2 : 4));
+    CHECK(RBC_OP(c11__getitem(RegBytecode, &code->code, loop)) == RBC_FOR_UNPACK);
+    return code;
+}
+
+static RegCode* install_iter_unpack_side_entry(const char* name, bool enter_prep) {
+    py_Ref value = py_getglobal(py_name(name));
+    CHECK(value != NULL && value->type == tp_function);
+    Function* fn = py_touserdata(value);
+    RegCode* code = RegVM__ensure_code(fn->decl);
+    CHECK(code != NULL);
+    c11_vector__clear(&code->code);
+    c11_vector__clear(&code->source_ip);
+    code->nregs = 8;
+    code->trivial_return = 0;
+    code_add(code, RBC_ABC(RBC_MOVE, 2, 0, 0));
+    code_add(code, RBC_ASBX(RBC_JUMP_IF_TRUE, 1, enter_prep ? 3 : 4));
+    code_add(code, RBC_ABC(RBC_GET_ITER, 1, 0, 0));
+    code_add(code, RBC_ASBX(RBC_FOR_ITER, 1, 4));
+    code_add(code, RBC_ABC(RBC_MOVE, 4, 2, 0));
+    code_add(code, RBC_ABC(RBC_UNPACK_SEQUENCE, 5, 2, 2));
+    code_add(code, RBC_ABC(RBC_ADD, 7, 5, 6));
+    code_add(code, RBC_ABC(RBC_RETURN, 7, 0, 0));
+    for(int pc = 0; pc < code->source_ip.length; pc++)
+        c11__setitem(int32_t, &code->source_ip, pc, 0);
+    RegLowerError error;
+    CHECK(RegCode__verify(code, &fn->decl->code, &error));
+    RegCode__reset_runtime(code);
+    return code;
+}
+
+static unsigned iter_trace_events;
+
+static void test_iter_unpack_detection(void) {
+    RegCode code;
+    code_init(&code, 8);
+    code_add(&code, RBC_ASBX(RBC_FOR_ITER, 1, 4));
+    code_add(&code, RBC_ABC(RBC_NOP, 0, 0, 0));
+    code_add(&code, RBC_ABC(RBC_MOVE, 4, 2, 0));
+    code_add(&code, RBC_ABC(RBC_UNPACK_SEQUENCE, 5, 2, 2));
+    CHECK(RegCode__iter_unpack_offset(&code, 0) == 3);
+    c11__setitem(RegBytecode, &code.code, 2, RBC_ABC(RBC_MOVE, 2, 4, 0));
+    CHECK(RegCode__iter_unpack_offset(&code, 0) == 0);
+    c11__setitem(RegBytecode, &code.code, 2, RBC_ABC(RBC_CALL, 4, 0, 0));
+    CHECK(RegCode__iter_unpack_offset(&code, 0) == 0);
+    c11__setitem(RegBytecode, &code.code, 2, RBC_ABC(RBC_MOVE, 4, 2, 0));
+    c11__setitem(RegBytecode, &code.code, 3, RBC_ABC(RBC_UNPACK_SEQUENCE, 5, 3, 2));
+    CHECK(RegCode__iter_unpack_offset(&code, 0) == 0);
+    code_destroy(&code);
+}
+
+static void iter_trace(py_Frame* frame, enum py_TraceEvent event) {
+    if(event == TRACE_EVENT_LINE &&
+       strcmp(frame->co->name->data, "iter_copy_jit") == 0)
+        iter_trace_events++;
+}
+
+static bool enable_iter_trace(int argc, py_Ref argv) {
+    (void)argc;
+    (void)argv;
+    py_sys_settrace(iter_trace, true);
+    py_newnone(py_retval());
+    return true;
+}
+
+static void test_nonadjacent_iter_unpack(void) {
+    py_initialize();
+    CHECK(py_exec("def iter_copy_interp(items): return 0\n"
+                  "def iter_copy_jit(items): return 0\n"
+                  "def iter_prep_jit(items): return 'prepared'\n"
+                  "def iter_side_entry(items, direct): return 0\n"
+                  "def iter_side_prep(items, direct): return 0\n",
+                  "<iter-unpack-test>", EXEC_MODE, NULL));
+    RegCode* interp = install_iter_unpack_test("iter_copy_interp", true, true);
+    RegCode* copy = install_iter_unpack_test("iter_copy_jit", true, false);
+    RegCode* prep = install_iter_unpack_test("iter_prep_jit", false, false);
+    RegCode* side = install_iter_unpack_side_entry("iter_side_entry", false);
+    RegCode* side_prep = install_iter_unpack_side_entry("iter_side_prep", true);
+    py_TValue enable;
+    py_newnativefunc(&enable, enable_iter_trace);
+    py_setglobal(py_name("enable_iter_trace"), &enable);
+    const char* test =
+        "for i in range(80):\n"
+        "    assert iter_copy_interp([(1, 2), [3, 4]]) == 14\n"
+        "    assert iter_copy_jit([(1, 2), [3, 4]]) == 14\n"
+        "    assert iter_prep_jit([(1, 2), [3, 4]]) == 24\n"
+        "    assert iter_side_entry([(1, 2)], False) == 3\n"
+        "    assert iter_side_entry((1, 2), True) == 3\n"
+        "    assert iter_side_prep([(1, 2)], False) == 3\n"
+        "    assert iter_side_prep((1, 2), True) == 3\n"
+        "assert iter_copy_interp({1: 2, 3: 4}.items()) == 14\n"
+        "assert iter_copy_jit({1: 2, 3: 4}.items()) == 14\n"
+        "assert iter_prep_jit({1: 2, 3: 4}.items()) == 24\n"
+        "assert iter_copy_jit([]) == 0\n"
+        "import gc\n"
+        "events = []\n"
+        "def stream():\n"
+        "    events.append(1)\n"
+        "    yield (1, 2)\n"
+        "    gc.collect()\n"
+        "    events.append(2)\n"
+        "    yield (3, 4)\n"
+        "assert iter_copy_jit(stream()) == 14\n"
+        "assert events == [1, 2]\n"
+        "def broken_stream():\n"
+        "    yield (1, 2)\n"
+        "    raise RuntimeError('iterator failure')\n"
+        "try:\n"
+        "    iter_copy_jit(broken_stream())\n"
+        "    assert False\n"
+        "except RuntimeError as exc:\n"
+        "    assert str(exc) == 'iterator failure'\n"
+        "try:\n"
+        "    iter_copy_jit([(1, 2), (3,)])\n"
+        "    assert False\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "def traced_stream():\n"
+        "    yield (1, 2)\n"
+        "    enable_iter_trace()\n"
+        "    yield (3, 4)\n"
+        "assert iter_copy_jit(traced_stream()) == 14\n";
+    if(!py_exec(test, "<iter-unpack-test>", EXEC_MODE, NULL)) {
+        py_printexc();
+        CHECK(false);
+    }
+    CHECK(RBC_OP(c11__getitem(RegBytecode, &interp->code, 2)) == RBC_FOR_UNPACK);
+    CHECK(RBC_OP(c11__getitem(RegBytecode, &copy->code, 2)) == RBC_FOR_UNPACK);
+    CHECK(RBC_OP(c11__getitem(RegBytecode, &prep->code, 2)) == RBC_FOR_UNPACK);
+    CHECK(copy->jit_code != NULL && prep->jit_code != NULL && side->jit_code != NULL &&
+          side_prep->jit_code != NULL);
+    CHECK(iter_trace_events > 0);
+    py_sys_settrace(NULL, true);
+    iter_trace_events = 0;
+    CHECK(py_exec("def traced_exhaustion():\n"
+                  "    yield (1, 2)\n"
+                  "    enable_iter_trace()\n"
+                  "assert iter_copy_jit(traced_exhaustion()) == 4\n",
+                  "<iter-unpack-test>", EXEC_MODE, NULL));
+    CHECK(iter_trace_events > 0);
+    py_sys_settrace(NULL, true);
+    py_finalize();
+}
+
 int main(void) {
     test_optimizer_round_limit();
+    test_default_optimizer();
     test_simple();
     test_loop_fused();
     test_diamond();
@@ -687,6 +897,8 @@ int main(void) {
     test_conditional_float_zero(true);
     test_conditional_float_zero(false);
     test_conditional_overflow();
+    test_iter_unpack_detection();
+    test_nonadjacent_iter_unpack();
     puts("RegVM -> MIR tests passed");
     return 0;
 }

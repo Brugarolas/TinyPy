@@ -37,6 +37,26 @@ try:
 except ValueError:
     pass
 
+def sum_triples(items):
+    total = 0
+    for a, b, c in items:
+        total += a + b + c
+    return total
+
+for _ in range(60):
+    assert sum_triples([(1, 2, 3), [4, 5, 6]]) == 21
+    assert sum_triples(((7, 8, 9),)) == 24
+
+def triples_generator():
+    yield (1, 2, 3)
+    yield [4, 5, 6]
+
+assert sum_triples(triples_generator()) == 21
+try:
+    sum_triples([(1, 2, 3), (4, 5)])
+    assert False, "expected triple unpack error"
+except ValueError:
+    pass
 # Modifying the dict while iterating raises RuntimeError.
 def mutate(d):
     for k, v in d.items():
