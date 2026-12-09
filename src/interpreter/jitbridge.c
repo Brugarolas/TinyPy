@@ -1,4 +1,5 @@
 #include "tinypy/interpreter/jitbridge.h"
+#include "tinypy/interpreter/memo.h"
 
 #include <string.h>
 
@@ -34,6 +35,8 @@ bool RegJit__request_function(VM* vm, FuncDecl* decl, RegCode* code) {
     if(code->function_jit_state != (uint8_t)REG_JIT_COLD ||
        code->function_hotness < PK_JIT_FUNCTION_THRESHOLD)
         return code->function_jit_state == (uint8_t)REG_JIT_COMPILED;
+    if(code->function_hotness < PK_JIT_FUNCTION_THRESHOLD + PK_MEMO_JIT_DEFER && Memo__defers_jit(code))
+        return false;
 
     RegJitCompileRequest request;
     memset(&request, 0, sizeof(request));
@@ -56,6 +59,8 @@ bool RegJit__request_loop(VM* vm, FuncDecl* decl, RegCode* code, RegLoopProfile*
         return false;
     if(loop->state != REG_JIT_COLD || loop->hotness < PK_JIT_LOOP_THRESHOLD)
         return loop->state == REG_JIT_COMPILED;
+    if(loop->hotness < PK_JIT_LOOP_THRESHOLD + PK_MEMO_JIT_DEFER && Memo__defers_jit(code))
+        return false;
 
     RegJitCompileRequest request;
     memset(&request, 0, sizeof(request));

@@ -90,11 +90,6 @@ def verify(exe, target, logs):
                 del env[key]
         env['PATH'] = os.pathsep.join((str(exe.parent), str(ROOT),
                                       str(Path(os.environ['SystemRoot']) / 'System32')))
-    # py_compile's subprocess test invokes ./main (main.exe on Windows).
-    main = ROOT / ('main.exe' if target == 'windows' else 'main')
-    if main.exists():
-        raise RuntimeError(f'{main} already exists; run packaging from a fresh checkout')
-    shutil.copy2(exe, main)
     results = []
     try:
         tests = sorted((ROOT / 'tests').glob('*.py')) + sorted((ROOT / 'tests/jit').glob('*.py'))
@@ -132,7 +127,6 @@ def verify(exe, target, logs):
         return len(tests)
     finally:
         (logs / 'tests.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
-        main.unlink()
 
 
 def main():

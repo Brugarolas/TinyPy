@@ -1,6 +1,7 @@
 #include "tinypy/objects/codeobject.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/jitbridge.h"
+#include "tinypy/interpreter/memo.h"
 #include "tinypy/interpreter/regbytecode.h"
 #include "tinypy/tinypy.h"
 #include <stdint.h>
@@ -26,6 +27,7 @@ void FuncDecl__dtor(void* p) {
         RegCode__delete(self->regcode);
         self->regcode = NULL;
     }
+    Memo__release(self);
     CodeObject__dtor(&self->code);
     c11_vector__dtor(&self->args);
     c11_vector__dtor(&self->kwargs);
@@ -50,6 +52,9 @@ FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     self->type = FuncType_UNSET;
     self->regcode = NULL;
     self->regcode_state = 0;
+    self->memo_pure = 0;
+    self->memo_state = 0;
+    self->memo = NULL;
 
     c11_smallmap_n2d__ctor(&self->kw_to_index);
     return self;

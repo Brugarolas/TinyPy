@@ -1,0 +1,606 @@
+#include "tinypy/interpreter/memo.h"
+
+#include "tinypy/interpreter/objectpool.h"
+#include "tinypy/interpreter/perf.h"
+#include "tinypy/interpreter/regbytecode.h"
+#include "tinypy/interpreter/vm.h"
+#include "tinypy/objects/namedict.h"
+#include "tinypy/objects/object.h"
+#include "tinypy/tinypy.h"
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------------- */
+/* Settings                                                                   */
+
+bool pk_memo_enabled = true;
+static int memo_settings_read = 0;
+static bool memo_stats = false;
+
+static void memo_read_settings(void) {
+    if(memo_settings_read) return;
+    memo_settings_read = 1;
+    const char* enabled = getenv("TINYPY_MEMO");
+    if(enabled != NULL && enabled[0] == '0') pk_memo_enabled = false;
+    const char* stats = getenv("TINYPY_MEMO_STATS");
+    memo_stats = stats != NULL && stats[0] != '\0' && stats[0] != '0';
+}
+
+/* ------------------------------------------------------------------------- */
+/* Static analysis of the compiler's bytecode                                 */
+
+static bool memo_immutable_const(const py_TValue* v, int depth) {
+    switch(v->type) {
+        case tp_NoneType:
+        case tp_bool:
+        case tp_int:
+        case tp_float:
+        case tp_str:
+        case tp_bytes:
+        case tp_ellipsis: return true;
+        case tp_tuple: {
+            if(depth >= 4) return false;
+            const PyObject* tuple = v->_obj;
+            const py_TValue* items = (const py_TValue*)tuple->flex;
+            for(int i = 0; i < tuple->slots; i++)
+                if(!memo_immutable_const(&items[i], depth + 1)) return false;
+            return true;
+        }
+        default: return false;
+    }
+}
+
+/* Is `op` free of observable effects, given that every value the function can
+ * reach is immutable? `worth` is set by work a cache hit can save (a call or a
+ * loop), as opposed to straight-line arithmetic that is cheaper to redo. */
+static bool memo_pure_opcode(Opcode op, bool* worth) {
+    switch(op) {
+        case OP_NO_OP:
+        case OP_POP_TOP:
+        case OP_DUP_TOP:
+        case OP_DUP_TOP_TWO:
+        case OP_ROT_TWO:
+        case OP_ROT_THREE:
+        case OP_LOAD_CONST:
+        case OP_LOAD_NONE:
+        case OP_LOAD_TRUE:
+        case OP_LOAD_FALSE:
+        case OP_LOAD_SMALL_INT:
+        case OP_LOAD_NAME_AS_INT:
+        case OP_LOAD_ELLIPSIS:
+        case OP_LOAD_NULL:
+        case OP_LOAD_FAST:
+        case OP_LOAD_GLOBAL: /* validated at runtime */
+        case OP_LOAD_NONLOCAL: /* = LOAD_GLOBAL in a non-nested function without closure */
+        case OP_LOAD_SUBSCR:
+        case OP_STORE_FAST:
+        case OP_DELETE_FAST:
+        case OP_BUILD_TUPLE:
+        case OP_BUILD_SLICE:
+        case OP_BINARY_ADD:
+        case OP_BINARY_SUB:
+        case OP_BINARY_MUL:
+        case OP_BINARY_TRUEDIV:
+        case OP_BINARY_FLOORDIV:
+        case OP_BINARY_MOD:
+        case OP_BINARY_POW:
+        case OP_BINARY_LSHIFT:
+        case OP_BINARY_RSHIFT:
+        case OP_BINARY_AND:
+        case OP_BINARY_OR:
+        case OP_BINARY_XOR:
+        case OP_COMPARE_LT:
+        case OP_COMPARE_LE:
+        case OP_COMPARE_EQ:
+        case OP_COMPARE_NE:
+        case OP_COMPARE_GT:
+        case OP_COMPARE_GE:
+        case OP_IS_OP:
+        case OP_CONTAINS_OP:
+        case OP_JUMP_FORWARD:
+        case OP_POP_JUMP_IF_FALSE:
+        case OP_POP_JUMP_IF_TRUE:
+        case OP_JUMP_IF_TRUE_OR_POP:
+        case OP_JUMP_IF_FALSE_OR_POP:
+        case OP_SHORTCUT_IF_FALSE_OR_POP:
+        case OP_LOOP_BREAK:
+        case OP_RETURN_VALUE:
+        case OP_UNARY_NEGATIVE:
+        case OP_UNARY_NOT:
+        case OP_UNARY_INVERT:
+        case OP_GET_ITER:
+        case OP_UNPACK_SEQUENCE:
+        case OP_RAISE_ASSERT: return true;
+        case OP_CALL: /* the callee is a value read from globals: validated */
+        case OP_LOOP_CONTINUE:
+        case OP_FOR_ITER: *worth = true; return true;
+        default: return false;
+    }
+}
+
+static void memo_analyze_decl(FuncDecl* decl) {
+    decl->memo_pure = 0;
+    decl->memo_state = MEMO_OFF;
+    if(decl->type != FuncType_SIMPLE && decl->type != FuncType_NORMAL) return;
+    /* Nested functions read every free name through closures/LOAD_NONLOCAL. */
+    if(decl->nested || decl->code.is_outline) return;
+    c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
+        /* A shared mutable default would be hidden state. */
+        if(!memo_immutable_const(&kv->value, 0)) return;
+    }
+    const CodeObject* co = &decl->code;
+    bool worth = false;
+    c11__foreach(Bytecode, &co->codes, bc) {
+        if(!memo_pure_opcode((Opcode)bc->op, &worth)) return;
+        if(bc->op == OP_LOAD_CONST &&
+           !memo_immutable_const(c11__at(py_TValue, &co->consts, bc->arg), 0))
+            return;
+    }
+    decl->memo_pure = 1;
+    const int params = decl->args.length + decl->kwargs.length;
+    if(pk_memo_enabled && worth && params >= 1 && params <= 2 && decl->starred_arg == -1 &&
+       decl->starred_kwarg == -1)
+        decl->memo_state = MEMO_PENDING;
+}
+
+void Memo__analyze_code(CodeObject* co) {
+    memo_read_settings();
+    for(int i = 0; i < co->func_decls.length; i++) {
+        FuncDecl* decl = c11__getitem(FuncDecl_, &co->func_decls, i);
+        memo_analyze_decl(decl);
+        Memo__analyze_code(&decl->code);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Runtime tables                                                             */
+
+#define MEMO_MAX_DEPS 32
+#define MEMO_MAX_FUNCS 16
+#define MEMO_MIN_CAPACITY 64u
+/* Calls (cacheable or not) after which a table that never hit is switched off. */
+#define MEMO_WINDOW 2048u
+
+enum { KIND_EMPTY = 0, KIND_NONE = 1, KIND_BOOL = 2, KIND_INT = 3, KIND_FLOAT = 4 };
+
+typedef struct MemoDep {
+    PyObject* owner; /* the module whose namespace `dict` is */
+    NameDict* dict;
+    uint64_t version;
+    py_Name name;
+    int32_t index; /* -1: only guards that `name` stays absent from `dict` */
+    py_TValue value;
+} MemoDep;
+
+typedef struct MemoEntry {
+    uint64_t a, b;
+    uint64_t value;
+    uint32_t hash;
+    uint8_t kinds; /* KIND_* of argument 0 | argument 1 << 4; 0: empty slot */
+    uint8_t vkind;
+    uint16_t pad;
+} MemoEntry;
+
+struct MemoTable {
+    MemoTable* next;
+    VM* vm;
+    FuncDecl* decl;
+    NameDict* globals;
+    MemoEntry* entries;
+    uint32_t capacity, count;
+    MemoDep* deps;
+    int dep_count;
+    uint32_t epoch;
+    uint64_t type_version; /* entries were computed under these type namespaces */
+    uint64_t probes, hits, bypasses;
+    uint8_t nparams;
+    uint8_t param_index[2];
+    bool recursive, stale, disabled, full;
+};
+
+static bool memo_same(const py_TValue* x, const py_TValue* y) {
+    if(x->type != y->type) return false;
+    switch(x->type) {
+        case tp_NoneType: return true;
+        case tp_bool: return x->_bool == y->_bool;
+        default: return x->_i64 == y->_i64;
+    }
+}
+
+static int memo_kind(const py_TValue* v, uint64_t* word) {
+    switch(v->type) {
+        case tp_int: *word = (uint64_t)v->_i64; return KIND_INT;
+        case tp_float: memcpy(word, &v->_f64, sizeof(*word)); return KIND_FLOAT;
+        case tp_bool: *word = v->_bool ? 1u : 0u; return KIND_BOOL;
+        case tp_NoneType: *word = 0; return KIND_NONE;
+        default: return KIND_EMPTY;
+    }
+}
+
+static void memo_value(int kind, uint64_t word, py_TValue* out) {
+    switch(kind) {
+        case KIND_INT: py_newint(out, (py_i64)word); break;
+        case KIND_FLOAT: {
+            py_f64 f;
+            memcpy(&f, &word, sizeof(f));
+            py_newfloat(out, f);
+            break;
+        }
+        case KIND_BOOL: py_newbool(out, word != 0); break;
+        default: py_newnone(out); break;
+    }
+}
+
+static void memo_clear(MemoTable* t) {
+    t->epoch++;
+    t->count = 0;
+    t->full = false;
+    if(t->entries != NULL) memset(t->entries, 0, (size_t)t->capacity * sizeof(MemoEntry));
+}
+
+static void memo_disable(MemoTable* t) {
+    t->disabled = true;
+    t->epoch++;
+    t->decl->memo_state = MEMO_OFF;
+    free(t->entries);
+    t->entries = NULL;
+    t->capacity = t->count = 0;
+    free(t->deps);
+    t->deps = NULL;
+    t->dep_count = 0;
+}
+
+typedef struct MemoResolve {
+    MemoDep deps[MEMO_MAX_DEPS];
+    int count;
+    const Function* funcs[MEMO_MAX_FUNCS];
+    int nfuncs;
+    bool recursive;
+} MemoResolve;
+
+static bool memo_add_dep(MemoResolve* r, PyObject* owner, NameDict* dict, py_Name name, int index) {
+    for(int i = 0; i < r->count; i++)
+        if(r->deps[i].dict == dict && r->deps[i].name == name && r->deps[i].index == index) return true;
+    if(r->count == MEMO_MAX_DEPS) return false;
+    MemoDep* d = &r->deps[r->count++];
+    d->owner = owner;
+    d->dict = dict;
+    d->version = dict->version;
+    d->name = name;
+    d->index = index;
+    if(index >= 0) d->value = dict->items[index].value;
+    else py_newnil(&d->value);
+    return true;
+}
+
+/* May a memoized function call or read this global value? */
+static bool memo_allowed_value(VM* vm, MemoResolve* r, const FuncDecl* root, const py_TValue* v) {
+    switch(v->type) {
+        case tp_NoneType:
+        case tp_bool:
+        case tp_int:
+        case tp_float:
+        case tp_str: return true;
+        default: break;
+    }
+    for(int i = 0; i < vm->memo_builtin_count; i++)
+        if(memo_same(v, &vm->memo_builtins[i])) return true;
+    if(v->type != tp_function) return false;
+    const Function* g = py_touserdata((py_Ref)v);
+    if(g->decl == NULL || !g->decl->memo_pure || g->cfunc != NULL || g->closure != NULL ||
+       g->globals.type != tp_module)
+        return false;
+    if(g->decl == root) r->recursive = true;
+    for(int i = 0; i < r->nfuncs; i++)
+        if(r->funcs[i] == g) return true;
+    if(r->nfuncs == MEMO_MAX_FUNCS) return false;
+    r->funcs[r->nfuncs++] = g; /* its own globals are resolved in turn */
+    return true;
+}
+
+/* The dependencies of `fn`: every global read by it and by the pure functions
+ * it reaches. False when one of them is not allowed. */
+static bool memo_resolve(VM* vm, const Function* fn, MemoResolve* r) {
+    memset(r, 0, sizeof(*r));
+    r->funcs[r->nfuncs++] = fn;
+    PyObject* builtins_owner = vm->builtins->_obj;
+    NameDict* builtins = PyObject__dict(builtins_owner);
+    for(int f = 0; f < r->nfuncs; f++) {
+        const Function* g = r->funcs[f];
+        if(g->globals.type != tp_module) return false;
+        PyObject* owner = g->globals._obj;
+        NameDict* dict = PyObject__dict(owner);
+        const CodeObject* co = &g->decl->code;
+        c11__foreach(Bytecode, &co->codes, bc) {
+            if(bc->op != OP_LOAD_GLOBAL && bc->op != OP_LOAD_NONLOCAL) continue;
+            py_Name name = c11__getitem(py_Name, &co->names, bc->arg);
+            int index = NameDict__find_index(dict, name);
+            if(index >= 0) {
+                if(!memo_add_dep(r, owner, dict, name, index) ||
+                   !memo_allowed_value(vm, r, fn->decl, &dict->items[index].value))
+                    return false;
+                continue;
+            }
+            /* A builtin, as long as the module does not define the name. */
+            if(!memo_add_dep(r, owner, dict, name, -1)) return false;
+            index = NameDict__find_index(builtins, name);
+            if(index < 0) continue; /* NameError: such calls never return */
+            if(!memo_add_dep(r, builtins_owner, builtins, name, index) ||
+               !memo_allowed_value(vm, r, fn->decl, &builtins->items[index].value))
+                return false;
+        }
+    }
+    return true;
+}
+
+static void memo_adopt(MemoTable* t, const MemoResolve* r) {
+    free(t->deps);
+    t->deps = NULL;
+    t->dep_count = r->count;
+    if(r->count > 0) {
+        t->deps = malloc((size_t)r->count * sizeof(MemoDep));
+        if(t->deps == NULL) c11__abort("memo: out of memory");
+        memcpy(t->deps, r->deps, (size_t)r->count * sizeof(MemoDep));
+    }
+    t->recursive = r->recursive;
+    t->stale = false;
+}
+
+static bool memo_deps_current(const MemoTable* t) {
+    if(t->stale) return false;
+    for(int i = 0; i < t->dep_count; i++) {
+        const MemoDep* d = &t->deps[i];
+        if(d->dict->version != d->version) return false;
+        if(d->index >= 0 && !memo_same(&d->dict->items[d->index].value, &d->value)) return false;
+    }
+    return true;
+}
+
+/* A namespace changed: keep the entries only if every dependency still holds
+ * the same value. */
+static PK_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Function* fn) {
+    MemoResolve r;
+    if(!memo_resolve(vm, fn, &r)) {
+        memo_disable(t);
+        return false;
+    }
+    bool same = !t->stale && r.count == t->dep_count;
+    for(int i = 0; same && i < r.count; i++) {
+        const MemoDep *x = &r.deps[i], *y = &t->deps[i];
+        same = x->dict == y->dict && x->name == y->name && (x->index < 0) == (y->index < 0) &&
+               (x->index < 0 || memo_same(&x->value, &y->value));
+    }
+    if(!same) memo_clear(t);
+    memo_adopt(t, &r);
+    return true;
+}
+
+static PK_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn) {
+    FuncDecl* decl = fn->decl;
+    MemoTable* t = calloc(1, sizeof(MemoTable));
+    if(t == NULL) c11__abort("memo: out of memory");
+    t->vm = vm;
+    t->decl = decl;
+    t->next = vm->memo_tables;
+    vm->memo_tables = t;
+    decl->memo = t;
+    decl->memo_state = MEMO_ACTIVE;
+
+    int n = 0;
+    c11__foreach(int, &decl->args, index) t->param_index[n++] = (uint8_t)*index;
+    c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) t->param_index[n++] = (uint8_t)kv->index;
+    t->nparams = (uint8_t)n;
+
+    MemoResolve r;
+    if(fn->globals.type != tp_module || !memo_resolve(vm, fn, &r)) {
+        memo_disable(t);
+        return t;
+    }
+    t->globals = PyObject__dict(fn->globals._obj);
+    memo_adopt(t, &r);
+    return t;
+}
+
+/* MEMO_WINDOW calls without a single hit: the table only costs time. */
+static bool memo_never_hits(const MemoTable* t) {
+    return t->hits == 0 && t->probes + t->bypasses >= MEMO_WINDOW;
+}
+
+static int memo_bypass(MemoTable* t) {
+    t->bypasses++;
+    if(memo_never_hits(t)) memo_disable(t);
+    return MEMO_BYPASS;
+}
+
+int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* call, py_TValue* out) {
+    MemoTable* t = fn->decl->memo;
+    if(t == NULL) t = memo_activate(vm, fn);
+    if(t->disabled || t->vm != vm || vm->trace_info.func != NULL) return MEMO_BYPASS;
+    if(fn->closure != NULL || fn->cfunc != NULL || fn->globals.type != tp_module ||
+       PyObject__dict(fn->globals._obj) != t->globals)
+        return memo_bypass(t);
+
+    uint64_t words[2] = {0, 0};
+    uint32_t kinds = 0;
+    for(int i = 0; i < t->nparams; i++) {
+        const int kind = memo_kind(&locals[t->param_index[i]], &words[i]);
+        if(kind == KIND_EMPTY) return memo_bypass(t);
+        kinds |= (uint32_t)kind << (4 * i);
+    }
+    if(!memo_deps_current(t) && !memo_refresh(vm, t, fn)) return MEMO_BYPASS;
+    /* Any write to a type's namespace may change what an operator, subscript or
+     * builtin does on these values (e.g. tuple.__getitem__ replaced). */
+    if(PK_REGVM_UNLIKELY(t->type_version != vm->type_version)) {
+        memo_clear(t);
+        t->type_version = vm->type_version;
+    }
+
+    const uint64_t key[3] = {words[0], words[1], kinds};
+    const uint64_t hash = XXH3_64bits(key, sizeof(key));
+    t->probes++;
+    if(t->count != 0) {
+        const uint32_t mask = t->capacity - 1;
+        for(uint32_t i = (uint32_t)hash & mask;; i = (i + 1) & mask) {
+            const MemoEntry* e = &t->entries[i];
+            if(e->kinds == KIND_EMPTY) break;
+            if(e->kinds == kinds && e->a == words[0] && e->b == words[1]) {
+                t->hits++;
+                memo_value(e->vkind, e->value, out);
+                return MEMO_HIT;
+            }
+        }
+    }
+    if(memo_never_hits(t)) {
+        memo_disable(t);
+        return MEMO_BYPASS;
+    }
+    call->table = t;
+    call->hash = hash;
+    call->a = words[0];
+    call->b = words[1];
+    call->kinds = kinds;
+    call->epoch = t->epoch;
+    return MEMO_MISS;
+}
+
+static void memo_insert(MemoEntry* entries, uint32_t capacity, const MemoEntry* entry) {
+    const uint32_t mask = capacity - 1;
+    for(uint32_t i = entry->hash & mask;; i = (i + 1) & mask) {
+        MemoEntry* e = &entries[i];
+        if(e->kinds == KIND_EMPTY || (e->kinds == entry->kinds && e->a == entry->a && e->b == entry->b)) {
+            *e = *entry;
+            return;
+        }
+    }
+}
+
+void Memo__store(const MemoCall* call, const py_TValue* result) {
+    MemoTable* t = call->table;
+    /* Disabled, cleared or invalidated while the call ran. */
+    if(t->disabled || t->epoch != call->epoch) return;
+    uint64_t word;
+    const int vkind = memo_kind(result, &word);
+    if(vkind == KIND_EMPTY) return; /* only GC-free results are kept */
+    if(t->count >= PK_MEMO_MAX_ENTRIES) {
+        t->full = true; /* stop memoizing new arguments */
+        return;
+    }
+    if((t->count + 1) * 2 > t->capacity) {
+        const uint32_t capacity = t->capacity == 0 ? MEMO_MIN_CAPACITY : t->capacity * 2;
+        MemoEntry* entries = calloc(capacity, sizeof(MemoEntry));
+        if(entries == NULL) return;
+        for(uint32_t i = 0; i < t->capacity; i++)
+            if(t->entries[i].kinds != KIND_EMPTY) memo_insert(entries, capacity, &t->entries[i]);
+        free(t->entries);
+        t->entries = entries;
+        t->capacity = capacity;
+    }
+    const MemoEntry entry = {call->a, call->b, word, (uint32_t)call->hash, (uint8_t)call->kinds,
+                             (uint8_t)vkind, 0};
+    const uint32_t before = t->count;
+    /* Count only new keys (a nested call may have stored this one already). */
+    const uint32_t mask = t->capacity - 1;
+    bool exists = false;
+    for(uint32_t i = entry.hash & mask; t->entries[i].kinds != KIND_EMPTY; i = (i + 1) & mask) {
+        const MemoEntry* e = &t->entries[i];
+        if(e->kinds == entry.kinds && e->a == entry.a && e->b == entry.b) {
+            exists = true;
+            break;
+        }
+    }
+    memo_insert(t->entries, t->capacity, &entry);
+    t->count = before + (exists ? 0u : 1u);
+}
+
+bool Memo__guards_calls(const FuncDecl* decl) {
+    if(decl->memo_state == MEMO_OFF) return false;
+    const MemoTable* t = decl->memo;
+    /* Never called yet, or called with cacheable arguments at least once. */
+    return t == NULL || (!t->disabled && t->probes > 0);
+}
+
+/* Memoized calls happened, without a hit yet, and the table is still on. */
+static bool memo_undecided(const FuncDecl* decl) {
+    const MemoTable* t = decl->memo;
+    if(decl->memo_state != MEMO_ACTIVE || t == NULL || t->disabled || t->probes == 0) return false;
+    return t->hits == 0 && t->probes + t->bypasses < MEMO_WINDOW;
+}
+
+bool Memo__defers_jit(const RegCode* code) {
+    for(int i = 0; i < code->inline_caches.length; i++) {
+        const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, i);
+        if(cache->kind == REG_IC_KIND_CALL && cache->variant == REG_CALL_CACHE_PY_SIMPLE &&
+           cache->guard1 != 0 && memo_undecided((const FuncDecl*)cache->guard1))
+            return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------------- */
+/* VM integration                                                             */
+
+void Memo__init_vm(VM* vm) {
+    memo_read_settings();
+    static const char* names[] = {"abs",   "min", "max",   "len",   "hash",  "divmod",
+                                  "round", "chr", "ord",   "pow",   "int",   "float",
+                                  "bool",  "str", "tuple", "range", "isinstance"};
+    NameDict* builtins = PyObject__dict(vm->builtins->_obj);
+    vm->memo_builtin_count = 0;
+    for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        py_TValue* v = NameDict__try_get(builtins, py_name(names[i]));
+        if(v == NULL || vm->memo_builtin_count == (int)c11__count_array(vm->memo_builtins)) continue;
+        vm->memo_builtins[vm->memo_builtin_count++] = *v;
+    }
+}
+
+static bool memo_alive(const PyObject* obj) { return (obj->gc_marked & PK_GC_MARKED) != 0; }
+
+void Memo__after_mark(VM* vm) {
+    for(MemoTable* t = vm->memo_tables; t != NULL; t = t->next) {
+        if(t->disabled || t->stale) continue;
+        for(int i = 0; i < t->dep_count; i++) {
+            const MemoDep* d = &t->deps[i];
+            /* A dead dependency means its binding changed; its address may be
+             * reused, so identity comparisons are no longer meaningful. */
+            if(!memo_alive(d->owner) || (d->value.is_ptr && !memo_alive(d->value._obj))) {
+                t->stale = true;
+                memo_clear(t);
+                break;
+            }
+        }
+    }
+}
+
+void Memo__release(FuncDecl* decl) {
+    MemoTable* t = decl->memo;
+    if(t == NULL) return;
+    decl->memo = NULL;
+    decl->memo_state = MEMO_OFF;
+    VM* vm = t->vm;
+    for(MemoTable** link = &vm->memo_tables; *link != NULL; link = &(*link)->next) {
+        if(*link == t) {
+            *link = t->next;
+            break;
+        }
+    }
+    free(t->entries);
+    free(t->deps);
+    free(t);
+}
+
+void Memo__report(VM* vm) {
+    if(!memo_stats) return;
+    for(MemoTable* t = vm->memo_tables; t != NULL; t = t->next) {
+        fprintf(stderr,
+                "[memo] %s: %s%s probes=%llu hits=%llu bypasses=%llu entries=%u%s\n",
+                t->decl->code.name->data, t->disabled ? "off" : "on",
+                t->recursive ? " recursive" : "", (unsigned long long)t->probes,
+                (unsigned long long)t->hits, (unsigned long long)t->bypasses, t->count,
+                t->full ? " (full)" : "");
+    }
+}

@@ -107,6 +107,12 @@ typedef struct VM {
      */
     uint64_t reg_builtin_version;
     uint32_t reg_builtin_flags;
+
+    /* Auto-memoization (interpreter/memo.h): every table this VM created, and
+     * the builtins a memoized function may call, as they were at startup. */
+    struct MemoTable* memo_tables;
+    py_TValue memo_builtins[24];
+    int memo_builtin_count;
 } VM;
 
 /*

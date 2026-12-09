@@ -1,6 +1,7 @@
 #include "tinypy/objects/codeobject.h"
 #include "tinypy/common/serialize.h"
 #include "tinypy/common/utils.h"
+#include "tinypy/interpreter/memo.h"
 
 // Magic number for CodeObject serialization: "CO" = 0x434F
 #define CODEOBJECT_MAGIC 0x434F
@@ -406,6 +407,8 @@ char* CodeObject__loads(const void* data, int size, const char* filename, CodeOb
 
     *out = CodeObject__deserialize(&d, filename, NULL);
     c11_deserializer__dtor(&d);
+    /* Memoization facts are derived from the bytecode, never serialized. */
+    Memo__analyze_code(out);
     return NULL;
 }
 

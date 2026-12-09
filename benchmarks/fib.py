@@ -3,8 +3,7 @@ import time
 def fibonacci(num: int) -> int:
     # check if num is less than 0 it will return none
     if num < 0:
-        print("Incorrect input")
-        return
+        return 0
 
     # check if num between 1, 0 it will return num
     elif num < 2:

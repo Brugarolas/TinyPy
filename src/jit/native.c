@@ -36,6 +36,7 @@
  * that repeatedly return without doing native work are disabled at runtime.
  */
 #include "tinypy/common/xxhash.h"
+#include "tinypy/interpreter/memo.h"
 #include "tinypy/compiler/arena.h"
 #include "tinypy/jit/native.h"
 
@@ -1234,7 +1235,7 @@ static bool mir_inline_plan(const RegCode* caller, int pc, MirInlinePlan* plan) 
     if(cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_PY_SIMPLE ||
        cache->argc != RBC_B(call) || cache->guard1 == 0) return false;
     FuncDecl* decl = (FuncDecl*)cache->guard1;
-    if(decl->type != FuncType_SIMPLE) return false;
+    if(decl->type != FuncType_SIMPLE || Memo__guards_calls(decl)) return false;
     const unsigned argc = RBC_B(call);
     bool bound;
     if(decl->args.length == (int)argc) bound = false;
@@ -5400,7 +5401,7 @@ static PK_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args)
     Function* fn = py_touserdata(callable);
     FuncDecl* decl = fn->decl;
     RegCode* code = decl->regcode;
-    if(fn->cfunc != NULL || decl->type != FuncType_SIMPLE ||
+    if(fn->cfunc != NULL || decl->type != FuncType_SIMPLE || Memo__guards_calls(decl) ||
        decl->regcode_state != REGCODE_READY || code == NULL ||
        code->function_jit_state != REG_JIT_COMPILED || code->jit_code == NULL ||
        argc != decl->args.length ||
@@ -7486,6 +7487,7 @@ static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecod
     }
     if(decl->type != FuncType_SIMPLE || decl->args.length != (int)(argc + (bound ? 1u : 0u)))
         return inline_reject(x, "nested callee signature");
+    if(Memo__guards_calls(decl)) return inline_reject(x, "memoized callee");
     if(decl == x->decl || decl == env->decl) return inline_reject(x, "recursive call");
     for(unsigned i = 0; i < env->depth; i++)
         if(env->frames[i].decl == decl) return inline_reject(x, "recursive call");
@@ -8297,7 +8299,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
        cache->argc != argc || cache->guard1 == 0)
         return false;
     FuncDecl* decl = (FuncDecl*)cache->guard1;
-    if(decl->type != FuncType_SIMPLE) return false;
+    if(decl->type != FuncType_SIMPLE || Memo__guards_calls(decl)) return false;
     bool bound;
     if(decl->args.length == (int)argc) bound = false;
     else if(decl->args.length == (int)argc + 1) bound = true;
@@ -10184,7 +10186,8 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     result->virtual_sites = virtual_sites;
     _Static_assert(sizeof(TinyJitEntry) == sizeof(void*), "Incompatible native code pointer");
     memcpy(&result->entry, &executable, sizeof(result->entry));
-    result->scalar = JitScalar__compile_with_arena(decl, code, arena);
+    /* The scalar tier recurses natively, past the memo table of a memoized function. */
+    result->scalar = decl->memo_state != MEMO_OFF ? NULL : JitScalar__compile_with_arena(decl, code, arena);
     result->factory = analyze_factory(decl, code);
     if(result->factory != NULL) jit_trace(decl, "numeric factory: %u fields, %u operations",
                                          result->factory->field_count, result->factory->op_count);

@@ -285,6 +285,8 @@ void pk__add_module_sys() {
     py_newstr(py_emplacedict(mod, py_name("platform")), PY_SYS_PLATFORM_STRING);
     py_newstr(py_emplacedict(mod, py_name("version")), PK_VERSION);
     py_newlist(py_emplacedict(mod, py_name("argv")));
+    /* Empty when embedded, as in CPython; py_sys_setargv fills it in. */
+    py_newstr(py_emplacedict(mod, py_name("executable")), "");
 
     py_bindfunc(mod, "setrecursionlimit", sys_setrecursionlimit);
     py_bindfunc(mod, "getrecursionlimit", sys_getrecursionlimit);

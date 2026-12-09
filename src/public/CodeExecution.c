@@ -4,6 +4,7 @@
 
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/memo.h"
 #include "tinypy/compiler/compiler.h"
 #include <assert.h>
 #include <ctype.h>
@@ -31,6 +32,7 @@ static bool _py_compile(CodeObject* out,
         return false;
     }
     PK_DECREF(src);
+    Memo__analyze_code(out);
     return true;
 }
 

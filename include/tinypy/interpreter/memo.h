@@ -1,0 +1,108 @@
+#pragma once
+
+/*
+ * Automatic memoization of pure functions (the same optimization as Napalm's
+ * AutoMemoization).
+ *
+ * After the compiler (or a .pyc load) produces bytecode, Memo__analyze_code()
+ * classifies every function from its bytecode alone:
+ *  - pure: only locals, constants, arithmetic/comparison, control flow,
+ *    iteration, immutable tuples/subscripts/unpacking, asserts, and calls of
+ *    values it reads from globals. No attribute access, no global/subscript
+ *    stores, no mutable containers, no closures, no try/with/yield/import.
+ *  - a memoization candidate: pure, 1 or 2 parameters (no *args/**kwargs,
+ *    immutable defaults), and worth a lookup: it calls something or loops.
+ *
+ * Globals are checked at runtime, when a candidate is first called and again
+ * whenever a namespace it depends on changes: every global it (and,
+ * transitively, every pure Python function it calls) reads must be a pure
+ * Python function, one of a fixed set of builtins as they were at startup, or
+ * an immutable scalar/str. Any rebinding of such a name clears the table.
+ *
+ * Calls are looked up only when every argument is None/bool/int/float, and
+ * only None/bool/int/float results are kept, so a table never holds GC
+ * references. Keys are hashed with XXH3. A table stops accepting new entries
+ * at PK_MEMO_MAX_ENTRIES (existing entries keep answering). Any write to a
+ * type's namespace (type_version) clears every entry.
+ *
+ * Memoization is on from the first call. A table is switched off for good only
+ * when 2048 calls (with or without cacheable arguments) produced no hit at all.
+ * Until a table has its first hit, the JIT postpones compiling the functions
+ * that call it (bounded by PK_MEMO_JIT_DEFER), because it cannot inline a
+ * callee that is memoized when the caller is compiled, and does not recompile
+ * the caller later.
+ *
+ * While a function is memoized, the JIT does not inline it, call it natively
+ * or give it the self-recursive scalar tier, so every call (including its own
+ * recursive calls) goes through the table. Its body is still compiled.
+ *
+ * TINYPY_MEMO=0 in the environment disables the optimization.
+ */
+
+#include "tinypy/objects/codeobject.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PK_MEMO_MAX_ENTRIES 65536
+
+enum {
+    MEMO_OFF = 0,     /* calls never consult a table */
+    MEMO_PENDING = 1, /* candidate; its table is created on the first call */
+    MEMO_ACTIVE = 2,
+};
+
+enum {
+    MEMO_BYPASS = 0, /* run the call normally, do not store */
+    MEMO_HIT = 1,    /* result in *out; do not run the call */
+    MEMO_MISS = 2,   /* run the call, then Memo__store() its result */
+};
+
+typedef struct VM VM;
+typedef struct MemoTable MemoTable;
+
+typedef struct MemoCall {
+    MemoTable* table;
+    uint64_t hash;
+    uint64_t a, b;
+    uint32_t kinds;
+    uint32_t epoch;
+} MemoCall;
+
+extern bool pk_memo_enabled;
+
+/* Classify every function under `co` (recursively). */
+void Memo__analyze_code(CodeObject* co);
+
+/* Snapshot the builtins memoized functions may call; after builtins are set up. */
+void Memo__init_vm(VM* vm);
+/* After a GC mark phase: tables whose dependencies died are invalidated. */
+void Memo__after_mark(VM* vm);
+/* From FuncDecl's destructor. */
+void Memo__release(FuncDecl* decl);
+
+/*
+ * `fn` is about to run with its parameters bound in `locals` (the frame's
+ * first registers). Only called when fn->decl->memo_state != MEMO_OFF.
+ */
+int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* call, py_TValue* out);
+/* The call probed as MEMO_MISS returned `result`. */
+void Memo__store(const MemoCall* call, const py_TValue* result);
+
+/*
+ * Must the JIT keep every call of `decl` on the memo table (no inlining, no
+ * native call)? Only once it got a cacheable call: until then every call
+ * bypasses the table anyway, and bypassing it is always correct.
+ */
+bool Memo__guards_calls(const FuncDecl* decl);
+
+/*
+ * Should a compile request for `code` wait? True while one of its cached call
+ * targets is memoized but not yet shown to pay off: compiled now, the caller
+ * could never inline that function if its table is switched off later.
+ */
+#define PK_MEMO_JIT_DEFER 2048u
+bool Memo__defers_jit(const struct RegCode* code);
+
+/* Statistics for TINYPY_MEMO_STATS=1, printed at VM shutdown. */
+void Memo__report(VM* vm);

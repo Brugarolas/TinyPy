@@ -1,6 +1,7 @@
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/jitbridge.h"
+#include "tinypy/interpreter/memo.h"
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/interpreter/perf.h"
 #include "tinypy/interpreter/shape.h"
@@ -935,6 +936,23 @@ static bool reg_call_cache_fill(py_Ref callable,
 
 static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
 
+/* A simple call of a memoized function (interpreter/memo.h), out of line. */
+static PK_REGVM_NOINLINE FrameResult reg_call_memoized(VM* self, Function* fn, py_StackRef p0,
+                                                       py_StackRef argv, py_TValue* frame_limit) {
+    MemoCall call;
+    const int probe = Memo__probe(self, fn, argv, &call, &self->last_retval);
+    if(probe == MEMO_HIT) {
+        self->stack.sp = frame_limit;
+        return RES_RETURN;
+    }
+    py_Frame frame;
+    Frame__init_native(&frame, &fn->decl->code, p0, fn->module, &fn->globals, argv);
+    VM__push_frame(self, &frame);
+    FrameResult res = reg_run_callee(self, fn->decl);
+    if(probe == MEMO_MISS && res == RES_RETURN) Memo__store(&call, &self->last_retval);
+    return res;
+}
+
 static PK_INLINE bool reg_call_simple_prepare(VM* self,
                                     py_TValue* frame_limit,
                                     py_Ref callbase,
@@ -983,6 +1001,11 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
         bool ok = py_callcfunc(fn->cfunc, co->nlocals, argv);
         self->stack.sp = frame_limit;
         *result = ok ? RES_RETURN : RES_ERROR;
+        return true;
+    }
+
+    if(PK_REGVM_UNLIKELY(fn->decl->memo_state != MEMO_OFF)) {
+        *result = reg_call_memoized(self, fn, p0, argv, frame_limit);
         return true;
     }
 

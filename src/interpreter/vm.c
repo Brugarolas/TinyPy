@@ -1,6 +1,8 @@
 #include "tinypy/jit/native.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/jitbridge.h"
+#include "tinypy/interpreter/memo.h"
+#include "tinypy/interpreter/perf.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/common/memorypool.h"
 #include "tinypy/compiler/arena.h"
@@ -103,6 +105,8 @@ void VM__ctor(VM* self) {
     self->type_version = 1;  // 0 means "never resolved" in py_TypeInfo
     self->reg_builtin_version = 0;  // never equal: computed on first use
     self->reg_builtin_flags = 0;
+    self->memo_tables = NULL;
+    self->memo_builtin_count = 0;
 
     self->recursion_depth = 0;
     self->max_recursion_depth = 1000;
@@ -300,6 +304,7 @@ void VM__ctor(VM* self) {
     } while(0);
 
     self->main = py_newmodule("__main__");
+    Memo__init_vm(self);
 
 #if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
     TinyJit__attach(self);
@@ -317,6 +322,7 @@ void VM__dtor(VM* self) {
     TinyJit__detach(self);
 #endif
     RegVM__opstats_report();
+    Memo__report(self);
     FrontendArena__trim_cache();
     if(py_appcallbacks()->on_vm_dtor) {
         int index = VM__index(self);
@@ -512,6 +518,25 @@ static bool
     return true;
 }
 
+/*
+ * Run a Python function whose parameters are bound at argv, through its memo
+ * table (interpreter/memo.h). The frame runs to completion on the C stack.
+ */
+static PK_REGVM_NOINLINE FrameResult vm_run_memoized(VM* self, Function* fn, py_StackRef p0, py_StackRef argv) {
+    MemoCall call;
+    const int probe = Memo__probe(self, fn, argv, &call, &self->last_retval);
+    if(probe == MEMO_HIT) {
+        self->stack.sp = p0;
+        return RES_RETURN;
+    }
+    py_Frame frame;
+    Frame__init_native(&frame, &fn->decl->code, p0, fn->module, &fn->globals, argv);
+    VM__push_frame(self, &frame);
+    FrameResult res = VM__run_top_frame(self);
+    if(probe == MEMO_MISS && res == RES_RETURN) Memo__store(&call, &self->last_retval);
+    return res;
+}
+
 FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
 #ifndef NDEBUG
     if(py_checkexc()) {
@@ -565,6 +590,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
                 }
                 // submit the call
                 if(!fn->cfunc) {
+                    if(fn->decl->memo_state != MEMO_OFF) return vm_run_memoized(self, fn, p0, argv);
                     /* Run to completion here: the frame can live on the C stack. */
                     py_Frame frame;
                     Frame__init_native(&frame, co, p0, fn->module, &fn->globals, argv);
@@ -590,6 +616,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
                 memset(p1, 0, (char*)self->stack.sp - (char*)p1);
                 // submit the call
                 if(!fn->cfunc) {
+                    if(fn->decl->memo_state != MEMO_OFF) return vm_run_memoized(self, fn, p0, argv);
                     /* Run to completion here: the frame can live on the C stack. */
                     py_Frame frame;
                     Frame__init_native(&frame, co, p0, fn->module, &fn->globals, argv);
@@ -920,6 +947,7 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
         }
     }
     self->last_mark_work = work;
+    Memo__after_mark(vm);
 }
 
 /* Both collectors share the exact same Python/native root-tracing logic. */

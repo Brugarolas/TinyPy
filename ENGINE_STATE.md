@@ -298,6 +298,31 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Automatic memoization of pure functions (2026-12-09)
+
+`src/interpreter/memo.c` (design in `include/tinypy/interpreter/memo.h`) ports Napalm's AutoMemoization.
+After every compile or `.pyc` load, `Memo__analyze_code` classifies each `FuncDecl` from the compiler's
+bytecode: `memo_pure` (no attribute access, global/subscript stores, mutable containers, closures,
+try/with/yield/import; module-level functions read globals with `LOAD_NONLOCAL`, treated as
+`LOAD_GLOBAL` since they have no closure) and candidates (pure, 1-2 parameters, immutable defaults, and a
+call or loop worth skipping). On the first call a table is created and its global dependencies are
+resolved transitively: pure Python functions, builtins identical to their startup values, scalars and
+str; anything else switches it off. Each lookup checks the dependencies (namespace version plus slot
+value) and `type_version`; a GC mark phase invalidates tables whose dependency objects died (no ABA on
+reused addresses). Keys are 1-2 None/bool/int/float arguments hashed with XXH3, values only
+None/bool/int/float (no GC references), at most 65536 entries (then no new entries). Memoization is on
+from the first call and is switched off for good only after 2048 calls (cacheable or not) without a hit.
+
+Calls reach the table from `VM__vectorcall` and the simple-call cache (`reg_call_simple_prepare`). Once a
+table got a cacheable call (`Memo__guards_calls`) the JIT does not inline the function or call it natively
+(`native_call`); it never builds the scalar tier of a memoized function; its body is still compiled. Compile requests of callers wait (up to `PK_MEMO_JIT_DEFER` extra
+hotness) while a cached callee's table is undecided, so a table switched off later does not leave its
+callers compiled without inlining. `TINYPY_MEMO=0` disables it; `TINYPY_MEMO_STATS=1` prints each table.
+Tests: `tests/jit/auto_memo.py`. Benchmarks (same binary, memo off vs on, work time): `fib.py` 50.9 -> 0.03 ms,
+`nested_loops` 6.4 -> 3.4 ms; `recursive.py` (no repeated argument, so no hit is possible) 0.9 -> 0.5 ms only
+because its one-shot recursion is no longer compiled while undecided; `simple.py` ~3% slower (`is_prime`
+never hits, its caller waits 2048 calls for the JIT); everything else within noise.
+
 ## Object shapes
 
 Instances of Python classes store their attributes in shape-backed storage (`PK_OBJ_SHAPED_SLOTS`,

@@ -135,6 +135,16 @@ typedef struct FuncDecl {
     /* Lazily generated register bytecode; never serialized. */
     RegCode* regcode;
     uint8_t regcode_state;
+
+    /*
+     * Auto-memoization (interpreter/memo.h), recomputed from the bytecode after
+     * every compile or load; never serialized. memo_pure: the body has no
+     * observable effects besides calling its globals. memo_state: nonzero
+     * while calls must go through the memo table (MEMO_PENDING/MEMO_ACTIVE).
+     */
+    uint8_t memo_pure;
+    uint8_t memo_state;
+    struct MemoTable* memo;
 } FuncDecl;
 
 typedef FuncDecl* FuncDecl_;

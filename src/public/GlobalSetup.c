@@ -2,6 +2,7 @@
 #include "tinypy/tinypy.h"
 
 #include "tinypy/common/utils.h"
+#include "tinypy/common/executable_path.h"
 #include "tinypy/common/name.h"
 #include "tinypy/debugger/dap.h"
 #include "tinypy/interpreter/vm.h"
@@ -135,6 +136,10 @@ void py_sys_setargv(int argc, char** argv) {
     py_list_clear(argv_list);
     for(int i = 1; i < argc; i++) {
         py_newstr(py_list_emplace(argv_list), argv[i]);
+    }
+    char executable[4096];
+    if(c11_executable_path(executable, sizeof(executable))) {
+        py_newstr(py_getdict(sys, py_name("executable")), executable);
     }
 }
 
