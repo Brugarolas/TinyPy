@@ -3,6 +3,7 @@
 #include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/common/memorypool.h"
+#include "tinypy/compiler/arena.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/generator.h"
 #include "tinypy/interpreter/shape.h"
@@ -316,6 +317,7 @@ void VM__dtor(VM* self) {
     TinyJit__detach(self);
 #endif
     RegVM__opstats_report();
+    FrontendArena__trim_cache();
     if(py_appcallbacks()->on_vm_dtor) {
         int index = VM__index(self);
         py_appcallbacks()->on_vm_dtor(index);

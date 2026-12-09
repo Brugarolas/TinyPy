@@ -1,4 +1,5 @@
 #include "tinypy/jit/reg_frontend.h"
+#include "tinypy/compiler/arena.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -24,6 +25,7 @@ typedef struct RegMirBlock {
 } RegMirBlock;
 
 typedef struct RegMirContext {
+    FrontendArena scratch;
     const RegCode* code;
     const CodeObject* source;
     const JitRegFrontendOptions* options;
@@ -212,7 +214,7 @@ static void add_successor(RegMirBlock* block, int32_t next) {
 static bool build_blocks(RegMirContext* ctx) {
     const int32_t n = ctx->word_count;
     for(int32_t pc = 0; pc < n; pc++) if(ctx->leaders[pc]) ctx->block_count++;
-    ctx->blocks = calloc((size_t)ctx->block_count, sizeof(RegMirBlock));
+    ctx->blocks = FrontendArena__calloc(&ctx->scratch, (size_t)ctx->block_count, sizeof(RegMirBlock));
     if(ctx->blocks == NULL) return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, -1, "allocating CFG blocks");
 
     int32_t current = -1;
@@ -252,7 +254,7 @@ static bool build_blocks(RegMirContext* ctx) {
         }
     }
 
-    int32_t* queue = malloc((size_t)ctx->block_count * sizeof(int32_t));
+    int32_t* queue = FrontendArena__alloc(&ctx->scratch, (size_t)ctx->block_count * sizeof(int32_t));
     if(queue == NULL) return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, -1, "allocating reachability queue");
     int32_t read = 0;
     int32_t write = 1;
@@ -269,7 +271,6 @@ static bool build_blocks(RegMirContext* ctx) {
             }
         }
     }
-    free(queue);
 
     for(int32_t bi = 0; bi < ctx->block_count; bi++) {
         const RegMirBlock* block = &ctx->blocks[bi];
@@ -302,7 +303,7 @@ static bool build_blocks(RegMirContext* ctx) {
         if(block->predecessor_count == 0)
             return fail(ctx, JIT_REG_LOWER_INVALID_BYTECODE, block->start,
                         "reachable block has no predecessors");
-        block->predecessors = malloc((size_t)block->predecessor_count * sizeof(int32_t));
+        block->predecessors = FrontendArena__alloc(&ctx->scratch, (size_t)block->predecessor_count * sizeof(int32_t));
         if(block->predecessors == NULL)
             return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, block->start, "allocating predecessors");
         if(bi == 0) block->predecessors[block->predecessor_written++] = -1;
@@ -336,9 +337,11 @@ static bool create_mir(RegMirContext* ctx) {
     (void)entry;
 
     uint64_t phi_cells = 0;
+    uint32_t max_predecessors = 0;
     for(int32_t i = 0; i < ctx->block_count; i++) {
         RegMirBlock* block = &ctx->blocks[i];
         if(!block->reachable) continue;
+        if(block->predecessor_count > max_predecessors) max_predecessors = block->predecessor_count;
         ctx->stats->reachable_blocks++;
         phi_cells += ctx->code->nregs;
         if(phi_cells > ctx->options->max_phi_cells)
@@ -350,13 +353,14 @@ static bool create_mir(RegMirContext* ctx) {
         block->mir = jit_region_add_block(region, frequency, flags);
     }
 
+    JitValueId* placeholders = FrontendArena__alloc(&ctx->scratch, sizeof(JitValueId) * max_predecessors);
+    if(placeholders == NULL)
+        return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, -1, "allocating SSA placeholders");
     for(int32_t i = 0; i < ctx->block_count; i++) {
         RegMirBlock* block = &ctx->blocks[i];
         if(!block->reachable) continue;
-        block->phis = malloc(sizeof(JitValueId) * ctx->code->nregs);
-        JitValueId* placeholders = malloc(sizeof(JitValueId) * block->predecessor_count);
-        if(block->phis == NULL || placeholders == NULL) {
-            free(placeholders);
+        block->phis = FrontendArena__alloc(&ctx->scratch, sizeof(JitValueId) * ctx->code->nregs);
+        if(block->phis == NULL) {
             return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, block->start, "allocating SSA phis");
         }
         for(uint32_t p = 0; p < block->predecessor_count; p++) placeholders[p] = JIT_INVALID_VALUE;
@@ -369,7 +373,6 @@ static bool create_mir(RegMirContext* ctx) {
                                                     zero_imm(), 0);
             ctx->stats->phi_count++;
         }
-        free(placeholders);
     }
     return true;
 }
@@ -462,7 +465,7 @@ static JitOpcode mapped_compare_code(uint8_t code) {
 
 static bool lower_blocks(RegMirContext* ctx) {
     const uint32_t nregs = ctx->code->nregs;
-    JitValueId* regs = malloc(sizeof(JitValueId) * nregs);
+    JitValueId* regs = FrontendArena__alloc(&ctx->scratch, sizeof(JitValueId) * nregs);
     if(regs == NULL) return fail(ctx, JIT_REG_LOWER_OUT_OF_MEMORY, -1, "allocating register state");
 
     JitBuilder builder;
@@ -474,7 +477,6 @@ static bool lower_blocks(RegMirContext* ctx) {
         regs[r] = jit_builder_emit_value(&builder, JIT_OP_LOCAL, jit_type_value(), NULL, 0, imm, r);
     }
     if(!fill_edge(ctx, -1, 0, regs)) {
-        free(regs);
         return false;
     }
     jit_builder_jump(&builder, ctx->blocks[0].mir);
@@ -622,7 +624,6 @@ static bool lower_blocks(RegMirContext* ctx) {
         invalid_reg:
             fail(ctx, JIT_REG_LOWER_INVALID_BYTECODE, pc, "register operand outside nregs");
         failure:
-            free(regs);
             return false;
         }
 
@@ -630,18 +631,15 @@ static bool lower_blocks(RegMirContext* ctx) {
             if(block->end >= ctx->word_count) {
                 fail(ctx, JIT_REG_LOWER_INVALID_BYTECODE, block->last,
                      "fallthrough outside code range");
-                free(regs);
                 return false;
             }
             const int32_t target = ctx->ip_to_block[block->end];
             if(!fill_edge(ctx, bi, target, regs)) {
-                free(regs);
                 return false;
             }
             jit_builder_jump(&builder, ctx->blocks[target].mir);
         }
     }
-    free(regs);
     return true;
 }
 
@@ -665,16 +663,7 @@ static bool check_phi_inputs(RegMirContext* ctx) {
 }
 
 static void cleanup(RegMirContext* ctx) {
-    if(ctx->blocks != NULL) {
-        for(int32_t i = 0; i < ctx->block_count; i++) {
-            free(ctx->blocks[i].predecessors);
-            free(ctx->blocks[i].phis);
-        }
-    }
-    free(ctx->blocks);
-    free(ctx->spans);
-    free(ctx->leaders);
-    free(ctx->ip_to_block);
+    FrontendArena__destroy(&ctx->scratch);
 }
 
 void jit_reg_frontend_options_init(JitRegFrontendOptions* options) {
@@ -727,9 +716,9 @@ bool jit_lower_regcode_to_mir(const RegCode* code, const CodeObject* source,
         return fail(&ctx, JIT_REG_LOWER_TOO_LARGE, -1, "RegCode exceeds frontend safety limits");
     ctx.word_count = code->code.length;
     ctx.stats->bytecode_words = (uint32_t)ctx.word_count;
-    ctx.spans = calloc((size_t)ctx.word_count, sizeof(uint8_t));
-    ctx.leaders = calloc((size_t)ctx.word_count, sizeof(bool));
-    ctx.ip_to_block = malloc((size_t)ctx.word_count * sizeof(int32_t));
+    ctx.spans = FrontendArena__calloc(&ctx.scratch, (size_t)ctx.word_count, sizeof(uint8_t));
+    ctx.leaders = FrontendArena__calloc(&ctx.scratch, (size_t)ctx.word_count, sizeof(bool));
+    ctx.ip_to_block = FrontendArena__alloc(&ctx.scratch, (size_t)ctx.word_count * sizeof(int32_t));
     if(ctx.spans == NULL || ctx.leaders == NULL || ctx.ip_to_block == NULL) {
         fail(&ctx, JIT_REG_LOWER_OUT_OF_MEMORY, -1, "allocating bytecode maps");
         cleanup(&ctx);

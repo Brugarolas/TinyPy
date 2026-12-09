@@ -1,5 +1,8 @@
 #include "tinypy/jit/regalloc.h"
 
+#include "tinypy/compiler/arena.h"
+#include "tinypy/jit/scratch.h"
+
 #include <float.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -32,7 +35,8 @@ typedef struct ColorGraph {
     uint32_t* parent;
     int32_t* color;
     bool* spilled;
-    c11_vector moves; /* MovePair */
+    FrontendArena* arena;
+    c11_vector moves; /* MovePair, arena-backed */
     uint32_t edge_count;
 } ColorGraph;
 
@@ -99,11 +103,18 @@ void jit_regalloc_result_init(JitRegAllocResult* result) {
     if(result == NULL) return;
     c11_vector__ctor(&result->locations, sizeof(JitLocation));
     memset(&result->stats, 0, sizeof(result->stats));
+    result->scratch = NULL;
+}
+
+void jit_regalloc_result_use_scratch(JitRegAllocResult* result, FrontendArena* scratch) {
+    if(result->locations.data != NULL)
+        c11__abort("register allocation scratch must be set before allocating locations");
+    result->scratch = scratch;
 }
 
 void jit_regalloc_result_destroy(JitRegAllocResult* result) {
     if(result == NULL) return;
-    c11_vector__dtor(&result->locations);
+    if(result->scratch == NULL) c11_vector__dtor(&result->locations);
     memset(result, 0, sizeof(*result));
 }
 
@@ -114,7 +125,7 @@ static void ensure_location_count(JitRegAllocResult* result, uint32_t count) {
         loc.kind = JIT_LOCATION_NONE;
         loc.preg.bank = JIT_PHYS_NONE;
         loc.stack_slot = JIT_INVALID_STACK_SLOT;
-        c11_vector__push(JitLocation, &result->locations, loc);
+        jit_scratch_push(JitLocation, result->scratch, &result->locations, loc);
     }
 }
 
@@ -165,34 +176,27 @@ static void bitset_andnot(uint64_t* dst, const uint64_t* remove, uint32_t words)
     for(uint32_t i = 0; i < words; i++) dst[i] &= ~remove[i];
 }
 
-static bool liveness_init(Liveness* live, uint32_t blocks, uint32_t vregs) {
+static bool liveness_init(Liveness* live, FrontendArena* arena, uint32_t blocks, uint32_t vregs) {
     memset(live, 0, sizeof(*live));
     live->block_count = blocks;
     live->vreg_count = vregs;
     live->words = (vregs + 63u) / 64u;
     if(live->words == 0u || blocks == 0u) return true;
     size_t count = (size_t)blocks * live->words;
-    live->use = calloc(count, sizeof(uint64_t));
-    live->def = calloc(count, sizeof(uint64_t));
-    live->in = calloc(count, sizeof(uint64_t));
-    live->out = calloc(count, sizeof(uint64_t));
-    if(live->use == NULL || live->def == NULL || live->in == NULL || live->out == NULL) {
-        free(live->use);
-        free(live->def);
-        free(live->in);
-        free(live->out);
+    if(count > SIZE_MAX / (4u * sizeof(uint64_t))) {
         memset(live, 0, sizeof(*live));
         return false;
     }
+    uint64_t* storage = FrontendArena__calloc(arena, count * 4u, sizeof(uint64_t));
+    if(storage == NULL) {
+        memset(live, 0, sizeof(*live));
+        return false;
+    }
+    live->use = storage;
+    live->def = storage + count;
+    live->in = storage + count * 2u;
+    live->out = storage + count * 3u;
     return true;
-}
-
-static void liveness_destroy(Liveness* live) {
-    free(live->use);
-    free(live->def);
-    free(live->in);
-    free(live->out);
-    memset(live, 0, sizeof(*live));
 }
 
 static void add_block_use(const JitLirFunction* lir,
@@ -231,10 +235,10 @@ static void state_block_use(const JitLirFunction* lir, void* opaque, JitLirOpera
     add_block_use(lir, ctx->use, ctx->def, operand);
 }
 
-static bool build_liveness(JitLirFunction* lir, Liveness* live) {
+static bool build_liveness(JitLirFunction* lir, FrontendArena* arena, Liveness* live) {
     uint32_t blocks = (uint32_t)lir->blocks.length;
     uint32_t vregs = (uint32_t)lir->vregs.length;
-    if(!liveness_init(live, blocks, vregs)) return false;
+    if(!liveness_init(live, arena, blocks, vregs)) return false;
     if(live->words == 0u) return true;
 
     c11__foreach(JitVReg, &lir->vregs, vreg) vreg->spill_weight = 0.0;
@@ -283,14 +287,12 @@ static bool build_liveness(JitLirFunction* lir, Liveness* live) {
         }
     }
 
-    uint64_t* scratch = live->words == 0u ? NULL : malloc(sizeof(uint64_t) * live->words);
-    uint64_t* new_in = live->words == 0u ? NULL : malloc(sizeof(uint64_t) * live->words);
-    if(live->words != 0u && (scratch == NULL || new_in == NULL)) {
-        free(scratch);
-        free(new_in);
-        liveness_destroy(live);
+    uint64_t* scratch = FrontendArena__alloc(arena, sizeof(uint64_t) * live->words * 2u);
+    if(scratch == NULL) {
+        memset(live, 0, sizeof(*live));
         return false;
     }
+    uint64_t* new_in = scratch + live->words;
 
     bool changed;
     do {
@@ -317,25 +319,25 @@ static bool build_liveness(JitLirFunction* lir, Liveness* live) {
         }
     } while(changed);
 
-    free(scratch);
-    free(new_in);
     return true;
 }
 
-static bool graph_init(ColorGraph* graph, uint32_t n) {
+static bool graph_init(ColorGraph* graph, FrontendArena* arena, uint32_t n) {
     memset(graph, 0, sizeof(*graph));
     graph->n = n;
     graph->words = (n + 63u) / 64u;
+    graph->arena = arena;
     c11_vector__ctor(&graph->moves, sizeof(MovePair));
     size_t matrix_words = (size_t)n * graph->words;
-    if(matrix_words != 0u) graph->adjacency = calloc(matrix_words, sizeof(uint64_t));
-    graph->allocatable = calloc(n == 0u ? 1u : n, sizeof(bool));
-    graph->crosses_call = calloc(n == 0u ? 1u : n, sizeof(bool));
-    graph->allowed = calloc(n == 0u ? 1u : n, sizeof(uint64_t));
-    graph->cost = calloc(n == 0u ? 1u : n, sizeof(double));
-    graph->parent = malloc(sizeof(uint32_t) * (n == 0u ? 1u : n));
-    graph->color = malloc(sizeof(int32_t) * (n == 0u ? 1u : n));
-    graph->spilled = calloc(n == 0u ? 1u : n, sizeof(bool));
+    if(graph->words != 0u && matrix_words / graph->words != n) return false;
+    if(matrix_words != 0u) graph->adjacency = FrontendArena__calloc(arena, matrix_words, sizeof(uint64_t));
+    graph->allocatable = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
+    graph->crosses_call = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
+    graph->allowed = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(uint64_t));
+    graph->cost = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(double));
+    graph->parent = FrontendArena__alloc(arena, sizeof(uint32_t) * (n == 0u ? 1u : n));
+    graph->color = FrontendArena__alloc(arena, sizeof(int32_t) * (n == 0u ? 1u : n));
+    graph->spilled = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
     if((matrix_words != 0u && graph->adjacency == NULL) || graph->allocatable == NULL ||
        graph->crosses_call == NULL || graph->allowed == NULL || graph->cost == NULL ||
        graph->parent == NULL || graph->color == NULL || graph->spilled == NULL) {
@@ -348,18 +350,6 @@ static bool graph_init(ColorGraph* graph, uint32_t n) {
     return true;
 }
 
-static void graph_destroy(ColorGraph* graph) {
-    free(graph->adjacency);
-    free(graph->allocatable);
-    free(graph->crosses_call);
-    free(graph->allowed);
-    free(graph->cost);
-    free(graph->parent);
-    free(graph->color);
-    free(graph->spilled);
-    c11_vector__dtor(&graph->moves);
-    memset(graph, 0, sizeof(*graph));
-}
 
 static uint32_t find_root(ColorGraph* graph, uint32_t node) {
     uint32_t root = node;
@@ -420,20 +410,18 @@ static void add_state_to_live(const JitLirFunction* lir,
 static bool build_interference(JitLirFunction* lir,
                                const JitGraphColorConfig* config,
                                const Liveness* live,
+                               FrontendArena* arena,
                                ColorGraph* graph,
                                JitRegAllocStats* stats) {
-    if(!graph_init(graph, (uint32_t)lir->vregs.length)) return false;
+    if(!graph_init(graph, arena, (uint32_t)lir->vregs.length)) return false;
     for(uint32_t i = 0; i < graph->n; i++) {
         const JitVReg* vreg = c11__at(JitVReg, &lir->vregs, i);
         graph->allocatable[i] = allocatable_vreg(lir, i);
         graph->cost[i] = vreg->spill_weight <= 0.0 ? 0.001 : vreg->spill_weight;
     }
 
-    uint64_t* current = graph->words == 0u ? NULL : malloc(sizeof(uint64_t) * graph->words);
-    if(graph->words != 0u && current == NULL) {
-        graph_destroy(graph);
-        return false;
-    }
+    uint64_t* current = graph->words == 0u ? NULL : FrontendArena__alloc(arena, sizeof(uint64_t) * graph->words);
+    if(graph->words != 0u && current == NULL) return false;
 
     for(int bi = lir->blocks.length - 1; bi >= 0; bi--) {
         const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, bi);
@@ -477,7 +465,7 @@ static bool build_interference(JitLirFunction* lir,
                 copy_dst = defs[0].as.vreg;
                 copy_src = uses[0].as.vreg;
                 MovePair pair = {copy_dst, copy_src};
-                c11_vector__push(MovePair, &graph->moves, pair);
+                FrontendArena__push(MovePair, graph->arena, &graph->moves, pair);
             }
 
             for(uint32_t i = 0; i < inst->defs.count; i++) {
@@ -505,7 +493,6 @@ static bool build_interference(JitLirFunction* lir,
             add_state_to_live(lir, inst->state, current, graph);
         }
     }
-    free(current);
 
     uint32_t gs = config->gpr_scratch_count;
     uint32_t gv = config->gpr_saved_count;
@@ -591,13 +578,13 @@ static void merge_roots(ColorGraph* graph, uint32_t a, uint32_t b) {
     bitset_clear(arow, b);
 }
 
-static void coalesce_graph(JitLirFunction* lir,
+static bool coalesce_graph(JitLirFunction* lir,
                            ColorGraph* graph,
                            JitRegAllocStats* stats,
                            bool enabled) {
-    if(!enabled || graph->n == 0u) return;
-    uint8_t* seen = malloc(graph->n);
-    if(seen == NULL) return;
+    if(!enabled || graph->n == 0u) return true;
+    uint8_t* seen = FrontendArena__alloc(graph->arena, graph->n);
+    if(seen == NULL) return false;
     c11__foreach(MovePair, &graph->moves, move) {
         uint32_t a = find_root(graph, move->dst);
         uint32_t b = find_root(graph, move->src);
@@ -612,7 +599,7 @@ static void coalesce_graph(JitLirFunction* lir,
         merge_roots(graph, a, b);
         stats->coalesced_pairs++;
     }
-    free(seen);
+    return true;
 }
 
 static uint32_t active_degree(ColorGraph* graph, uint32_t root_id, const bool* active, uint8_t* seen) {
@@ -658,16 +645,11 @@ static int32_t preferred_move_color(ColorGraph* graph, uint32_t root_id, uint64_
 
 static bool color_graph(ColorGraph* graph) {
     if(graph->n == 0u) return true;
-    bool* active = calloc(graph->n, sizeof(bool));
-    uint8_t* seen = malloc(graph->n);
-    c11_vector stack;
-    c11_vector__ctor(&stack, sizeof(uint32_t));
-    if(active == NULL || seen == NULL) {
-        free(active);
-        free(seen);
-        c11_vector__dtor(&stack);
-        return false;
-    }
+    bool* active = FrontendArena__calloc(graph->arena, graph->n, sizeof(bool));
+    uint8_t* seen = FrontendArena__alloc(graph->arena, graph->n);
+    uint32_t* stack = FrontendArena__alloc(graph->arena, sizeof(uint32_t) * graph->n);
+    uint32_t stack_length = 0u;
+    if(active == NULL || seen == NULL || stack == NULL) return false;
 
     uint32_t remaining = 0u;
     for(uint32_t i = 0; i < graph->n; i++) {
@@ -702,13 +684,13 @@ static bool color_graph(ColorGraph* graph) {
         }
         if(chosen < 0) break;
         uint32_t node = (uint32_t)chosen;
-        c11_vector__push(uint32_t, &stack, node);
+        stack[stack_length++] = node;
         active[node] = false;
         remaining--;
     }
 
-    for(int si = stack.length - 1; si >= 0; si--) {
-        uint32_t node = c11__getitem(uint32_t, &stack, si);
+    for(int si = (int)stack_length - 1; si >= 0; si--) {
+        uint32_t node = stack[si];
         uint64_t available = graph->allowed[node];
         memset(seen, 0, graph->n);
         const uint64_t* adj = row_const(graph->adjacency, graph->words, node);
@@ -746,9 +728,6 @@ static bool color_graph(ColorGraph* graph) {
         graph->spilled[i] = graph->spilled[root_id];
     }
 
-    free(active);
-    free(seen);
-    c11_vector__dtor(&stack);
     return true;
 }
 
@@ -860,49 +839,49 @@ static bool rewrite_spills(JitLirFunction* lir,
                            const bool* spilled,
                            const JitStackSlotId* slots,
                            JitRegAllocResult* result) {
+    /* Long-lived LIR arena (or heap when NULL); independent from the short-lived scratch arenas below. */
+    FrontendArena* lir_arena = lir->use_scratch ? &lir->scratch : NULL;
+    /* One scratch arena for all blocks, emptied per block. */
+    FrontendArena scratch = {0};
+    scratch.minimum_capacity = 2048;
     for(uint32_t bi = 0; bi < (uint32_t)lir->blocks.length; bi++) {
         JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, bi);
         c11_vector new_insts;
         c11_vector__ctor(&new_insts, sizeof(JitLirInst));
+        /* Room for the block plus a few spill loads/stores (operands and vregs
+         * are appended to the same arena in between, so growth would copy). */
+        const int expected = block->insts.length + block->insts.length / 4 + 4;
+        if(lir_arena != NULL) FrontendArena__reserve(lir_arena, &new_insts, expected);
+        else c11_vector__reserve(&new_insts, expected);
+
+        uint32_t max_defs = 0u;
+        uint32_t max_uses = 0u;
+        for(int ii = 0; ii < block->insts.length; ii++) {
+            const JitLirInst* scan = c11__at(JitLirInst, &block->insts, ii);
+            if(scan->defs.count > max_defs) max_defs = scan->defs.count;
+            if(scan->uses.count > max_uses) max_uses = scan->uses.count;
+        }
+        FrontendArena__reset(&scratch);
+        JitLirOperand* defs = FrontendArena__alloc(&scratch, sizeof(JitLirOperand) * max_defs);
+        JitLirOperand* uses = FrontendArena__alloc(&scratch, sizeof(JitLirOperand) * max_uses);
+        Replacement* replacements =
+            FrontendArena__alloc(&scratch, sizeof(Replacement) * ((size_t)max_defs + max_uses));
+        if(defs == NULL || uses == NULL || replacements == NULL) {
+            FrontendArena__destroy(&scratch);
+            if(lir_arena == NULL) c11_vector__dtor(&new_insts);
+            return false;
+        }
 
         for(int ii = 0; ii < block->insts.length; ii++) {
             const JitLirInst* old = c11__at(JitLirInst, &block->insts, ii);
             if(old->removed || old->op == JIT_LIR_NOP) {
-                c11_vector__push(JitLirInst, &new_insts, *old);
+                jit_scratch_push(JitLirInst, lir_arena, &new_insts, *old);
                 continue;
             }
             const JitLirOperand* old_defs = jit_lir_inst_defs(lir, old);
             const JitLirOperand* old_uses = jit_lir_inst_uses(lir, old);
-            JitLirOperand* defs = NULL;
-            JitLirOperand* uses = NULL;
-            if(old->defs.count != 0u) {
-                defs = malloc(sizeof(JitLirOperand) * old->defs.count);
-                if(defs == NULL) {
-                    c11_vector__dtor(&new_insts);
-                    return false;
-                }
-                memcpy(defs, old_defs, sizeof(JitLirOperand) * old->defs.count);
-            }
-            if(old->uses.count != 0u) {
-                uses = malloc(sizeof(JitLirOperand) * old->uses.count);
-                if(uses == NULL) {
-                    free(defs);
-                    c11_vector__dtor(&new_insts);
-                    return false;
-                }
-                memcpy(uses, old_uses, sizeof(JitLirOperand) * old->uses.count);
-            }
-
-            uint32_t replacement_capacity = old->defs.count + old->uses.count;
-            Replacement* replacements = replacement_capacity == 0u
-                                            ? NULL
-                                            : calloc(replacement_capacity, sizeof(Replacement));
-            if(replacement_capacity != 0u && replacements == NULL) {
-                free(defs);
-                free(uses);
-                c11_vector__dtor(&new_insts);
-                return false;
-            }
+            if(old->defs.count != 0u) memcpy(defs, old_defs, sizeof(JitLirOperand) * old->defs.count);
+            if(old->uses.count != 0u) memcpy(uses, old_uses, sizeof(JitLirOperand) * old->uses.count);
             uint32_t replacement_count = 0u;
 
             for(uint32_t ui = 0; ui < old->uses.count; ui++) {
@@ -939,7 +918,7 @@ static bool rewrite_spills(JitLirFunction* lir,
                                                 old);
                     load.flags = JIT_LIR_FLAG_NONE;
                     load.state = JIT_INVALID_LIR_STATE;
-                    c11_vector__push(JitLirInst, &new_insts, load);
+                    jit_scratch_push(JitLirInst, lir_arena, &new_insts, load);
                     replacement->loaded = true;
                     result->stats.spill_loads++;
                 }
@@ -980,7 +959,7 @@ static bool rewrite_spills(JitLirFunction* lir,
                                              uses,
                                              old->uses.count,
                                              old);
-            c11_vector__push(JitLirInst, &new_insts, rewritten);
+            jit_scratch_push(JitLirInst, lir_arena, &new_insts, rewritten);
 
             for(uint32_t ri = 0; ri < replacement_count; ri++) {
                 Replacement* replacement = &replacements[ri];
@@ -998,34 +977,29 @@ static bool rewrite_spills(JitLirFunction* lir,
                                              old);
                 store.flags = JIT_LIR_FLAG_NONE;
                 store.state = JIT_INVALID_LIR_STATE;
-                c11_vector__push(JitLirInst, &new_insts, store);
+                jit_scratch_push(JitLirInst, lir_arena, &new_insts, store);
                 result->stats.spill_stores++;
             }
 
-            free(replacements);
-            free(defs);
-            free(uses);
         }
-        c11_vector__dtor(&block->insts);
+        if(lir_arena == NULL) c11_vector__dtor(&block->insts);
         block->insts = new_insts;
     }
+    FrontendArena__destroy(&scratch);
     return true;
 }
 
 static bool assign_spill_slots(JitLirFunction* lir,
                                ColorGraph* graph,
                                JitRegAllocResult* result,
+                               FrontendArena* arena,
                                bool** out_spilled,
                                JitStackSlotId** out_slots,
                                uint32_t* out_count) {
     uint32_t n = graph->n;
-    bool* spilled = calloc(n == 0u ? 1u : n, sizeof(bool));
-    JitStackSlotId* slots = malloc(sizeof(JitStackSlotId) * (n == 0u ? 1u : n));
-    if(spilled == NULL || slots == NULL) {
-        free(spilled);
-        free(slots);
-        return false;
-    }
+    bool* spilled = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
+    JitStackSlotId* slots = FrontendArena__alloc(arena, sizeof(JitStackSlotId) * (n == 0u ? 1u : n));
+    if(spilled == NULL || slots == NULL) return false;
     for(uint32_t i = 0; i < n; i++) slots[i] = JIT_INVALID_STACK_SLOT;
     ensure_location_count(result, (uint32_t)lir->vregs.length);
 
@@ -1090,20 +1064,27 @@ bool jit_graph_color_allocate(JitLirFunction* lir,
     uint32_t max_rounds = config->max_spill_rounds == 0u ? 1u : config->max_spill_rounds;
     for(uint32_t round = 0; round <= max_rounds; round++) {
         jit_lir_rebuild_cfg(lir);
-        Liveness live;
-        if(!build_liveness(lir, &live))
-            return failf(error, error_size, "out of memory building LIR liveness");
-
+        FrontendArena graph_arena = {0};
         ColorGraph graph;
-        if(!build_interference(lir, config, &live, &graph, &result->stats)) {
-            liveness_destroy(&live);
-            return failf(error, error_size, "out of memory building interference graph");
+        {
+            Liveness live;
+            if(!build_liveness(lir, &graph_arena, &live)) {
+                FrontendArena__destroy(&graph_arena);
+                return failf(error, error_size, "out of memory building LIR liveness");
+            }
+            bool ok = build_interference(lir, config, &live, &graph_arena, &graph, &result->stats);
+            if(!ok) {
+                FrontendArena__destroy(&graph_arena);
+                return failf(error, error_size, "out of memory building interference graph");
+            }
         }
-        liveness_destroy(&live);
 
-        coalesce_graph(lir, &graph, &result->stats, config->enable_coalescing);
+        if(!coalesce_graph(lir, &graph, &result->stats, config->enable_coalescing)) {
+            FrontendArena__destroy(&graph_arena);
+            return failf(error, error_size, "out of memory coalescing interference graph");
+        }
         if(!color_graph(&graph)) {
-            graph_destroy(&graph);
+            FrontendArena__destroy(&graph_arena);
             return failf(error, error_size, "out of memory coloring interference graph");
         }
 
@@ -1116,11 +1097,11 @@ bool jit_graph_color_allocate(JitLirFunction* lir,
         }
         if(!any_spill) {
             assign_register_locations(lir, config, &graph, result);
-            graph_destroy(&graph);
+            FrontendArena__destroy(&graph_arena);
             break;
         }
         if(round == max_rounds) {
-            graph_destroy(&graph);
+            FrontendArena__destroy(&graph_arena);
             return failf(error,
                          error_size,
                          "register allocation still spills after %u rewrite rounds",
@@ -1130,20 +1111,18 @@ bool jit_graph_color_allocate(JitLirFunction* lir,
         bool* spilled = NULL;
         JitStackSlotId* slots = NULL;
         uint32_t spill_count = 0u;
-        if(!assign_spill_slots(lir, &graph, result, &spilled, &slots, &spill_count)) {
-            graph_destroy(&graph);
+        FrontendArena spill_arena = {0};
+        if(!assign_spill_slots(lir, &graph, result, &spill_arena, &spilled, &slots, &spill_count)) {
+            FrontendArena__destroy(&spill_arena);
+            FrontendArena__destroy(&graph_arena);
             return failf(error, error_size, "out of memory assigning spill slots");
         }
-        graph_destroy(&graph);
+        FrontendArena__destroy(&graph_arena);
         result->stats.spill_rounds++;
         result->stats.spilled_vregs += spill_count;
-        if(!rewrite_spills(lir, spilled, slots, result)) {
-            free(spilled);
-            free(slots);
-            return failf(error, error_size, "out of memory rewriting spills");
-        }
-        free(spilled);
-        free(slots);
+        bool rewritten = rewrite_spills(lir, spilled, slots, result);
+        FrontendArena__destroy(&spill_arena);
+        if(!rewritten) return failf(error, error_size, "out of memory rewriting spills");
         assign_value_homes(lir, config, result);
     }
 

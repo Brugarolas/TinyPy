@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "tinypy/common/vector.h"
+#include "tinypy/compiler/arena_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -310,6 +311,8 @@ typedef struct JitLoop {
 } JitLoop;
 
 typedef struct JitRegion {
+    FrontendArena scratch;
+    bool use_scratch;
     JitRegionKind kind;
     const void* code_object;
     int32_t entry_ip;
@@ -352,6 +355,8 @@ void jit_region_init(JitRegion* region,
                      int32_t entry_ip,
                      int32_t loop_header_ip);
 void jit_region_destroy(JitRegion* region);
+/* Must be called immediately after init; mutate vectors only through MIR APIs. */
+void jit_region_enable_scratch(JitRegion* region);
 
 JitBlockId jit_region_add_block(JitRegion* region, uint32_t frequency, uint32_t flags);
 JitStateId jit_region_add_state(JitRegion* region,

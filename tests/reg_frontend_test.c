@@ -1,7 +1,12 @@
 #include "tinypy/jit/reg_frontend.h"
 #include "tinypy/jit/backend.h"
 #include "tinypy/jit/optimizer.h"
+#include "tinypy/jit/regalloc.h"
 #include "tinypy/interpreter/regvm.h"
+#include "tinypy/compiler/arena.h"
+#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#include "tinypy/jit/sljitConfigPre.h"
+#endif
 #include "tinypy/objects/codeobject.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +100,57 @@ static void test_optimizer_round_limit(void) {
     jit_region_destroy(&region);
 }
 
+static void test_frontend_arena(void) {
+    FrontendArena__trim_cache(); /* fresh blocks: earlier tests may have cached larger ones */
+    FrontendArena arena = {0};
+    unsigned char* first = FrontendArena__alloc(&arena, 1);
+    CHECK(first != NULL);
+    CHECK((uintptr_t)first % FRONTEND_ARENA_ALIGN == 0);
+    *first = 42;
+    unsigned char* second = FrontendArena__alloc(&arena, 3);
+    CHECK(second == first + FRONTEND_ARENA_ALIGN); /* 8-byte rounding, same block */
+    void* large = FrontendArena__alloc(&arena, 20000);
+    CHECK(large != NULL);
+    CHECK((uintptr_t)large % FRONTEND_ARENA_ALIGN == 0);
+    CHECK(*first == 42);
+    /* An oversized request gets its own block: the current one keeps serving. */
+    unsigned char* after_large = FrontendArena__alloc(&arena, 8);
+    CHECK(after_large == second + FRONTEND_ARENA_ALIGN);
+    c11_vector values;
+    c11_vector__ctor(&values, sizeof(int));
+    for(int i = 0; i < 3000; i++) FrontendArena__push(int, &arena, &values, i);
+    for(int i = 0; i < 3000; i++) CHECK(c11__getitem(int, &values, i) == i);
+    /* The last allocation grows in place. */
+    c11_vector grow;
+    c11_vector__ctor(&grow, sizeof(int));
+    FrontendArena__reserve(&arena, &grow, 4);
+    void* grow_data = grow.data;
+    FrontendArena__reserve(&arena, &grow, 64);
+    CHECK(grow.data == grow_data && grow.capacity == 64);
+    FrontendArena__shrink_last(&arena, grow.data, 64 * sizeof(int), 4 * sizeof(int));
+    CHECK(FrontendArena__alloc(&arena, 8) == (unsigned char*)grow_data + 4 * sizeof(int));
+    CHECK(FrontendArena__alloc(&arena, SIZE_MAX) == NULL);
+    CHECK(FrontendArena__calloc(&arena, SIZE_MAX, 2) == NULL);
+    unsigned char* zeroed = FrontendArena__calloc(&arena, 128, 1);
+    CHECK(zeroed != NULL);
+    for(int i = 0; i < 128; i++) CHECK(zeroed[i] == 0);
+#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+    void* scratch = tinypy_sljit_alloc(32, &arena);
+    CHECK(scratch != NULL);
+    tinypy_sljit_free(scratch, &arena);
+    void* fallback = tinypy_sljit_alloc(32, NULL);
+    CHECK(fallback != NULL);
+    tinypy_sljit_free(fallback, NULL);
+#endif
+    FrontendArena__reset(&arena);
+    CHECK(arena.head != NULL && arena.head->next == NULL && arena.cur == arena.head->data);
+    CHECK(FrontendArena__alloc(&arena, 128) == arena.head->data);
+    FrontendArena__destroy(&arena);
+    CHECK(arena.head == NULL && arena.cur == NULL);
+    FrontendArena__destroy(&arena);
+    FrontendArena__trim_cache();
+}
+
 static void test_default_optimizer(void) {
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
@@ -160,6 +216,10 @@ static void test_loop_fused(void) {
         }
     }
     CHECK(seen_phi_with_loop);
+    JitRegion second = lower(&code, NULL);
+    char reason[256];
+    CHECK(jit_region_verify(&region, reason, sizeof(reason)));
+    jit_region_destroy(&second);
     jit_region_destroy(&region);
     code_destroy(&code);
 }
@@ -443,9 +503,90 @@ static bool block_has_inst(const JitBlock* block, JitInstId id) {
     return false;
 }
 
-static void test_licm(bool side_entry) {
+static void test_scratch_spills(bool scratch, bool result_scratch) {
+    JitLirFunction lir;
+    jit_lir_init(&lir, 0, 0);
+    if(scratch) jit_lir_enable_scratch(&lir);
+    JitLirBlockId block = jit_lir_add_block(&lir, JIT_INVALID_BLOCK, 1, JIT_LIR_BLOCK_ENTRY);
+    lir.entry_block = block;
+    JitTypeInfo type = jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+    JitLirOperand values[8];
+    JitSourceLocation source = {-1, -1};
+    JitImmediate imm = {0};
+    for(int i = 0; i < 8; i++) {
+        JitVRegId reg = jit_lir_new_vreg(&lir, JIT_VREG_GPR, type, JIT_INVALID_VALUE);
+        values[i] = jit_lir_vreg(reg, type);
+        jit_lir_emit(&lir, block, JIT_LIR_INPUT, &values[i], 1, NULL, 0, imm, 0, 0, 0,
+                     0, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    }
+    jit_lir_emit(&lir, block, JIT_LIR_CALL, NULL, 0, NULL, 0, imm, 0, 0, 0,
+                 JIT_LIR_FLAG_CALL, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    JitLirOperand sum = values[0];
+    for(int i = 1; i < 8; i++) {
+        JitLirOperand operands[] = {sum, values[i]};
+        JitVRegId reg = jit_lir_new_vreg(&lir, JIT_VREG_GPR, type, JIT_INVALID_VALUE);
+        sum = jit_lir_vreg(reg, type);
+        jit_lir_emit(&lir, block, JIT_LIR_ADD_I64, &sum, 1, operands, 2, imm, 0, 0, 0,
+                     0, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    }
+    jit_lir_emit(&lir, block, JIT_LIR_RETURN, NULL, 0, &sum, 1, imm, 0, 0, 0,
+                 0, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    JitGraphColorConfig config;
+    jit_graph_color_config_init(&config);
+    config.gpr_scratch_count = 4;
+    config.gpr_saved_count = 2;
+    JitRegAllocResult result;
+    jit_regalloc_result_init(&result);
+    if(result_scratch) jit_regalloc_result_use_scratch(&result, &lir.scratch);
+    char error[256];
+    CHECK(jit_graph_color_allocate(&lir, &config, &result, error, sizeof(error)));
+    CHECK(result.stats.spill_rounds > 0 && result.stats.spill_loads > 0 && result.stats.spill_stores > 0);
+    CHECK(jit_regalloc_apply(&lir, &result, error, sizeof(error)));
+    if(!jit_lir_verify(&lir, error, sizeof(error))) {
+        fprintf(stderr, "LIR verification: %s\n", error);
+        exit(1);
+    }
+    CHECK(result.locations.length > 0);
+    if(result_scratch) {
+        jit_regalloc_result_destroy(&result);
+        jit_lir_destroy(&lir);
+    } else {
+        jit_lir_destroy(&lir);
+        CHECK(result.locations.length > 0);
+        jit_regalloc_result_destroy(&result);
+    }
+}
+
+static void test_scratch_parallel_copy(bool scratch) {
+    JitLirFunction lir;
+    jit_lir_init(&lir, 0, 0);
+    if(scratch) jit_lir_enable_scratch(&lir);
+    JitLirBlockId from = jit_lir_add_block(&lir, JIT_INVALID_BLOCK, 1, JIT_LIR_BLOCK_ENTRY);
+    JitLirBlockId to = jit_lir_add_block(&lir, JIT_INVALID_BLOCK, 1, 0);
+    lir.entry_block = from;
+    JitTypeInfo type = jit_type_exact(JIT_TYPE_I64, JIT_KNOWN_INT);
+    JitLirOperand a = jit_lir_vreg(jit_lir_new_vreg(&lir, JIT_VREG_GPR, type, JIT_INVALID_VALUE), type);
+    JitLirOperand b = jit_lir_vreg(jit_lir_new_vreg(&lir, JIT_VREG_GPR, type, JIT_INVALID_VALUE), type);
+    JitImmediate imm = {0};
+    JitSourceLocation source = {-1, -1};
+    jit_lir_emit(&lir, from, JIT_LIR_JUMP, NULL, 0, NULL, 0, imm, 0, 0, 0,
+                 0, to, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    jit_lir_emit(&lir, to, JIT_LIR_RETURN, NULL, 0, &a, 1, imm, 0, 0, 0,
+                 0, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_BLOCK, JIT_INVALID_LIR_STATE, source);
+    CHECK(jit_lir_add_edge_copy(&lir, from, to, a, b));
+    CHECK(jit_lir_add_edge_copy(&lir, from, to, b, a));
+    char error[256];
+    CHECK(jit_lir_resolve_parallel_copies(&lir, error, sizeof(error)));
+    CHECK(lir.vregs.length == 3);
+    CHECK(jit_lir_block(&lir, from)->insts.length == 4);
+    CHECK(jit_lir_verify(&lir, error, sizeof(error)));
+    jit_lir_destroy(&lir);
+}
+
+static void test_licm(bool side_entry, bool scratch) {
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
+    if(scratch) jit_region_enable_scratch(&region);
     JitBlockId entry = jit_region_add_block(&region, 1, JIT_BLOCK_ENTRY);
     JitBlockId header = jit_region_add_block(&region, 8, JIT_BLOCK_LOOP_HEADER);
     JitBlockId body = jit_region_add_block(&region, 8, 0);
@@ -494,14 +635,17 @@ static void test_licm(bool side_entry) {
     JitBackendError backend_error;
     JitLirFunction lir;
     jit_backend_options_init(&options);
+    options.use_scratch = scratch;
     CHECK(jit_lower_mir_to_lir(&region, &options, &lir, NULL, &backend_error));
-    jit_lir_destroy(&lir);
     jit_region_destroy(&region);
+    CHECK(jit_lir_verify(&lir, error, sizeof(error)));
+    jit_lir_destroy(&lir);
 }
 
-static void test_cfg_and_constants(bool side_entry, bool keep_state, bool fold_constants) {
+static void test_cfg_and_constants(bool side_entry, bool keep_state, bool fold_constants, bool scratch) {
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
+    if(scratch) jit_region_enable_scratch(&region);
     JitBlockId entry = jit_region_add_block(&region, 1, JIT_BLOCK_ENTRY);
     JitBlockId left = jit_region_add_block(&region, 1, 0);
     JitBlockId right = jit_region_add_block(&region, 1, side_entry ? JIT_BLOCK_ENTRY : 0);
@@ -543,6 +687,7 @@ static void test_cfg_and_constants(bool side_entry, bool keep_state, bool fold_c
     JitBackendError backend_error;
     JitLirFunction lir;
     jit_backend_options_init(&options);
+    options.use_scratch = scratch;
     CHECK(jit_lower_mir_to_lir(&region, &options, &lir, NULL, &backend_error));
     jit_lir_destroy(&lir);
     jit_region_destroy(&region);
@@ -857,6 +1002,7 @@ static void test_static_frontend_fusions(void) {
 
 static void test_nonadjacent_iter_unpack(void) {
     py_initialize();
+    test_frontend_arena();
     test_static_frontend_fusions();
     CHECK(py_exec("def iter_copy_interp(items): return 0\n"
                   "def iter_copy_jit(items): return 0\n"
@@ -954,13 +1100,18 @@ int main(void) {
     test_global_guards(3);
     test_global_gvn(false);
     test_global_gvn(true);
-    test_licm(false);
-    test_licm(true);
-    test_cfg_and_constants(false, false, false);
-    test_cfg_and_constants(true, false, false);
-    test_cfg_and_constants(false, true, false);
-    test_cfg_and_constants(false, false, true);
-    test_cfg_and_constants(true, false, true);
+    for(int scratch = 0; scratch < 2; scratch++) {
+        test_scratch_spills(scratch, false);
+        test_scratch_parallel_copy(scratch);
+        test_licm(false, scratch);
+        test_licm(true, scratch);
+        test_cfg_and_constants(false, false, false, scratch);
+        test_cfg_and_constants(true, false, false, scratch);
+        test_cfg_and_constants(false, true, false, scratch);
+        test_cfg_and_constants(false, false, true, scratch);
+        test_cfg_and_constants(true, false, true, scratch);
+    }
+    test_scratch_spills(true, true);
     test_fold_removes_phi_edge();
     test_conditional_constant_cascade(true);
     test_conditional_constant_cascade(false);

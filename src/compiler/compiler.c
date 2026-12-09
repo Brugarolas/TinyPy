@@ -1,4 +1,5 @@
 #include "tinypy/compiler/compiler.h"
+#include "tinypy/compiler/buffer.h"
 #include "tinypy/common/vector.h"
 #include "tinypy/common/name.h"
 #include "tinypy/compiler/lexer.h"
@@ -29,7 +30,6 @@ typedef struct ExprVt {
     bool is_starred;  // StarredExpr
     bool is_binary;   // BinaryExpr
     bool is_ternary;  // TernaryExpr
-    void (*dtor)(Expr*);
 } ExprVt;
 
 #define vtcall(f, self, ctx) ((self)->vt->f((self), (ctx)))
@@ -40,13 +40,6 @@ typedef struct ExprVt {
     ((self)->vt->emit_inplace ? vtcall(emit_inplace, self, ctx) : vtemit_(self, ctx))
 #define vtemit_istore(self, ctx)                                                                   \
     ((self)->vt->emit_istore ? vtcall(emit_istore, self, ctx) : vtemit_store(self, ctx))
-#define vtdelete(self)                                                                             \
-    do {                                                                                           \
-        if(self) {                                                                                 \
-            if((self)->vt->dtor) (self)->vt->dtor(self);                                           \
-            py_free(self);                                                                         \
-        }                                                                                          \
-    } while(0)
 
 #define EXPR_COMMON_HEADER                                                                         \
     const ExprVt* vt;                                                                              \
@@ -58,6 +51,7 @@ typedef struct Expr {
 
 /* context.h */
 typedef struct Ctx {
+    FrontendArena* arena;
     CodeObject* co;  // 1 CodeEmitContext <=> 1 CodeObject*
     FuncDecl* func;  // optional, weakref
     py_Name n_self;
@@ -73,8 +67,7 @@ typedef struct Ctx {
 
 typedef struct Expr Expr;
 
-static void Ctx__ctor(Ctx* self, CodeObject* co, FuncDecl* func, int level, py_Name n_self);
-static void Ctx__dtor(Ctx* self);
+static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self);
 static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break);
 static int Ctx__enter_block(Ctx* self, CodeBlockType type);
 static void Ctx__exit_block(Ctx* self);
@@ -88,11 +81,11 @@ static int Ctx__add_name(Ctx* self, py_Name name);
 static int Ctx__add_const(Ctx* self, py_Ref);
 static int Ctx__add_const_string(Ctx* self, c11_sv);
 static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int line);
-static void Ctx__s_emit_top(Ctx*);     // emit top -> pop -> delete
+static void Ctx__s_emit_top(Ctx*);     // emit top -> pop
 static void Ctx__s_push(Ctx*, Expr*);  // push
 static Expr* Ctx__s_top(Ctx*);         // top
 static int Ctx__s_size(Ctx*);          // size
-static void Ctx__s_pop(Ctx*);          // pop -> delete
+static void Ctx__s_pop(Ctx*);          // pop
 static Expr* Ctx__s_popx(Ctx*);        // pop move
 static void Ctx__s_emit_decorators(Ctx*, int count);
 
@@ -152,12 +145,12 @@ bool NameExpr__emit_store(Expr* self_, Ctx* ctx) {
     return true;
 }
 
-NameExpr* NameExpr__new(int line, py_Name name, NameScope scope) {
+NameExpr* NameExpr__new(FrontendArena* arena, int line, py_Name name, NameScope scope) {
     const static ExprVt Vt = {.emit_ = NameExpr__emit_,
                               .emit_del = NameExpr__emit_del,
                               .emit_store = NameExpr__emit_store,
                               .is_name = true};
-    NameExpr* self = py_malloc(sizeof(NameExpr));
+    NameExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(NameExpr));
     self->vt = &Vt;
     self->line = line;
     self->name = name;
@@ -184,17 +177,11 @@ bool StarredExpr__emit_store(Expr* self_, Ctx* ctx) {
     return vtemit_store(self->child, ctx);
 }
 
-void StarredExpr__dtor(Expr* self_) {
-    StarredExpr* self = (StarredExpr*)self_;
-    vtdelete(self->child);
-}
-
-StarredExpr* StarredExpr__new(int line, Expr* child, int level) {
+StarredExpr* StarredExpr__new(FrontendArena* arena, int line, Expr* child, int level) {
     const static ExprVt Vt = {.emit_ = StarredExpr__emit_,
                               .emit_store = StarredExpr__emit_store,
-                              .is_starred = true,
-                              .dtor = StarredExpr__dtor};
-    StarredExpr* self = py_malloc(sizeof(StarredExpr));
+                              .is_starred = true};
+    StarredExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(StarredExpr));
     self->vt = &Vt;
     self->line = line;
     self->child = child;
@@ -210,20 +197,15 @@ typedef struct UnaryExpr {
     Opcode opcode;
 } UnaryExpr;
 
-void UnaryExpr__dtor(Expr* self_) {
-    UnaryExpr* self = (UnaryExpr*)self_;
-    vtdelete(self->child);
-}
-
 static void UnaryExpr__emit_(Expr* self_, Ctx* ctx) {
     UnaryExpr* self = (UnaryExpr*)self_;
     vtemit_(self->child, ctx);
     Ctx__emit_(ctx, self->opcode, BC_NOARG, self->line);
 }
 
-UnaryExpr* UnaryExpr__new(int line, Expr* child, Opcode opcode) {
-    const static ExprVt Vt = {.emit_ = UnaryExpr__emit_, .dtor = UnaryExpr__dtor};
-    UnaryExpr* self = py_malloc(sizeof(UnaryExpr));
+UnaryExpr* UnaryExpr__new(FrontendArena* arena, int line, Expr* child, Opcode opcode) {
+    const static ExprVt Vt = {.emit_ = UnaryExpr__emit_};
+    UnaryExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(UnaryExpr));
     self->vt = &Vt;
     self->line = line;
     self->child = child;
@@ -244,9 +226,9 @@ void FStringSpecExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_FORMAT_STRING, index, self->line);
 }
 
-FStringSpecExpr* FStringSpecExpr__new(int line, Expr* child, c11_sv spec) {
-    const static ExprVt Vt = {.emit_ = FStringSpecExpr__emit_, .dtor = UnaryExpr__dtor};
-    FStringSpecExpr* self = py_malloc(sizeof(FStringSpecExpr));
+FStringSpecExpr* FStringSpecExpr__new(FrontendArena* arena, int line, Expr* child, c11_sv spec) {
+    const static ExprVt Vt = {.emit_ = FStringSpecExpr__emit_};
+    FStringSpecExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(FStringSpecExpr));
     self->vt = &Vt;
     self->line = line;
     self->child = child;
@@ -266,9 +248,9 @@ void RawStringExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, self->opcode, index, self->line);
 }
 
-RawStringExpr* RawStringExpr__new(int line, c11_sv value, Opcode opcode) {
+RawStringExpr* RawStringExpr__new(FrontendArena* arena, int line, c11_sv value, Opcode opcode) {
     const static ExprVt Vt = {.emit_ = RawStringExpr__emit_};
-    RawStringExpr* self = py_malloc(sizeof(RawStringExpr));
+    RawStringExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(RawStringExpr));
     self->vt = &Vt;
     self->line = line;
     self->value = value;
@@ -290,9 +272,9 @@ void ImagExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_BUILD_IMAG, BC_NOARG, self->line);
 }
 
-ImagExpr* ImagExpr__new(int line, double value) {
+ImagExpr* ImagExpr__new(FrontendArena* arena, int line, double value) {
     const static ExprVt Vt = {.emit_ = ImagExpr__emit_};
-    ImagExpr* self = py_malloc(sizeof(ImagExpr));
+    ImagExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(ImagExpr));
     self->vt = &Vt;
     self->line = line;
     self->value = value;
@@ -334,9 +316,9 @@ void LiteralExpr__emit_(Expr* self_, Ctx* ctx) {
     }
 }
 
-LiteralExpr* LiteralExpr__new(int line, const TokenValue* value) {
+LiteralExpr* LiteralExpr__new(FrontendArena* arena, int line, const TokenValue* value) {
     const static ExprVt Vt = {.emit_ = LiteralExpr__emit_, .is_literal = true};
-    LiteralExpr* self = py_malloc(sizeof(LiteralExpr));
+    LiteralExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(LiteralExpr));
     self->vt = &Vt;
     self->line = line;
     self->value = value;
@@ -362,9 +344,9 @@ void Literal0Expr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, opcode, BC_NOARG, self->line);
 }
 
-Literal0Expr* Literal0Expr__new(int line, TokenIndex token) {
+Literal0Expr* Literal0Expr__new(FrontendArena* arena, int line, TokenIndex token) {
     const static ExprVt Vt = {.emit_ = Literal0Expr__emit_};
-    Literal0Expr* self = py_malloc(sizeof(Literal0Expr));
+    Literal0Expr* self = FrontendArena__alloc_or_abort(arena, sizeof(Literal0Expr));
     self->vt = &Vt;
     self->line = line;
     self->token = token;
@@ -381,9 +363,9 @@ void LoadConstExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_LOAD_CONST, self->index, self->line);
 }
 
-LoadConstExpr* LoadConstExpr__new(int line, int index) {
+LoadConstExpr* LoadConstExpr__new(FrontendArena* arena, int line, int index) {
     const static ExprVt Vt = {.emit_ = LoadConstExpr__emit_};
-    LoadConstExpr* self = py_malloc(sizeof(LoadConstExpr));
+    LoadConstExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(LoadConstExpr));
     self->vt = &Vt;
     self->line = line;
     self->index = index;
@@ -396,13 +378,6 @@ typedef struct SliceExpr {
     Expr* stop;
     Expr* step;
 } SliceExpr;
-
-void SliceExpr__dtor(Expr* self_) {
-    SliceExpr* self = (SliceExpr*)self_;
-    vtdelete(self->start);
-    vtdelete(self->stop);
-    vtdelete(self->step);
-}
 
 void SliceExpr__emit_(Expr* self_, Ctx* ctx) {
     SliceExpr* self = (SliceExpr*)self_;
@@ -421,9 +396,9 @@ void SliceExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_BUILD_SLICE, BC_NOARG, self->line);
 }
 
-SliceExpr* SliceExpr__new(int line) {
-    const static ExprVt Vt = {.dtor = SliceExpr__dtor, .emit_ = SliceExpr__emit_};
-    SliceExpr* self = py_malloc(sizeof(SliceExpr));
+SliceExpr* SliceExpr__new(FrontendArena* arena, int line) {
+    const static ExprVt Vt = {.emit_ = SliceExpr__emit_};
+    SliceExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(SliceExpr));
     self->vt = &Vt;
     self->line = line;
     self->start = NULL;
@@ -438,21 +413,15 @@ typedef struct DictItemExpr {
     Expr* value;
 } DictItemExpr;
 
-static void DictItemExpr__dtor(Expr* self_) {
-    DictItemExpr* self = (DictItemExpr*)self_;
-    vtdelete(self->key);
-    vtdelete(self->value);
-}
-
 static void DictItemExpr__emit_(Expr* self_, Ctx* ctx) {
     DictItemExpr* self = (DictItemExpr*)self_;
     vtemit_(self->key, ctx);
     vtemit_(self->value, ctx);
 }
 
-static DictItemExpr* DictItemExpr__new(int line) {
-    const static ExprVt Vt = {.dtor = DictItemExpr__dtor, .emit_ = DictItemExpr__emit_};
-    DictItemExpr* self = py_malloc(sizeof(DictItemExpr));
+static DictItemExpr* DictItemExpr__new(FrontendArena* arena, int line) {
+    const static ExprVt Vt = {.emit_ = DictItemExpr__emit_};
+    DictItemExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(DictItemExpr));
     self->vt = &Vt;
     self->line = line;
     self->key = NULL;
@@ -511,14 +480,6 @@ static void SequenceExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, self->line);
 }
 
-void SequenceExpr__dtor(Expr* self_) {
-    SequenceExpr* self = (SequenceExpr*)self_;
-    for(int i = 0; i < self->itemCount; i++) {
-        vtdelete(self->items[i]);
-    }
-    py_free(self->items);
-}
-
 bool TupleExpr__emit_store(Expr* self_, Ctx* ctx) {
     SequenceExpr* self = (SequenceExpr*)self_;
     // TOS is an iterable
@@ -566,46 +527,44 @@ bool TupleExpr__emit_del(Expr* self_, Ctx* ctx) {
     return true;
 }
 
-static SequenceExpr* SequenceExpr__new(int line, const ExprVt* vt, int count, Opcode opcode) {
-    SequenceExpr* self = py_malloc(sizeof(SequenceExpr));
+static SequenceExpr* SequenceExpr__new(FrontendArena* arena, int line, const ExprVt* vt, int count, Opcode opcode) {
+    SequenceExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(SequenceExpr));
     self->vt = vt;
     self->line = line;
     self->opcode = opcode;
-    self->items = py_malloc(sizeof(Expr*) * count);
+    self->items = FrontendArena__alloc_or_abort(arena, sizeof(Expr*) * (size_t)count);
     self->itemCount = count;
     return self;
 }
 
-SequenceExpr* FStringExpr__new(int line, int count) {
-    const static ExprVt ListExprVt = {.dtor = SequenceExpr__dtor, .emit_ = SequenceExpr__emit_};
-    return SequenceExpr__new(line, &ListExprVt, count, OP_BUILD_STRING);
+SequenceExpr* FStringExpr__new(FrontendArena* arena, int line, int count) {
+    const static ExprVt ListExprVt = {.emit_ = SequenceExpr__emit_};
+    return SequenceExpr__new(arena, line, &ListExprVt, count, OP_BUILD_STRING);
 }
 
-SequenceExpr* ListExpr__new(int line, int count) {
-    const static ExprVt ListExprVt = {.dtor = SequenceExpr__dtor, .emit_ = SequenceExpr__emit_};
-    return SequenceExpr__new(line, &ListExprVt, count, OP_BUILD_LIST);
+SequenceExpr* ListExpr__new(FrontendArena* arena, int line, int count) {
+    const static ExprVt ListExprVt = {.emit_ = SequenceExpr__emit_};
+    return SequenceExpr__new(arena, line, &ListExprVt, count, OP_BUILD_LIST);
 }
 
-SequenceExpr* DictExpr__new(int line, int count) {
-    const static ExprVt DictExprVt = {.dtor = SequenceExpr__dtor, .emit_ = SequenceExpr__emit_};
-    return SequenceExpr__new(line, &DictExprVt, count, OP_BUILD_DICT);
+SequenceExpr* DictExpr__new(FrontendArena* arena, int line, int count) {
+    const static ExprVt DictExprVt = {.emit_ = SequenceExpr__emit_};
+    return SequenceExpr__new(arena, line, &DictExprVt, count, OP_BUILD_DICT);
 }
 
-SequenceExpr* SetExpr__new(int line, int count) {
+SequenceExpr* SetExpr__new(FrontendArena* arena, int line, int count) {
     const static ExprVt SetExprVt = {
-        .dtor = SequenceExpr__dtor,
         .emit_ = SequenceExpr__emit_,
     };
-    return SequenceExpr__new(line, &SetExprVt, count, OP_BUILD_SET);
+    return SequenceExpr__new(arena, line, &SetExprVt, count, OP_BUILD_SET);
 }
 
-SequenceExpr* TupleExpr__new(int line, int count) {
-    const static ExprVt TupleExprVt = {.dtor = SequenceExpr__dtor,
-                                       .emit_ = SequenceExpr__emit_,
+SequenceExpr* TupleExpr__new(FrontendArena* arena, int line, int count) {
+    const static ExprVt TupleExprVt = {.emit_ = SequenceExpr__emit_,
                                        .is_tuple = true,
                                        .emit_store = TupleExpr__emit_store,
                                        .emit_del = TupleExpr__emit_del};
-    return SequenceExpr__new(line, &TupleExprVt, count, OP_BUILD_TUPLE);
+    return SequenceExpr__new(arena, line, &TupleExprVt, count, OP_BUILD_TUPLE);
 }
 
 typedef struct CompExpr {
@@ -618,14 +577,6 @@ typedef struct CompExpr {
     Opcode op0;
     Opcode op1;
 } CompExpr;
-
-void CompExpr__dtor(Expr* self_) {
-    CompExpr* self = (CompExpr*)self_;
-    vtdelete(self->expr);
-    vtdelete(self->vars);
-    vtdelete(self->iter);
-    vtdelete(self->cond);
-}
 
 void CompExpr__emit_(Expr* self_, Ctx* ctx) {
     CompExpr* self = (CompExpr*)self_;
@@ -651,9 +602,9 @@ void CompExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__exit_block(ctx);
 }
 
-CompExpr* CompExpr__new(int line, Opcode op0, Opcode op1) {
-    const static ExprVt Vt = {.dtor = CompExpr__dtor, .emit_ = CompExpr__emit_};
-    CompExpr* self = py_malloc(sizeof(CompExpr));
+CompExpr* CompExpr__new(FrontendArena* arena, int line, Opcode op0, Opcode op1) {
+    const static ExprVt Vt = {.emit_ = CompExpr__emit_};
+    CompExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(CompExpr));
     self->vt = &Vt;
     self->line = line;
     self->op0 = op0;
@@ -675,9 +626,9 @@ static void LambdaExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_LOAD_FUNCTION, self->index, self->line);
 }
 
-LambdaExpr* LambdaExpr__new(int line, int index) {
+LambdaExpr* LambdaExpr__new(FrontendArena* arena, int line, int index) {
     const static ExprVt Vt = {.emit_ = LambdaExpr__emit_};
-    LambdaExpr* self = py_malloc(sizeof(LambdaExpr));
+    LambdaExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(LambdaExpr));
     self->vt = &Vt;
     self->line = line;
     self->index = index;
@@ -692,12 +643,6 @@ typedef struct LogicBinaryExpr {
     Opcode opcode;
 } LogicBinaryExpr;
 
-void LogicBinaryExpr__dtor(Expr* self_) {
-    LogicBinaryExpr* self = (LogicBinaryExpr*)self_;
-    vtdelete(self->lhs);
-    vtdelete(self->rhs);
-}
-
 void LogicBinaryExpr__emit_(Expr* self_, Ctx* ctx) {
     LogicBinaryExpr* self = (LogicBinaryExpr*)self_;
     vtemit_(self->lhs, ctx);
@@ -706,9 +651,9 @@ void LogicBinaryExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__patch_jump(ctx, patch);
 }
 
-LogicBinaryExpr* LogicBinaryExpr__new(int line, Opcode opcode) {
-    const static ExprVt Vt = {.emit_ = LogicBinaryExpr__emit_, .dtor = LogicBinaryExpr__dtor};
-    LogicBinaryExpr* self = py_malloc(sizeof(LogicBinaryExpr));
+LogicBinaryExpr* LogicBinaryExpr__new(FrontendArena* arena, int line, Opcode opcode) {
+    const static ExprVt Vt = {.emit_ = LogicBinaryExpr__emit_};
+    LogicBinaryExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(LogicBinaryExpr));
     self->vt = &Vt;
     self->line = line;
     self->lhs = NULL;
@@ -721,11 +666,6 @@ typedef struct GroupedExpr {
     EXPR_COMMON_HEADER
     Expr* child;
 } GroupedExpr;
-
-void GroupedExpr__dtor(Expr* self_) {
-    GroupedExpr* self = (GroupedExpr*)self_;
-    vtdelete(self->child);
-}
 
 void GroupedExpr__emit_(Expr* self_, Ctx* ctx) {
     GroupedExpr* self = (GroupedExpr*)self_;
@@ -742,12 +682,11 @@ bool GroupedExpr__emit_store(Expr* self_, Ctx* ctx) {
     return vtemit_store(self->child, ctx);
 }
 
-GroupedExpr* GroupedExpr__new(int line, Expr* child) {
-    const static ExprVt Vt = {.dtor = GroupedExpr__dtor,
-                              .emit_ = GroupedExpr__emit_,
+GroupedExpr* GroupedExpr__new(FrontendArena* arena, int line, Expr* child) {
+    const static ExprVt Vt = {.emit_ = GroupedExpr__emit_,
                               .emit_del = GroupedExpr__emit_del,
                               .emit_store = GroupedExpr__emit_store};
-    GroupedExpr* self = py_malloc(sizeof(GroupedExpr));
+    GroupedExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(GroupedExpr));
     self->vt = &Vt;
     self->line = line;
     self->child = child;
@@ -761,12 +700,6 @@ typedef struct NamedExpr {
     Expr* rhs;
 } NamedExpr;
 
-static void NamedExpr__dtor(Expr* self_) {
-    NamedExpr* self = (NamedExpr*)self_;
-    vtdelete((Expr*)self->name);
-    vtdelete(self->rhs);
-}
-
 static void NamedExpr__emit_(Expr* self_, Ctx* ctx) {
     NamedExpr* self = (NamedExpr*)self_;
     vtemit_(self->rhs, ctx);                            // [value]
@@ -774,9 +707,9 @@ static void NamedExpr__emit_(Expr* self_, Ctx* ctx) {
     vtemit_store((Expr*)self->name, ctx);               // [value]
 }
 
-static NamedExpr* NamedExpr__new(int line, NameExpr* name, Expr* rhs) {
-    const static ExprVt Vt = {.dtor = NamedExpr__dtor, .emit_ = NamedExpr__emit_};
-    NamedExpr* self = py_malloc(sizeof(NamedExpr));
+static NamedExpr* NamedExpr__new(FrontendArena* arena, int line, NameExpr* name, Expr* rhs) {
+    const static ExprVt Vt = {.emit_ = NamedExpr__emit_};
+    NamedExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(NamedExpr));
     self->vt = &Vt;
     self->line = line;
     self->name = name;
@@ -791,12 +724,6 @@ typedef struct BinaryExpr {
     TokenIndex op;
     bool inplace;
 } BinaryExpr;
-
-static void BinaryExpr__dtor(Expr* self_) {
-    BinaryExpr* self = (BinaryExpr*)self_;
-    vtdelete(self->lhs);
-    vtdelete(self->rhs);
-}
 
 static Opcode cmp_token2op(TokenIndex token) {
     switch(token) {
@@ -824,7 +751,7 @@ static void _emit_compare(BinaryExpr* self, Ctx* ctx, c11_vector* jmps) {
     Ctx__emit_(ctx, cmp_token2op(self->op), BC_NOARG, self->line);
     // [b, RES]
     int index = Ctx__emit_(ctx, OP_SHORTCUT_IF_FALSE_OR_POP, BC_NOARG, self->line);
-    c11_vector__push(int, jmps, index);
+    FrontendArena__push(int, ctx->arena, jmps, index);
 }
 
 static void BinaryExpr__emit_(Expr* self_, Ctx* ctx) {
@@ -897,14 +824,12 @@ static void BinaryExpr__emit_(Expr* self_, Ctx* ctx) {
     for(int i = 0; i < jmps.length; i++) {
         Ctx__patch_jump(ctx, c11__getitem(int, &jmps, i));
     }
-    c11_vector__dtor(&jmps);
 }
 
-BinaryExpr* BinaryExpr__new(int line, TokenIndex op, bool inplace) {
+BinaryExpr* BinaryExpr__new(FrontendArena* arena, int line, TokenIndex op, bool inplace) {
     const static ExprVt Vt = {.emit_ = BinaryExpr__emit_,
-                              .dtor = BinaryExpr__dtor,
                               .is_binary = true};
-    BinaryExpr* self = py_malloc(sizeof(BinaryExpr));
+    BinaryExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(BinaryExpr));
     self->vt = &Vt;
     self->line = line;
     self->lhs = NULL;
@@ -921,13 +846,6 @@ typedef struct TernaryExpr {
     Expr* false_expr;
 } TernaryExpr;
 
-void TernaryExpr__dtor(Expr* self_) {
-    TernaryExpr* self = (TernaryExpr*)self_;
-    vtdelete(self->cond);
-    vtdelete(self->true_expr);
-    vtdelete(self->false_expr);
-}
-
 void TernaryExpr__emit_(Expr* self_, Ctx* ctx) {
     TernaryExpr* self = (TernaryExpr*)self_;
     vtemit_(self->cond, ctx);
@@ -939,13 +857,12 @@ void TernaryExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__patch_jump(ctx, patch_2);
 }
 
-TernaryExpr* TernaryExpr__new(int line) {
+TernaryExpr* TernaryExpr__new(FrontendArena* arena, int line) {
     const static ExprVt Vt = {
-        .dtor = TernaryExpr__dtor,
         .emit_ = TernaryExpr__emit_,
         .is_ternary = true,
     };
-    TernaryExpr* self = py_malloc(sizeof(TernaryExpr));
+    TernaryExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(TernaryExpr));
     self->vt = &Vt;
     self->line = line;
     self->cond = NULL;
@@ -959,12 +876,6 @@ typedef struct SubscrExpr {
     Expr* lhs;
     Expr* rhs;
 } SubscrExpr;
-
-void SubscrExpr__dtor(Expr* self_) {
-    SubscrExpr* self = (SubscrExpr*)self_;
-    vtdelete(self->lhs);
-    vtdelete(self->rhs);
-}
 
 void SubscrExpr__emit_(Expr* self_, Ctx* ctx) {
     SubscrExpr* self = (SubscrExpr*)self_;
@@ -1005,9 +916,8 @@ bool SubscrExpr__emit_del(Expr* self_, Ctx* ctx) {
     return true;
 }
 
-SubscrExpr* SubscrExpr__new(int line) {
+SubscrExpr* SubscrExpr__new(FrontendArena* arena, int line) {
     const static ExprVt Vt = {
-        .dtor = SubscrExpr__dtor,
         .emit_ = SubscrExpr__emit_,
         .emit_store = SubscrExpr__emit_store,
         .emit_inplace = SubscrExpr__emit_inplace,
@@ -1015,7 +925,7 @@ SubscrExpr* SubscrExpr__new(int line) {
         .emit_del = SubscrExpr__emit_del,
         .is_subscr = true,
     };
-    SubscrExpr* self = py_malloc(sizeof(SubscrExpr));
+    SubscrExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(SubscrExpr));
     self->vt = &Vt;
     self->line = line;
     self->lhs = NULL;
@@ -1028,11 +938,6 @@ typedef struct AttribExpr {
     Expr* child;
     py_Name name;
 } AttribExpr;
-
-void AttribExpr__dtor(Expr* self_) {
-    AttribExpr* self = (AttribExpr*)self_;
-    vtdelete(self->child);
-}
 
 static bool is_self_xxx(Expr* child, Ctx* ctx) {
     if(child->vt->is_name) {
@@ -1088,15 +993,14 @@ bool AttribExpr__emit_istore(Expr* self_, Ctx* ctx) {
     return true;
 }
 
-AttribExpr* AttribExpr__new(int line, Expr* child, py_Name name) {
+AttribExpr* AttribExpr__new(FrontendArena* arena, int line, Expr* child, py_Name name) {
     const static ExprVt Vt = {.emit_ = AttribExpr__emit_,
                               .emit_del = AttribExpr__emit_del,
                               .emit_store = AttribExpr__emit_store,
                               .emit_inplace = AttribExpr__emit_inplace,
                               .emit_istore = AttribExpr__emit_istore,
-                              .dtor = AttribExpr__dtor,
                               .is_attrib = true};
-    AttribExpr* self = py_malloc(sizeof(AttribExpr));
+    AttribExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(AttribExpr));
     self->vt = &Vt;
     self->line = line;
     self->child = child;
@@ -1116,15 +1020,6 @@ typedef struct CallExpr {
     // **a will be interpreted as a special keyword argument: {{0}: a}
     c11_vector /*T=CallExprKwArg */ kwargs;
 } CallExpr;
-
-void CallExpr__dtor(Expr* self_) {
-    CallExpr* self = (CallExpr*)self_;
-    vtdelete(self->callable);
-    c11__foreach(Expr*, &self->args, e) vtdelete(*e);
-    c11__foreach(CallExprKwArg, &self->kwargs, e) vtdelete(e->val);
-    c11_vector__dtor(&self->args);
-    c11_vector__dtor(&self->kwargs);
-}
 
 void CallExpr__emit_(Expr* self_, Ctx* ctx) {
     CallExpr* self = (CallExpr*)self_;
@@ -1171,9 +1066,9 @@ void CallExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, opcode, (KWARGC << 8) | ARGC, self->line);
 }
 
-CallExpr* CallExpr__new(int line, Expr* callable) {
-    const static ExprVt Vt = {.dtor = CallExpr__dtor, .emit_ = CallExpr__emit_};
-    CallExpr* self = py_malloc(sizeof(CallExpr));
+CallExpr* CallExpr__new(FrontendArena* arena, int line, Expr* callable) {
+    const static ExprVt Vt = {.emit_ = CallExpr__emit_};
+    CallExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(CallExpr));
     self->vt = &Vt;
     self->line = line;
     self->callable = callable;
@@ -1183,7 +1078,8 @@ CallExpr* CallExpr__new(int line, Expr* callable) {
 }
 
 /* context.c */
-static void Ctx__ctor(Ctx* self, CodeObject* co, FuncDecl* func, int level, py_Name n_self) {
+static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self) {
+    self->arena = arena;
     self->co = co;
     self->func = func;
     self->n_self = n_self;
@@ -1192,24 +1088,10 @@ static void Ctx__ctor(Ctx* self, CodeObject* co, FuncDecl* func, int level, py_N
     self->is_compiling_class = false;
     self->is_outline = false;
     c11_vector__ctor(&self->s_expr, sizeof(Expr*));
-    c11_smallmap_n2d__ctor(&self->global_names);
-    c11_smallmap_v2d__ctor(&self->co_consts_string_dedup_map);
+    c11_vector__ctor(&self->global_names, sizeof(c11_smallmap_n2d_KV));
+    c11_vector__ctor(&self->co_consts_string_dedup_map, sizeof(c11_smallmap_v2d_KV));
 }
 
-static void Ctx__dtor(Ctx* self) {
-    // clean the expr stack
-    for(int i = 0; i < self->s_expr.length; i++) {
-        vtdelete(c11__getitem(Expr*, &self->s_expr, i));
-    }
-    c11_vector__dtor(&self->s_expr);
-    c11_smallmap_n2d__dtor(&self->global_names);
-    // free the dedup map
-    c11__foreach(c11_smallmap_v2d_KV, &self->co_consts_string_dedup_map, p_kv) {
-        const char* p = p_kv->key.data;
-        py_free((void*)p);
-    }
-    c11_smallmap_v2d__dtor(&self->co_consts_string_dedup_map);
-}
 
 static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break) {
     int index = self->curr_iblock;
@@ -1272,7 +1154,7 @@ static void Ctx__s_emit_decorators(Ctx* self, int count) {
         Ctx__emit_(self, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);  // [f, obj, NULL]
         Ctx__emit_(self, OP_ROT_TWO, BC_NOARG, BC_KEEPLINE);    // [obj, NULL, f]
         Ctx__emit_(self, OP_CALL, 1, deco->line);               // [obj]
-        vtdelete(deco);
+
     }
 }
 
@@ -1341,9 +1223,10 @@ static int Ctx__add_const_string(Ctx* self, c11_sv key) {
         py_newstrv(tmp, key);
         int index = self->co->consts.length - 1;
         // dedup
-        char* new_buf = py_malloc(key.size + 1);
+        char* new_buf = FrontendArena__alloc_or_abort(self->arena, (size_t)key.size + 1);
         memcpy(new_buf, key.data, key.size);
         new_buf[key.size] = 0;
+        FrontendArena__ensure_spare(self->arena, &self->co_consts_string_dedup_map);
         c11_smallmap_v2d__set(&self->co_consts_string_dedup_map,
                               (c11_sv){new_buf, key.size},
                               index);
@@ -1372,17 +1255,17 @@ static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int l
     }
 }
 
-// emit top -> pop -> delete
+// emit top -> pop
 static void Ctx__s_emit_top(Ctx* self) {
     assert(self->s_expr.length);
     Expr* top = c11_vector__back(Expr*, &self->s_expr);
     vtemit_(top, self);
-    vtdelete(top);
+
     c11_vector__pop(&self->s_expr);
 }
 
 // push
-static void Ctx__s_push(Ctx* self, Expr* expr) { c11_vector__push(Expr*, &self->s_expr, expr); }
+static void Ctx__s_push(Ctx* self, Expr* expr) { FrontendArena__push(Expr*, self->arena, &self->s_expr, expr); }
 
 // top
 static Expr* Ctx__s_top(Ctx* self) {
@@ -1393,11 +1276,9 @@ static Expr* Ctx__s_top(Ctx* self) {
 // size
 static int Ctx__s_size(Ctx* self) { return self->s_expr.length; }
 
-// pop -> delete
+// pop
 static void Ctx__s_pop(Ctx* self) {
     assert(self->s_expr.length);
-    Expr* top = c11_vector__back(Expr*, &self->s_expr);
-    vtdelete(top);
     c11_vector__pop(&self->s_expr);
 }
 
@@ -1423,6 +1304,7 @@ const static PrattRule rules[TK__COUNT__];
 
 typedef struct Compiler {
     SourceData_ src;  // weakref
+    FrontendArena* arena;
 
     Token* tokens;
     int tokens_length;
@@ -1432,8 +1314,9 @@ typedef struct Compiler {
     c11_vector /*T=CodeEmitContext*/ contexts;
 } Compiler;
 
-static void Compiler__ctor(Compiler* self, SourceData_ src, Token* tokens, int tokens_length) {
+static void Compiler__ctor(Compiler* self, SourceData_ src, FrontendArena* arena, Token* tokens, int tokens_length) {
     self->src = src;
+    self->arena = arena;
     self->tokens = tokens;
     self->tokens_length = tokens_length;
     self->n_self = py_name("self");
@@ -1441,14 +1324,6 @@ static void Compiler__ctor(Compiler* self, SourceData_ src, Token* tokens, int t
     c11_vector__ctor(&self->contexts, sizeof(Ctx));
 }
 
-static void Compiler__dtor(Compiler* self) {
-    // free tokens
-    destruct_tokens(self->tokens, self->tokens_length);
-    py_free(self->tokens);
-    // free contexts
-    c11__foreach(Ctx, &self->contexts, ctx) Ctx__dtor(ctx);
-    c11_vector__dtor(&self->contexts);
-}
 
 /**************************************/
 #define tk(i) (&self->tokens[i])
@@ -1575,7 +1450,7 @@ static Error* EXPR_TUPLE_ALLOW_SLICE(Compiler* self, bool allow_slice) {
         count += 1;
     } while(match(TK_COMMA));
     // pop `count` expressions from the stack and merge them into a TupleExpr
-    SequenceExpr* e = TupleExpr__new(prev()->line, count);
+    SequenceExpr* e = TupleExpr__new(self->arena, prev()->line, count);
     for(int i = count - 1; i >= 0; i--) {
         e->items[i] = Ctx__s_popx(ctx());
     }
@@ -1595,12 +1470,12 @@ static Error* EXPR_VARS(Compiler* self) {
     do {
         consume(TK_ID);
         py_Name name = py_namev(Token__sv(prev()));
-        NameExpr* e = NameExpr__new(prev()->line, name, name_scope(self));
+        NameExpr* e = NameExpr__new(self->arena, prev()->line, name, name_scope(self));
         Ctx__s_push(ctx(), (Expr*)e);
         count += 1;
     } while(match(TK_COMMA));
     if(count > 1) {
-        SequenceExpr* e = TupleExpr__new(prev()->line, count);
+        SequenceExpr* e = TupleExpr__new(self->arena, prev()->line, count);
         for(int i = count - 1; i >= 0; i--) {
             e->items[i] = Ctx__s_popx(ctx());
         }
@@ -1612,8 +1487,8 @@ static Error* EXPR_VARS(Compiler* self) {
 /* Misc */
 static void push_global_context(Compiler* self, CodeObject* co) {
     co->start_line = self->i == 0 ? 1 : prev()->line;
-    Ctx* ctx = c11_vector__emplace(&self->contexts);
-    Ctx__ctor(ctx, co, NULL, self->contexts.length, self->n_self);
+    Ctx* ctx = FrontendArena__emplace(self->arena, &self->contexts);
+    Ctx__ctor(ctx, self->arena, co, NULL, self->contexts.length, self->n_self);
 }
 
 static Error* pop_context(Compiler* self) {
@@ -1689,21 +1564,20 @@ static Error* pop_context(Compiler* self) {
 
         assert(func->type != FuncType_UNSET);
     }
-    Ctx__dtor(ctx());
     c11_vector__pop(&self->contexts);
     return NULL;
 }
 
 /* Expression Callbacks */
 static Error* exprLiteral(Compiler* self) {
-    LiteralExpr* e = LiteralExpr__new(prev()->line, &prev()->value);
+    LiteralExpr* e = LiteralExpr__new(self->arena, prev()->line, &prev()->value);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
 
 static Error* exprBytes(Compiler* self) {
     c11_sv sv = c11_string__sv(prev()->value._str);
-    Ctx__s_push(ctx(), (Expr*)RawStringExpr__new(prev()->line, sv, OP_BUILD_BYTES));
+    Ctx__s_push(ctx(), (Expr*)RawStringExpr__new(self->arena, prev()->line, sv, OP_BUILD_BYTES));
     return NULL;
 }
 
@@ -1713,7 +1587,7 @@ static Error* exprFString(Compiler* self) {
     int line = prev()->line;
     while(true) {
         if(match(TK_FSTR_END)) {
-            SequenceExpr* e = FStringExpr__new(line, count);
+            SequenceExpr* e = FStringExpr__new(self->arena, line, count);
             for(int i = count - 1; i >= 0; i--) {
                 e->items[i] = Ctx__s_popx(ctx());
             }
@@ -1721,7 +1595,7 @@ static Error* exprFString(Compiler* self) {
             return NULL;
         } else if(match(TK_FSTR_CPNT)) {
             // OP_LOAD_CONST
-            LiteralExpr* e = LiteralExpr__new(prev()->line, &prev()->value);
+            LiteralExpr* e = LiteralExpr__new(self->arena, prev()->line, &prev()->value);
             Ctx__s_push(ctx(), (Expr*)e);
             count++;
         } else {
@@ -1735,7 +1609,7 @@ static Error* exprFString(Compiler* self) {
                 // ':.2f}' -> ':.2f'
                 spec.size--;
                 Expr* child = Ctx__s_popx(ctx());
-                FStringSpecExpr* e = FStringSpecExpr__new(prev()->line, child, spec);
+                FStringSpecExpr* e = FStringSpecExpr__new(self->arena, prev()->line, child, spec);
                 Ctx__s_push(ctx(), (Expr*)e);
             }
         }
@@ -1743,7 +1617,7 @@ static Error* exprFString(Compiler* self) {
 }
 
 static Error* exprImag(Compiler* self) {
-    Ctx__s_push(ctx(), (Expr*)ImagExpr__new(prev()->line, prev()->value._f64));
+    Ctx__s_push(ctx(), (Expr*)ImagExpr__new(self->arena, prev()->line, prev()->value._f64));
     return NULL;
 }
 
@@ -1764,7 +1638,7 @@ static Error* exprLambda(Compiler* self) {
     Ctx__s_emit_top(ctx());
     Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
     check(pop_context(self));
-    LambdaExpr* e = LambdaExpr__new(line, decl_index);
+    LambdaExpr* e = LambdaExpr__new(self->arena, line, decl_index);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1773,7 +1647,7 @@ static Error* exprOr(Compiler* self) {
     Error* err;
     int line = prev()->line;
     check(parse_expression(self, PREC_LOGICAL_OR + 1, false));
-    LogicBinaryExpr* e = LogicBinaryExpr__new(line, OP_JUMP_IF_TRUE_OR_POP);
+    LogicBinaryExpr* e = LogicBinaryExpr__new(self->arena, line, OP_JUMP_IF_TRUE_OR_POP);
     e->rhs = Ctx__s_popx(ctx());
     e->lhs = Ctx__s_popx(ctx());
     Ctx__s_push(ctx(), (Expr*)e);
@@ -1784,7 +1658,7 @@ static Error* exprAnd(Compiler* self) {
     Error* err;
     int line = prev()->line;
     check(parse_expression(self, PREC_LOGICAL_AND + 1, false));
-    LogicBinaryExpr* e = LogicBinaryExpr__new(line, OP_JUMP_IF_FALSE_OR_POP);
+    LogicBinaryExpr* e = LogicBinaryExpr__new(self->arena, line, OP_JUMP_IF_FALSE_OR_POP);
     e->rhs = Ctx__s_popx(ctx());
     e->lhs = Ctx__s_popx(ctx());
     Ctx__s_push(ctx(), (Expr*)e);
@@ -1800,7 +1674,7 @@ static Error* exprWalrus(Compiler* self) {
     check(parse_expression(self, PREC_NAMED_EXPR + 1, false));
     Expr* rhs = Ctx__s_popx(ctx());
     NameExpr* name = (NameExpr*)Ctx__s_popx(ctx());
-    NamedExpr* e = NamedExpr__new(line, name, rhs);
+    NamedExpr* e = NamedExpr__new(self->arena, line, name, rhs);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1812,7 +1686,7 @@ static Error* exprTernary(Compiler* self) {
     check(parse_expression(self, PREC_TERNARY + 1, false));  // [true_expr, cond]
     consume(TK_ELSE);
     check(parse_expression(self, PREC_TERNARY + 1, false));  // [true_expr, cond, false_expr]
-    TernaryExpr* e = TernaryExpr__new(line);
+    TernaryExpr* e = TernaryExpr__new(self->arena, line);
     e->false_expr = Ctx__s_popx(ctx());
     e->cond = Ctx__s_popx(ctx());
     e->true_expr = Ctx__s_popx(ctx());
@@ -1834,7 +1708,7 @@ static Error* exprBinaryOp(Compiler* self) {
         precedence += 1;
     }
     check(parse_expression(self, precedence, false));
-    BinaryExpr* e = BinaryExpr__new(line, op, false);
+    BinaryExpr* e = BinaryExpr__new(self->arena, line, op, false);
     if(op == TK_IN || op == TK_NOT_IN) {
         e->lhs = Ctx__s_popx(ctx());
         e->rhs = Ctx__s_popx(ctx());
@@ -1853,8 +1727,8 @@ static Error* exprAwait(Compiler* self) {
     if(!in_async_function(self))
         return SyntaxError(self, "'await' outside async function");
     check(parse_expression(self, PREC_PRIMARY, false));
-    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_GET_AWAITABLE);
-    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_AWAIT));
+    Expr* child = (Expr*)UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_GET_AWAITABLE);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, child, OP_AWAIT));
     return NULL;
 }
 
@@ -1865,10 +1739,10 @@ static Error* exprYield(Compiler* self) {
     if(is_expression(self, false)) {
         check(EXPR_TUPLE(self));
     } else {
-        Ctx__s_push(ctx(), (Expr*)Literal0Expr__new(line, TK_NONE));
+        Ctx__s_push(ctx(), (Expr*)Literal0Expr__new(self->arena, line, TK_NONE));
     }
-    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_YIELD_VALUE);
-    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_YIELD_RESUME));
+    Expr* child = (Expr*)UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_YIELD_VALUE);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, child, OP_YIELD_RESUME));
     return NULL;
 }
 
@@ -1879,8 +1753,8 @@ static Error* exprYieldFrom(Compiler* self) {
     if(ctx()->func->type == FuncType_COROUTINE)
         return SyntaxError(self, "'yield from' inside async function");
     check(EXPR(self));
-    Expr* child = (Expr*)UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_GET_ITER);
-    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, child, OP_YIELD_FROM));
+    Expr* child = (Expr*)UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_GET_ITER);
+    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, child, OP_YIELD_FROM));
     return NULL;
 }
 
@@ -1888,7 +1762,7 @@ static Error* exprNot(Compiler* self) {
     Error* err;
     int line = prev()->line;
     check(parse_expression(self, PREC_LOGICAL_NOT + 1, false));
-    UnaryExpr* e = UnaryExpr__new(line, Ctx__s_popx(ctx()), OP_UNARY_NOT);
+    UnaryExpr* e = UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_UNARY_NOT);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1909,13 +1783,13 @@ static Error* exprUnaryOp(Compiler* self) {
                 }
                 Ctx__s_push(ctx(), e);
             } else {
-                Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, e, OP_UNARY_NEGATIVE));
+                Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, e, OP_UNARY_NEGATIVE));
             }
             break;
         }
-        case TK_INVERT: Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(line, e, OP_UNARY_INVERT)); break;
-        case TK_MUL: Ctx__s_push(ctx(), (Expr*)StarredExpr__new(line, e, 1)); break;
-        case TK_POW: Ctx__s_push(ctx(), (Expr*)StarredExpr__new(line, e, 2)); break;
+        case TK_INVERT: Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, e, OP_UNARY_INVERT)); break;
+        case TK_MUL: Ctx__s_push(ctx(), (Expr*)StarredExpr__new(self->arena, line, e, 1)); break;
+        case TK_POW: Ctx__s_push(ctx(), (Expr*)StarredExpr__new(self->arena, line, e, 2)); break;
         default: assert(false);
     }
     return NULL;
@@ -1926,13 +1800,13 @@ static Error* exprGroup(Compiler* self) {
     int line = prev()->line;
     if(match(TK_RPAREN)) {
         // empty tuple
-        Ctx__s_push(ctx(), (Expr*)TupleExpr__new(line, 0));
+        Ctx__s_push(ctx(), (Expr*)TupleExpr__new(self->arena, line, 0));
         return NULL;
     }
     check(EXPR_TUPLE(self));  // () is just for change precedence
     consume(TK_RPAREN);
     if(Ctx__s_top(ctx())->vt->is_tuple) return NULL;
-    GroupedExpr* g = GroupedExpr__new(line, Ctx__s_popx(ctx()));
+    GroupedExpr* g = GroupedExpr__new(self->arena, line, Ctx__s_popx(ctx()));
     Ctx__s_push(ctx(), (Expr*)g);
     return NULL;
 }
@@ -1945,7 +1819,7 @@ static Error* exprName(Compiler* self) {
         if(self->src->is_dynamic) return SyntaxError(self, "cannot use global keyword here");
         scope = NAME_GLOBAL;
     }
-    NameExpr* e = NameExpr__new(prev()->line, name, scope);
+    NameExpr* e = NameExpr__new(self->arena, prev()->line, name, scope);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1953,13 +1827,13 @@ static Error* exprName(Compiler* self) {
 static Error* exprAttrib(Compiler* self) {
     consume(TK_ID);
     py_Name name = py_namev(Token__sv(prev()));
-    AttribExpr* e = AttribExpr__new(prev()->line, Ctx__s_popx(ctx()), name);
+    AttribExpr* e = AttribExpr__new(self->arena, prev()->line, Ctx__s_popx(ctx()), name);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
 
 static Error* exprLiteral0(Compiler* self) {
-    Literal0Expr* e = Literal0Expr__new(prev()->line, prev()->type);
+    Literal0Expr* e = Literal0Expr__new(self->arena, prev()->line, prev()->type);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1976,7 +1850,7 @@ static Error* consume_comp(Compiler* self, Opcode op0, Opcode op1) {
         check(parse_expression(self, PREC_TERNARY + 1, false));  // [expr, vars, iter, cond]
         has_cond = true;
     }
-    CompExpr* ce = CompExpr__new(line, op0, op1);
+    CompExpr* ce = CompExpr__new(self->arena, line, op0, op1);
     if(has_cond) ce->cond = Ctx__s_popx(ctx());
     ce->iter = Ctx__s_popx(ctx());
     ce->vars = Ctx__s_popx(ctx());
@@ -2000,7 +1874,7 @@ static Error* exprList(Compiler* self) {
         }
     } while(match(TK_COMMA));
     consume(TK_RBRACKET);
-    SequenceExpr* e = ListExpr__new(line, count);
+    SequenceExpr* e = ListExpr__new(self->arena, line, count);
     for(int i = count - 1; i >= 0; i--) {
         e->items[i] = Ctx__s_popx(ctx());
     }
@@ -2020,7 +1894,7 @@ static Error* exprMap(Compiler* self) {
         if(parsing_dict) {
             consume(TK_COLON);
             check(EXPR(self));  // [key, value] -> [item]
-            DictItemExpr* item = DictItemExpr__new(prev()->line);
+            DictItemExpr* item = DictItemExpr__new(self->arena, prev()->line);
             item->value = Ctx__s_popx(ctx());
             item->key = Ctx__s_popx(ctx());
             Ctx__s_push(ctx(), (Expr*)item);
@@ -2040,9 +1914,9 @@ static Error* exprMap(Compiler* self) {
 
     SequenceExpr* se;
     if(count == 0 || parsing_dict) {
-        se = DictExpr__new(line, count);
+        se = DictExpr__new(self->arena, line, count);
     } else {
-        se = SetExpr__new(line, count);
+        se = SetExpr__new(self->arena, line, count);
     }
     for(int i = count - 1; i >= 0; i--) {
         se->items[i] = Ctx__s_popx(ctx());
@@ -2058,7 +1932,7 @@ static Error* exprCall(Compiler* self) {
     Expr* callable = Ctx__s_popx(ctx());
     int line = prev()->line;
 
-    CallExpr* e = CallExpr__new(line, callable);
+    CallExpr* e = CallExpr__new(self->arena, line, callable);
     Ctx__s_push(ctx(), (Expr*)e);  // push onto the stack in advance
     do {
         if(curr()->type == TK_RPAREN) break;
@@ -2068,7 +1942,7 @@ static Error* exprCall(Compiler* self) {
             consume(TK_ASSIGN);
             check(EXPR(self));
             CallExprKwArg kw = {key, Ctx__s_popx(ctx())};
-            c11_vector__push(CallExprKwArg, &e->kwargs, kw);
+            FrontendArena__push(CallExprKwArg, self->arena, &e->kwargs, kw);
         } else {
             check(EXPR(self));
             int star_level = 0;
@@ -2077,13 +1951,13 @@ static Error* exprCall(Compiler* self) {
             if(star_level == 2) {
                 // **kwargs
                 CallExprKwArg kw = {0, Ctx__s_popx(ctx())};
-                c11_vector__push(CallExprKwArg, &e->kwargs, kw);
+                FrontendArena__push(CallExprKwArg, self->arena, &e->kwargs, kw);
             } else {
                 // positional argument
                 if(e->kwargs.length > 0) {
                     return SyntaxError(self, "positional argument follows keyword argument");
                 }
-                c11_vector__push(Expr*, &e->args, Ctx__s_popx(ctx()));
+                FrontendArena__push(Expr*, self->arena, &e->args, Ctx__s_popx(ctx()));
             }
         }
     } while(match(TK_COMMA));
@@ -2093,7 +1967,7 @@ static Error* exprCall(Compiler* self) {
 
 static Error* exprSlice0(Compiler* self) {
     Error* err;
-    SliceExpr* slice = SliceExpr__new(prev()->line);
+    SliceExpr* slice = SliceExpr__new(self->arena, prev()->line);
     Ctx__s_push(ctx(), (Expr*)slice);  // push onto the stack in advance
     if(is_expression(self, false)) {   // :<stop>
         check(EXPR(self));
@@ -2114,7 +1988,7 @@ static Error* exprSlice0(Compiler* self) {
 
 static Error* exprSlice1(Compiler* self) {
     Error* err;
-    SliceExpr* slice = SliceExpr__new(prev()->line);
+    SliceExpr* slice = SliceExpr__new(self->arena, prev()->line);
     slice->start = Ctx__s_popx(ctx());
     Ctx__s_push(ctx(), (Expr*)slice);  // push onto the stack in advance
     if(is_expression(self, false)) {   // <start>:<stop>
@@ -2137,7 +2011,7 @@ static Error* exprSubscr(Compiler* self) {
     int line = prev()->line;
     check(EXPR_TUPLE_ALLOW_SLICE(self, true));
     consume(TK_RBRACKET);  // [lhs, rhs]
-    SubscrExpr* e = SubscrExpr__new(line);
+    SubscrExpr* e = SubscrExpr__new(self->arena, line);
     e->rhs = Ctx__s_popx(ctx());  // [lhs]
     e->lhs = Ctx__s_popx(ctx());  // []
     Ctx__s_push(ctx(), (Expr*)e);
@@ -2240,7 +2114,7 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
                 int patch = Ctx__emit_(ctx(), OP_POP_JUMP_IF_NOT_MATCH, BC_NOARG, prev()->line);
                 check(compile_block_body(self));
                 int break_patch = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, prev()->line);
-                c11_vector__push(int, patches, break_patch);
+                FrontendArena__push(int, self->arena, patches, break_patch);
                 Ctx__patch_jump(ctx(), patch);
             } else {
                 check(compile_block_body(self));
@@ -2292,7 +2166,7 @@ static Error* compile_for_loop(Compiler* self) {
     int block_start = Ctx__emit_(ctx(), OP_FOR_ITER, block, BC_KEEPLINE);
     Expr* vars = Ctx__s_popx(ctx());
     bool ok = vtemit_store(vars, ctx());
-    vtdelete(vars);
+
     if(!ok) {
         // this error occurs in `vars` instead of this line, but...nevermind
         return SyntaxError(self, "invalid syntax");
@@ -2331,7 +2205,7 @@ static Error* compile_async_for(Compiler* self) {
     Ctx__patch_jump(ctx(), body);
     Expr* vars = Ctx__s_popx(ctx());
     bool ok = vtemit_store(vars, ctx());
-    vtdelete(vars);
+
     if(!ok) return SyntaxError(self, "invalid async for target");
     check(compile_block_body(self));
     Ctx__emit_jump(ctx(), start, BC_KEEPLINE);
@@ -2363,7 +2237,7 @@ static Error* compile_async_with(Compiler* self, bool parenthesized) {
         check(EXPR(self));
         Expr* target = Ctx__s_popx(ctx());
         bool ok = vtemit_store(target, ctx());
-        vtdelete(target);
+
         if(!ok) return SyntaxError(self, "invalid async with target");
     } else {
         Ctx__emit_(ctx(), OP_POP_TOP, 0, BC_KEEPLINE);
@@ -2454,12 +2328,12 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
             check(EXPR_TUPLE(self));  // [lhs, rhs]
             if(Ctx__s_top(ctx())->vt->is_starred)
                 return SyntaxError(self, "can't use starred expression here");
-            BinaryExpr* e = BinaryExpr__new(line, op, true);
+            BinaryExpr* e = BinaryExpr__new(self->arena, line, op, true);
             e->rhs = Ctx__s_popx(ctx());  // [lhs]
             e->lhs = Ctx__s_popx(ctx());  // []
             vtemit_((Expr*)e, ctx());
             bool ok = vtemit_istore(e->lhs, ctx());
-            vtdelete((Expr*)e);
+
             if(!ok) return SyntaxError(self, "invalid syntax");
             *is_assign = true;
             return NULL;
@@ -2510,8 +2384,8 @@ static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index) {
     c11_vector__push(FuncDecl_, &top_ctx->co->func_decls, decl);
     *out_index = top_ctx->co->func_decls.length - 1;
     // push new context
-    top_ctx = c11_vector__emplace(&self->contexts);
-    Ctx__ctor(top_ctx, &decl->code, decl, level, self->n_self);
+    top_ctx = FrontendArena__emplace(self->arena, &self->contexts);
+    Ctx__ctor(top_ctx, self->arena, &decl->code, decl, level, self->n_self);
     return decl;
 }
 
@@ -2711,9 +2585,9 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
 
         Ctx__emit_(ctx(), OP_STORE_CLASS_ATTR, Ctx__add_name(ctx(), decl_name), def_line);
     } else {
-        NameExpr* e = NameExpr__new(def_line, decl_name, name_scope(self));
+        NameExpr* e = NameExpr__new(self->arena, def_line, decl_name, name_scope(self));
         vtemit_store((Expr*)e, ctx());
-        vtdelete((Expr*)e);
+
     }
     return NULL;
 }
@@ -2776,25 +2650,24 @@ static Error* compile_decorated(Compiler* self) {
 
 // import a [as b]
 // import a [as b], c [as d]
-static Error* compile_normal_import(Compiler* self, c11_sbuf* buf) {
+static Error* compile_normal_import(Compiler* self, FrontendBuffer* buf) {
     do {
         consume(TK_ID);
         c11_sv name = Token__sv(prev());
-        c11_sbuf__write_sv(buf, name);
+        FrontendBuffer__write_sv(buf, name);
         bool has_sub_cpnt = false;
 
         while(match(TK_DOT)) {
             has_sub_cpnt = true;
             consume(TK_ID);
-            c11_sbuf__write_char(buf, '.');
-            c11_sbuf__write_sv(buf, Token__sv(prev()));
+            FrontendBuffer__write_char(buf, '.');
+            FrontendBuffer__write_sv(buf, Token__sv(prev()));
         }
 
-        c11_string* path = c11_sbuf__submit(buf);
-        c11_sbuf__ctor(buf);
-        
+        c11_string* path = FrontendBuffer__submit(buf);
+        FrontendBuffer__ctor(buf, self->arena);
+
         int path_index = Ctx__add_const_string(ctx(), c11_string__sv(path));
-        c11_string__delete(path);
 
         NameScope scope = name_scope(self);
 
@@ -2834,7 +2707,7 @@ static Error* compile_normal_import(Compiler* self, c11_sbuf* buf) {
 // from ..a import b [as c]
 // from .a.b import c [as d]
 // from xxx import *
-static Error* compile_from_import(Compiler* self, c11_sbuf* buf) {
+static Error* compile_from_import(Compiler* self, FrontendBuffer* buf) {
     int dots = 0;
 
     while(true) {
@@ -2848,36 +2721,35 @@ static Error* compile_from_import(Compiler* self, c11_sbuf* buf) {
     }
 __EAT_DOTS_END:
     for(int i = 0; i < dots; i++) {
-        c11_sbuf__write_char(buf, '.');
+        FrontendBuffer__write_char(buf, '.');
     }
 
     if(dots > 0) {
         // @id is optional if dots > 0
         if(match(TK_ID)) {
-            c11_sbuf__write_sv(buf, Token__sv(prev()));
+            FrontendBuffer__write_sv(buf, Token__sv(prev()));
             while(match(TK_DOT)) {
                 consume(TK_ID);
-                c11_sbuf__write_char(buf, '.');
-                c11_sbuf__write_sv(buf, Token__sv(prev()));
+                FrontendBuffer__write_char(buf, '.');
+                FrontendBuffer__write_sv(buf, Token__sv(prev()));
             }
         }
     } else {
         // @id is required if dots == 0
         consume(TK_ID);
-        c11_sbuf__write_sv(buf, Token__sv(prev()));
+        FrontendBuffer__write_sv(buf, Token__sv(prev()));
         while(match(TK_DOT)) {
             consume(TK_ID);
-            c11_sbuf__write_char(buf, '.');
-            c11_sbuf__write_sv(buf, Token__sv(prev()));
+            FrontendBuffer__write_char(buf, '.');
+            FrontendBuffer__write_sv(buf, Token__sv(prev()));
         }
     }
 
-    c11_string* path = c11_sbuf__submit(buf);
+    c11_string* path = FrontendBuffer__submit(buf);
     Ctx__emit_(ctx(),
                OP_IMPORT_PATH,
                Ctx__add_const_string(ctx(), c11_string__sv(path)),
                prev()->line);
-    c11_string__delete(path);
     consume(TK_IMPORT);
 
     if(match(TK_MUL)) {
@@ -3051,7 +2923,6 @@ static Error* compile_stmt(Compiler* self) {
             c11_vector patches;
             c11_vector__ctor(&patches, sizeof(int));
             check(compile_match_case(self, &patches));
-            c11_vector__dtor(&patches);
             break;
         }
         case TK_WHILE: {
@@ -3065,18 +2936,16 @@ static Error* compile_stmt(Compiler* self) {
             break;
         }
         case TK_IMPORT: {
-            c11_sbuf buf;
-            c11_sbuf__ctor(&buf);
+            FrontendBuffer buf;
+            FrontendBuffer__ctor(&buf, self->arena);
             err = compile_normal_import(self, &buf);
-            c11_sbuf__dtor(&buf);
             if(err) return err;
             break;
         }
         case TK_FROM: {
-            c11_sbuf buf;
-            c11_sbuf__ctor(&buf);
+            FrontendBuffer buf;
+            FrontendBuffer__ctor(&buf, self->arena);
             err = compile_from_import(self, &buf);
-            c11_sbuf__dtor(&buf);
             if(err) return err;
             break;
         }
@@ -3129,6 +2998,7 @@ static Error* compile_stmt(Compiler* self) {
             do {
                 consume(TK_ID);
                 py_Name name = py_namev(Token__sv(prev()));
+                FrontendArena__ensure_spare(self->arena, &ctx()->global_names);
                 c11_smallmap_n2d__set(&ctx()->global_names, name, 0);
             } while(match(TK_COMMA));
             consume_end_stmt();
@@ -3164,13 +3034,13 @@ static Error* compile_stmt(Compiler* self) {
             if(match(TK_AS)) {
                 consume(TK_ID);
                 py_Name name = py_namev(Token__sv(prev()));
-                as_name = NameExpr__new(prev()->line, name, name_scope(self));
+                as_name = NameExpr__new(self->arena, prev()->line, name, name_scope(self));
             }
             Ctx__emit_(ctx(), OP_WITH_ENTER, BC_NOARG, prev()->line);
             // [ <expr> <expr>.__enter__() ]
             if(as_name) {
                 bool ok = vtemit_store((Expr*)as_name, ctx());
-                vtdelete((Expr*)as_name);
+
                 if(!ok) return SyntaxError(self, "invalid syntax");
             } else {
                 // discard `__enter__()`'s return value
@@ -3264,10 +3134,14 @@ Error* Compiler__compile(Compiler* self, CodeObject* out) {
 }
 
 Error* pk_compile(SourceData_ src, CodeObject* out) {
+    FrontendArena arena = {0};
     Token* tokens;
     int tokens_length;
-    Error* err = Lexer__process(src, &tokens, &tokens_length);
-    if(err) return err;
+    Error* err = Lexer__process(src, &arena, &tokens, &tokens_length);
+    if(err) {
+        FrontendArena__destroy(&arena);
+        return err;
+    }
 
 #if 0
     Token* data = (Token*)tokens.data;
@@ -3290,14 +3164,14 @@ Error* pk_compile(SourceData_ src, CodeObject* out) {
 #endif
 
     Compiler compiler;
-    Compiler__ctor(&compiler, src, tokens, tokens_length);
+    Compiler__ctor(&compiler, src, &arena, tokens, tokens_length);
     CodeObject__ctor(out, src, c11_string__sv(src->filename));
     err = Compiler__compile(&compiler, out);
     if(err) {
         // dispose the code object if error occurs
         CodeObject__dtor(out);
     }
-    Compiler__dtor(&compiler);
+    FrontendArena__destroy(&arena);
     return err;
 }
 
@@ -3361,7 +3235,6 @@ const static PrattRule rules[TK__COUNT__] = {
 #undef vtemit_store
 #undef vtemit_inplace
 #undef vtemit_istore
-#undef vtdelete
 #undef EXPR_COMMON_HEADER
 #undef is_compare_expr
 #undef tk

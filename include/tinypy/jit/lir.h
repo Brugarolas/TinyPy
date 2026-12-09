@@ -235,6 +235,8 @@ typedef struct JitLirEdgeCopy {
 } JitLirEdgeCopy;
 
 typedef struct JitLirFunction {
+    FrontendArena scratch;
+    bool use_scratch;
     c11_vector blocks;          /* JitLirBlock */
     c11_vector operands;        /* JitLirOperand */
     c11_vector vregs;           /* JitVReg */
@@ -261,6 +263,8 @@ JitLirOperand jit_lir_ptr(uintptr_t value, JitTypeInfo type);
 JitLirOperand jit_lir_block_operand(JitLirBlockId block);
 
 void jit_lir_init(JitLirFunction* lir, uint32_t tvalue_size, uint32_t stack_alignment);
+/* Must be called immediately after init; mutate vectors only through LIR APIs. */
+void jit_lir_enable_scratch(JitLirFunction* lir);
 void jit_lir_destroy(JitLirFunction* lir);
 
 JitLirBlockId jit_lir_add_block(JitLirFunction* lir,

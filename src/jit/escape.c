@@ -5,6 +5,7 @@
 #include "tinypy/jit/escape.h"
 
 #include "tinypy/common/utils.h"
+#include "tinypy/compiler/arena.h"
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/typeinfo.h"
@@ -233,6 +234,7 @@ static bool is_terminator(RegOpcode op) {
 /* ------------------------------------------------------------------------ */
 
 typedef struct EaCtx {
+    FrontendArena scratch;
     const RegCode* code;
     const CodeObject* co;
     JitEaFactoryCheck factory_check;
@@ -248,10 +250,10 @@ static bool ctx_init(EaCtx* ctx, const RegCode* code, const CodeObject* co) {
     ctx->code = code;
     ctx->co = co;
     ctx->length = code->code.length;
-    ctx->block_start = calloc((size_t)ctx->length + 1, 1);
-    ctx->is_payload = calloc((size_t)ctx->length + 1, 1);
-    ctx->visited = calloc((size_t)ctx->length + 1, 1);
-    ctx->stack = malloc(sizeof(int) * ((size_t)ctx->length * 2 + 2));
+    ctx->block_start = FrontendArena__calloc(&ctx->scratch, (size_t)ctx->length + 1, 1);
+    ctx->is_payload = FrontendArena__calloc(&ctx->scratch, (size_t)ctx->length + 1, 1);
+    ctx->visited = FrontendArena__calloc(&ctx->scratch, (size_t)ctx->length + 1, 1);
+    ctx->stack = FrontendArena__alloc(&ctx->scratch, sizeof(int) * ((size_t)ctx->length * 2 + 2));
     if(!ctx->block_start || !ctx->is_payload || !ctx->visited || !ctx->stack) return false;
     ctx->block_start[0] = 1;
     for(int pc = 0; pc < ctx->length; pc++) {
@@ -275,10 +277,7 @@ static bool ctx_init(EaCtx* ctx, const RegCode* code, const CodeObject* co) {
 }
 
 static void ctx_dtor(EaCtx* ctx) {
-    free(ctx->block_start);
-    free(ctx->is_payload);
-    free(ctx->visited);
-    free(ctx->stack);
+    FrontendArena__destroy(&ctx->scratch);
 }
 
 /* True when some path from any of `starts` reads `reg` before writing it. */
@@ -327,8 +326,13 @@ bool JitEa__analyze_init(FuncDecl* decl, int argc, JitEaVirtual* v) {
        decl->type != FuncType_SIMPLE || decl->args.length != argc + 1) return false;
     RegCode* init = RegVM__ensure_code(decl);
     if(init == NULL || init->nregs == 0) return false;
-    EaValue* regs = calloc(init->nregs, sizeof(EaValue));
-    if(regs == NULL) return false;
+    FrontendArena scratch = {0};
+    scratch.minimum_capacity = 2048;
+    EaValue* regs = FrontendArena__calloc(&scratch, init->nregs, sizeof(EaValue));
+    if(regs == NULL) {
+        FrontendArena__destroy(&scratch);
+        return false;
+    }
     for(int i = 0; i <= argc && i < init->nregs; i++) {
         regs[i].kind = EA_PARAM;
         regs[i].param = (uint8_t)i;
@@ -404,7 +408,7 @@ bool JitEa__analyze_init(FuncDecl* decl, int argc, JitEaVirtual* v) {
         }
     }
 done:
-    free(regs);
+    FrontendArena__destroy(&scratch);
     return ok;
 }
 
@@ -705,15 +709,13 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
  */
 static bool follow(EaCtx* ctx, JitEaVirtual* v, int vindex, JitEaSite* sites,
                    py_CFunction len_cfunc, JitEaRegs* aliases, uint8_t* live,
-                   uint8_t* escapes, JitEaRegs** in_out) {
+                   uint8_t* escapes, JitEaRegs** in_out, FrontendArena* scratch) {
     const RegCode* code = ctx->code;
     const int length = ctx->length;
     const int nlocals = ctx->co->nlocals;
-    JitEaRegs* in = calloc((size_t)length, sizeof(JitEaRegs));
-    uint8_t* queued = calloc((size_t)length, 1);
+    JitEaRegs* in = FrontendArena__calloc(scratch, (size_t)length, sizeof(JitEaRegs));
+    uint8_t* queued = FrontendArena__calloc(scratch, (size_t)length, 1);
     if(in == NULL || queued == NULL) {
-        free(in);
-        free(queued);
         return false;
     }
     bool ok = true;
@@ -808,10 +810,7 @@ static bool follow(EaCtx* ctx, JitEaVirtual* v, int vindex, JitEaSite* sites,
     }
     if(ok) {
         *in_out = in; /* the caller derives the per-PC alias bit masks */
-    } else {
-        free(in);
     }
-    free(queued);
     return ok;
 }
 
@@ -865,16 +864,14 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
         return;
     }
     ctx.factory_check = factory_check;
-    JitEaSite* scratch = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
-    uint8_t* live = calloc((size_t)code->code.length + 1, 1);
-    uint8_t* escapes = calloc((size_t)code->code.length + 1, 1);
+    JitEaSite* scratch = FrontendArena__calloc(&ctx.scratch, (size_t)code->code.length + 1, sizeof(JitEaSite));
+    uint8_t* live = FrontendArena__calloc(&ctx.scratch, (size_t)code->code.length + 1, 1);
+    uint8_t* escapes = FrontendArena__calloc(&ctx.scratch, (size_t)code->code.length + 1, 1);
     if(scratch == NULL || live == NULL || escapes == NULL) {
-        free(scratch);
-        free(live);
-        free(escapes);
         ctx_dtor(&ctx);
         return;
     }
+    FrontendArena follow_scratch = {0};
     for(int pc = 0; pc < ctx.length && out->virtual_count < JIT_EA_MAX_VIRTUALS; pc++) {
         if(ctx.is_payload[pc] || (out->sites[pc].action != JIT_EA_NONE && out->sites[pc].action != JIT_EA_BUILD)) continue;
         JitEaVirtual* v = &out->virtuals[out->virtual_count];
@@ -885,7 +882,9 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
         memset(escapes, 0, (size_t)ctx.length);
         JitEaRegs aliases;
         JitEaRegs* in = NULL;
-        bool ok = follow(&ctx, v, out->virtual_count, scratch, out->len_cfunc, &aliases, live, escapes, &in);
+        FrontendArena__reset(&follow_scratch);
+        bool ok = follow(&ctx, v, out->virtual_count, scratch, out->len_cfunc, &aliases, live, escapes, &in,
+                         &follow_scratch);
         /* Uses shared with other objects must agree on what the PC does. */
         for(int i = 0; ok && i < ctx.length; i++) {
             if(scratch[i].action == JIT_EA_NONE) continue;
@@ -913,7 +912,6 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
         if(ok) {
             for(int i = 0; i < ctx.length; i++) v->maybe[i] = alias_bits(v, &in[i]);
         }
-        free(in);
         if(!ok) {
             virtual_dtor(v);
             continue;
@@ -967,9 +965,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
             v->clear[pc] &= ~(UINT64_C(1) << v->reg_bit[site->reg]);
         }
     }
-    free(scratch);
-    free(live);
-    free(escapes);
+    FrontendArena__destroy(&follow_scratch);
     ctx_dtor(&ctx);
 }
 

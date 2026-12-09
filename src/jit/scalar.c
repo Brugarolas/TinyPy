@@ -8,6 +8,7 @@
  * No memoization, algebraic rewrite or benchmark-specific pattern is used.
  */
 #include "tinypy/jit/scalar.h"
+#include "tinypy/compiler/arena.h"
 #include "tinypy/objects/object.h"
 #include "sljitLir.h"
 #include <stdlib.h>
@@ -56,11 +57,11 @@ static bool merge(unsigned char* states, unsigned char* reached, int nregs, int 
     return true;
 }
 
-JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
+JitScalarCode* JitScalar__compile_with_arena(const FuncDecl* decl, const RegCode* code, FrontendArena* arena) {
     const int nr = code->nregs, len = code->code.length, argc = decl->args.length;
     if(decl->type != FuncType_SIMPLE || argc < 1 || argc > 8 || nr < argc ||
        nr > SCALAR_REGS || len < 1 || len > SCALAR_CODE) return NULL;
-    unsigned char* states = calloc((size_t)nr * len, 1);
+    unsigned char* states = FrontendArena__calloc(arena, (size_t)nr * len, 1);
     unsigned char reached[SCALAR_CODE] = {1}, supported[SCALAR_CODE] = {0};
     if(states == NULL) return NULL;
     for(int i = 0; i < argc; i++) states[i] = INTEGER;
@@ -140,10 +141,10 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
             if(target != -1) merge(states, reached, nr, len, pc, target, state);
         }
     }
-    if(!calls || !returns) { free(states); return NULL; }
+    if(!calls || !returns) return NULL;
 
-    struct sljit_compiler* c = sljit_create_compiler(NULL);
-    if(c == NULL) { free(states); return NULL; }
+    struct sljit_compiler* c = sljit_create_compiler(arena);
+    if(c == NULL) return NULL;
     struct sljit_label* labels[SCALAR_CODE] = {0};
     struct sljit_jump* jumps[SCALAR_CODE * 3 + 1];
     int targets[SCALAR_CODE * 3 + 1], count = 0;
@@ -250,7 +251,13 @@ JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
         }
     }
     sljit_free_compiler(c);
-    free(states);
+    return result;
+}
+
+JitScalarCode* JitScalar__compile(const FuncDecl* decl, const RegCode* code) {
+    FrontendArena arena = {0};
+    JitScalarCode* result = JitScalar__compile_with_arena(decl, code, &arena);
+    FrontendArena__destroy(&arena);
     return result;
 }
 

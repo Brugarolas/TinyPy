@@ -1,4 +1,5 @@
 #include "tinypy/jit/frontend.h"
+#include "tinypy/compiler/arena.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -40,6 +41,10 @@ typedef struct LowerContext {
     int32_t entry_bc_block;
     JitBlockId synthetic_entry;
     bool failed;
+    FrontendArena graph_arena;
+    FrontendArena scratch_arena;
+    FrontendArena state_arena;
+    FrontendArena instruction_arena;
 } LowerContext;
 
 typedef struct LowerState {
@@ -173,19 +178,53 @@ static void bc_block_init(BcBlock* block, int32_t start_ip, int32_t end_ip) {
     c11_vector__ctor(&block->entry_stack, sizeof(JitValueId));
 }
 
-static void bc_block_destroy(BcBlock* block) {
-    c11_vector__dtor(&block->predecessors);
-    c11_vector__dtor(&block->successors);
-    c11_vector__dtor(&block->mir_predecessors);
-    c11_vector__dtor(&block->entry_locals);
-    c11_vector__dtor(&block->entry_stack);
+static void lower_context_destroy(LowerContext* ctx) {
+    FrontendArena__destroy(&ctx->instruction_arena);
+    FrontendArena__destroy(&ctx->state_arena);
+    FrontendArena__destroy(&ctx->scratch_arena);
+    FrontendArena__destroy(&ctx->graph_arena);
 }
 
-static void bc_graph_destroy(BcGraph* graph) {
-    c11__foreach(BcBlock, &graph->blocks, block) { bc_block_destroy(block); }
-    c11_vector__dtor(&graph->blocks);
-    free(graph->ip_to_block);
-    memset(graph, 0, sizeof(*graph));
+static void* arena_array(FrontendArena* arena, size_t count, size_t element_size) {
+    if(element_size != 0 && count > SIZE_MAX / element_size) return NULL;
+    return FrontendArena__alloc(arena, count * element_size);
+}
+
+/* The public lowering API reports allocation failures instead of aborting. */
+static void* vector_emplace(LowerContext* ctx, FrontendArena* arena, c11_vector* vector) {
+    if(vector->length == vector->capacity) {
+        int64_t capacity = vector->capacity < 4 ? 4 : (int64_t)vector->capacity * 2;
+        if(capacity > INT_MAX) capacity = INT_MAX;
+        if(vector->length == INT_MAX || vector->elem_size <= 0 ||
+           (size_t)capacity > SIZE_MAX / (size_t)vector->elem_size) {
+            lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "temporary vector size overflow");
+            return NULL;
+        }
+        void* data = FrontendArena__alloc(arena, (size_t)capacity * (size_t)vector->elem_size);
+        if(data == NULL) {
+            lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
+            return NULL;
+        }
+        if(vector->length != 0)
+            memcpy(data, vector->data, (size_t)vector->length * (size_t)vector->elem_size);
+        vector->data = data;
+        vector->capacity = (int)capacity;
+    }
+    return (char*)vector->data + (size_t)vector->length++ * (size_t)vector->elem_size;
+}
+
+static bool vector_push_i32(LowerContext* ctx, FrontendArena* arena, c11_vector* vector, int32_t value) {
+    int32_t* slot = vector_emplace(ctx, arena, vector);
+    if(slot == NULL) return false;
+    *slot = value;
+    return true;
+}
+
+static bool vector_push_block(LowerContext* ctx, FrontendArena* arena, c11_vector* vector, JitBlockId value) {
+    JitBlockId* slot = vector_emplace(ctx, arena, vector);
+    if(slot == NULL) return false;
+    *slot = value;
+    return true;
 }
 
 static bool vector_has_i32(const c11_vector* vector, int32_t value) {
@@ -195,8 +234,8 @@ static bool vector_has_i32(const c11_vector* vector, int32_t value) {
     return false;
 }
 
-static void vector_push_unique_i32(c11_vector* vector, int32_t value) {
-    if(!vector_has_i32(vector, value)) c11_vector__push(int32_t, vector, value);
+static bool vector_push_unique_i32(LowerContext* ctx, c11_vector* vector, int32_t value) {
+    return vector_has_i32(vector, value) || vector_push_i32(ctx, &ctx->graph_arena, vector, value);
 }
 
 static bool vector_has_block(const c11_vector* vector, JitBlockId value) {
@@ -206,8 +245,8 @@ static bool vector_has_block(const c11_vector* vector, JitBlockId value) {
     return false;
 }
 
-static void vector_push_unique_block(c11_vector* vector, JitBlockId value) {
-    if(!vector_has_block(vector, value)) c11_vector__push(JitBlockId, vector, value);
+static bool vector_push_unique_block(LowerContext* ctx, FrontendArena* arena, c11_vector* vector, JitBlockId value) {
+    return vector_has_block(vector, value) || vector_push_block(ctx, arena, vector, value);
 }
 
 static bool op_is_unconditional_jump(Opcode op) {
@@ -510,7 +549,7 @@ static bool build_bc_graph(LowerContext* ctx) {
 
     if(graph->code_count <= 0) return lower_fail(ctx, JIT_LOWER_INVALID_BYTECODE, -1, "empty CodeObject");
 
-    bool* leaders = calloc((size_t)graph->code_count, sizeof(bool));
+    bool* leaders = FrontendArena__calloc(&ctx->scratch_arena, (size_t)graph->code_count, sizeof(bool));
     if(leaders == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
     leaders[0] = true;
 
@@ -520,7 +559,6 @@ static bool build_bc_graph(LowerContext* ctx) {
         if(op_is_unconditional_jump(op) || op_is_conditional_jump(op)) {
             int32_t target = jump_target(ip, byte.arg);
             if(!mark_leader(leaders, graph->code_count, target)) {
-                free(leaders);
                 return lower_fail(ctx,
                                   JIT_LOWER_INVALID_BYTECODE,
                                   ip,
@@ -537,14 +575,15 @@ static bool build_bc_graph(LowerContext* ctx) {
     int32_t start = 0;
     for(int32_t ip = 1; ip <= graph->code_count; ip++) {
         if(ip == graph->code_count || leaders[ip]) {
-            BcBlock* block = c11_vector__emplace(&graph->blocks);
+            BcBlock* block = vector_emplace(ctx, &ctx->graph_arena, &graph->blocks);
+            if(block == NULL) return false;
             bc_block_init(block, start, ip);
             start = ip;
         }
     }
-    free(leaders);
+    FrontendArena__reset(&ctx->scratch_arena);
 
-    graph->ip_to_block = malloc(sizeof(int32_t) * (size_t)graph->code_count);
+    graph->ip_to_block = arena_array(&ctx->graph_arena, (size_t)graph->code_count, sizeof(int32_t));
     if(graph->ip_to_block == NULL)
         return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
 
@@ -561,21 +600,21 @@ static bool build_bc_graph(LowerContext* ctx) {
 
         if(op_is_unconditional_jump(op)) {
             int32_t target = graph->ip_to_block[jump_target(last_ip, byte.arg)];
-            vector_push_unique_i32(&block->successors, target);
+            if(!vector_push_unique_i32(ctx, &block->successors, target)) return false;
         } else if(op_is_conditional_jump(op)) {
             int32_t target = graph->ip_to_block[jump_target(last_ip, byte.arg)];
-            vector_push_unique_i32(&block->successors, target);
+            if(!vector_push_unique_i32(ctx, &block->successors, target)) return false;
             if(block->end_ip < graph->code_count)
-                vector_push_unique_i32(&block->successors, graph->ip_to_block[block->end_ip]);
+                if(!vector_push_unique_i32(ctx, &block->successors, graph->ip_to_block[block->end_ip])) return false;
         } else if(!op_is_terminal(op) && block->end_ip < graph->code_count) {
-            vector_push_unique_i32(&block->successors, graph->ip_to_block[block->end_ip]);
+            if(!vector_push_unique_i32(ctx, &block->successors, graph->ip_to_block[block->end_ip])) return false;
         }
     }
 
     for(int32_t bi = 0; bi < graph->blocks.length; bi++) {
         BcBlock* block = c11__at(BcBlock, &graph->blocks, bi);
         c11__foreach(int32_t, &block->successors, succ) {
-            vector_push_unique_i32(&c11__at(BcBlock, &graph->blocks, *succ)->predecessors, bi);
+            if(!vector_push_unique_i32(ctx, &c11__at(BcBlock, &graph->blocks, *succ)->predecessors, bi)) return false;
         }
     }
 
@@ -591,8 +630,7 @@ static bool set_depth(LowerContext* ctx, int32_t block_index, int32_t depth, c11
                           "negative operand-stack depth at block entry");
     if(block->entry_depth == -1) {
         block->entry_depth = depth;
-        c11_vector__push(int32_t, worklist, block_index);
-        return true;
+        return vector_push_i32(ctx, &ctx->scratch_arena, worklist, block_index);
     }
     if(block->entry_depth != depth)
         return lower_fail(ctx,
@@ -608,7 +646,6 @@ static bool analyze_stack_depths(LowerContext* ctx) {
     c11_vector worklist;
     c11_vector__ctor(&worklist, sizeof(int32_t));
     if(!set_depth(ctx, 0, 0, &worklist)) {
-        c11_vector__dtor(&worklist);
         return false;
     }
 
@@ -624,7 +661,6 @@ static bool analyze_stack_depths(LowerContext* ctx) {
             Opcode op = (Opcode)byte.op;
             int32_t required = opcode_stack_required(op, byte.arg);
             if(depth < required) {
-                c11_vector__dtor(&worklist);
                 return lower_fail(ctx,
                                   JIT_LOWER_STACK_MISMATCH,
                                   ip,
@@ -670,18 +706,15 @@ static bool analyze_stack_depths(LowerContext* ctx) {
 
                 (void)jump_on_true;
                 if(!set_depth(ctx, target_bi, taken_depth, &worklist)) {
-                    c11_vector__dtor(&worklist);
                     return false;
                 }
                 if(fall_bi >= 0 && !set_depth(ctx, fall_bi, fall_depth, &worklist)) {
-                    c11_vector__dtor(&worklist);
                     return false;
                 }
                 depth = fall_depth;
             } else if(is_last && op_is_unconditional_jump(op)) {
                 int32_t target_bi = ctx->graph.ip_to_block[jump_target(ip, byte.arg)];
                 if(!set_depth(ctx, target_bi, depth, &worklist)) {
-                    c11_vector__dtor(&worklist);
                     return false;
                 }
             } else if(is_last && op_is_terminal(op)) {
@@ -689,7 +722,6 @@ static bool analyze_stack_depths(LowerContext* ctx) {
             } else {
                 depth += opcode_fallthrough_delta(op, byte.arg);
                 if(depth < 0) {
-                    c11_vector__dtor(&worklist);
                     return lower_fail(ctx, JIT_LOWER_STACK_MISMATCH, ip, "stack underflow");
                 }
                 if((uint32_t)depth > ctx->graph.max_stack_depth)
@@ -698,7 +730,6 @@ static bool analyze_stack_depths(LowerContext* ctx) {
                 if(is_last && block->end_ip < ctx->graph.code_count) {
                     int32_t next_bi = ctx->graph.ip_to_block[block->end_ip];
                     if(!set_depth(ctx, next_bi, depth, &worklist)) {
-                        c11_vector__dtor(&worklist);
                         return false;
                     }
                 }
@@ -706,7 +737,6 @@ static bool analyze_stack_depths(LowerContext* ctx) {
         }
     }
 
-    c11_vector__dtor(&worklist);
     return true;
 }
 
@@ -735,9 +765,11 @@ static bool select_loop_blocks(LowerContext* ctx, int32_t header_ip) {
                           "requested loop header is not a basic-block boundary");
 
     bool found = false;
-    bool* selected = calloc((size_t)ctx->graph.blocks.length, sizeof(bool));
+    bool* selected = FrontendArena__calloc(&ctx->scratch_arena, (size_t)ctx->graph.blocks.length, sizeof(bool));
     if(selected == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, header_ip, "out of memory");
     selected[header_bi] = true;
+    c11_vector work;
+    c11_vector__ctor(&work, sizeof(int32_t));
 
     for(int32_t bi = 0; bi < ctx->graph.blocks.length; bi++) {
         BcBlock* block = c11__at(BcBlock, &ctx->graph.blocks, bi);
@@ -747,9 +779,8 @@ static bool select_loop_blocks(LowerContext* ctx, int32_t header_ip) {
             found = true;
             selected[bi] = true;
 
-            c11_vector work;
-            c11_vector__ctor(&work, sizeof(int32_t));
-            c11_vector__push(int32_t, &work, bi);
+            work.length = 0;
+            if(!vector_push_i32(ctx, &ctx->scratch_arena, &work, bi)) return false;
             for(int wi = 0; wi < work.length; wi++) {
                 int32_t curr = c11__getitem(int32_t, &work, wi);
                 BcBlock* cb = c11__at(BcBlock, &ctx->graph.blocks, curr);
@@ -758,15 +789,13 @@ static bool select_loop_blocks(LowerContext* ctx, int32_t header_ip) {
                     BcBlock* pb = c11__at(BcBlock, &ctx->graph.blocks, *pred);
                     if(pb->start_ip < header->start_ip) continue;
                     selected[*pred] = true;
-                    c11_vector__push(int32_t, &work, *pred);
+                    if(!vector_push_i32(ctx, &ctx->scratch_arena, &work, *pred)) return false;
                 }
             }
-            c11_vector__dtor(&work);
         }
     }
 
     if(!found) {
-        free(selected);
         return lower_fail(ctx, JIT_LOWER_LOOP_NOT_FOUND, header_ip, "no backward edge targets this header");
     }
 
@@ -774,23 +803,20 @@ static bool select_loop_blocks(LowerContext* ctx, int32_t header_ip) {
         BcBlock* block = c11__at(BcBlock, &ctx->graph.blocks, bi);
         block->selected = selected[bi] && block->reachable;
     }
-    free(selected);
     ctx->entry_bc_block = header_bi;
     return true;
 }
 
-static bool lower_state_init(LowerState* state, uint32_t locals, uint32_t stack_capacity) {
+static bool lower_state_init(FrontendArena* arena, LowerState* state, uint32_t locals, uint32_t stack_capacity) {
     memset(state, 0, sizeof(*state));
     state->local_count = locals;
     state->stack_capacity = stack_capacity == 0 ? 1 : stack_capacity;
-    state->locals = malloc(sizeof(JitValueId) * (size_t)(locals == 0 ? 1 : locals));
-    state->stack = malloc(sizeof(JitValueId) * (size_t)state->stack_capacity);
+    state->locals = arena_array(arena, (size_t)(locals == 0 ? 1 : locals), sizeof(JitValueId));
+    state->stack = arena_array(arena, (size_t)state->stack_capacity, sizeof(JitValueId));
     return state->locals != NULL && state->stack != NULL;
 }
 
 static void lower_state_destroy(LowerState* state) {
-    free(state->locals);
-    free(state->stack);
     memset(state, 0, sizeof(*state));
 }
 
@@ -798,7 +824,7 @@ static bool lower_state_clone(LowerContext* ctx,
                               const LowerState* source,
                               LowerState* destination,
                               int32_t ip) {
-    if(!lower_state_init(destination, source->local_count, source->stack_capacity))
+    if(!lower_state_init(&ctx->instruction_arena, destination, source->local_count, source->stack_capacity))
         return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
     destination->stack_size = source->stack_size;
     if(source->local_count != 0)
@@ -813,7 +839,7 @@ static bool lower_state_clone(LowerContext* ctx,
 }
 
 static bool lower_state_from_block(LowerContext* ctx, BcBlock* block, LowerState* state) {
-    if(!lower_state_init(state, (uint32_t)ctx->co->nlocals, ctx->graph.max_stack_depth + 8))
+    if(!lower_state_init(&ctx->state_arena, state, (uint32_t)ctx->co->nlocals, ctx->graph.max_stack_depth + 8))
         return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, block->start_ip, "out of memory");
     if(block->entry_locals.length != ctx->co->nlocals || block->entry_stack.length != block->entry_depth) {
         lower_state_destroy(state);
@@ -1424,11 +1450,10 @@ static bool lower_normal_opcode(LowerContext* ctx,
         case OP_BUILD_LIST:
         case OP_BUILD_SET: {
             uint32_t count = byte.arg;
-            JitValueId* values = count == 0 ? NULL : malloc(sizeof(JitValueId) * (size_t)count);
+            JitValueId* values = count == 0 ? NULL : arena_array(&ctx->instruction_arena, count, sizeof(JitValueId));
             if(count != 0 && values == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
             for(uint32_t i = count; i > 0; i--) values[i - 1] = stack_pop(ctx, state, ip);
             if(ctx->failed) {
-                free(values);
                 return false;
             }
             JitOpcode mir_op = op == OP_BUILD_TUPLE   ? JIT_OP_BUILD_TUPLE
@@ -1444,16 +1469,14 @@ static bool lower_normal_opcode(LowerContext* ctx,
                                             count,
                                             imm_zero(),
                                             count);
-            free(values);
             return stack_push(ctx, state, result, ip);
         }
         case OP_BUILD_DICT: {
             uint32_t count = (uint32_t)byte.arg * 2u;
-            JitValueId* values = count == 0 ? NULL : malloc(sizeof(JitValueId) * (size_t)count);
+            JitValueId* values = count == 0 ? NULL : arena_array(&ctx->instruction_arena, count, sizeof(JitValueId));
             if(count != 0 && values == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
             for(uint32_t i = count; i > 0; i--) values[i - 1] = stack_pop(ctx, state, ip);
             if(ctx->failed) {
-                free(values);
                 return false;
             }
             result = jit_builder_emit_value(builder,
@@ -1463,7 +1486,6 @@ static bool lower_normal_opcode(LowerContext* ctx,
                                             count,
                                             imm_zero(),
                                             byte.arg);
-            free(values);
             return stack_push(ctx, state, result, ip);
         }
         case OP_BUILD_SLICE:
@@ -1484,11 +1506,10 @@ static bool lower_normal_opcode(LowerContext* ctx,
             return stack_push(ctx, state, result, ip);
         case OP_BUILD_STRING: {
             uint32_t count = byte.arg;
-            JitValueId* values = count == 0 ? NULL : malloc(sizeof(JitValueId) * (size_t)count);
+            JitValueId* values = count == 0 ? NULL : arena_array(&ctx->instruction_arena, count, sizeof(JitValueId));
             if(count != 0 && values == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
             for(uint32_t i = count; i > 0; i--) values[i - 1] = stack_pop(ctx, state, ip);
             if(ctx->failed) {
-                free(values);
                 return false;
             }
             result = emit_helper(ctx,
@@ -1498,7 +1519,6 @@ static bool lower_normal_opcode(LowerContext* ctx,
                                  values,
                                  count,
                                  byte.arg);
-            free(values);
             return stack_push(ctx, state, result, ip);
         }
 
@@ -1569,11 +1589,10 @@ static bool lower_normal_opcode(LowerContext* ctx,
             uint32_t argc = byte.arg & 0xFFu;
             uint32_t kwargc = byte.arg >> 8;
             uint32_t count = 2u + argc + kwargc * 2u;
-            JitValueId* values = malloc(sizeof(JitValueId) * (size_t)count);
+            JitValueId* values = arena_array(&ctx->instruction_arena, count, sizeof(JitValueId));
             if(values == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
             for(uint32_t i = count; i > 0; i--) values[i - 1] = stack_pop(ctx, state, ip);
             if(ctx->failed) {
-                free(values);
                 return false;
             }
             JitImmediate imm = imm_zero();
@@ -1586,7 +1605,6 @@ static bool lower_normal_opcode(LowerContext* ctx,
                                             count,
                                             imm,
                                             aux);
-            free(values);
             return stack_push(ctx, state, result, ip);
         }
 
@@ -1856,10 +1874,10 @@ static bool lower_normal_opcode(LowerContext* ctx,
         case OP_FOR_ITER: {
             int32_t target_ip = jump_target(ip, byte.arg);
             int32_t fall_ip = ip + 1;
-            LowerState target_state;
-            LowerState fall_state;
-            if(!lower_state_init(&target_state, state->local_count, state->stack_capacity) ||
-               !lower_state_init(&fall_state, state->local_count, state->stack_capacity)) {
+            LowerState target_state = {0};
+            LowerState fall_state = {0};
+            if(!lower_state_init(&ctx->instruction_arena, &target_state, state->local_count, state->stack_capacity) ||
+               !lower_state_init(&ctx->instruction_arena, &fall_state, state->local_count, state->stack_capacity)) {
                 lower_state_destroy(&target_state);
                 lower_state_destroy(&fall_state);
                 return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, ip, "out of memory");
@@ -2072,10 +2090,13 @@ static bool create_mir_blocks(LowerContext* ctx) {
     for(int32_t bi = 0; bi < ctx->graph.blocks.length; bi++) {
         BcBlock* block = c11__at(BcBlock, &ctx->graph.blocks, bi);
         if(!block->selected) continue;
-        if(bi == ctx->entry_bc_block) vector_push_unique_block(&block->mir_predecessors, ctx->synthetic_entry);
+        if(bi == ctx->entry_bc_block &&
+           !vector_push_unique_block(ctx, &ctx->graph_arena, &block->mir_predecessors, ctx->synthetic_entry))
+            return false;
         c11__foreach(int32_t, &block->predecessors, pred) {
             BcBlock* pb = c11__at(BcBlock, &ctx->graph.blocks, *pred);
-            if(pb->selected) vector_push_unique_block(&block->mir_predecessors, pb->mir_block);
+            if(pb->selected && !vector_push_unique_block(ctx, &ctx->graph_arena, &block->mir_predecessors, pb->mir_block))
+                return false;
         }
 
         if(block->mir_predecessors.length == 0)
@@ -2088,7 +2109,7 @@ static bool create_mir_blocks(LowerContext* ctx) {
         jit_builder_init(&builder, ctx->region, block->mir_block);
         jit_builder_set_source(&builder, block->start_ip, -1);
         uint32_t pred_count = (uint32_t)block->mir_predecessors.length;
-        JitValueId* placeholders = malloc(sizeof(JitValueId) * pred_count);
+        JitValueId* placeholders = arena_array(&ctx->scratch_arena, pred_count, sizeof(JitValueId));
         if(placeholders == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
         for(uint32_t i = 0; i < pred_count; i++) placeholders[i] = JIT_INVALID_VALUE;
 
@@ -2100,7 +2121,9 @@ static bool create_mir_blocks(LowerContext* ctx) {
                                                     pred_count,
                                                     imm_zero(),
                                                     0);
-            c11_vector__push(JitValueId, &block->entry_locals, phi);
+            JitValueId* slot = vector_emplace(ctx, &ctx->graph_arena, &block->entry_locals);
+            if(slot == NULL) return false;
+            *slot = phi;
             ctx->stats->phi_count++;
         }
         for(int32_t i = 0; i < block->entry_depth; i++) {
@@ -2111,10 +2134,12 @@ static bool create_mir_blocks(LowerContext* ctx) {
                                                     pred_count,
                                                     imm_zero(),
                                                     0);
-            c11_vector__push(JitValueId, &block->entry_stack, phi);
+            JitValueId* slot = vector_emplace(ctx, &ctx->graph_arena, &block->entry_stack);
+            if(slot == NULL) return false;
+            *slot = phi;
             ctx->stats->phi_count++;
         }
-        free(placeholders);
+        FrontendArena__reset(&ctx->scratch_arena);
     }
 
     return true;
@@ -2123,7 +2148,7 @@ static bool create_mir_blocks(LowerContext* ctx) {
 static bool lower_synthetic_entry(LowerContext* ctx) {
     BcBlock* entry = c11__at(BcBlock, &ctx->graph.blocks, ctx->entry_bc_block);
     LowerState state;
-    if(!lower_state_init(&state, (uint32_t)ctx->co->nlocals, ctx->graph.max_stack_depth + 8))
+    if(!lower_state_init(&ctx->state_arena, &state, (uint32_t)ctx->co->nlocals, ctx->graph.max_stack_depth + 8))
         return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
 
     JitBuilder builder;
@@ -2160,6 +2185,7 @@ static bool lower_synthetic_entry(LowerContext* ctx) {
     }
     jit_builder_jump(&builder, entry->mir_block);
     lower_state_destroy(&state);
+    FrontendArena__reset(&ctx->state_arena);
     return true;
 }
 
@@ -2210,6 +2236,7 @@ static bool lower_selected_blocks(LowerContext* ctx) {
                 }
             }
             lower_state_destroy(&before);
+            FrontendArena__reset(&ctx->instruction_arena);
             if(terminated) break;
         }
 
@@ -2218,6 +2245,7 @@ static bool lower_selected_blocks(LowerContext* ctx) {
             JitBlockId target;
             if(!emit_edge_or_exit(ctx, &builder, block, target_ip, &state, &target)) {
                 lower_state_destroy(&state);
+                FrontendArena__reset(&ctx->state_arena);
                 return false;
             }
             if(ctx->options->poll_loop_backedges && target_ip <= block->start_ip)
@@ -2232,6 +2260,7 @@ static bool lower_selected_blocks(LowerContext* ctx) {
         }
 
         lower_state_destroy(&state);
+        FrontendArena__reset(&ctx->state_arena);
     }
     return true;
 }
@@ -2251,7 +2280,7 @@ static bool validate_all_phi_inputs(LowerContext* ctx) {
     return true;
 }
 
-static void add_loop_metadata(LowerContext* ctx) {
+static bool add_loop_metadata(LowerContext* ctx) {
     for(int32_t bi = 0; bi < ctx->graph.blocks.length; bi++) {
         BcBlock* latch = c11__at(BcBlock, &ctx->graph.blocks, bi);
         if(!latch->selected) continue;
@@ -2264,16 +2293,18 @@ static void add_loop_metadata(LowerContext* ctx) {
 
             c11_vector blocks;
             c11_vector__ctor(&blocks, sizeof(JitBlockId));
-            vector_push_unique_block(&blocks, header->mir_block);
-            vector_push_unique_block(&blocks, latch->mir_block);
+            if(!vector_push_unique_block(ctx, &ctx->scratch_arena, &blocks, header->mir_block) ||
+               !vector_push_unique_block(ctx, &ctx->scratch_arena, &blocks, latch->mir_block))
+                return false;
 
-            bool* seen = calloc((size_t)ctx->graph.blocks.length, sizeof(bool));
+            bool* seen = FrontendArena__calloc(&ctx->scratch_arena, (size_t)ctx->graph.blocks.length, sizeof(bool));
+            if(seen == NULL) return lower_fail(ctx, JIT_LOWER_INVALID_ARGUMENT, -1, "out of memory");
             c11_vector work;
             c11_vector__ctor(&work, sizeof(int32_t));
-            if(seen != NULL) {
+            {
                 seen[*succ] = true;
                 seen[bi] = true;
-                c11_vector__push(int32_t, &work, bi);
+                if(!vector_push_i32(ctx, &ctx->scratch_arena, &work, bi)) return false;
                 for(int wi = 0; wi < work.length; wi++) {
                     int32_t curr = c11__getitem(int32_t, &work, wi);
                     BcBlock* cb = c11__at(BcBlock, &ctx->graph.blocks, curr);
@@ -2282,24 +2313,22 @@ static void add_loop_metadata(LowerContext* ctx) {
                         BcBlock* pb = c11__at(BcBlock, &ctx->graph.blocks, *pred);
                         if(!pb->selected) continue;
                         seen[*pred] = true;
-                        vector_push_unique_block(&blocks, pb->mir_block);
-                        if(*pred != *succ) c11_vector__push(int32_t, &work, *pred);
+                        if(!vector_push_unique_block(ctx, &ctx->scratch_arena, &blocks, pb->mir_block)) return false;
+                        if(*pred != *succ && !vector_push_i32(ctx, &ctx->scratch_arena, &work, *pred)) return false;
                     }
                 }
             }
-            free(seen);
-            c11_vector__dtor(&work);
-
             jit_region_add_loop(ctx->region,
                                 header->mir_block,
                                 latch->mir_block,
                                 blocks.data,
                                 (uint32_t)blocks.length,
                                 1);
-            c11_vector__dtor(&blocks);
+            FrontendArena__reset(&ctx->scratch_arena);
             ctx->stats->loop_count++;
         }
     }
+    return true;
 }
 
 static bool lower_impl(const CodeObject* co,
@@ -2331,6 +2360,11 @@ static bool lower_impl(const CodeObject* co,
 
     LowerContext ctx;
     memset(&ctx, 0, sizeof(ctx));
+    /* Graph, phase, block and instruction data have distinct lifetimes. */
+    ctx.graph_arena.minimum_capacity = 4096;
+    ctx.scratch_arena.minimum_capacity = 2048;
+    ctx.state_arena.minimum_capacity = 2048;
+    ctx.instruction_arena.minimum_capacity = 2048;
     ctx.co = co;
     ctx.options = options_in;
     ctx.region = out_region;
@@ -2338,21 +2372,23 @@ static bool lower_impl(const CodeObject* co,
     ctx.error = error;
 
     if(!build_bc_graph(&ctx) || !analyze_stack_depths(&ctx)) {
-        bc_graph_destroy(&ctx.graph);
+        lower_context_destroy(&ctx);
         return false;
     }
+    FrontendArena__reset(&ctx.scratch_arena);
     stats->basic_block_count = (uint32_t)ctx.graph.blocks.length;
     stats->max_stack_depth = ctx.graph.max_stack_depth;
 
     bool loop_mode = loop_header_ip >= 0;
     if(loop_mode) {
         if(!select_loop_blocks(&ctx, loop_header_ip)) {
-            bc_graph_destroy(&ctx.graph);
+            lower_context_destroy(&ctx);
             return false;
         }
     } else {
         select_function_blocks(&ctx);
     }
+    FrontendArena__reset(&ctx.scratch_arena);
 
     JitRegionKind kind = loop_mode ? JIT_REGION_LOOP : JIT_REGION_FUNCTION;
     jit_region_init(out_region, kind, co, c11__at(BcBlock, &ctx.graph.blocks, ctx.entry_bc_block)->start_ip, loop_header_ip);
@@ -2361,25 +2397,29 @@ static bool lower_impl(const CodeObject* co,
     if(!create_mir_blocks(&ctx) || !lower_synthetic_entry(&ctx) || !lower_selected_blocks(&ctx) ||
        !validate_all_phi_inputs(&ctx)) {
         jit_region_destroy(out_region);
-        bc_graph_destroy(&ctx.graph);
+        lower_context_destroy(&ctx);
         return false;
     }
 
     jit_region_rebuild_cfg(out_region);
     jit_region_recompute_uses(out_region);
-    add_loop_metadata(&ctx);
+    if(!add_loop_metadata(&ctx)) {
+        jit_region_destroy(out_region);
+        lower_context_destroy(&ctx);
+        return false;
+    }
 
     if(options_in->verify) {
         char verify_error[256];
         if(!jit_region_verify(out_region, verify_error, sizeof(verify_error))) {
             lower_fail(&ctx, JIT_LOWER_VERIFY_FAILED, -1, "%s", verify_error);
             jit_region_destroy(out_region);
-            bc_graph_destroy(&ctx.graph);
+            lower_context_destroy(&ctx);
             return false;
         }
     }
 
-    bc_graph_destroy(&ctx.graph);
+    lower_context_destroy(&ctx);
     return true;
 }
 

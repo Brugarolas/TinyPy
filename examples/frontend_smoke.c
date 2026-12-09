@@ -96,13 +96,20 @@ int main(void) {
     jit_optimizer_destroy(&optimizer);
 
     jit_region_dump(&function_region, dump_writer, NULL);
-    jit_region_destroy(&function_region);
 
     JitRegion loop_region;
     if(!jit_lower_loop(&co, 4, &options, &loop_region, &stats, &error)) {
         fprintf(stderr, "loop lowering failed at %d: %s\n", error.bytecode_ip, error.message);
+        jit_region_destroy(&function_region);
         code_destroy(&co);
         return 3;
+    }
+    if(!jit_region_verify(&function_region, opt_error, sizeof(opt_error))) {
+        fprintf(stderr, "function region invalid after loop lowering: %s\n", opt_error);
+        jit_region_destroy(&loop_region);
+        jit_region_destroy(&function_region);
+        code_destroy(&co);
+        return 4;
     }
     printf("loop: selected=%u exit_stubs=%u phis=%u loops=%u\n",
            stats.selected_block_count,
@@ -111,6 +118,7 @@ int main(void) {
            stats.loop_count);
     jit_region_dump(&loop_region, dump_writer, NULL);
     jit_region_destroy(&loop_region);
+    jit_region_destroy(&function_region);
 
     code_destroy(&co);
     return 0;

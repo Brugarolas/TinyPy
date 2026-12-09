@@ -34,6 +34,7 @@ typedef struct JitBackendOptions {
     bool resolve_phis;
     bool run_peephole;
     bool verify;
+    bool use_scratch;
 } JitBackendOptions;
 
 typedef struct JitBackendStats {

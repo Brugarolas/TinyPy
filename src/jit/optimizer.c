@@ -1,4 +1,5 @@
 #include "tinypy/jit/optimizer.h"
+#include "tinypy/jit/scratch.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -1018,7 +1019,8 @@ bool jit_opt_licm(JitRegion* region) {
                         }
                         if(!invariant) continue;
                         c11_vector__erase(JitInstId, &block->insts, i);
-                        c11_vector__insert(JitInstId, &pre->insts, pre->insts.length - 1, id);
+                        jit_scratch_insert(JitInstId, region->use_scratch ? &region->scratch : NULL,
+                                           &pre->insts, pre->insts.length - 1, id);
                         owner[id] = preheader;
                         i--;
                         changed = true;

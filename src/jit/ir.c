@@ -1,4 +1,5 @@
 #include "tinypy/jit/ir.h"
+#include "tinypy/jit/scratch.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -323,6 +324,11 @@ void jit_region_init(JitRegion* region,
 }
 
 void jit_region_destroy(JitRegion* region) {
+    if(region->use_scratch) {
+        FrontendArena__destroy(&region->scratch);
+        memset(region, 0, sizeof(*region));
+        return;
+    }
     c11__foreach(JitBlock, &region->blocks, block) {
         c11_vector__dtor(&block->insts);
         c11_vector__dtor(&block->predecessors);
@@ -340,9 +346,18 @@ void jit_region_destroy(JitRegion* region) {
     memset(region, 0, sizeof(*region));
 }
 
+void jit_region_enable_scratch(JitRegion* region) {
+    if(region->blocks.data != NULL || region->insts.data != NULL ||
+       region->values.data != NULL || region->operands.data != NULL ||
+       region->states.data != NULL || region->state_values.data != NULL ||
+       region->loops.data != NULL)
+        c11__abort("MIR scratch must be enabled before allocating vectors");
+    region->use_scratch = true;
+}
+
 JitBlockId jit_region_add_block(JitRegion* region, uint32_t frequency, uint32_t flags) {
     JitBlockId id = (JitBlockId)region->blocks.length;
-    JitBlock* block = c11_vector__emplace(&region->blocks);
+    JitBlock* block = jit_scratch_emplace(region->use_scratch ? &region->scratch : NULL, &region->blocks);
     block->id = id;
     block->frequency = frequency;
     block->flags = flags;
@@ -356,11 +371,11 @@ JitBlockId jit_region_add_block(JitRegion* region, uint32_t frequency, uint32_t 
     return id;
 }
 
-static JitOperandRange append_values(c11_vector* vector, const JitValueId* values, uint32_t count) {
+static JitOperandRange append_values(FrontendArena* arena, c11_vector* vector, const JitValueId* values, uint32_t count) {
     JitOperandRange range = {(uint32_t)vector->length, count};
     if(count != 0) {
         assert(values != NULL);
-        c11_vector__extend(vector, values, (int)count);
+        jit_scratch_extend(arena, vector, values, (int)count);
     }
     return range;
 }
@@ -372,10 +387,11 @@ JitStateId jit_region_add_state(JitRegion* region,
                                 const JitValueId* stack,
                                 uint32_t stack_count) {
     JitStateId id = (JitStateId)region->states.length;
-    JitState* state = c11_vector__emplace(&region->states);
+    FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
+    JitState* state = jit_scratch_emplace(arena, &region->states);
     state->bytecode_ip = bytecode_ip;
-    state->locals = append_values(&region->state_values, locals, locals_count);
-    state->stack = append_values(&region->state_values, stack, stack_count);
+    state->locals = append_values(arena, &region->state_values, locals, locals_count);
+    state->stack = append_values(arena, &region->state_values, stack, stack_count);
     return id;
 }
 
@@ -386,14 +402,15 @@ JitLoopId jit_region_add_loop(JitRegion* region,
                               uint32_t block_count,
                               uint32_t depth) {
     JitLoopId id = (JitLoopId)region->loops.length;
-    JitLoop* loop = c11_vector__emplace(&region->loops);
+    FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
+    JitLoop* loop = jit_scratch_emplace(arena, &region->loops);
     loop->header = header;
     loop->latch = latch;
     loop->depth = depth;
     c11_vector__ctor(&loop->blocks, sizeof(JitBlockId));
     if(block_count != 0) {
         assert(blocks != NULL);
-        c11_vector__extend(&loop->blocks, blocks, (int)block_count);
+        jit_scratch_extend(arena, &loop->blocks, blocks, (int)block_count);
     }
     return id;
 }
@@ -469,6 +486,7 @@ JitInstId jit_builder_emit(JitBuilder* builder,
                            JitImmediate imm,
                            uint32_t aux) {
     JitRegion* region = builder->region;
+    FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
     JitBlock* block = jit_region_block(region, builder->block);
     if(block->insts.length != 0) {
         JitInstId last_id = c11_vector__back(JitInstId, &block->insts);
@@ -477,12 +495,12 @@ JitInstId jit_builder_emit(JitBuilder* builder,
     }
 
     JitInstId id = (JitInstId)region->insts.length;
-    JitInst* inst = c11_vector__emplace(&region->insts);
+    JitInst* inst = jit_scratch_emplace(arena, &region->insts);
     memset(inst, 0, sizeof(*inst));
     inst->op = op;
     inst->result = JIT_INVALID_VALUE;
     inst->type = result_type;
-    inst->operands = append_values(&region->operands, operands, operand_count);
+    inst->operands = append_values(arena, &region->operands, operands, operand_count);
     inst->imm = imm;
     inst->aux = aux;
     inst->effects = jit_opcode_effects(op);
@@ -491,7 +509,7 @@ JitInstId jit_builder_emit(JitBuilder* builder,
 
     if(result_type.representation != JIT_TYPE_VOID) {
         JitValueId value_id = (JitValueId)region->values.length;
-        JitValue* value = c11_vector__emplace(&region->values);
+        JitValue* value = jit_scratch_emplace(arena, &region->values);
         value->type = result_type;
         value->def = id;
         value->use_count = 0;
@@ -499,7 +517,7 @@ JitInstId jit_builder_emit(JitBuilder* builder,
         inst->result = value_id;
     }
 
-    c11_vector__push(JitInstId, &block->insts, id);
+    jit_scratch_push(JitInstId, arena, &block->insts, id);
 
     if(inst->effects & JIT_EFFECT_CALL) region->contains_calls = true;
     if(inst->effects & JIT_EFFECT_ALLOCATE) region->contains_allocations = true;
@@ -646,8 +664,9 @@ static void cfg_add_edge(JitRegion* region, JitBlockId from, JitBlockId to) {
     assert(to < (JitBlockId)region->blocks.length);
     JitBlock* src = jit_region_block(region, from);
     JitBlock* dst = jit_region_block(region, to);
-    if(!block_has_id(&src->successors, to)) c11_vector__push(JitBlockId, &src->successors, to);
-    if(!block_has_id(&dst->predecessors, from)) c11_vector__push(JitBlockId, &dst->predecessors, from);
+    FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
+    if(!block_has_id(&src->successors, to)) jit_scratch_push(JitBlockId, arena, &src->successors, to);
+    if(!block_has_id(&dst->predecessors, from)) jit_scratch_push(JitBlockId, arena, &dst->predecessors, from);
 }
 
 void jit_region_rebuild_cfg(JitRegion* region) {

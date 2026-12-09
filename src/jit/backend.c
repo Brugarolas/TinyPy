@@ -1,4 +1,5 @@
 #include "tinypy/jit/backend.h"
+#include "tinypy/jit/scratch.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@ void jit_backend_options_init(JitBackendOptions* options) {
     options->resolve_phis = true;
     options->run_peephole = true;
     options->verify = true;
+    options->use_scratch = false;
 }
 
 const char* jit_backend_status_name(JitBackendStatus status) {
@@ -99,7 +101,7 @@ static bool precreate_vregs(const JitRegion* region,
             stats->vregs++;
             if(cls == JIT_VREG_VALUE) stats->value_vregs++;
         }
-        c11_vector__push(JitLirOperand, &lir->mir_value_map, mapped);
+        jit_scratch_push(JitLirOperand, lir->use_scratch ? &lir->scratch : NULL, &lir->mir_value_map, mapped);
     }
 
     /* Multiple EXTRACT_TOKEN instructions for the same token/index are aliases. */
@@ -135,13 +137,15 @@ static bool precreate_vregs(const JitRegion* region,
 
 static bool build_states(const JitRegion* region,
                          JitLirFunction* lir,
+                         FrontendArena* scratch,
                          JitBackendError* error) {
     for(int i = 0; i < region->states.length; i++) {
+        FrontendArena__reset(scratch);
         const JitState* state = c11__at(JitState, &region->states, i);
         JitLirOperand* locals = NULL;
         JitLirOperand* stack = NULL;
         if(state->locals.count != 0u) {
-            locals = malloc(sizeof(JitLirOperand) * state->locals.count);
+            locals = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * state->locals.count);
             if(locals == NULL)
                 return backend_fail(error,
                                     JIT_BACKEND_OUT_OF_MEMORY,
@@ -152,7 +156,6 @@ static bool build_states(const JitRegion* region,
             for(uint32_t n = 0; n < state->locals.count; n++) {
                 locals[n] = map_value(lir, values[n]);
                 if(locals[n].kind == JIT_LIR_OPERAND_NONE) {
-                    free(locals);
                     return backend_fail(error,
                                         JIT_BACKEND_INVALID_MIR,
                                         JIT_INVALID_BLOCK,
@@ -162,9 +165,8 @@ static bool build_states(const JitRegion* region,
             }
         }
         if(state->stack.count != 0u) {
-            stack = malloc(sizeof(JitLirOperand) * state->stack.count);
+            stack = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * state->stack.count);
             if(stack == NULL) {
-                free(locals);
                 return backend_fail(error,
                                     JIT_BACKEND_OUT_OF_MEMORY,
                                     JIT_INVALID_BLOCK,
@@ -175,8 +177,6 @@ static bool build_states(const JitRegion* region,
             for(uint32_t n = 0; n < state->stack.count; n++) {
                 stack[n] = map_value(lir, values[n]);
                 if(stack[n].kind == JIT_LIR_OPERAND_NONE) {
-                    free(locals);
-                    free(stack);
                     return backend_fail(error,
                                         JIT_BACKEND_INVALID_MIR,
                                         JIT_INVALID_BLOCK,
@@ -191,8 +191,6 @@ static bool build_states(const JitRegion* region,
                                               state->locals.count,
                                               stack,
                                               state->stack.count);
-        free(locals);
-        free(stack);
         if(sid != (JitLirStateId)i)
             return backend_fail(error,
                                 JIT_BACKEND_INVALID_MIR,
@@ -205,6 +203,7 @@ static bool build_states(const JitRegion* region,
 
 static bool map_uses(const JitRegion* region,
                      const JitLirFunction* lir,
+                     FrontendArena* scratch,
                      const JitInst* inst,
                      JitLirOperand** out_uses,
                      uint32_t* out_count,
@@ -215,7 +214,7 @@ static bool map_uses(const JitRegion* region,
     *out_count = count;
     *out_uses = NULL;
     if(count == 0u) return true;
-    JitLirOperand* uses = malloc(sizeof(JitLirOperand) * count);
+    JitLirOperand* uses = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * count);
     if(uses == NULL)
         return backend_fail(error,
                             JIT_BACKEND_OUT_OF_MEMORY,
@@ -226,7 +225,6 @@ static bool map_uses(const JitRegion* region,
     for(uint32_t i = 0; i < count; i++) {
         uses[i] = map_value(lir, values[i]);
         if(uses[i].kind == JIT_LIR_OPERAND_NONE) {
-            free(uses);
             return backend_fail(error,
                                 JIT_BACKEND_INVALID_MIR,
                                 block,
@@ -304,6 +302,7 @@ static JitLirOpcode simple_opcode(JitOpcode op) {
 
 static bool token_defs_for_producer(const JitRegion* region,
                                     JitLirFunction* lir,
+                                    FrontendArena* scratch,
                                     JitValueId token,
                                     JitLirOperand** out_defs,
                                     uint32_t* out_count,
@@ -329,7 +328,7 @@ static bool token_defs_for_producer(const JitRegion* region,
     }
 
     uint32_t count = max_index + 1u;
-    JitLirOperand* defs = malloc(sizeof(JitLirOperand) * count);
+    JitLirOperand* defs = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * count);
     if(defs == NULL)
         return backend_fail(error,
                             JIT_BACKEND_OUT_OF_MEMORY,
@@ -361,6 +360,7 @@ static bool token_defs_for_producer(const JitRegion* region,
 
 static bool emit_runtime(const JitRegion* region,
                          JitLirFunction* lir,
+                         FrontendArena* scratch,
                          JitLirBlockId block,
                          JitInstId inst_id,
                          const JitInst* inst,
@@ -370,7 +370,7 @@ static bool emit_runtime(const JitRegion* region,
                          JitBackendError* error) {
     JitLirOperand* uses = NULL;
     uint32_t use_count = 0u;
-    if(!map_uses(region, lir, inst, &uses, &use_count, error, block, inst_id)) return false;
+    if(!map_uses(region, lir, scratch, inst, &uses, &use_count, error, block, inst_id)) return false;
 
     JitLirOperand single_def;
     JitLirOperand* defs = NULL;
@@ -380,13 +380,13 @@ static bool emit_runtime(const JitRegion* region,
         if(result->type.representation == JIT_TYPE_TOKEN) {
             if(!token_defs_for_producer(region,
                                         lir,
+                                        scratch,
                                         inst->result,
                                         &defs,
                                         &def_count,
                                         error,
                                         block,
                                         inst_id)) {
-                free(uses);
                 return false;
             }
         } else if(result->type.representation != JIT_TYPE_VOID) {
@@ -416,14 +416,13 @@ static bool emit_runtime(const JitRegion* region,
                  JIT_INVALID_LIR_BLOCK,
                  state,
                  inst->source);
-    if(def_count != 0u && defs != &single_def) free(defs);
-    free(uses);
     stats->runtime_ops++;
     return true;
 }
 
 static bool emit_simple(const JitRegion* region,
                         JitLirFunction* lir,
+                        FrontendArena* scratch,
                         JitLirBlockId block,
                         JitInstId inst_id,
                         const JitInst* inst,
@@ -433,7 +432,7 @@ static bool emit_simple(const JitRegion* region,
                         JitBackendError* error) {
     JitLirOperand* uses = NULL;
     uint32_t use_count = 0u;
-    if(!map_uses(region, lir, inst, &uses, &use_count, error, block, inst_id)) return false;
+    if(!map_uses(region, lir, scratch, inst, &uses, &use_count, error, block, inst_id)) return false;
     JitLirOperand def;
     JitLirOperand* defs = NULL;
     uint32_t def_count = 0u;
@@ -463,13 +462,13 @@ static bool emit_simple(const JitRegion* region,
                  JIT_INVALID_LIR_BLOCK,
                  state,
                  inst->source);
-    free(uses);
     stats->native_ops++;
     return true;
 }
 
 static bool lower_instruction(const JitRegion* region,
                               JitLirFunction* lir,
+                              FrontendArena* scratch,
                               JitLirBlockId block,
                               JitInstId inst_id,
                               const JitInst* inst,
@@ -484,7 +483,7 @@ static bool lower_instruction(const JitRegion* region,
         uint32_t aux = simple == JIT_LIR_CMP_I64 || simple == JIT_LIR_CMP_F64
                            ? (uint32_t)condition_for_mir(inst->op)
                            : inst->aux;
-        return emit_simple(region, lir, block, inst_id, inst, simple, aux, stats, error);
+        return emit_simple(region, lir, scratch, block, inst_id, inst, simple, aux, stats, error);
     }
 
     JitLirOperand def;
@@ -503,7 +502,7 @@ static bool lower_instruction(const JitRegion* region,
             stats->native_ops++;
             return true;
         case JIT_OP_STORE_REG:
-            if(!emit_simple(region, lir, block, inst_id, inst, JIT_LIR_SYNC_STATE,
+            if(!emit_simple(region, lir, scratch, block, inst_id, inst, JIT_LIR_SYNC_STATE,
                             inst->aux, stats, error)) return false;
             {
                 JitLirInst* store = &c11_vector__back(JitLirInst, &jit_lir_block(lir, block)->insts);
@@ -667,7 +666,7 @@ static bool lower_instruction(const JitRegion* region,
         case JIT_OP_YIELD: {
             JitLirOperand* uses = NULL;
             uint32_t use_count = 0u;
-            if(!map_uses(region, lir, inst, &uses, &use_count, error, block, inst_id)) return false;
+            if(!map_uses(region, lir, scratch, inst, &uses, &use_count, error, block, inst_id)) return false;
             jit_lir_emit(lir,
                          block,
                          inst->op == JIT_OP_RETURN ? JIT_LIR_RETURN : JIT_LIR_YIELD,
@@ -685,7 +684,6 @@ static bool lower_instruction(const JitRegion* region,
                          inst->resume_state == JIT_INVALID_STATE ? JIT_INVALID_LIR_STATE
                                                                  : (JitLirStateId)inst->resume_state,
                          inst->source);
-            free(uses);
             return true;
         }
         case JIT_OP_EXIT_INTERPRETER:
@@ -739,7 +737,7 @@ static bool lower_instruction(const JitRegion* region,
             uint32_t count = st->locals.count + st->stack.count;
             JitLirOperand* uses = NULL;
             if(count != 0u) {
-                uses = malloc(sizeof(JitLirOperand) * count);
+                uses = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * count);
                 if(uses == NULL)
                     return backend_fail(error,
                                         JIT_BACKEND_OUT_OF_MEMORY,
@@ -771,7 +769,6 @@ static bool lower_instruction(const JitRegion* region,
                          JIT_INVALID_LIR_BLOCK,
                          state,
                          inst->source);
-            free(uses);
             return true;
         }
         case JIT_OP_SAFEPOINT:
@@ -798,6 +795,7 @@ static bool lower_instruction(const JitRegion* region,
         case JIT_OP_CALL_HELPER:
             return emit_runtime(region,
                                 lir,
+                                scratch,
                                 block,
                                 inst_id,
                                 inst,
@@ -809,7 +807,7 @@ static bool lower_instruction(const JitRegion* region,
         case JIT_OP_CALL_NATIVE: {
             JitLirOperand* uses = NULL;
             uint32_t use_count = 0u;
-            if(!map_uses(region, lir, inst, &uses, &use_count, error, block, inst_id)) return false;
+            if(!map_uses(region, lir, scratch, inst, &uses, &use_count, error, block, inst_id)) return false;
             JitLirOperand def = map_value(lir, inst->result);
             JitLirOperand* defs = def.kind == JIT_LIR_OPERAND_NONE ? NULL : &def;
             uint32_t def_count = defs == NULL ? 0u : 1u;
@@ -830,7 +828,6 @@ static bool lower_instruction(const JitRegion* region,
                          inst->resume_state == JIT_INVALID_STATE ? JIT_INVALID_LIR_STATE
                                                                  : (JitLirStateId)inst->resume_state,
                          inst->source);
-            free(uses);
             stats->runtime_ops++;
             return true;
         }
@@ -845,6 +842,7 @@ static bool lower_instruction(const JitRegion* region,
         default:
             return emit_runtime(region,
                                 lir,
+                                scratch,
                                 block,
                                 inst_id,
                                 inst,
@@ -919,11 +917,12 @@ static uint32_t count_lir_insts(const JitLirFunction* lir) {
     return count;
 }
 
-bool jit_lower_mir_to_lir(const JitRegion* region,
-                          const JitBackendOptions* options_in,
-                          JitLirFunction* out_lir,
-                          JitBackendStats* out_stats,
-                          JitBackendError* error) {
+static bool lower_mir_to_lir(const JitRegion* region,
+                             const JitBackendOptions* options_in,
+                             JitLirFunction* out_lir,
+                             JitBackendStats* out_stats,
+                             JitBackendError* error,
+                             FrontendArena* scratch) {
     if(region == NULL || out_lir == NULL)
         return backend_fail(error,
                             JIT_BACKEND_INVALID_ARGUMENT,
@@ -950,6 +949,7 @@ bool jit_lower_mir_to_lir(const JitRegion* region,
                             verify_error);
 
     jit_lir_init(out_lir, options->tvalue_size, options->stack_alignment);
+    if(options->use_scratch) jit_lir_enable_scratch(out_lir);
 
     c11__foreach(JitBlock, &region->blocks, block) {
         JitLirBlockId id = jit_lir_add_block(out_lir,
@@ -967,16 +967,17 @@ bool jit_lower_mir_to_lir(const JitRegion* region,
     }
     out_lir->entry_block = region->entry_block;
 
-    if(!precreate_vregs(region, out_lir, &stats, error) || !build_states(region, out_lir, error)) {
+    if(!precreate_vregs(region, out_lir, &stats, error) || !build_states(region, out_lir, scratch, error)) {
         jit_lir_destroy(out_lir);
         return false;
     }
 
     c11__foreach(JitBlock, &region->blocks, block) {
         c11__foreach(JitInstId, &block->insts, inst_id_ptr) {
+            FrontendArena__reset(scratch);
             JitInstId inst_id = *inst_id_ptr;
             const JitInst* inst = jit_region_inst_const(region, inst_id);
-            if(!lower_instruction(region, out_lir, block->id, inst_id, inst, &stats, error)) {
+            if(!lower_instruction(region, out_lir, scratch, block->id, inst_id, inst, &stats, error)) {
                 jit_lir_destroy(out_lir);
                 return false;
             }
@@ -1029,4 +1030,16 @@ bool jit_lower_mir_to_lir(const JitRegion* region,
         error->message[0] = '\0';
     }
     return true;
+}
+
+bool jit_lower_mir_to_lir(const JitRegion* region,
+                          const JitBackendOptions* options,
+                          JitLirFunction* out_lir,
+                          JitBackendStats* out_stats,
+                          JitBackendError* error) {
+    FrontendArena scratch = {0};
+    scratch.minimum_capacity = 2048;
+    bool ok = lower_mir_to_lir(region, options, out_lir, out_stats, error, &scratch);
+    FrontendArena__destroy(&scratch);
+    return ok;
 }

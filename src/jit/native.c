@@ -36,6 +36,7 @@
  * that repeatedly return without doing native work are disabled at runtime.
  */
 #include "tinypy/common/xxhash.h"
+#include "tinypy/compiler/arena.h"
 #include "tinypy/jit/native.h"
 
 #include "tinypy/interpreter/jitbridge.h"
@@ -64,6 +65,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+void* tinypy_sljit_alloc(size_t size, void* allocator_data) {
+    return allocator_data != NULL ? FrontendArena__alloc((FrontendArena*)allocator_data, size)
+                                  : malloc(size);
+}
+
+void tinypy_sljit_free(void* ptr, void* allocator_data) {
+    if(allocator_data == NULL) free(ptr);
+}
 
 #if !defined(PK_ENABLE_JIT) || !PK_ENABLE_JIT
 #error "native.c must be compiled only when PK_ENABLE_JIT=1"
@@ -236,6 +246,7 @@ static bool lower_mir(JitRegion* region, JitLirFunction* lir, JitBackendError* e
     JitBackendOptions options;
     jit_backend_options_init(&options);
     options.tvalue_size = (uint32_t)sizeof(py_TValue);
+    options.use_scratch = true;
     const bool ok = jit_lower_mir_to_lir(region, &options, lir, NULL, error);
     tinyjit_phase_ns[PHASE_LOWER] += time_monotonic_ns() - t0;
     return ok;
@@ -294,6 +305,7 @@ typedef struct TinyJitFixup {
 
 /* A growable list of pending jumps that share one destination. */
 typedef struct TinyJumpList {
+    FrontendArena* arena;
     struct sljit_jump** items;
     uint32_t count;
     uint32_t capacity;
@@ -306,6 +318,7 @@ typedef struct TinyBlockJump {
 } TinyBlockJump;
 
 typedef struct TinyJitEmitter {
+    FrontendArena* arena;
     struct sljit_compiler* compiler;
     struct sljit_label** blocks;
     struct sljit_label** resume;
@@ -346,6 +359,7 @@ typedef struct TinyJitEmitter {
 
 /* An island (straight-line) or region (multi-block) with its own SSA LIR and RA. */
 typedef struct TinyJitIsland {
+    FrontendArena* arena;
     int first_pc;
     int last_pc;
     JitLirFunction lir;
@@ -816,11 +830,28 @@ static void emit_side_exit(TinyJitEmitter* out, int pc) {
     remember(out, sljit_emit_jump(out->compiler, SLJIT_JUMP), pc, true);
 }
 
+/* Grow a full arena list (count == old capacity) to `capacity` elements. */
+static void* grow_scratch(FrontendArena* arena, const void* old, size_t count,
+                          size_t capacity, size_t element_size) {
+    if(capacity > SIZE_MAX / element_size) return NULL;
+    return FrontendArena__realloc(arena, (void*)old, count * element_size, count * element_size,
+                                  capacity * element_size);
+}
+
 static bool jump_list_push(TinyJumpList* list, struct sljit_jump* jump) {
     if(jump == NULL) return false;
     if(list->count == list->capacity) {
+        if(list->capacity > UINT32_MAX / 2u) return false;
         uint32_t capacity = list->capacity == 0 ? 16u : list->capacity * 2u;
-        struct sljit_jump** items = realloc(list->items, capacity * sizeof(*items));
+        struct sljit_jump** items;
+        if(list->arena != NULL) {
+            items = grow_scratch(list->arena, list->items, list->count, capacity, sizeof(*items));
+        } else {
+#if SIZE_MAX <= UINT32_MAX
+            if((size_t)capacity > SIZE_MAX / sizeof(*items)) return false;
+#endif
+            items = realloc(list->items, (size_t)capacity * sizeof(*items));
+        }
         if(items == NULL) return false;
         list->items = items;
         list->capacity = capacity;
@@ -830,7 +861,7 @@ static bool jump_list_push(TinyJumpList* list, struct sljit_jump* jump) {
 }
 
 static void jump_list_free(TinyJumpList* list) {
-    free(list->items);
+    if(list->arena == NULL) free(list->items);
     memset(list, 0, sizeof(*list));
 }
 
@@ -1123,6 +1154,7 @@ typedef struct IslandWrite {
 } IslandWrite;
 
 typedef struct IslandBuilder {
+    FrontendArena* arena;
     JitBuilder* builder;
     JitRegion* region;
     const RegCode* code;
@@ -1173,9 +1205,9 @@ static JitStateId island_exit_state(IslandBuilder* ib, int pc) {
     }
     if(count == 0) return JIT_INVALID_STATE;
     const JitStateId state = jit_region_add_state(ib->region, pc, values, count, NULL, 0);
-    while((JitStateId)ib->exit_offset.length < state) c11_vector__push(uint32_t, &ib->exit_offset, 0u);
-    c11_vector__push(uint32_t, &ib->exit_offset, (uint32_t)ib->exit_regs.length);
-    for(uint32_t i = 0; i < count; i++) c11_vector__push(uint16_t, &ib->exit_regs, regs[i]);
+    while((JitStateId)ib->exit_offset.length < state) FrontendArena__push(uint32_t, ib->arena, &ib->exit_offset, 0u);
+    FrontendArena__push(uint32_t, ib->arena, &ib->exit_offset, (uint32_t)ib->exit_regs.length);
+    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint16_t, ib->arena, &ib->exit_regs, regs[i]);
     return state;
 }
 
@@ -1294,6 +1326,7 @@ static bool build_truth_island(TinyJitIsland* island, const RegCode* code, int f
     island->last_pc = first + 2;
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, code, first, -1);
+    jit_region_enable_scratch(&region);
     const JitBlockId entry = jit_region_add_block(&region, 1u, JIT_BLOCK_ENTRY);
     const JitBlockId taken = jit_region_add_block(&region, 1u, 0);
     const JitBlockId fallthrough = jit_region_add_block(&region, 1u, 0);
@@ -1376,16 +1409,18 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const C
     island->last_pc = last;
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, code, first, -1);
+    jit_region_enable_scratch(&region);
     JitBlockId block = jit_region_add_block(&region, 1u, JIT_BLOCK_ENTRY);
     region.entry_block = block;
     JitBuilder builder;
     jit_builder_init(&builder, &region, block);
-    IslandBuilder* ib = malloc(sizeof(*ib));
+    IslandBuilder* ib = FrontendArena__alloc(&region.scratch, sizeof(*ib));
     if(ib == NULL) {
         jit_region_destroy(&region);
         return false;
     }
     ib->builder = &builder;
+    ib->arena = island->arena;
     ib->region = &region;
     ib->code = code;
     ib->entry = entry;
@@ -1427,7 +1462,8 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const C
             MirInlinePlan plan;
             if(mir_inline_plan(code, pc, &plan)) {
                 if(island->inline_decls == NULL) {
-                    island->inline_decls = calloc((size_t)(last - first), sizeof(*island->inline_decls));
+                    island->inline_decls = FrontendArena__calloc(island->arena, (size_t)(last - first),
+                                                                 sizeof(*island->inline_decls));
                     if(island->inline_decls == NULL) goto mir_done;
                 }
                 island->inline_decls[pc - first] = plan.decl;
@@ -1558,7 +1594,7 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const C
         JitValueId result = jit_builder_emit_value(&builder, mir_op, result_type, inputs,
                                                   unary && op != RBC_NOT ? 1 : 2, zero, 0);
         island_attach_state(ib, result, state);
-        if(mir_op_can_raise(mir_op)) c11_vector__push(JitValueId, &ib->keep, result);
+        if(mir_op_can_raise(mir_op)) FrontendArena__push(JitValueId, &region.scratch, &ib->keep, result);
         island_write(ib, result, dst, boolean ? 1u : floating ? 2u : 0u);
         cache[dst] = boolean ? JIT_INVALID_VALUE : result;
         cache_types[dst] = floating ? tp_float : tp_int;
@@ -1590,7 +1626,6 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const C
         if(!built) jit_trace(NULL, "MIR pc=%d lowering failed: %s", first, error.message);
     }
 mir_done:
-    jit_region_destroy(&region);
     island->deferred_writes = ib->deferred;
     if(built) {
         /* Ownership of the exit descriptors moves to the island. */
@@ -1599,10 +1634,7 @@ mir_done:
         c11_vector__ctor(&ib->exit_regs, sizeof(uint16_t));
         c11_vector__ctor(&ib->exit_offset, sizeof(uint32_t));
     }
-    c11_vector__dtor(&ib->exit_regs);
-    c11_vector__dtor(&ib->exit_offset);
-    c11_vector__dtor(&ib->keep);
-    free(ib);
+    jit_region_destroy(&region);
     if(!built) return false;
     return allocate_island_lir(island, first);
 }
@@ -1611,11 +1643,13 @@ mir_done:
  * the condition instead of materializing a 0/1 value first. */
 #define TINYJIT_LIR_FUSED_COMPARE (1u << 30)
 
-static void mark_fused_compares(JitLirFunction* lir) {
+static bool mark_fused_compares(JitLirFunction* lir) {
     const int vreg_count = lir->vregs.length;
-    if(vreg_count <= 0) return;
-    uint16_t* uses = (uint16_t*)calloc((size_t)vreg_count, sizeof(uint16_t));
-    if(uses == NULL) return;
+    if(vreg_count <= 0) return true;
+    uint16_t* uses = lir->use_scratch
+        ? FrontendArena__calloc(&lir->scratch, (size_t)vreg_count, sizeof(uint16_t))
+        : calloc((size_t)vreg_count, sizeof(uint16_t));
+    if(uses == NULL) return false;
 #define TINY_COUNT_USE(operand)                                                                    \
     do {                                                                                           \
         const JitLirOperand _o = (operand);                                                        \
@@ -1650,7 +1684,8 @@ static void mark_fused_compares(JitLirFunction* lir) {
             previous = inst;
         }
     }
-    free(uses);
+    if(!lir->use_scratch) free(uses);
+    return true;
 }
 
 static bool allocate_island_lir_untimed(TinyJitIsland* island, int first);
@@ -1667,7 +1702,10 @@ static bool allocate_island_lir(TinyJitIsland* island, int first) {
 static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
     JitLirFunction* lir = &island->lir;
     island_immediates(lir);
-    mark_fused_compares(lir);
+    if(!mark_fused_compares(lir)) {
+        jit_trace(NULL, "island pc=%d: out of memory marking fused compares", first);
+        return false;
+    }
     char error[256];
     if(!jit_lir_verify(lir, error, sizeof(error))) {
         jit_trace(NULL, "island pc=%d verification failed: %s", first, error);
@@ -1687,6 +1725,7 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
     config.stack_alignment = 16;
     JitRegAllocResult result;
     jit_regalloc_result_init(&result);
+    if(lir->use_scratch) jit_regalloc_result_use_scratch(&result, &lir->scratch);
     const bool allocated = jit_graph_color_allocate(lir, &config, &result,
                                                      error, sizeof(error));
     bool applied = false;
@@ -1784,6 +1823,8 @@ typedef struct RegionPhi {
 } RegionPhi;
 
 typedef struct RegionBuild {
+    FrontendArena scratch;
+    FrontendArena* arena;
     const RegCode* code;
     const CodeObject* source;
     const bool* entry;
@@ -1879,8 +1920,8 @@ static bool falls_through(RegOpcode op) {
 }
 
 /* Inner loop headers: profiled headers and targets of backward jumps. */
-static uint8_t* region_loop_targets(const RegCode* code) {
-    uint8_t* targets = calloc((size_t)code->code.length, 1);
+static uint8_t* region_loop_targets(const RegCode* code, FrontendArena* arena) {
+    uint8_t* targets = FrontendArena__calloc(arena, (size_t)code->code.length, 1);
     if(targets == NULL) return NULL;
     for(int pc = 0; pc < code->code.length; pc += instruction_width(code, pc)) {
         int t[2];
@@ -2136,9 +2177,9 @@ static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
     }
     if(count == 0) return JIT_INVALID_STATE;
     const JitStateId state = jit_region_add_state(rb->region, pc, values, count, NULL, 0);
-    while((JitStateId)rb->exit_offset.length < state) c11_vector__push(uint32_t, &rb->exit_offset, 0u);
-    c11_vector__push(uint32_t, &rb->exit_offset, (uint32_t)rb->exit_regs.length);
-    for(uint32_t i = 0; i < count; i++) c11_vector__push(uint16_t, &rb->exit_regs, regs[i]);
+    while((JitStateId)rb->exit_offset.length < state) FrontendArena__push(uint32_t, rb->arena, &rb->exit_offset, 0u);
+    FrontendArena__push(uint32_t, rb->arena, &rb->exit_offset, (uint32_t)rb->exit_regs.length);
+    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint16_t, rb->arena, &rb->exit_regs, regs[i]);
     return state;
 }
 
@@ -2778,7 +2819,7 @@ static JitValueId region_phi(RegionBuild* rb, int b, unsigned reg, uint8_t part,
     const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_PHI, region_type(type), placeholder, capacity,
                                             zero, 0);
     RegionPhi phi = {b, reg, part, type == RT_FLOAT, inst, capacity};
-    c11_vector__push(RegionPhi, &rb->phis, phi);
+    FrontendArena__push(RegionPhi, rb->arena, &rb->phis, phi);
     return jit_region_inst(rb->region, inst)->result;
 }
 
@@ -2894,7 +2935,7 @@ static bool region_enter_inner(RegionBuild* rb, int h) {
             *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
         }
     }
-    rb->header_in[h] = malloc(sizeof(RegionReg) * nregs);
+    rb->header_in[h] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
     if(rb->header_in[h] == NULL) return false;
     memcpy(rb->header_in[h], rb->st, sizeof(RegionReg) * nregs);
     return true;
@@ -2942,7 +2983,7 @@ static bool region_check_inner_backedges(RegionBuild* rb) {
 
 static JitBlockId region_new_block(RegionBuild* rb, int src, uint32_t frequency) {
     const JitBlockId id = jit_region_add_block(rb->region, frequency, 0);
-    c11_vector__push(int, &rb->mir_src, src);
+    FrontendArena__push(int, rb->arena, &rb->mir_src, src);
     return id;
 }
 
@@ -3054,17 +3095,15 @@ static JitValueId region_phi_input(const RegionBuild* rb, const RegionPhi* phi, 
 
 static void region_reset(RegionBuild* rb) {
     for(int b = 0; b < rb->block_count; b++) {
-        free(rb->blocks[b].out);
         rb->blocks[b].out = NULL;
     }
     for(int k = 0; k < rb->side_count; k++) {
-        free(rb->side_out[k]);
         rb->side_out[k] = NULL;
     }
     for(int b = 0; b < TINYJIT_REGION_MAX_BLOCKS; b++) {
-        free(rb->header_in[b]);
         rb->header_in[b] = NULL;
     }
+    FrontendArena__reset(&rb->scratch);
     rb->inner_conflict = -1;
     c11_vector__clear(&rb->phis);
     c11_vector__clear(&rb->mir_src);
@@ -3128,6 +3167,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     region_choose_hoists(rb);
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, rb->code, rb->first, rb->loop ? rb->first : -1);
+    jit_region_enable_scratch(&region);
     JitBuilder builder;
     rb->region = &region;
     rb->builder = &builder;
@@ -3155,7 +3195,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     jit_builder_jump(&builder, rb->blocks[0].mir);
     bool ok = true;
     for(int k = 0; k < rb->side_count && ok; k++) {
-        rb->side_out[k] = malloc(sizeof(RegionReg) * nregs);
+        rb->side_out[k] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
         if(rb->side_out[k] == NULL) {
             ok = false;
             break;
@@ -3211,7 +3251,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             blk->branch_pc = pc;
         }
         if(!ok) break;
-        blk->out = malloc(sizeof(RegionReg) * nregs);
+        blk->out = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
         if(blk->out == NULL) {
             ok = false;
             break;
@@ -3305,9 +3345,11 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
 static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source,
                          const bool* entry, const uint8_t* kind, const JitEaResult* ea,
                          const bool* member, bool holes, int first, int* last) {
-    RegionBuild* rb = calloc(1, sizeof(*rb));
+    FrontendArena build_arena = {0};
+    RegionBuild* rb = FrontendArena__calloc(&build_arena, 1, sizeof(*rb));
     if(rb == NULL) return false;
     rb->code = code;
+    rb->arena = island->arena;
     rb->source = source;
     rb->entry = entry;
     rb->kind = kind;
@@ -3353,9 +3395,9 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
         island->first_pc = first;
         island->last_pc = rb->last;
         island->deferred_writes = rb->deferred;
-        island->member = malloc((size_t)span);
-        island->entry_pcs = malloc(sizeof(int) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
-        island->entry_blocks = malloc(sizeof(uint32_t) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
+        island->member = FrontendArena__alloc(island->arena, (size_t)span);
+        island->entry_pcs = FrontendArena__alloc(island->arena, sizeof(int) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
+        island->entry_blocks = FrontendArena__alloc(island->arena, sizeof(uint32_t) * (size_t)(rb->side_count > 0 ? rb->side_count : 1));
         if(island->member != NULL && island->entry_pcs != NULL && island->entry_blocks != NULL) {
             for(int i = 0; i < span; i++) island->member[i] = rb->member[i] ? 1u : 0u;
             for(int k = 0; k < rb->side_count; k++) {
@@ -3380,22 +3422,16 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
         }
     }
     region_reset(rb);
-    c11_vector__dtor(&rb->phis);
-    c11_vector__dtor(&rb->mir_src);
-    c11_vector__dtor(&rb->exit_regs);
-    c11_vector__dtor(&rb->exit_offset);
-    free(rb);
+    FrontendArena__destroy(&rb->scratch);
+    FrontendArena__destroy(&build_arena);
     if(stored && allocate_island_lir(island, first)) {
         if(jit_trace_enabled() && getenv("TINYPY_JIT_TRACE_LIR") != NULL) jit_lir_dump(&island->lir, NULL, NULL);
         return true;
     }
     jit_lir_destroy(&island->lir);
-    if(island->exit_regs != NULL) py_free(island->exit_regs);
-    if(island->exit_offset != NULL) py_free(island->exit_offset);
-    free(island->member);
-    free(island->entry_pcs);
-    free(island->entry_blocks);
+    FrontendArena* arena = island->arena;
     memset(island, 0, sizeof(*island));
+    island->arena = arena;
     return false;
 }
 
@@ -3403,15 +3439,7 @@ static void free_lir_islands(TinyJitIsland* islands, int count) {
     if(islands == NULL) return;
     for(int i = 0; i < count; i++) {
         jit_lir_destroy(&islands[i].lir);
-        /* Taken over from c11_vectors: allocated with py_malloc. */
-        if(islands[i].exit_regs != NULL) py_free(islands[i].exit_regs);
-        if(islands[i].exit_offset != NULL) py_free(islands[i].exit_offset);
-        free(islands[i].member);
-        free(islands[i].entry_pcs);
-        free(islands[i].entry_blocks);
-        free(islands[i].inline_decls);
     }
-    free(islands);
 }
 
 /* Block starts: PC 0, every branch target and every profiled loop header. */
@@ -3503,11 +3531,12 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                                 const JitEaResult* ea, TinyJitIsland** result,
                                 int* island_count, uint32_t* max_stack,
                                 uint32_t* colored, uint32_t* spilled,
-                                uint32_t* lir_instructions) {
+                                uint32_t* lir_instructions, FrontendArena* arena) {
     const int length = code->code.length;
-    TinyJitIsland* islands = calloc((size_t)length, sizeof(*islands));
+    TinyJitIsland* islands = FrontendArena__calloc(arena, (size_t)length, sizeof(*islands));
     if(islands == NULL) return false;
-    uint8_t* loop_targets = region_loop_targets(code);
+    for(int i = 0; i < length; i++) islands[i].arena = arena;
+    uint8_t* loop_targets = region_loop_targets(code, arena);
     int count = 0;
     int floor = 0;
     for(int pc = 0; pc < length;) {
@@ -3528,7 +3557,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
             if(!add_region_effect_islands(islands, count - 1, &count, code, source, entry, kind, ea,
                                           max_stack, colored, spilled, lir_instructions)) {
                 free_lir_islands(islands, count + 1);
-                free(loop_targets);
                 return false;
             }
             pc = region_last;
@@ -3549,7 +3577,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                    RBC_A(branch) == RBC_A(c11__getitem(RegBytecode, &code->code, pc))) {
                     if(!build_truth_island(island, code, pc)) {
                         free_lir_islands(islands, count + 1);
-                        free(loop_targets);
                         return false;
                     }
                     *max_stack = *max_stack > island->lir.local_stack_size
@@ -3649,7 +3676,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                 last += 2;
             if(!build_lir_island(island, code, source, entry, kind, ea, pc, last, floating)) {
                 free_lir_islands(islands, count + 1);
-                free(loop_targets);
                 return false;
             }
             *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
@@ -3685,7 +3711,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
             if(!add_region_effect_islands(islands, count - 1, &count, code, source, entry, kind, ea,
                                           max_stack, colored, spilled, lir_instructions)) {
                 free_lir_islands(islands, count + 1);
-                free(loop_targets);
                 return false;
             }
             pc = region_last;
@@ -3729,7 +3754,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         TinyJitIsland* island = &islands[count];
         if(!build_lir_island(island, code, source, entry, kind, ea, first, pc, floating)) {
             free_lir_islands(islands, count + 1);
-            free(loop_targets);
             return false;
         }
         *max_stack = *max_stack > island->lir.local_stack_size
@@ -3740,7 +3764,6 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         count++;
         floor = pc;
     }
-    free(loop_targets);
     *island_count = count;
     *result = islands;
     return true;
@@ -3963,14 +3986,17 @@ static void emit_scalar_alias_clear(TinyJitEmitter* out, unsigned dst) {
 static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitLirStateId state, int pc) {
     if(out->island_exits.count == 0) return true;
     if(out->stub_count == out->stub_capacity) {
+        if(out->stub_capacity > UINT32_MAX / 2u) return false;
         uint32_t capacity = out->stub_capacity == 0 ? 16u : out->stub_capacity * 2u;
-        TinyExitStub* stubs = realloc(out->stubs, capacity * sizeof(*stubs));
+        TinyExitStub* stubs = grow_scratch(out->arena, out->stubs, out->stub_count,
+                                           capacity, sizeof(*stubs));
         if(stubs == NULL) return false;
         out->stubs = stubs;
         out->stub_capacity = capacity;
     }
     TinyExitStub* stub = &out->stubs[out->stub_count];
     memset(stub, 0, sizeof(*stub));
+    stub->jumps.arena = out->arena;
     stub->island = island;
     stub->state = state;
     stub->pc = pc;
@@ -4022,11 +4048,9 @@ static bool emit_deferred_write(TinyJitEmitter* out, const JitLirFunction* lir, 
 
 static void free_exit_stubs(TinyJitEmitter* out) {
     for(uint32_t i = 0; i < out->stub_count; i++) jump_list_free(&out->stubs[i].jumps);
-    free(out->stubs);
     out->stubs = NULL;
     out->stub_count = out->stub_capacity = 0;
     jump_list_free(&out->island_exits);
-    free(out->block_jumps);
     out->block_jumps = NULL;
     out->block_jump_count = out->block_jump_capacity = 0;
 }
@@ -4034,8 +4058,10 @@ static void free_exit_stubs(TinyJitEmitter* out) {
 static bool block_jump(TinyJitEmitter* out, struct sljit_jump* jump, uint32_t block) {
     if(jump == NULL) return false;
     if(out->block_jump_count == out->block_jump_capacity) {
+        if(out->block_jump_capacity > UINT32_MAX / 2u) return false;
         uint32_t capacity = out->block_jump_capacity == 0 ? 32u : out->block_jump_capacity * 2u;
-        TinyBlockJump* jumps = realloc(out->block_jumps, capacity * sizeof(*jumps));
+        TinyBlockJump* jumps = grow_scratch(out->arena, out->block_jumps, out->block_jump_count,
+                                             capacity, sizeof(*jumps));
         if(jumps == NULL) return false;
         out->block_jumps = jumps;
         out->block_jump_capacity = capacity;
@@ -5667,6 +5693,8 @@ typedef struct TinyInlineResume {
 } TinyInlineResume;
 
 typedef struct TinyInlineCtx {
+    FrontendArena env_arena;
+    TinyInlineEnv* envs[TINYJIT_INLINE_DEPTH + 1];
     TinyJitEmitter* out; /* NULL during the dry run */
     FuncDecl* decl;
     RegCode* rc;
@@ -5751,14 +5779,17 @@ static bool inline_resume_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct slj
             return jump_list_push(&last->jumps, jump) || inline_emit_failed(x);
     }
     if(x->resume_count == x->resume_capacity) {
+        if(x->resume_capacity > UINT32_MAX / 2u) return inline_emit_failed(x);
         const uint32_t capacity = x->resume_capacity == 0 ? 8u : x->resume_capacity * 2u;
-        TinyInlineResume* grown = realloc(x->resumes, capacity * sizeof(*grown));
+        TinyInlineResume* grown = grow_scratch(x->out->arena, x->resumes, x->resume_count,
+                                               capacity, sizeof(*grown));
         if(grown == NULL) return inline_emit_failed(x);
         x->resumes = grown;
         x->resume_capacity = capacity;
     }
     TinyInlineResume* resume = &x->resumes[x->resume_count++];
     memset(&resume->jumps, 0, sizeof(resume->jumps));
+    resume->jumps.arena = x->out->arena;
     resume->pc = x->pc;
     memcpy(resume->regs, env->regs, sizeof(resume->regs));
     memcpy(resume->objects, env->objects, sizeof(resume->objects));
@@ -6135,7 +6166,7 @@ static bool inline_binary(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegOpcod
             if(r == SLJIT_IMM && rw < 1) return inline_reject(x, "constant divisor below one");
             if(c != NULL) {
                 /* Zero, INT64_MIN and overflow checks are this call's checks. */
-                TinyJumpList checks = {0};
+                TinyJumpList checks = {.arena = x->out->arena};
                 TinyJumpList* saved = x->out->guard_sink;
                 x->out->guard_sink = &checks;
                 if(r == SLJIT_IMM) emit_divmod_const(x->out, iop, result.loc, result.locw, l, lw, (int64_t)rw, -1);
@@ -6244,6 +6275,12 @@ static bool inline_truth_jump(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv
 static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned depth);
 static bool inline_backedge(TinyInlineCtx* x, TinyInlineEnv* env, int target);
 
+static TinyInlineEnv* inline_temp_env(TinyInlineCtx* x, unsigned depth) {
+    if(x->envs[depth] == NULL)
+        x->envs[depth] = FrontendArena__alloc(&x->env_arena, sizeof(*x->envs[depth]));
+    return x->envs[depth];
+}
+
 /* Follow both sides of a dynamic branch at `from`: `jump` is taken towards
  * `target` (a loop backedge when it lies behind). When the branch decides the
  * truthiness of value `truth_id`, each side records it, so repeated tests of
@@ -6253,12 +6290,11 @@ static bool inline_fork_with(TinyInlineCtx* x, TinyInlineEnv* env, unsigned dept
                              unsigned taken_reg, const TinyIv* taken_value) {
     if(depth >= TINYJIT_INLINE_DEPTH) return inline_reject(x, "branches nested too deeply");
     if(IEMIT(x) && jump == NULL) return inline_emit_failed(x);
-    TinyInlineEnv* fallthrough = malloc(sizeof(*fallthrough));
+    TinyInlineEnv* fallthrough = inline_temp_env(x, depth + 1);
     if(fallthrough == NULL) return inline_emit_failed(x) || inline_reject(x, "out of memory");
     *fallthrough = *env;
     if(truth_id >= 0) fallthrough->truth[truth_id] = (int8_t)!taken_truth;
     const bool walked = inline_walk(x, next, fallthrough, depth + 1);
-    free(fallthrough);
     if(!walked) return false;
     if(IEMIT(x)) {
         struct sljit_label* label = sljit_emit_label(x->out->compiler);
@@ -6299,12 +6335,11 @@ static bool inline_split_type(TinyInlineCtx* x, TinyInlineEnv* env, unsigned dep
         if(is_second == NULL) return inline_emit_failed(x);
     }
     if(!inline_guard(x, env, other)) return false;
-    TinyInlineEnv* copy = malloc(sizeof(*copy));
+    TinyInlineEnv* copy = inline_temp_env(x, depth + 1);
     if(copy == NULL) return inline_emit_failed(x) || inline_reject(x, "out of memory");
     *copy = *env;
     copy->known[v->id] = first;
     const bool walked = inline_walk(x, pc, copy, depth + 1);
-    free(copy);
     if(!walked) return false;
     if(c != NULL) {
         struct sljit_label* label = sljit_emit_label(c);
@@ -7021,7 +7056,7 @@ static bool inline_is(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const Ti
     sljit_sw lw, rw;
     iv_mem(x, &boxed[0], 0, &lm, &lw);
     iv_mem(x, &boxed[1], 0, &rm, &rw);
-    TinyJumpList slow = {0};
+    TinyJumpList slow = {.arena = x->out->arena};
     bool ok = emit_identity(c, lm, lw, rm, rw, &slow);
     for(uint32_t i = 0; ok && i < slow.count; i++) ok = inline_guard(x, env, slow.items[i]);
     jump_list_free(&slow);
@@ -8271,6 +8306,8 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     const bool constant = trivial_callee_result(decl, &result);
     TinyInlineCtx x;
     memset(&x, 0, sizeof(x));
+    x.fails.arena = out->arena;
+    x.dones.arena = out->arena;
     x.decl = decl;
     x.rc = decl->regcode;
     x.dst = a;
@@ -8286,14 +8323,17 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
            decl->args.length > TINYJIT_INLINE_REGS || out->inline_stack_size == 0)
             return false;
         x.rc = rc;
-        env = malloc(sizeof(*env));
-        if(env == NULL) return false;
+        env = inline_temp_env(&x, 0);
+        if(env == NULL) {
+            FrontendArena__destroy(&x.env_arena);
+            return false;
+        }
         inline_env_init(env, decl, rc);
         if(!inline_walk(&x, 0, env, 0) || x.max_stack > out->inline_stack_size ||
            target->inlined_count + 1u + x.nested_count > TINYJIT_MAX_INLINED) {
             jit_trace(decl, "not inlined at caller pc=%d: %s", pc,
                       x.reason != NULL ? x.reason : "scratch area or inlining budget exhausted");
-            free(env);
+            FrontendArena__destroy(&x.env_arena);
             return false;
         }
     }
@@ -8354,9 +8394,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
             out->guard_sink = saved_sink;
             ok = ok && inline_emit_resumes(&x, (unsigned)code->nregs, bound, pc);
         }
-        free(env);
         for(uint32_t i = 0; i < x.resume_count; i++) jump_list_free(&x.resumes[i].jumps);
-        free(x.resumes);
     }
     struct sljit_label* slow = sljit_emit_label(c);
     ok = ok && !out->failed && jump_list_bind(&x.fails, slow);
@@ -8370,6 +8408,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     ok = ok && jump_list_bind(&x.dones, sljit_emit_label(c));
     jump_list_free(&x.fails);
     jump_list_free(&x.dones);
+    FrontendArena__destroy(&x.env_arena);
     if(!ok) {
         out->failed = true;
         return true;
@@ -8991,7 +9030,7 @@ static bool emit_identity(struct sljit_compiler* c, sljit_s32 lm, sljit_sw lw, s
 /* IS/IS_NOT A, B, C natively; inline strings take the helper. */
 static void emit_is(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
-    TinyJumpList slow = {0};
+    TinyJumpList slow = {.arena = out->arena};
     bool ok = emit_identity(c, SLJIT_MEM1(SLJIT_S0), field_offset(RBC_B(inst), 0), SLJIT_MEM1(SLJIT_S0),
                             field_offset(RBC_C(inst), 0), &slow);
     if(RBC_OP(inst) == RBC_IS_NOT) sljit_emit_op2(c, SLJIT_XOR, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
@@ -9901,7 +9940,8 @@ static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
     fflush(file);
 }
 
-static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) {
+static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* code,
+                                         FrontendArena* arena) {
     if(code->nregs == 0 || code->nregs > TINYJIT_MAX_REGS ||
        code->code.length < 2 || code->code.length > TINYJIT_MAX_CODE ||
        code->source_ip.length != code->code.length ||
@@ -9909,7 +9949,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         jit_trace(decl, "rejected: shape (nregs=%d, length=%d)", code->nregs, code->code.length);
         return NULL;
     }
-    uint8_t* kind = calloc((size_t)code->code.length, sizeof(uint8_t));
+    uint8_t* kind = FrontendArena__calloc(arena, (size_t)code->code.length, sizeof(uint8_t));
     if(kind == NULL) return NULL;
     bool has_native_work = false;
     uint32_t side_exit_sites = 0;
@@ -9961,7 +10001,6 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         }
         if(problem != NULL) {
             jit_trace(decl, "rejected: %s at pc=%d", problem, pc);
-            free(kind);
             return NULL;
         }
     }
@@ -9997,7 +10036,6 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     if(!has_native_work) {
         jit_trace(decl, "rejected: no native work");
         JitEa__dtor(&ea);
-        free(kind);
         return NULL;
     }
 
@@ -10009,15 +10047,18 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     uint32_t lir_instructions = 0;
     TinyJitCode* result = NULL;
     TinyJitEmitter out = {0};
+    out.arena = arena;
+    out.island_exits.arena = arena;
     uint8_t* covered = NULL;
-    bool* entry = calloc((size_t)code->code.length, sizeof(bool));
+    bool* entry = FrontendArena__calloc(arena, (size_t)code->code.length, sizeof(bool));
     if(entry == NULL || !native_entry_points(code, entry)) {
         jit_trace(decl, "rejected: invalid control flow");
         goto failure;
     }
     const int64_t islands_t0 = time_monotonic_ns();
     const bool islands_ok = prepare_lir_islands(code, &decl->code, entry, kind, &ea, &islands, &island_count,
-                                                &max_stack_bytes, &colored_vregs, &spilled_vregs, &lir_instructions);
+                                                &max_stack_bytes, &colored_vregs, &spilled_vregs, &lir_instructions,
+                                                arena);
     tinyjit_phase_ns[PHASE_ISLANDS] += time_monotonic_ns() - islands_t0;
     if(!islands_ok) {
         jit_trace(decl, "rejected: LIR island preparation failed");
@@ -10027,7 +10068,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     }
     /* PCs emitted by an island or region other than its first. Their interior
      * is never a native entry, except side entries (which own a label). */
-    covered = calloc((size_t)code->code.length, 1);
+    covered = FrontendArena__calloc(arena, (size_t)code->code.length, 1);
     if(covered == NULL) goto failure;
     for(int i = 0; i < island_count; i++) {
         const TinyJitIsland* island = &islands[i];
@@ -10065,13 +10106,13 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     out.covered = covered;
     out.code_length = code->code.length;
     out.fix_capacity = (size_t)out.code_length * 16u;
-    out.blocks = calloc((size_t)out.code_length, sizeof(*out.blocks));
-    out.resume = calloc((size_t)out.code_length, sizeof(*out.resume));
-    out.error = calloc((size_t)out.code_length, sizeof(*out.error));
-    out.slow = calloc((size_t)out.code_length, sizeof(*out.slow));
-    out.materialize = calloc((size_t)out.code_length, sizeof(*out.materialize));
-    out.fixes = calloc(out.fix_capacity, sizeof(*out.fixes));
-    out.compiler = sljit_create_compiler(NULL);
+    out.blocks = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.blocks));
+    out.resume = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.resume));
+    out.error = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.error));
+    out.slow = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.slow));
+    out.materialize = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.materialize));
+    out.fixes = FrontendArena__calloc(arena, out.fix_capacity, sizeof(*out.fixes));
+    out.compiler = sljit_create_compiler(arena);
     if(result == NULL || out.blocks == NULL || out.resume == NULL || out.error == NULL ||
        out.slow == NULL || out.materialize == NULL ||
        out.fixes == NULL || out.compiler == NULL) goto failure;
@@ -10143,7 +10184,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     result->virtual_sites = virtual_sites;
     _Static_assert(sizeof(TinyJitEntry) == sizeof(void*), "Incompatible native code pointer");
     memcpy(&result->entry, &executable, sizeof(result->entry));
-    result->scalar = JitScalar__compile(decl, code);
+    result->scalar = JitScalar__compile_with_arena(decl, code, arena);
     result->factory = analyze_factory(decl, code);
     if(result->factory != NULL) jit_trace(decl, "numeric factory: %u fields, %u operations",
                                          result->factory->field_count, result->factory->op_count);
@@ -10156,15 +10197,6 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
         } else free(plan);
     }
     sljit_free_compiler(out.compiler);
-    free(entry);
-    free(covered);
-    free(kind);
-    free(out.blocks);
-    free(out.resume);
-    free(out.error);
-    free(out.slow);
-    free(out.materialize);
-    free(out.fixes);
     free_exit_stubs(&out);
     free_lir_islands(islands, island_count);
     jit_trace(decl, "compiled: %zu bytes, %u LIR islands, %u shared-IC sites, "
@@ -10180,18 +10212,16 @@ failure:
     JitEa__dtor(&ea);
     if(result != NULL) release_inlined(result);
     free(result);
-    free(entry);
-    free(covered);
-    free(kind);
-    free(out.blocks);
-    free(out.resume);
-    free(out.error);
-    free(out.slow);
-    free(out.materialize);
-    free(out.fixes);
     free_exit_stubs(&out);
     free_lir_islands(islands, island_count);
     return NULL;
+}
+
+static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) {
+    FrontendArena arena = {0};
+    TinyJitCode* result = compile_function_impl(decl, code, &arena);
+    FrontendArena__destroy(&arena);
+    return result;
 }
 
 /*

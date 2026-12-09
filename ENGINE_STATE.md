@@ -1,5 +1,75 @@
 # TinyPy lightweight tracing-region JIT
 
+## Frontend temporary memory
+
+Source compilation and register-bytecode lowering each own a separate temporary
+arena. Tokens, decoded literals, parser expressions and temporary containers
+live in the source arena; analysis, patches and optimizer scratch live in the
+register arena. Code objects, register code, constants, source data and errors
+remain separately owned. Each stage destroys its arena on success or error;
+destruction is one call but frees each allocated block, not one CPU instruction.
+Blocks and old container buffers remain allocated until that stage finishes, so
+peak temporary memory can increase on large inputs.
+
+On Windows, an alternating 11-run median against the immediately preceding
+release build (mimalloc, JIT off) compiling 4,000 copies of a 250-statement
+function measured 340.7 -> 351.6 ms for `compile()` and 424.5 -> 427.1 ms
+including execution and register lowering. This synthetic workload did not
+show a compilation speedup.
+
+## JIT temporary memory
+
+Each native compilation owns a scratch arena that is destroyed on every return.
+It holds site classifications, island descriptors and loop targets, emitter
+tables and jump lists, scalar-analysis state, and SLJIT's compiler buffers in
+the TypeScript build. Escape-analysis scratch has its own arena, with a
+reusable per-candidate arena; its results retain independent ownership. The
+standalone register-bytecode and stack-bytecode MIR frontends also release their
+scratch after lowering; the MIR they return remains independently owned.
+Native MIR regions and LIR islands own separate arenas;
+lowering and parallel copies reuse shorter-lived scratch blocks. Register
+allocation uses per-round arenas for liveness, interference and coloring and
+shorter-lived arenas for spill rewriting. Native allocation results use their
+LIR arena; the public MIR/LIR and allocation-result APIs still default to
+heap-backed vectors with independent ownership. Compiled-code metadata and SLJIT executable memory retain their
+independent lifetimes and allocators. Arena destruction frees each block, and
+retaining scratch allocations until their owner ends can increase peak memory.
+
+On Windows, seven alternating release/mimalloc runs against the build immediately
+before the JIT arena changes gave the following median JIT compilation times
+(milliseconds); whole-process times include startup and execution:
+
+| Benchmark | JIT before | JIT arena | Total before | Total arena |
+| --- | ---: | ---: | ---: | ---: |
+| inline_builtins | 1.254 | 1.178 | 37.592 | 37.290 |
+| numeric_redundancy | 0.225 | 0.225 | 15.107 | 15.185 |
+| nested_loops | 0.435 | 0.420 | 15.122 | 14.525 |
+| inline_branches | 0.317 | 0.299 | 18.376 | 18.356 |
+| loop_4 | 0.250 | 0.237 | 118.732 | 119.061 |
+
+These short timings are noisy and do not establish a general speedup.
+
+An additional eleven alternating runs compared the later MIR/LIR/regalloc
+arena work with the earlier JIT arena stage, on the same release configuration:
+
+| Benchmark | JIT before | JIT after | Total before | Total after |
+| --- | ---: | ---: | ---: | ---: |
+| inline_builtins | 1.115 | 1.085 | 36.823 | 36.750 |
+| numeric_redundancy | 0.221 | 0.236 | 15.142 | 15.697 |
+| nested_loops | 0.430 | 0.401 | 14.434 | 14.368 |
+| inline_branches | 0.301 | 0.297 | 17.686 | 17.880 |
+| loop_4 | 0.239 | 0.245 | 118.308 | 119.354 |
+
+These are medians in milliseconds and are also too short to establish a
+general improvement.
+
+After adding escape-analysis scratch, another eleven alternating runs against
+the same earlier JIT arena stage measured median JIT compilation times of
+1.231 -> 1.146 ms (`inline_builtins`), 0.231 -> 0.246 ms
+(`numeric_redundancy`), 0.429 -> 0.415 ms (`nested_loops`),
+0.304 -> 0.303 ms (`inline_branches`), and 0.256 -> 0.261 ms (`loop_4`).
+The mixed results remain too noisy to establish a general speedup.
+
 ## Current state: native baseline JIT (`src/jit/native.c`)
 
 This is the JIT that actually runs today. Build it with `--jit on`:

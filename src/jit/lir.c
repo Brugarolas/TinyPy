@@ -1,4 +1,5 @@
 #include "tinypy/jit/lir.h"
+#include "tinypy/jit/scratch.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -114,6 +115,11 @@ void jit_lir_init(JitLirFunction* lir, uint32_t tvalue_size, uint32_t stack_alig
 }
 
 void jit_lir_destroy(JitLirFunction* lir) {
+    if(lir->use_scratch) {
+        FrontendArena__destroy(&lir->scratch);
+        memset(lir, 0, sizeof(*lir));
+        return;
+    }
     c11__foreach(JitLirBlock, &lir->blocks, block) {
         c11_vector__dtor(&block->insts);
         c11_vector__dtor(&block->predecessors);
@@ -134,12 +140,22 @@ void jit_lir_destroy(JitLirFunction* lir) {
     memset(lir, 0, sizeof(*lir));
 }
 
+void jit_lir_enable_scratch(JitLirFunction* lir) {
+    if(lir->blocks.data != NULL || lir->operands.data != NULL ||
+       lir->vregs.data != NULL || lir->stack_slots.data != NULL ||
+       lir->states.data != NULL || lir->state_operands.data != NULL ||
+       lir->edge_copies.data != NULL || lir->mir_value_map.data != NULL)
+        c11__abort("LIR scratch must be enabled before allocating vectors");
+    lir->scratch.minimum_capacity = 2048;
+    lir->use_scratch = true;
+}
+
 JitLirBlockId jit_lir_add_block(JitLirFunction* lir,
                                 JitBlockId mir_block,
                                 uint32_t frequency,
                                 uint32_t flags) {
     JitLirBlockId id = (JitLirBlockId)lir->blocks.length;
-    JitLirBlock* block = c11_vector__emplace(&lir->blocks);
+    JitLirBlock* block = jit_scratch_emplace(lir->use_scratch ? &lir->scratch : NULL, &lir->blocks);
     memset(block, 0, sizeof(*block));
     block->id = id;
     block->mir_block = mir_block;
@@ -172,7 +188,7 @@ JitVRegId jit_lir_new_vreg(JitLirFunction* lir,
     value.mir_value = mir_value;
     value.spill_weight = 0.0;
     value.force_stack = reg_class == JIT_VREG_VALUE;
-    c11_vector__push(JitVReg, &lir->vregs, value);
+    jit_scratch_push(JitVReg, lir->use_scratch ? &lir->scratch : NULL, &lir->vregs, value);
     return id;
 }
 
@@ -186,7 +202,7 @@ JitStackSlotId jit_lir_new_stack_slot(JitLirFunction* lir,
     slot.alignment = alignment == 0u ? 1u : alignment;
     slot.offset = 0u;
     slot.kind = kind;
-    c11_vector__push(JitStackSlot, &lir->stack_slots, slot);
+    jit_scratch_push(JitStackSlot, lir->use_scratch ? &lir->scratch : NULL, &lir->stack_slots, slot);
     return id;
 }
 
@@ -196,7 +212,7 @@ JitLirOperandRange jit_lir_append_operands(JitLirFunction* lir,
     JitLirOperandRange range;
     range.offset = (uint32_t)lir->operands.length;
     range.count = count;
-    if(count != 0u) c11_vector__extend(&lir->operands, operands, (int)count);
+    if(count != 0u) jit_scratch_extend(lir->use_scratch ? &lir->scratch : NULL, &lir->operands, operands, (int)count);
     return range;
 }
 
@@ -253,7 +269,7 @@ void jit_lir_emit(JitLirFunction* lir,
     inst.state = state;
     inst.source = source;
     inst.removed = false;
-    c11_vector__push(JitLirInst, &block->insts, inst);
+    jit_scratch_push(JitLirInst, lir->use_scratch ? &lir->scratch : NULL, &block->insts, inst);
 }
 
 JitLirStateId jit_lir_add_state(JitLirFunction* lir,
@@ -267,11 +283,11 @@ JitLirStateId jit_lir_add_state(JitLirFunction* lir,
     state.bytecode_ip = bytecode_ip;
     state.locals.offset = (uint32_t)lir->state_operands.length;
     state.locals.count = locals_count;
-    if(locals_count != 0u) c11_vector__extend(&lir->state_operands, locals, (int)locals_count);
+    if(locals_count != 0u) jit_scratch_extend(lir->use_scratch ? &lir->scratch : NULL, &lir->state_operands, locals, (int)locals_count);
     state.stack.offset = (uint32_t)lir->state_operands.length;
     state.stack.count = stack_count;
-    if(stack_count != 0u) c11_vector__extend(&lir->state_operands, stack, (int)stack_count);
-    c11_vector__push(JitLirState, &lir->states, state);
+    if(stack_count != 0u) jit_scratch_extend(lir->use_scratch ? &lir->scratch : NULL, &lir->state_operands, stack, (int)stack_count);
+    jit_scratch_push(JitLirState, lir->use_scratch ? &lir->scratch : NULL, &lir->states, state);
     return id;
 }
 
@@ -293,7 +309,7 @@ JitLirEdgeCopy* jit_lir_get_edge_copy(JitLirFunction* lir,
         if(edge->from == from && edge->to == to) return edge;
     }
     if(!create) return NULL;
-    JitLirEdgeCopy* edge = c11_vector__emplace(&lir->edge_copies);
+    JitLirEdgeCopy* edge = jit_scratch_emplace(lir->use_scratch ? &lir->scratch : NULL, &lir->edge_copies);
     memset(edge, 0, sizeof(*edge));
     edge->from = from;
     edge->to = to;
@@ -310,8 +326,8 @@ bool jit_lir_add_edge_copy(JitLirFunction* lir,
     if(dst.kind != JIT_LIR_OPERAND_VREG) return false;
     JitLirEdgeCopy* edge = jit_lir_get_edge_copy(lir, from, to, true);
     if(edge == NULL) return false;
-    c11_vector__push(JitLirOperand, &edge->dsts, dst);
-    c11_vector__push(JitLirOperand, &edge->srcs, src);
+    jit_scratch_push(JitLirOperand, lir->use_scratch ? &lir->scratch : NULL, &edge->dsts, dst);
+    jit_scratch_push(JitLirOperand, lir->use_scratch ? &lir->scratch : NULL, &edge->srcs, src);
     return true;
 }
 
@@ -332,11 +348,11 @@ static bool operand_same_location(JitLirOperand a, JitLirOperand b) {
     return false;
 }
 
-static void add_unique_block(c11_vector* vec, JitLirBlockId id) {
+static void add_unique_block(FrontendArena* arena, c11_vector* vec, JitLirBlockId id) {
     c11__foreach(JitLirBlockId, vec, current) {
         if(*current == id) return;
     }
-    c11_vector__push(JitLirBlockId, vec, id);
+    jit_scratch_push(JitLirBlockId, arena, vec, id);
 }
 
 void jit_lir_rebuild_cfg(JitLirFunction* lir) {
@@ -356,19 +372,19 @@ void jit_lir_rebuild_cfg(JitLirFunction* lir) {
         if(term == NULL) continue;
         if(term->op == JIT_LIR_JUMP) {
             if(term->target < (JitLirBlockId)lir->blocks.length)
-                add_unique_block(&block->successors, term->target);
+                add_unique_block(lir->use_scratch ? &lir->scratch : NULL, &block->successors, term->target);
         } else if(term->op == JIT_LIR_BRANCH) {
             if(term->target < (JitLirBlockId)lir->blocks.length)
-                add_unique_block(&block->successors, term->target);
+                add_unique_block(lir->use_scratch ? &lir->scratch : NULL, &block->successors, term->target);
             if(term->target2 < (JitLirBlockId)lir->blocks.length)
-                add_unique_block(&block->successors, term->target2);
+                add_unique_block(lir->use_scratch ? &lir->scratch : NULL, &block->successors, term->target2);
         }
     }
 
     c11__foreach(JitLirBlock, &lir->blocks, block) {
         c11__foreach(JitLirBlockId, &block->successors, succ_id) {
             JitLirBlock* succ = jit_lir_block(lir, *succ_id);
-            if(succ != NULL) add_unique_block(&succ->predecessors, block->id);
+            if(succ != NULL) add_unique_block(lir->use_scratch ? &lir->scratch : NULL, &succ->predecessors, block->id);
         }
     }
 }
@@ -406,6 +422,7 @@ static bool src_mentions_dst(const JitLirOperand* srcs,
 static bool build_parallel_copy_sequence(JitLirFunction* lir,
                                          const JitLirEdgeCopy* edge,
                                          c11_vector* out,
+                                         FrontendArena* scratch,
                                          char* error,
                                          uint32_t error_size) {
     uint32_t count = (uint32_t)edge->dsts.length;
@@ -413,13 +430,10 @@ static bool build_parallel_copy_sequence(JitLirFunction* lir,
         return failf(error, error_size, "parallel-copy destination/source count mismatch");
     if(count == 0u) return true;
 
-    JitLirOperand* dsts = malloc(sizeof(JitLirOperand) * count);
-    JitLirOperand* srcs = malloc(sizeof(JitLirOperand) * count);
-    bool* pending = malloc(sizeof(bool) * count);
+    JitLirOperand* dsts = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * count);
+    JitLirOperand* srcs = FrontendArena__alloc(scratch, sizeof(JitLirOperand) * count);
+    bool* pending = FrontendArena__alloc(scratch, sizeof(bool) * count);
     if(dsts == NULL || srcs == NULL || pending == NULL) {
-        free(dsts);
-        free(srcs);
-        free(pending);
         return failf(error, error_size, "out of memory resolving parallel copies");
     }
     memcpy(dsts, edge->dsts.data, sizeof(JitLirOperand) * count);
@@ -438,7 +452,7 @@ static bool build_parallel_copy_sequence(JitLirFunction* lir,
             if(!pending[i]) continue;
             if(src_mentions_dst(srcs, dsts, pending, count, i)) continue;
             JitLirInst inst = make_copy_inst(lir, dsts[i], srcs[i], source);
-            c11_vector__push(JitLirInst, out, inst);
+            FrontendArena__push(JitLirInst, scratch, out, inst);
             pending[i] = false;
             remaining--;
             progress = true;
@@ -462,22 +476,16 @@ static bool build_parallel_copy_sequence(JitLirFunction* lir,
                                              JIT_INVALID_VALUE);
         JitLirOperand temp = jit_lir_vreg(temp_id, value_type);
         JitLirInst save = make_copy_inst(lir, temp, dsts[cycle], source);
-        c11_vector__push(JitLirInst, out, save);
+        FrontendArena__push(JitLirInst, scratch, out, save);
         for(uint32_t i = 0; i < count; i++) {
             if(!pending[i]) continue;
             if(srcs[i].kind == JIT_LIR_OPERAND_VREG && srcs[i].as.vreg == dst_id) srcs[i] = temp;
         }
     }
 
-    free(dsts);
-    free(srcs);
-    free(pending);
     return true;
 
 invalid_cycle:
-    free(dsts);
-    free(srcs);
-    free(pending);
     return failf(error, error_size, "invalid parallel-copy cycle");
 }
 
@@ -498,17 +506,20 @@ static int block_terminator_index(const JitLirBlock* block) {
     return block->insts.length;
 }
 
-static void vector_insert_inst(c11_vector* vec, int at, JitLirInst inst) {
-    if(vec->length == vec->capacity) c11_vector__reserve(vec, c11_vector__nextcap(vec));
+static void vector_insert_inst(FrontendArena* arena, c11_vector* vec, int at, JitLirInst inst) {
+    if(vec->length == vec->capacity) {
+        if(arena != NULL) FrontendArena__ensure_spare(arena, vec);
+        else c11_vector__reserve(vec, c11_vector__nextcap(vec));
+    }
     JitLirInst* data = (JitLirInst*)vec->data;
     memmove(data + at + 1, data + at, (size_t)(vec->length - at) * sizeof(JitLirInst));
     data[at] = inst;
     vec->length++;
 }
 
-static void insert_sequence(JitLirBlock* block, int at, const c11_vector* sequence) {
+static void insert_sequence(FrontendArena* arena, JitLirBlock* block, int at, const c11_vector* sequence) {
     c11__foreach(JitLirInst, sequence, inst) {
-        vector_insert_inst(&block->insts, at, *inst);
+        vector_insert_inst(arena, &block->insts, at, *inst);
         at++;
     }
 }
@@ -539,12 +550,14 @@ static bool patch_edge_target(JitLirBlock* from, JitLirBlockId old_target, JitLi
     return false;
 }
 
-bool jit_lir_resolve_parallel_copies(JitLirFunction* lir,
-                                     char* error,
-                                     uint32_t error_size) {
+static bool resolve_parallel_copies(JitLirFunction* lir,
+                                    char* error,
+                                    uint32_t error_size,
+                                    FrontendArena* scratch) {
     jit_lir_rebuild_cfg(lir);
 
     for(int edge_index = 0; edge_index < lir->edge_copies.length; edge_index++) {
+        FrontendArena__reset(scratch);
         JitLirEdgeCopy* edge = c11__at(JitLirEdgeCopy, &lir->edge_copies, edge_index);
         if(edge->dsts.length == 0) continue;
         JitLirBlock* from = jit_lir_block(lir, edge->from);
@@ -556,15 +569,14 @@ bool jit_lir_resolve_parallel_copies(JitLirFunction* lir,
 
         c11_vector sequence;
         c11_vector__ctor(&sequence, sizeof(JitLirInst));
-        if(!build_parallel_copy_sequence(lir, edge, &sequence, error, error_size)) {
-            c11_vector__dtor(&sequence);
+        if(!build_parallel_copy_sequence(lir, edge, &sequence, scratch, error, error_size)) {
             return false;
         }
 
         if(from->successors.length == 1) {
-            insert_sequence(from, block_terminator_index(from), &sequence);
+            insert_sequence(lir->use_scratch ? &lir->scratch : NULL, from, block_terminator_index(from), &sequence);
         } else if(to->predecessors.length == 1) {
-            insert_sequence(to, 0, &sequence);
+            insert_sequence(lir->use_scratch ? &lir->scratch : NULL, to, 0, &sequence);
         } else {
             uint32_t flags = JIT_LIR_BLOCK_SYNTHETIC;
             if((from->flags & JIT_LIR_BLOCK_COLD) != 0u || (to->flags & JIT_LIR_BLOCK_COLD) != 0u)
@@ -575,12 +587,11 @@ bool jit_lir_resolve_parallel_copies(JitLirFunction* lir,
             to = jit_lir_block(lir, edge->to);
             JitLirBlock* middle = jit_lir_block(lir, split);
             if(from == NULL || to == NULL || middle == NULL || !patch_edge_target(from, edge->to, split)) {
-                c11_vector__dtor(&sequence);
                 return failf(error, error_size, "failed to split critical edge b%u -> b%u",
                              edge->from,
                              edge->to);
             }
-            insert_sequence(middle, 0, &sequence);
+            insert_sequence(lir->use_scratch ? &lir->scratch : NULL, middle, 0, &sequence);
             jit_lir_emit(lir,
                          split,
                          JIT_LIR_JUMP,
@@ -599,17 +610,26 @@ bool jit_lir_resolve_parallel_copies(JitLirFunction* lir,
                          (JitSourceLocation){-1, -1});
             jit_lir_rebuild_cfg(lir);
         }
-        c11_vector__dtor(&sequence);
     }
 
     c11__foreach(JitLirEdgeCopy, &lir->edge_copies, edge) {
-        c11_vector__dtor(&edge->dsts);
-        c11_vector__dtor(&edge->srcs);
+        if(!lir->use_scratch) {
+            c11_vector__dtor(&edge->dsts);
+            c11_vector__dtor(&edge->srcs);
+        }
     }
     c11_vector__clear(&lir->edge_copies);
     jit_lir_rebuild_cfg(lir);
     if(error != NULL && error_size != 0u) error[0] = '\0';
     return true;
+}
+
+bool jit_lir_resolve_parallel_copies(JitLirFunction* lir, char* error, uint32_t error_size) {
+    FrontendArena scratch = {0};
+    scratch.minimum_capacity = 2048;
+    bool ok = resolve_parallel_copies(lir, error, error_size, &scratch);
+    FrontendArena__destroy(&scratch);
+    return ok;
 }
 
 static bool is_terminator(JitLirOpcode op) {

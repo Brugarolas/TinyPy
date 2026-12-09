@@ -22,6 +22,10 @@ for _ in range(40):
     assert fib(12) == 144
     assert triangular(40, 3) == 823
     assert product(10) == 3628800
+# Subsequent compilations have destroyed their scratch arenas; earlier code
+# and its scalar entry must remain callable.
+assert fib(12) == 144
+assert triangular(40, 3) == 823
 assert fib(8.0) == 21.0
 assert triangular(10, 0.5) == 55.5
 def identity_rec(n, value):

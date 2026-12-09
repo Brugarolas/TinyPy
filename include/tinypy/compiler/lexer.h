@@ -5,6 +5,8 @@
 #include "tinypy/objects/error.h"
 #include <stdint.h>
 
+typedef struct FrontendArena FrontendArena;
+
 extern const char* TokenSymbols[];
 
 typedef enum TokenIndex {
@@ -169,8 +171,7 @@ enum Precedence {
     PREC_HIGHEST,
 };
 
-Error* Lexer__process(SourceData_ src, Token** out_tokens, int* out_length);
-void destruct_tokens(Token* tokens, int length);
+Error* Lexer__process(SourceData_ src, FrontendArena* arena, Token** out_tokens, int* out_length);
 
 #define Token__sv(self)                                                                            \
     (c11_sv) { (self)->start, (self)->length }

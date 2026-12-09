@@ -205,7 +205,8 @@ if (jit === 'on') {
   // SLJIT is a library. Only compile its translation unit, never all its sources.
   builder.addStaticLibrary('sljit', {
     sources: ['lib/sljit/sljit_src/sljitLir.c'],
-    includeDirs: ['lib/sljit/sljit_src'],
+    includeDirs: ['lib/sljit/sljit_src', 'include/tinypy/jit'],
+    defines: { SLJIT_HAVE_CONFIG_PRE: 1 },
     pic: true,
   });
 }
@@ -297,6 +298,7 @@ if (mirTest) {
   builder.addExecutable('tinypy-mir-test', {
     sources: ['tests/reg_frontend_test.c'],
     includeDirs: ['include'],
+    defines: { PK_ENABLE_JIT: jit === 'on' ? 1 : 0 },
     dependencies: ['tinypy'],
     outputName: 'tinypy-mir-test',
   });

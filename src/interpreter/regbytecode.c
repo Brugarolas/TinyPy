@@ -1,6 +1,7 @@
 #include "tinypy/interpreter/regbytecode.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/regprofile.h"
+#include "tinypy/compiler/arena.h"
 
 #include "tinypy/common/utils.h"
 #include "tinypy/tinypy.h"
@@ -26,6 +27,7 @@ typedef struct RegAnalysis {
 } RegAnalysis;
 
 typedef struct RegBuilder {
+    FrontendArena* arena;
     RegCode* out;
     const CodeObject* co;
     RegLowerError* error;
@@ -443,21 +445,17 @@ static uint64_t transfer_bound(const Bytecode* bc, uint64_t mask) {
 }
 
 static bool analyze(const CodeObject* co,
+                    FrontendArena* arena,
                     uint64_t entry_bound,
                     RegAnalysis* out,
                     RegLowerError* error) {
     const int32_t n = co->codes.length;
-    int32_t* depth = py_malloc((size_t)(n + 1) * sizeof(int32_t));
-    uint8_t* leader = py_malloc((size_t)(n + 1));
-    uint64_t* bound_in = py_malloc((size_t)(n + 1) * sizeof(uint64_t));
-    uint8_t* bound_seen = py_malloc((size_t)(n + 1));
-    int32_t* work = py_malloc((size_t)(n + 1) * sizeof(int32_t));
+    int32_t* depth = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
+    uint8_t* leader = FrontendArena__alloc(arena, (size_t)(n + 1));
+    uint64_t* bound_in = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(uint64_t));
+    uint8_t* bound_seen = FrontendArena__alloc(arena, (size_t)(n + 1));
+    int32_t* work = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
     if(depth == NULL || leader == NULL || bound_in == NULL || bound_seen == NULL || work == NULL) {
-        if(depth) py_free(depth);
-        if(leader) py_free(leader);
-        if(bound_in) py_free(bound_in);
-        if(bound_seen) py_free(bound_seen);
-        if(work) py_free(work);
         set_error(error, REG_LOWER_OOM, -1, "out of memory during register-bytecode analysis");
         return false;
     }
@@ -484,11 +482,6 @@ static bool analyze(const CodeObject* co,
                       ip,
                       "opcode %u is not yet supported by the register interpreter",
                       (unsigned)codes[ip].op);
-            py_free(depth);
-            py_free(leader);
-            py_free(bound_in);
-            py_free(bound_seen);
-            py_free(work);
             return false;
         }
 
@@ -497,11 +490,6 @@ static bool analyze(const CodeObject* co,
             int32_t next_depth = current + effect.fall_effect;
             if(next_depth > max_stack) max_stack = next_depth;
             if(!merge_depth(depth, ip + 1, next_depth, n, work, &work_len, error, ip)) {
-                py_free(depth);
-                py_free(leader);
-                py_free(bound_in);
-                py_free(bound_seen);
-                py_free(work);
                 return false;
             }
         }
@@ -516,11 +504,6 @@ static bool analyze(const CodeObject* co,
                             &work_len,
                             error,
                             ip)) {
-                py_free(depth);
-                py_free(leader);
-                py_free(bound_in);
-                py_free(bound_seen);
-                py_free(work);
                 return false;
             }
             leader[effect.target] = 1;
@@ -565,22 +548,11 @@ static bool analyze(const CodeObject* co,
         }
     } while(changed);
 
-    py_free(work);
-    py_free(bound_seen);
     out->depth = depth;
     out->leader = leader;
     out->bound_in = bound_in;
     out->max_stack = max_stack;
     return true;
-}
-
-static void analysis_dtor(RegAnalysis* a) {
-    if(a->depth) py_free(a->depth);
-    if(a->leader) py_free(a->leader);
-    if(a->bound_in) py_free(a->bound_in);
-    a->depth = NULL;
-    a->leader = NULL;
-    a->bound_in = NULL;
 }
 
 void RegCode__ctor(RegCode* self) {
@@ -783,16 +755,13 @@ static bool materialize_stack(RegBuilder* b) {
     const int32_t n = b->vdepth;
     if(n <= 0) return true;
 
-    uint16_t* src = py_malloc((size_t)n * sizeof(uint16_t));
-    uint16_t* dst = py_malloc((size_t)n * sizeof(uint16_t));
-    uint8_t* pending = py_malloc((size_t)n);
-    if(src == NULL || dst == NULL || pending == NULL) {
-        if(src) py_free(src);
-        if(dst) py_free(dst);
-        if(pending) py_free(pending);
-        set_error(b->error, REG_LOWER_OOM, b->source_ip, "out of memory resolving stack copies");
+    if(n > (int32_t)REG_MAX_REGISTERS + 2) {
+        set_error(b->error, REG_LOWER_STACK_MISMATCH, b->source_ip, "virtual stack overflow");
         return false;
     }
+    uint16_t src[REG_MAX_REGISTERS + 2];
+    uint16_t dst[REG_MAX_REGISTERS + 2];
+    uint8_t pending[REG_MAX_REGISTERS + 2];
 
     int pending_count = 0;
     for(int32_t i = 0; i < n; i++) {
@@ -840,15 +809,9 @@ static bool materialize_stack(RegBuilder* b) {
     }
 
     for(int32_t i = 0; i < n; i++) b->vstack[i] = (uint16_t)(b->stack_base + i);
-    py_free(src);
-    py_free(dst);
-    py_free(pending);
     return true;
 
 fail:
-    py_free(src);
-    py_free(dst);
-    py_free(pending);
     return false;
 }
 
@@ -856,7 +819,7 @@ static bool emit_patch(RegBuilder* b, RegBytecode inst, int32_t target_ip) {
     uint32_t index = (uint32_t)b->out->code.length;
     if(!emit_raw(b, inst)) return false;
     RegPatch patch = {index, target_ip};
-    c11_vector__push(RegPatch, &b->patches, patch);
+    FrontendArena__push(RegPatch, b->arena, &b->patches, patch);
     return true;
 }
 
@@ -1568,7 +1531,11 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
     }
 }
 
+static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
+                            FrontendArena* arena);
+
 static bool lower_impl(RegCode* out,
+                       FrontendArena* arena,
                        const CodeObject* co,
                        uint64_t entry_bound,
                        RegLowerError* error) {
@@ -1596,7 +1563,7 @@ static bool lower_impl(RegCode* out,
         if(bc->op == OP_DELETE_FAST) has_delete_fast = true;
     }
     RegAnalysis analysis = {0};
-    if(!analyze(co, entry_bound, &analysis, error)) return false;
+    if(!analyze(co, arena, entry_bound, &analysis, error)) return false;
     /*
      * A handler is entered from any point of its try body, but the analysis
      * only follows the BEGIN_TRY edge. Without DELETE_FAST the bound set only
@@ -1615,7 +1582,6 @@ static bool lower_impl(RegCode* out,
                   "locals (%d) + operand stack (%d) exhaust 8-bit register space",
                   co->nlocals,
                   analysis.max_stack);
-        analysis_dtor(&analysis);
         return false;
     }
 
@@ -1633,12 +1599,9 @@ static bool lower_impl(RegCode* out,
     out->trivial_return = 0;
 
     const int32_t n = co->codes.length;
-    int32_t* legacy_to_reg = py_malloc((size_t)(n + 1) * sizeof(int32_t));
-    uint16_t* vstack = py_malloc((size_t)(analysis.max_stack + 2) * sizeof(uint16_t));
+    int32_t* legacy_to_reg = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
+    uint16_t* vstack = FrontendArena__alloc(arena, (size_t)(analysis.max_stack + 2) * sizeof(uint16_t));
     if(legacy_to_reg == NULL || vstack == NULL) {
-        if(legacy_to_reg) py_free(legacy_to_reg);
-        if(vstack) py_free(vstack);
-        analysis_dtor(&analysis);
         set_error(error, REG_LOWER_OOM, -1, "out of memory during register lowering");
         return false;
     }
@@ -1646,6 +1609,7 @@ static bool lower_impl(RegCode* out,
 
     RegBuilder b;
     memset(&b, 0, sizeof(b));
+    b.arena = arena;
     b.out = out;
     b.co = co;
     b.error = error;
@@ -1738,7 +1702,7 @@ static bool lower_impl(RegCode* out,
         out->nregs = b.max_reg_plus_one;
         if(out->nregs < (uint16_t)co->nlocals) out->nregs = (uint16_t)co->nlocals;
         out->no_jit = out->no_jit || out->has_handlers || out->suspendable;
-        ok = RegCode__prepare_runtime(out, co, error);
+        ok = prepare_runtime(out, co, error, arena);
     }
     if(!ok) {
         c11_vector__clear(&out->code);
@@ -1748,10 +1712,6 @@ static bool lower_impl(RegCode* out,
         out->nregs = 0;
     }
 
-    c11_vector__dtor(&b.patches);
-    py_free(legacy_to_reg);
-    py_free(vstack);
-    analysis_dtor(&analysis);
     return ok;
 }
 
@@ -1998,11 +1958,9 @@ static bool temp_has_later_block_use(const RegCode* code,
     return false;
 }
 
-static void optimize_superinstructions(RegCode* code) {
+static void optimize_superinstructions(RegCode* code, uint8_t* target) {
     if(code->code.length < 2) return;
 
-    uint8_t* target = py_malloc((size_t)code->code.length);
-    if(target == NULL) return;
     mark_jump_targets(code, target);
 
     RegBytecode* words = (RegBytecode*)code->code.data;
@@ -2127,8 +2085,6 @@ static void optimize_superinstructions(RegCode* code) {
         code->superinstruction_count++;
         pc += 1 + skip_words;
     }
-
-    py_free(target);
 }
 
 /* Opcodes whose sBx is a branch offset relative to their own pc. */
@@ -2165,11 +2121,9 @@ static bool is_relative_jump(RegOpcode op) {
  * path. Only the branch sense flips, never the comparison, so NaN operands
  * keep their behavior. A JUMP that is itself a branch target stays put.
  */
-static void invert_branches_over_jumps(RegCode* code) {
+static void invert_branches_over_jumps(RegCode* code, uint8_t* target) {
     const int32_t n = code->code.length;
     if(n < 2) return;
-    uint8_t* target = py_malloc((size_t)n);
-    if(target == NULL) return;
     mark_jump_targets(code, target);
     RegBytecode* words = (RegBytecode*)code->code.data;
     for(int32_t pc = 0; pc + 1 < n; pc++) {
@@ -2199,7 +2153,6 @@ static void invert_branches_over_jumps(RegCode* code) {
         code->superinstruction_count++;
         pc = jpc;
     }
-    py_free(target);
 }
 
 /*
@@ -2207,12 +2160,10 @@ static void invert_branches_over_jumps(RegCode* code) {
  * Branches into a removed NOP land on the next kept instruction; fused
  * compare-branches lose the NOP words they used to skip.
  */
-static void compact_nops(RegCode* code) {
+static void compact_nops(RegCode* code, int32_t* map) {
     const int32_t n = code->code.length;
     RegBytecode* words = (RegBytecode*)code->code.data;
     int32_t* source = (int32_t*)code->source_ip.data;
-    int32_t* map = py_malloc((size_t)(n + 1) * sizeof(int32_t));
-    if(map == NULL) return;
     int32_t kept = 0;
     for(int32_t pc = 0; pc < n; pc++) {
         map[pc] = kept;
@@ -2220,7 +2171,6 @@ static void compact_nops(RegCode* code) {
     }
     map[n] = kept;
     if(kept == n) {
-        py_free(map);
         return;
     }
     /* Every branch target must survive as a real instruction (never the end). */
@@ -2230,10 +2180,7 @@ static void compact_nops(RegCode* code) {
         if(is_relative_jump(op)) t = pc + RBC_SBX(words[pc]);
         if((op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) && pc + 1 < n)
             t = pc + 1 + RBC_SBX(words[pc + 1]);
-        if(t >= 0 && (t > n || map[t] >= kept)) {
-            py_free(map);
-            return;
-        }
+        if(t >= 0 && (t > n || map[t] >= kept)) return;
     }
     for(int32_t pc = 0; pc < n; pc++) {
         const RegBytecode inst = words[pc];
@@ -2259,7 +2206,6 @@ static void compact_nops(RegCode* code) {
     }
     code->code.length = out;
     code->source_ip.length = out;
-    py_free(map);
 }
 
 static void init_runtime_sites(RegCode* code) {
@@ -2356,16 +2302,27 @@ void RegCode__reset_runtime(RegCode* code) {
 
 void RegCode__reset_profile(RegCode* code) { RegProfile__reset(code); }
 
-bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error) {
+static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
+                            FrontendArena* arena) {
     if(code == NULL || co == NULL) {
         set_error(error, REG_LOWER_INVALID_BYTECODE, -1, "null register bytecode");
         return false;
     }
     if(!RegCode__verify(code, co, error)) return false;
+    size_t scratch_count = (size_t)code->code.length + 1;
+    if(scratch_count > SIZE_MAX / sizeof(int32_t)) {
+        set_error(error, REG_LOWER_OOM, -1, "register optimizer scratch size overflow");
+        return false;
+    }
+    int32_t* scratch = FrontendArena__alloc(arena, scratch_count * sizeof(int32_t));
+    if(scratch == NULL) {
+        set_error(error, REG_LOWER_OOM, -1, "out of memory during register optimization");
+        return false;
+    }
     code->superinstruction_count = 0;
-    optimize_superinstructions(code);
-    invert_branches_over_jumps(code);
-    compact_nops(code);
+    optimize_superinstructions(code, (uint8_t*)scratch);
+    invert_branches_over_jumps(code, (uint8_t*)scratch);
+    compact_nops(code, scratch);
     code->superinstruction_count += specialize_static_fusions(code);
     if(!RegCode__verify(code, co, error)) return false;
     code->trivial_return = 0;
@@ -2387,6 +2344,13 @@ bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError
     return true;
 }
 
+
+bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error) {
+    FrontendArena arena = {0};
+    bool ok = prepare_runtime(code, co, error, &arena);
+    FrontendArena__destroy(&arena);
+    return ok;
+}
 
 static bool verify_reg(const RegCode* code, uint32_t reg) {
     return reg < code->nregs;
@@ -2687,7 +2651,10 @@ int RegCode__iter_unpack_offset(const RegCode* code, int32_t pc) {
 bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
     /* Module, class-body and exec/eval code runs once per execution: never compiled. */
     if(out) out->no_jit = true;
-    return lower_impl(out, co, 0, error);
+    FrontendArena arena = {0};
+    bool ok = lower_impl(out, &arena, co, 0, error);
+    FrontendArena__destroy(&arena);
+    return ok;
 }
 
 bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* error) {
@@ -2706,7 +2673,10 @@ bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* 
         entry_bound |= UINT64_C(1) << decl->starred_arg;
     if(decl->starred_kwarg >= 0 && decl->starred_kwarg < 64)
         entry_bound |= UINT64_C(1) << decl->starred_kwarg;
-    return lower_impl(out, &decl->code, entry_bound, error);
+    FrontendArena arena = {0};
+    bool ok = lower_impl(out, &arena, &decl->code, entry_bound, error);
+    FrontendArena__destroy(&arena);
+    return ok;
 }
 
 const char* RegOpcode__name(RegOpcode op) {

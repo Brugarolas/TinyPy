@@ -59,10 +59,13 @@ typedef struct JitRegAllocStats {
 typedef struct JitRegAllocResult {
     c11_vector locations; /* JitLocation indexed by JitVRegId */
     JitRegAllocStats stats;
+    FrontendArena* scratch;
 } JitRegAllocResult;
 
 void jit_graph_color_config_init(JitGraphColorConfig* config);
 void jit_regalloc_result_init(JitRegAllocResult* result);
+/* Optional; the arena must outlive the result and all uses of its locations. */
+void jit_regalloc_result_use_scratch(JitRegAllocResult* result, FrontendArena* scratch);
 void jit_regalloc_result_destroy(JitRegAllocResult* result);
 
 /*

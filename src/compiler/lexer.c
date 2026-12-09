@@ -1,4 +1,4 @@
-#include "tinypy/common/sstream.h"
+#include "tinypy/compiler/buffer.h"
 #include "tinypy/common/floatconv.h"
 #include "tinypy/common/vector.h"
 #include "tinypy/compiler/lexer.h"
@@ -9,6 +9,7 @@
 
 typedef struct Lexer {
     SourceData_ src;
+    FrontendArena* arena;
     const char* token_start;
     const char* curr_char;
     int current_line;
@@ -22,7 +23,8 @@ const static TokenValue EmptyTokenValue;
 
 static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring);
 
-static void Lexer__ctor(Lexer* self, SourceData_ src) {
+static void Lexer__ctor(Lexer* self, SourceData_ src, FrontendArena* arena) {
+    self->arena = arena;
     PK_INCREF(src);
     self->src = src;
     self->curr_char = self->token_start = src->source->data;
@@ -34,8 +36,6 @@ static void Lexer__ctor(Lexer* self, SourceData_ src) {
 
 static void Lexer__dtor(Lexer* self) {
     PK_DECREF(self->src);
-    c11_vector__dtor(&self->nexts);
-    c11_vector__dtor(&self->indents);
 }
 
 static char eatchar(Lexer* self) {
@@ -123,7 +123,7 @@ static void add_token_with_value(Lexer* self, TokenIndex type, TokenValue value)
             back->type = TK_YIELD_FROM;
             return;
         }
-        c11_vector__push(Token, &self->nexts, token);
+        FrontendArena__push(Token, self->arena, &self->nexts, token);
     }
 }
 
@@ -146,14 +146,14 @@ static bool eat_indentation(Lexer* self) {
     // https://docs.python.org/3/reference/lexical_analysis.html#indentation
     int indents_back = c11_vector__back(int, &self->indents);
     if(spaces > indents_back) {
-        c11_vector__push(int, &self->indents, spaces);
+        FrontendArena__push(int, self->arena, &self->indents, spaces);
         Token t = {TK_INDENT,
                    self->token_start,
                    0,
                    self->current_line,
                    self->brackets_level,
                    EmptyTokenValue};
-        c11_vector__push(Token, &self->nexts, t);
+        FrontendArena__push(Token, self->arena, &self->nexts, t);
     } else if(spaces < indents_back) {
         do {
             c11_vector__pop(&self->indents);
@@ -163,7 +163,7 @@ static bool eat_indentation(Lexer* self) {
                        self->current_line,
                        self->brackets_level,
                        EmptyTokenValue};
-            c11_vector__push(Token, &self->nexts, t);
+            FrontendArena__push(Token, self->arena, &self->nexts, t);
             indents_back = c11_vector__back(int, &self->indents);
         } while(spaces < indents_back);
         if(spaces != indents_back) { return false; }
@@ -242,7 +242,7 @@ static Error* eat_name(Lexer* self) {
 
 enum StringType { NORMAL_STRING, RAW_STRING, F_STRING, NORMAL_BYTES };
 
-static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringType type) {
+static Error* _eat_string(Lexer* self, FrontendBuffer* buff, char quote, enum StringType type) {
     bool is_raw = type == RAW_STRING;
     bool is_fstring = type == F_STRING;
 
@@ -254,7 +254,7 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
         char c = eatchar_include_newline(self);
         if(c == quote) {
             if(quote3 && !match_n_chars(self, 2, quote)) {
-                c11_sbuf__write_char(buff, c);
+                FrontendBuffer__write_char(buff, c);
                 continue;
             }
             // end of string
@@ -265,7 +265,7 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
             if(!quote3)
                 return LexerError(self, "EOL while scanning string literal");
             else {
-                c11_sbuf__write_char(buff, c);
+                FrontendBuffer__write_char(buff, c);
                 continue;
             }
         }
@@ -273,19 +273,19 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
             switch(eatchar_include_newline(self)) {
                 // For the list of available escape sequences see
                 // https://docs.python.org/3/reference/lexical_analysis.html#escape-sequences
-                case '"': c11_sbuf__write_char(buff, '"'); break;
-                case '\'': c11_sbuf__write_char(buff, '\''); break;
-                case '\\': c11_sbuf__write_char(buff, '\\'); break;
-                case 'n': c11_sbuf__write_char(buff, '\n'); break;
-                case 'r': c11_sbuf__write_char(buff, '\r'); break;
-                case 't': c11_sbuf__write_char(buff, '\t'); break;
-                case 'a': c11_sbuf__write_char(buff, '\a'); break;
-                case 'b': c11_sbuf__write_char(buff, '\b'); break;
-                case 'f': c11_sbuf__write_char(buff, '\f'); break;
-                case 'v': c11_sbuf__write_char(buff, '\v'); break;
+                case '"': FrontendBuffer__write_char(buff, '"'); break;
+                case '\'': FrontendBuffer__write_char(buff, '\''); break;
+                case '\\': FrontendBuffer__write_char(buff, '\\'); break;
+                case 'n': FrontendBuffer__write_char(buff, '\n'); break;
+                case 'r': FrontendBuffer__write_char(buff, '\r'); break;
+                case 't': FrontendBuffer__write_char(buff, '\t'); break;
+                case 'a': FrontendBuffer__write_char(buff, '\a'); break;
+                case 'b': FrontendBuffer__write_char(buff, '\b'); break;
+                case 'f': FrontendBuffer__write_char(buff, '\f'); break;
+                case 'v': FrontendBuffer__write_char(buff, '\v'); break;
                 // Special case for the often used \0 while we don't have full support for octal
                 // literals.
-                case '0': c11_sbuf__write_char(buff, '\0'); break;
+                case '0': FrontendBuffer__write_char(buff, '\0'); break;
                 case 'x': {
                     // check there are at least 2 chars can read
                     const char* p_end = self->src->source->data + self->src->source->size;
@@ -300,15 +300,15 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
                     }
                     if(type == NORMAL_BYTES) {
                         // Bytes literals: write raw byte
-                        c11_sbuf__write_char(buff, (char)code);
+                        FrontendBuffer__write_char(buff, (char)code);
                     } else {
                         // Regular strings: encode as UTF-8
                         if(code <= 0x7F) {
-                            c11_sbuf__write_char(buff, (char)code);
+                            FrontendBuffer__write_char(buff, (char)code);
                         } else {
                             // Encode as 2-byte UTF-8 for code points 0x80-0xFF
-                            c11_sbuf__write_char(buff, 0xC0 | (code >> 6));    // Leading byte
-                            c11_sbuf__write_char(buff, 0x80 | (code & 0x3F));  // Continuation byte
+                            FrontendBuffer__write_char(buff, 0xC0 | (code >> 6));    // Leading byte
+                            FrontendBuffer__write_char(buff, 0x80 | (code & 0x3F));  // Continuation byte
                         }
                     }
                 } break;
@@ -319,17 +319,15 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
                 if(c == '{') {
                     if(matchchar(self, '{')) {
                         // '{{' -> '{'
-                        c11_sbuf__write_char(buff, '{');
+                        FrontendBuffer__write_char(buff, '{');
                     } else {
                         // submit previous string
-                        c11_string* res = c11_sbuf__submit(buff);
+                        c11_string* res = FrontendBuffer__submit(buff);
                         if(res->size > 0) {
                             TokenValue value = {TokenValue_STR, ._str = res};
                             add_token_with_value(self, TK_FSTR_CPNT, value);
-                        } else {
-                            c11_string__delete(res);
                         }
-                        c11_sbuf__ctor(buff);  // re-init buffer
+                        FrontendBuffer__ctor(buff, self->arena);  // re-init buffer
 
                         // submit {expr} tokens
                         bool eof = false;
@@ -346,27 +344,25 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
                 } else if(c == '}') {
                     if(matchchar(self, '}')) {
                         // '}}' -> '}'
-                        c11_sbuf__write_char(buff, '}');
+                        FrontendBuffer__write_char(buff, '}');
                     } else {
                         return LexerError(self, "f-string: single '}' is not allowed");
                     }
                 } else {
-                    c11_sbuf__write_char(buff, c);
+                    FrontendBuffer__write_char(buff, c);
                 }
             } else {
-                c11_sbuf__write_char(buff, c);
+                FrontendBuffer__write_char(buff, c);
             }
         }
     }
 
-    c11_string* res = c11_sbuf__submit(buff);
+    c11_string* res = FrontendBuffer__submit(buff);
     TokenValue value = {TokenValue_STR, ._str = res};
 
     if(is_fstring) {
         if(res->size > 0) {
             add_token_with_value(self, TK_FSTR_CPNT, value);
-        } else {
-            c11_string__delete(res);
         }
         add_token(self, TK_FSTR_END);
         return NULL;
@@ -381,10 +377,9 @@ static Error* _eat_string(Lexer* self, c11_sbuf* buff, char quote, enum StringTy
 }
 
 static Error* eat_string(Lexer* self, char quote, enum StringType type) {
-    c11_sbuf buff;
-    c11_sbuf__ctor(&buff);
+    FrontendBuffer buff;
+    FrontendBuffer__ctor(&buff, self->arena);
     Error* err = _eat_string(self, &buff, quote, type);
-    c11_sbuf__dtor(&buff);
     return err;
 }
 
@@ -615,40 +610,30 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
     return NULL;
 }
 
-Error* Lexer__process(SourceData_ src, Token** out_tokens, int* out_length) {
+Error* Lexer__process(SourceData_ src, FrontendArena* arena, Token** out_tokens, int* out_length) {
     Lexer lexer;
-    Lexer__ctor(&lexer, src);
+    Lexer__ctor(&lexer, src, arena);
 
     // push initial tokens
     Token sof =
         {TK_SOF, lexer.token_start, 0, lexer.current_line, lexer.brackets_level, EmptyTokenValue};
-    c11_vector__push(Token, &lexer.nexts, sof);
-    c11_vector__push(int, &lexer.indents, 0);
+    FrontendArena__push(Token, arena, &lexer.nexts, sof);
+    FrontendArena__push(int, arena, &lexer.indents, 0);
 
     bool eof = false;
     while(!eof) {
         void* err = lex_one_token(&lexer, &eof, false);
         if(err) {
-            destruct_tokens(lexer.nexts.data, lexer.nexts.length);
             Lexer__dtor(&lexer);
             return err;
         }
     }
     // set out_tokens
-    *out_tokens = c11_vector__submit(&lexer.nexts, out_length);
+    *out_tokens = lexer.nexts.data;
+    *out_length = lexer.nexts.length;
 
     Lexer__dtor(&lexer);
     return NULL;
-}
-
-void destruct_tokens(Token* tokens, int length) {
-    // free tokens
-    for(int i = 0; i < length; i++) {
-        if(tokens[i].value.index == TokenValue_STR) {
-            // py_free internal string
-            c11_string__delete(tokens[i].value._str);
-        }
-    }
 }
 
 const char* TokenSymbols[] = {
