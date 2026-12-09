@@ -131,7 +131,7 @@ void jit_optimizer_init(JitOptimizer* optimizer) {
 #else
     optimizer->verify_after_each_pass = false;
 #endif
-    optimizer->max_rounds = 4;
+    optimizer->max_rounds = 2;
 }
 
 void jit_optimizer_destroy(JitOptimizer* optimizer) {

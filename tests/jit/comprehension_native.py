@@ -9,9 +9,19 @@ def build_dict(xs):
     return {key: value for key, value in xs}
 
 
+def build_shifted_list(xs):
+    return [x + 1 for x in xs]
+
+
+def build_shifted_dict(xs):
+    return {x: x + 1 for x in xs}
+
+
 for i in range(80):
     assert build_list(range(40)) == list(range(40))
     assert build_dict([(i, i + 1), (-i, 42), (i, 99)])[i] == 99
+    assert build_shifted_list(range(10)) == list(range(1, 11))
+    assert build_shifted_dict(range(10))[9] == 10
 
 # Exercise index widening, entries buffer growth, hash collisions, duplicate
 # updates and order. The reference uses STORE_SUBSCR, not DICT_ADD.

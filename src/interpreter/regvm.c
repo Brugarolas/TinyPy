@@ -3242,6 +3242,7 @@ reg_loop:
 
             REG_CASE(RBC_IS)
             REG_CASE(RBC_IS_NOT) {
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
                 bool value = py_isidentical(&R[B], &R[C]);
                 if(op == RBC_IS_NOT) value = !value;
                 py_newbool(&R[A], value);
@@ -3262,6 +3263,7 @@ reg_loop:
                 R[A] = self->last_retval;
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_NOT) {
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
                 REG_SYNC_IF_DYNAMIC_TRUTH(&R[B]);
                 int value = pk_ceval_bool(&R[B]);
                 if(value < 0) REG_FAIL();
@@ -3269,6 +3271,7 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             }
             REG_CASE(RBC_INVERT)
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
                 if(R[B].type == tp_int) {
                     py_newint(&R[A], ~R[B]._i64);
                 } else {

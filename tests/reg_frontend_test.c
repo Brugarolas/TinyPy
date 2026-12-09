@@ -60,6 +60,39 @@ static JitRegion lower(RegCode* code, JitRegFrontendStats* stats) {
     return region;
 }
 
+static unsigned round_test_calls;
+static bool round_test_changed;
+
+static bool round_test_pass(JitRegion* region) {
+    (void)region;
+    round_test_calls++;
+    return round_test_changed;
+}
+
+static void test_optimizer_round_limit(void) {
+    JitRegion region;
+    jit_region_init(&region, JIT_REGION_FUNCTION, NULL, 0, -1);
+    JitBlockId entry = jit_region_add_block(&region, 1, JIT_BLOCK_ENTRY);
+    JitBuilder builder;
+    jit_builder_init(&builder, &region, entry);
+    JitValueId result = jit_builder_const_i64(&builder, 1);
+    jit_builder_return(&builder, result);
+    JitOptimizer optimizer;
+    jit_optimizer_init(&optimizer);
+    jit_optimizer_add(&optimizer, "count-rounds", round_test_pass);
+    char reason[256];
+    round_test_calls = 0;
+    round_test_changed = true;
+    CHECK(jit_optimizer_run(&optimizer, &region, reason, sizeof(reason)));
+    CHECK(round_test_calls == 2);
+    round_test_calls = 0;
+    round_test_changed = false;
+    CHECK(jit_optimizer_run(&optimizer, &region, reason, sizeof(reason)));
+    CHECK(round_test_calls == 1);
+    jit_optimizer_destroy(&optimizer);
+    jit_region_destroy(&region);
+}
+
 static void test_simple(void) {
     RegCode code;
     code_init(&code, 3);
@@ -624,6 +657,7 @@ static void test_conditional_overflow(void) {
 }
 
 int main(void) {
+    test_optimizer_round_limit();
     test_simple();
     test_loop_fused();
     test_diamond();

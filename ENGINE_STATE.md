@@ -10,8 +10,29 @@ bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --
 
 Numeric pipeline: `RegVM register bytecode -> MIR islands/regions -> LIR -> graph coloring -> SLJIT`.
 Other native instructions can bypass MIR and be emitted directly to SLJIT.
+Profiled integer `~`, integer/float `not`, and canonical integer/float unary
+negation can join numeric islands as well as regions. Profiled `is` and
+`is not` on pairs of exact integers or floats also use MIR, preserving
+TinyPy's value-identity semantics. Guards resume the
+interpreter for other types, integer negation overflow, or changed `__neg__`
+methods; unprofiled and insufficiently monomorphic sites retain their existing
+direct path.
+Tests: `tests/jit/opcode_extensions.py` and `tests/jit/numeric_negation.py`.
 
-The MIR optimizer uses constant folding, integer identities and mask-range
+Selected global/nonlocal loads, global stores, attribute and subscript access,
+method lookup, calls, list appends and dictionary insertions pass through MIR
+as effect barriers, including standalone sites and holes in numeric regions.
+They flush deferred writes and reuse the existing native fast and slow paths.
+Sites involving virtual objects or materialization and fused global updates
+retain their previous direct path. Simple, unbound, straight-line integer
+callee bodies with monomorphic profiles can instead be inlined into the
+caller's MIR; guards restart the original call when assumptions fail.
+Other callees, including bound methods, floats, branches, loops and bodies
+with effects, retain the previous direct SLJIT inliner or call fallback.
+Tests: `tests/jit/deferred_writes.py` and `tests/jit/comprehension_native.py`.
+
+The MIR optimizer runs the default pipeline for at most two rounds, stopping
+earlier if unchanged. It uses constant folding, integer identities and mask-range
 reasoning, local and dominance-based scalar value numbering, conditional
 constant propagation through phis, conservative loop-invariant code motion,
 local redundant type-guard elimination, branch folding, CFG cleanup and DCE.
@@ -45,6 +66,22 @@ compilation was 0.194 -> 0.213 ms for `numeric_redundancy` and
 time was 0.012 -> 0.039 ms and 0.082 -> 0.210 ms respectively. These
 measurements include machine noise and do not establish the benefit for
 workloads that exercise the new transformations more often.
+
+After reducing the default limit from four rounds to two and adding the unary
+MIR paths, 21 alternating release runs measured median total compilation times
+of 0.209 -> 0.211 ms (`numeric_redundancy`), 0.410 -> 0.414 ms
+(`nested_loops`) and 1.326 -> 1.276 ms (`inline_builtins`). Median MIR
+optimization times were 0.038 -> 0.036, 0.065 -> 0.065 and 0.212 -> 0.208 ms
+respectively. This compares the combined changes and does not establish a
+general compilation-time improvement.
+
+After adding the identity, effect and limited inlining paths, and before the
+final region-boundary bookkeeping fix, another 21-run alternating comparison
+against the same earlier four-round build measured
+median total compilation of 0.216 -> 0.222 ms (`numeric_redundancy`),
+0.424 -> 0.436 ms (`nested_loops`), 1.313 -> 1.268 ms (`inline_builtins`),
+and 0.174 -> 0.243 ms (`loop_4`). These compare all intervening changes,
+not the effect paths in isolation, and include measurement noise.
 
 The optional scalar-recursion entry (`src/jit/scalar.c`) performs forward type
 dataflow on acyclic bytecode paths and emits direct native self calls with

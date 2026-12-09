@@ -6,6 +6,14 @@ def negate(x):
     return -x
 
 
+def negate_int(x):
+    return -x
+
+
+def negate_float(x):
+    return -x
+
+
 def inplace(x):
     x = -x
     return x
@@ -40,6 +48,8 @@ false_result = outcome(False)
 for i in range(100):
     assert negate(i) == 0 - i
     assert negate(1.25) == -1.25
+    assert negate_int(i) == 0 - i
+    assert negate_float(i * 1.0) == 0.0 - i
     assert inplace(i) == 0 - i
     assert inplace(2.5) == -2.5
     assert expression(2, 3) == 10
@@ -57,7 +67,9 @@ for value in [0.0, -0.0, float('inf'), -float('inf'), 5e-324, -5e-324]:
     assert actual == expected
     assert math.copysign(1.0, actual) == math.copysign(1.0, expected)
     assert math.copysign(1.0, inplace(value)) == math.copysign(1.0, expected)
+    assert math.copysign(1.0, negate_float(value)) == math.copysign(1.0, expected)
 assert math.isnan(negate(float('nan')))
+assert math.isnan(negate_float(float('nan')))
 assert math.copysign(1.0, negate(float('nan'))) == math.copysign(
     1.0, float.__neg__(float('nan')))
 assert negate(9223372036854775807) == -9223372036854775807
@@ -65,6 +77,7 @@ assert negate(9223372036854775807) == -9223372036854775807
 # also keeping this test valid under CPython's arbitrary-precision arithmetic.
 minimum = -9223372036854775807 - 1
 assert negate(minimum) == int.__neg__(minimum)
+assert negate_int(minimum) == int.__neg__(minimum)
 assert inplace(minimum) == int.__neg__(minimum)
 
 events = []
@@ -84,14 +97,15 @@ class Failure:
 
 
 assert negate(Number()) == 42
+assert negate_int(Number()) == 42
 assert inplace(Number()) == 42
-assert events == ['neg', 'neg']
+assert events == ['neg', 'neg', 'neg']
 try:
     negate(Failure())
     assert False
 except ValueError as error:
     assert str(error) == 'negation failed'
-assert events == ['neg', 'neg', 'raise']
+assert events == ['neg', 'neg', 'neg', 'raise']
 for unsupported in [None, 'text', []]:
     try:
         negate(unsupported)
@@ -117,6 +131,7 @@ if hasattr(gc, 'setup_debug_callback'):
 
     int.__neg__ = patched_int
     assert negate(8) == 123
+    assert negate_int(8) == 123
     assert negate(1.25) == -1.25
 
     def compiled_with_int_patch(x):
@@ -127,6 +142,7 @@ if hasattr(gc, 'setup_debug_callback'):
         assert compiled_with_int_patch(1.25) == -1.25
     float.__neg__ = patched_float
     assert negate(1.25) == 456.5
+    assert negate_float(1.25) == 456.5
 
     def compiled_with_both_patched(x):
         return -x
@@ -143,6 +159,8 @@ if hasattr(gc, 'setup_debug_callback'):
         assert compiled_with_float_patch(8) == -8
         assert compiled_with_float_patch(1.25) == 456.5
     float.__neg__ = original_float
+    assert negate_int(8) == -8
+    assert negate_float(1.25) == -1.25
     assert compiled_with_int_patch(8) == -8
     assert compiled_with_both_patched(1.25) == -1.25
     assert compiled_with_float_patch(1.25) == -1.25
