@@ -298,6 +298,37 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Module globals inside native regions (2026-12-11)
+
+Step 1a of the plan to beat PyPy. Loop regions used to stop at every `LOAD_GLOBAL`/`STORE_GLOBAL`, so
+module-level loops (their loop variable is a global) and loops reading global constants ran as islands
+through the shared inline caches: `for i in range(n): pass` cost ~50 instructions per iteration.
+
+- Three MIR ops (`ir.h`), expanded by `native.c` like `ITER_NEXT`: `GLOBAL_SLOT` resolves the slot of one
+  name, `LOAD_SLOT` reads an int/float payload under a type guard, `STORE_SLOT` rebinds the slot (typed
+  int/bool/float store, or a copy of a register only in memory). No write barrier: module namespaces are
+  `PK_GC_RESCAN`, and they are never evacuated.
+- Slot pointers live in `TinyJitRun::global_slots` (up to 16 per region) and are resolved on *every* entry
+  into the region (preheader and each side entry): code outside the region (holes, the interpreter) may
+  rehash or shrink the namespace, but nothing inside a region can, since rebinding never moves a slot.
+  The check: `run->globals` is the namespace seen at compile time, the index from a global cell
+  (`TinyGlobalCell`, shared with the inliner) is in range and its key is the name. A failure refreshes the
+  cells and resumes the interpreter at the entry PC, before anything ran. `LOAD_NONLOCAL` additionally
+  requires `run->has_closure == 0`.
+- Region members: loads of a global whose current value is an int or float (speculated type), and any
+  store. The namespace comes from the site's cache, or for a site that never ran (a cold branch) from the
+  one all other global caches of the code agree on. Global accesses count as work for `useful`.
+- Not covered yet: loops with calls in the body still drop regions without carried values (1b/2a); global
+  values are re-read and re-stored every iteration (no deferred global writes).
+
+Results (release JIT, 7 runs, vs the previous build): `loop_0` 18.1 -> 10.2 ms, `loop_0_if` 18.7 -> 11.4,
+`loop_1` 36.4 -> 21.7, `loop_2` 40.6 -> 20.4, `loop_3` 110.3 -> 31.6 (PyPy: 5.5, 5.6, 45.3, 44.1, 61.7). Every
+other benchmark within noise, memory unchanged. What remains in `loop_0` is the range step itself
+(`ITER_NEXT` re-checks the iterator and keeps the counter in memory each iteration): whole-loop work.
+Tests: `tests/jit/region_globals.py` (retyping, deletion, rehash under a running loop, exceptions, more
+than 16 globals, closures, `exec` with other namespaces); also under `TINYPY_GC_STRESS=1` with
+`TINYPY_GC_EVACUATE=all`.
+
 ## Interpreter regression from superinstructions, fixed (2026-12-11)
 
 `c5fecac` ("More super-instructions") made the interpreter 8-21% slower on almost every benchmark

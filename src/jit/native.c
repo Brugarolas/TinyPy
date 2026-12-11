@@ -105,6 +105,8 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_FUTILE_LIMIT 32
 #define TINYJIT_CACHE_LIMIT_BYTES ((size_t)32 * 1024 * 1024)
 #define TINYJIT_MAX_INLINED 32
+/* Distinct module globals one region reads or writes in place. */
+#define TINYJIT_REGION_MAX_GLOBALS 16
 /* GUARDED_REG immediate of a type_version check (canonical methods assumed). */
 #define TINYJIT_VERSION_CHECK 0x10002u
 #define TINYJIT_EFFECT_SITE UINT64_C(0x544a495445464654)
@@ -144,6 +146,9 @@ typedef struct TinyJitRun {
     py_TValue* vsave;
     const struct TinyJitCode* compiled;
     py_JitRoots roots;
+    /* Module-global slots of the active region (JIT_OP_GLOBAL_SLOT), resolved
+     * on every entry into it. */
+    NameDict_KV* global_slots[TINYJIT_REGION_MAX_GLOBALS];
 } TinyJitRun;
 
 /* S0 = RegVM registers, S1 = TinyJitRun*, S2 = entry PC. */
@@ -1879,6 +1884,11 @@ typedef struct RegionBuild {
     uint32_t carried;
     int cut;
     int conflict;
+    /* Module globals accessed in place: slot k is the first member PC naming it. */
+    int global_pc[TINYJIT_REGION_MAX_GLOBALS];
+    py_Name global_name[TINYJIT_REGION_MAX_GLOBALS];
+    bool global_nonlocal[TINYJIT_REGION_MAX_GLOBALS];
+    int global_count;
 } RegionBuild;
 
 static bool rset_test(const uint64_t* set, unsigned i) { return ((set[i >> 6] >> (i & 63u)) & 1u) != 0; }
@@ -1970,6 +1980,51 @@ static bool is_region_for(RegOpcode op) {
     return op == RBC_FOR_ITER || op == RBC_FOR_RANGE || op == RBC_FOR_LIST || op == RBC_FOR_TUPLE;
 }
 
+static bool is_region_global_load(RegOpcode op) {
+    return op == RBC_LOAD_GLOBAL || op == RBC_LOAD_GLOBAL_IC || op == RBC_LOAD_GLOBAL_CALL_IC ||
+           op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC;
+}
+
+static bool is_region_global(RegOpcode op) { return is_region_global_load(op) || op == RBC_STORE_GLOBAL; }
+
+/*
+ * The module namespace of the global that the LOAD_GLOBAL / LOAD_NONLOCAL /
+ * STORE_GLOBAL at `pc` names, when it holds the name now (`value`: its current
+ * value), else NULL. The namespace is the one the site's cache was filled for;
+ * a site that never ran (a cold branch) uses the one every other global cache
+ * of the code agrees on. Region entries check it by identity anyway.
+ */
+static NameDict* region_global_dict(const RegCode* code, const CodeObject* source, int pc,
+                                    const py_TValue** value) {
+    const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
+    if(!is_region_global(RBC_OP(word)) || RBC_BX(word) >= (unsigned)source->names.length) return NULL;
+    const uint16_t index = site_cache_index(code, pc);
+    NameDict* dict = NULL;
+    if(index != REG_IC_NONE && index < (uint32_t)code->inline_caches.length) {
+        const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
+        if(cache->kind == REG_IC_KIND_GLOBAL && cache->guard0 != 0) dict = (NameDict*)cache->guard0;
+    }
+    if(dict == NULL) {
+        c11__foreach(RegInlineCache, &code->inline_caches, cache) {
+            if(cache->kind != REG_IC_KIND_GLOBAL || cache->guard0 == 0) continue;
+            if(dict != NULL && dict != (NameDict*)cache->guard0) return NULL;
+            dict = (NameDict*)cache->guard0;
+        }
+        if(dict == NULL) return NULL;
+    }
+    const int slot = NameDict__find_index(dict, c11__getitem(py_Name, &source->names, RBC_BX(word)));
+    if(slot < 0) return NULL;
+    if(value != NULL) *value = &dict->items[slot].value;
+    return dict;
+}
+
+/* RT_INT/RT_FLOAT: what a region global load at `pc` speculates it reads (its current value). */
+static uint8_t region_global_type(const RegCode* code, const CodeObject* source, int pc) {
+    const py_TValue* value;
+    if(region_global_dict(code, source, pc, &value) == NULL) return RT_NONE;
+    return value->type == tp_int ? RT_INT : value->type == tp_float ? RT_FLOAT : RT_NONE;
+}
+
 /* `header`: pc is the region's first PC or an inner loop header (FOR only there). */
 static bool region_capable(const RegCode* code, const CodeObject* source, const uint8_t* kind,
                            const JitEaResult* ea, bool header, int pc) {
@@ -1977,6 +2032,12 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
     const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
     const RegOpcode op = RBC_OP(word);
     if(kind[pc] == TINYJIT_SITE_ISLAND || kind[pc] == TINYJIT_SITE_FLOAT_ISLAND) return true;
+    if(is_region_global(op)) {
+        /* Module globals in place: numeric loads, any store (see JIT_OP_GLOBAL_SLOT). */
+        if(RBC_A(word) >= (unsigned)code->nregs || reg_may_alias_virtual(ea, RBC_A(word))) return false;
+        return op == RBC_STORE_GLOBAL ? region_global_dict(code, source, pc, NULL) != NULL
+                                      : region_global_type(code, source, pc) != RT_NONE;
+    }
     switch(op) {
         case RBC_NOP: case RBC_LOAD_I16: case RBC_JUMP:
         case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE:
@@ -2058,7 +2119,8 @@ static int region_constrain(const RegCode* code, int first, int last, const bool
     return last;
 }
 
-/* The candidate region starting at `first`; *useful when it has control flow and numeric work. */
+/* The candidate region starting at `first`; *useful when it has control flow and numeric work
+ * (module globals included). */
 static int region_form(const RegCode* code, const CodeObject* source, const uint8_t* kind,
                        const JitEaResult* ea, const uint8_t* loop_targets, int first, bool holes,
                        bool* member, bool* useful) {
@@ -2099,6 +2161,7 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
         while(end < last && member[end - first]) {
             int targets[2];
             work |= kind[end] == TINYJIT_SITE_ISLAND || kind[end] == TINYJIT_SITE_FLOAT_ISLAND ||
+                    is_region_global(RBC_OP(c11__getitem(RegBytecode, &code->code, end))) ||
                     branch_targets(code, end, targets) != 0;
             end += instruction_width(code, end);
         }
@@ -2112,7 +2175,9 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
         if(!member[p - first]) continue;
         int targets[2];
         control |= branch_targets(code, p, targets) != 0;
-        numeric |= kind[p] == TINYJIT_SITE_ISLAND || kind[p] == TINYJIT_SITE_FLOAT_ISLAND;
+        /* Globals read or written in place count as work: islands reach them through caches. */
+        numeric |= kind[p] == TINYJIT_SITE_ISLAND || kind[p] == TINYJIT_SITE_FLOAT_ISLAND ||
+                   is_region_global(RBC_OP(c11__getitem(RegBytecode, &code->code, p)));
     }
     *useful = control && numeric;
     return last;
@@ -2308,6 +2373,76 @@ static bool region_neg(RegionBuild* rb, int pc, RegBytecode word) {
     return true;
 }
 
+/* The slot index of the module global the instruction at `pc` names, adding it
+ * (-1: too many distinct globals in one region). */
+static int region_global_add(RegionBuild* rb, int pc) {
+    const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, pc);
+    const py_Name name = c11__getitem(py_Name, &rb->source->names, RBC_BX(word));
+    const RegOpcode op = RBC_OP(word);
+    const bool nonlocal = op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC;
+    for(int k = 0; k < rb->global_count; k++) {
+        if(rb->global_name[k] != name) continue;
+        rb->global_nonlocal[k] |= nonlocal;
+        return k;
+    }
+    if(rb->global_count == TINYJIT_REGION_MAX_GLOBALS) return -1;
+    const int k = rb->global_count++;
+    rb->global_pc[k] = pc;
+    rb->global_name[k] = name;
+    rb->global_nonlocal[k] = nonlocal;
+    return k;
+}
+
+static int region_global_slot(const RegionBuild* rb, int pc) {
+    const py_Name name = c11__getitem(py_Name, &rb->source->names, RBC_BX(c11__getitem(RegBytecode, &rb->code->code, pc)));
+    for(int k = 0; k < rb->global_count; k++)
+        if(rb->global_name[k] == name) return k;
+    return -1;
+}
+
+/* Resolve every global slot on entering the region at `pc` (the preheader or a
+ * side entry): code outside the region may have changed the namespace. */
+static void region_global_slots(RegionBuild* rb, int pc) {
+    jit_builder_set_source(rb->builder, pc, -1);
+    for(int k = 0; k < rb->global_count; k++) {
+        JitImmediate site = {.u32 = (uint32_t)rb->global_pc[k]};
+        jit_builder_emit(rb->builder, JIT_OP_GLOBAL_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, site,
+                         (uint32_t)k | (rb->global_nonlocal[k] ? 1u << 16 : 0u));
+    }
+}
+
+/* LOAD_GLOBAL/LOAD_NONLOCAL (a numeric module global) and STORE_GLOBAL in place. */
+static int region_global(RegionBuild* rb, int pc, RegBytecode word) {
+    const unsigned a = RBC_A(word);
+    const int k = region_global_slot(rb, pc);
+    if(k < 0 || a >= (unsigned)rb->code->nregs) return -1;
+    JitBuilder* builder = rb->builder;
+    if(RBC_OP(word) == RBC_STORE_GLOBAL) {
+        const RegionReg* r = &rb->st[a];
+        const JitValueId value = r->type == RT_RAW ? JIT_INVALID_VALUE : region_value(r);
+        if((r->type == RT_INT || r->type == RT_BOOL || r->type == RT_FLOAT) && value != JIT_INVALID_VALUE) {
+            JitImmediate kind = {.u32 = r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u};
+            jit_builder_emit(builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), &value, 1, kind, (uint32_t)k);
+        } else {
+            /* A value only in memory (or of any type): copy the register. */
+            region_flush(rb, a);
+            JitImmediate kind = {.u32 = 3u | (a << 8)};
+            jit_builder_emit(builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, kind, (uint32_t)k);
+        }
+        return 0;
+    }
+    const uint8_t type = region_global_type(rb->code, rb->source, pc);
+    if(type == RT_NONE) return -1;
+    /* Another type there resumes the interpreter at this load. */
+    const JitStateId state = region_state(rb, rb->st, pc);
+    JitImmediate expected = {.u32 = (uint32_t)(type == RT_FLOAT ? tp_float : tp_int)};
+    const JitValueId value = jit_builder_emit_value(builder, JIT_OP_LOAD_SLOT, region_type(type), NULL, 0, expected,
+                                                    (uint32_t)k);
+    region_def(rb, value)->resume_state = state;
+    region_write(rb, a, value, type);
+    return 0;
+}
+
 /* 0: plain instruction, 1: block terminator, -1: the region must end here. */
 static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     const RegCode* code = rb->code;
@@ -2454,6 +2589,7 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
         default:
             if(rb->kind[pc] == TINYJIT_SITE_ISLAND || rb->kind[pc] == TINYJIT_SITE_FLOAT_ISLAND)
                 return region_numeric(rb, pc, word) ? 0 : -1;
+            if(is_region_global(op)) return region_global(rb, pc, word);
             return -1;
     }
 }
@@ -2663,7 +2799,15 @@ static void region_choose_hoists(RegionBuild* rb) {
                         write_type = op == RBC_FOR_RANGE || op == RBC_FOR_ITER ? RT_INT : RT_CONFLICT;
                         if(a + 1u < nregs) iterator[a] = iterator[a + 1u] = true;
                         break;
-                    default: break;
+                    case RBC_STORE_GLOBAL:
+                        reads[nreads++] = a; /* any value */
+                        break;
+                    default:
+                        if(is_region_global_load(op)) {
+                            written = (int)a;
+                            write_type = region_global_type(code, rb->source, pc);
+                        }
+                        break;
                 }
             }
             for(int i = 0; i < nreads; i++) {
@@ -3167,6 +3311,16 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         return false;
     }
     region_choose_hoists(rb);
+    rb->global_count = 0;
+    for(int pc = rb->first; pc < rb->last; pc += instruction_width(rb->code, pc)) {
+        if(!rb->member[pc - rb->first] || !is_region_global(RBC_OP(c11__getitem(RegBytecode, &rb->code->code, pc))))
+            continue;
+        if(region_global_add(rb, pc) < 0) {
+            rb->cut = pc;
+            jit_trace(NULL, "region pc=%d..%d: too many module globals", rb->first, rb->last);
+            return false;
+        }
+    }
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, rb->code, rb->first, rb->loop ? rb->first : -1);
     jit_region_enable_scratch(&region);
@@ -3193,6 +3347,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     rb->header_word[RT_INT] = jit_builder_const_i64(&builder, scalar_header_word(tp_int));
     rb->header_word[RT_FLOAT] = jit_builder_const_i64(&builder, scalar_header_word(tp_float));
     rb->header_word[RT_BOOL] = jit_builder_const_i64(&builder, scalar_header_word(tp_bool));
+    region_global_slots(rb, rb->first);
     region_entry_state(rb, rb->pre, rb->first, true, true);
     jit_builder_jump(&builder, rb->blocks[0].mir);
     bool ok = true;
@@ -3204,6 +3359,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         }
         jit_builder_set_block(&builder, rb->side_mir[k]);
         const int target = region_block_of(rb, rb->side_pc[k]);
+        region_global_slots(rb, rb->side_pc[k]);
         region_entry_state(rb, rb->side_out[k], rb->side_pc[k], false, rb->in_loop[target]);
         jit_builder_jump(&builder, rb->blocks[target].mir);
     }
@@ -3415,9 +3571,9 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
                 int inner = 0;
                 for(int b = 1; b < rb->block_count; b++) inner += rb->inner_header[b] ? 1 : 0;
                 jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d inner loops, %d side entries, %u hoisted checks, "
-                                "%u carried raw, %u deferred writes",
+                                "%u carried raw, %u deferred writes, %d module globals",
                           first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", inner, rb->side_count,
-                          rb->hoisted, rb->carried, rb->deferred);
+                          rb->hoisted, rb->carried, rb->deferred, rb->global_count);
             }
             *last = rb->last;
             stored = true;
@@ -4233,6 +4389,144 @@ static bool emit_region_float_divmod(TinyJitEmitter* out, const JitLirFunction* 
     return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/*
+ * GLOBAL_SLOT at a region entry: run->global_slots[k] = the slot of the
+ * module namespace holding the name the global at PC `site` reads or writes.
+ * The namespace is the one seen at compile time (checked by identity) and the
+ * slot index comes from a global cell; the key check proves it still holds the
+ * name. A failure refreshes the cells (the namespace may have been rehashed)
+ * and resumes the interpreter at the entry, before anything happened.
+ */
+static bool emit_region_global_slot(TinyJitEmitter* out, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned k = inst->aux & 0xFFFFu;
+    const bool nonlocal = (inst->aux >> 16) != 0;
+    const int site = (int)inst->imm.u32;
+    TinyJitCode* target = (TinyJitCode*)out->target;
+    if(inst->defs.count != 0 || inst->uses.count != 0 || k >= TINYJIT_REGION_MAX_GLOBALS || target == NULL ||
+       site < 0 || site >= out->code->code.length)
+        return false;
+    NameDict* dict = region_global_dict(out->code, target->source, site, NULL);
+    if(dict == NULL) return false;
+    const py_Name name = c11__getitem(py_Name, &target->source->names,
+                                      RBC_BX(c11__getitem(RegBytecode, &out->code->code, site)));
+    TinyGlobalCell* cell = NULL;
+    for(uint32_t i = 0; i < target->cell_count && cell == NULL; i++) {
+        TinyGlobalCell* existing = &target->cells[i];
+        if(existing->dict == dict && existing->name == name && !existing->builtin) cell = existing;
+    }
+    if(cell == NULL) {
+        if(target->cell_count == TINYJIT_MAX_GLOBAL_CELLS) return false;
+        cell = &target->cells[target->cell_count++];
+        cell->dict = dict;
+        cell->name = name;
+        cell->builtin = false;
+        cell->index = NameDict__find_index(dict, name);
+        cell->version = dict->version;
+    }
+    struct sljit_jump* fails[5];
+    int nfails = 0;
+    /* LOAD_NONLOCAL reads the module namespace only without a closure. */
+    if(nonlocal)
+        fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(has_closure), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals));
+    fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)dict);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&cell->index);
+    fails[nfails++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL | SLJIT_32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
+                                     (sljit_sw)offsetof(NameDict, capacity));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(NameDict, items));
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)sizeof(NameDict_KV));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+    fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(NameDict_KV, key),
+                                     SLJIT_IMM, (sljit_sw)(uintptr_t)name);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1),
+                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)), SLJIT_R0, 0);
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* failed = sljit_emit_label(c);
+    for(int i = 0; i < nfails; i++) {
+        if(fails[i] == NULL) return false;
+        sljit_set_label(fails[i], failed);
+    }
+    /* Nothing is live across this exit: the entry has not loaded anything yet. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)target);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_refresh_cells));
+    emit_guard_exit(out, sljit_emit_jump(c, SLJIT_JUMP), pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(done == NULL || failed == NULL || after == NULL) return false;
+    sljit_set_label(done, after);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/* LOAD_SLOT: the payload of global slot k, which must hold the expected type. */
+static bool emit_region_load_slot(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned k = inst->aux;
+    const py_Type type = (py_Type)inst->imm.u32;
+    if(inst->defs.count != 1 || inst->uses.count != 0 || k >= TINYJIT_REGION_MAX_GLOBALS ||
+       (type != tp_int && type != tp_float))
+        return false;
+    const JitLirOperand def = jit_lir_inst_defs(lir, inst)[0];
+    const sljit_s32 dst = lir_phys_reg(def);
+    if(dst < 0) return false;
+    const bool fpr = def.as.preg.bank == JIT_PHYS_FPR_SCRATCH;
+    if(type == tp_float && !fpr) return false;
+    const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
+                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, type));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, type), pc);
+    if(fpr) {
+        sljit_emit_fop1(c, type == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R0),
+                        value + (sljit_sw)offsetof(py_TValue, _f64));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _i64));
+    }
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/*
+ * STORE_SLOT: rebind global slot k. The module namespace is rescanned by the
+ * collector (PK_GC_RESCAN), so its slots need no write barrier.
+ */
+static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
+    _Static_assert(offsetof(py_TValue, type) == 0 && offsetof(py_TValue, _i64) == 8, "py_TValue header layout");
+    struct sljit_compiler* c = out->compiler;
+    const unsigned k = inst->aux;
+    const unsigned kind = inst->imm.u32 & 0xFFu;
+    if(k >= TINYJIT_REGION_MAX_GLOBALS || kind > 3u || inst->defs.count != 0 || inst->uses.count != (kind == 3u ? 0u : 1u))
+        return false;
+    const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
+                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)));
+    if(kind == 3u) {
+        const unsigned reg = inst->imm.u32 >> 8;
+        if(reg >= TINYJIT_MAX_REGS) return false;
+        for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(reg, i));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)i, SLJIT_R1, 0);
+        }
+        return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
+    sljit_s32 src;
+    sljit_sw srcw;
+    if(!lir_source(lir, jit_lir_inst_uses(lir, inst)[0], &src, &srcw)) return false;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), value, SLJIT_IMM,
+                   scalar_header_word(kind == 0u ? tp_int : kind == 1u ? tp_bool : tp_float));
+    if(kind == 2u) {
+        if(src == SLJIT_IMM) return false; /* F64 constants keep FPR definitions */
+        if(src & SLJIT_MEM) {
+            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, src, srcw);
+            src = SLJIT_FR0;
+            srcw = 0;
+        }
+        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _f64), src, srcw);
+    } else {
+        /* A bool's 0 or 1 fills the whole payload word, as in emit_store_bool(). */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _i64), src, srcw);
+    }
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* Exit stubs run with the guard's register assignment still intact. */
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
@@ -4389,6 +4683,12 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             } else if(inst->aux3 == (uint32_t)JIT_OP_FLOORDIV_F64 ||
                       inst->aux3 == (uint32_t)JIT_OP_MOD_F64) {
                 if(!emit_region_float_divmod(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_GLOBAL_SLOT) {
+                if(!emit_region_global_slot(out, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_LOAD_SLOT) {
+                if(!emit_region_load_slot(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_STORE_SLOT) {
+                if(!emit_region_store_slot(out, lir, inst)) return false;
             } else {
                 return false;
             }
@@ -10024,6 +10324,17 @@ static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
                 RegOpcode__name(RBC_OP(c11__getitem(RegBytecode, &code->code, pc))));
     }
     fflush(file);
+    /* TEMPORARY (JIT work 2026-12-11): the machine code, for objdump -b binary. */
+    const char* dump = getenv("TINYPY_JIT_CODEDUMP");
+    if(dump != NULL) {
+        char name[512];
+        snprintf(name, sizeof(name), "%s.%llx.bin", dump, (unsigned long long)(uintptr_t)executable);
+        FILE* out = fopen(name, "wb");
+        if(out != NULL) {
+            fwrite(executable, 1, size, out);
+            fclose(out);
+        }
+    }
 }
 
 static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* code,

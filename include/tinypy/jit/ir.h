@@ -239,6 +239,18 @@ typedef enum JitOpcode {
     JIT_OP_GUARDED_REG,
     JIT_OP_STORE_REG,
 
+    /* Module globals of an active native region, through slot pointers that
+     * every region entry resolves and checks. GLOBAL_SLOT: aux = slot index,
+     * imm = the global's bytecode PC (its name and namespace); exits unless the
+     * name still lives in that slot. LOAD_SLOT: aux = slot index, imm.u32 =
+     * exact runtime type (int may convert to F64), exits otherwise. STORE_SLOT:
+     * aux = slot index, imm.u32 low byte = int/bool/float/copy (0/1/2/3),
+     * remaining bits = copy source register. Rebinding an existing name never
+     * moves a slot, so the pointers stay valid until the region is left. */
+    JIT_OP_GLOBAL_SLOT,
+    JIT_OP_LOAD_SLOT,
+    JIT_OP_STORE_SLOT,
+
     JIT_OP__COUNT,
 } JitOpcode;
 
