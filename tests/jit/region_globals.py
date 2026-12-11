@@ -229,4 +229,111 @@ for _ in range(5):
     exec(source, second)
 assert first['total'] == 5000 and second['total'] == 10000
 
+# Globals kept in machine registers: every way out of the region writes them
+# back first (loop exit, fuel polls, guards, calls in the body, exceptions).
+acc = 0
+for k in range(50000):
+    acc += 3
+assert acc == 150000
+
+facc = 0.0
+for k in range(50000):
+    facc += 0.5
+assert facc == 25000.0
+
+flag = False
+for k in range(20000):
+    flag = k > 5
+assert flag is True
+
+seen = []
+
+
+def observe(k):
+    if k % 1000 == 0:
+        seen.append(acc)
+
+
+acc = 0
+for k in range(10000):
+    acc += 1
+    observe(k)
+assert seen == [1 + 1000 * m for m in range(10)]
+
+
+def bump(k):
+    global acc
+    if k % 7 == 0:
+        acc += 100
+
+
+acc = 0
+for k in range(7000):
+    acc += 1
+    bump(k)
+assert acc == 7000 + 100 * 1000
+
+
+def to_float(k):
+    global acc
+    if k == 4000:
+        acc = acc + 0.5
+
+
+acc = 0
+for k in range(8000):
+    acc += 1
+    to_float(k)
+assert acc == 8000.5
+
+
+def remove(k):
+    global acc
+    if k == 3000:
+        del acc
+
+
+acc = 0
+try:
+    for k in range(8000):
+        acc += 1
+        remove(k)
+    assert False
+except NameError:
+    pass
+assert k == 3001
+
+
+def accumulate(n):
+    global acc
+    for k in range(n):
+        acc += k
+        acc += 100 // (k - 500)
+
+
+acc = 0
+try:
+    accumulate(1000)
+    assert False
+except ZeroDivisionError:
+    pass
+assert acc == sum([k + 100 // (k - 500) for k in range(500)]) + 500
+
+# Nested loops writing globals in the inner one.
+outer_sum = 0
+inner_sum = 0
+for a in range(300):
+    for b in range(300):
+        inner_sum += b
+    outer_sum += a
+assert (outer_sum, inner_sum, a, b) == (44850, 300 * 44850, 299, 299)
+
+# A global written before it is read, of another type when the loop starts:
+# the entry check fails until an iteration has run in the interpreter.
+later = 'text'
+for k in range(20000):
+    later = k * 2
+    later = later + 1
+assert later == 39999
+
 print("region_globals ok")

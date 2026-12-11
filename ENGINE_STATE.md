@@ -318,16 +318,41 @@ through the shared inline caches: `for i in range(n): pass` cost ~50 instruction
 - Region members: loads of a global whose current value is an int or float (speculated type), and any
   store. The namespace comes from the site's cache, or for a site that never ran (a cold branch) from the
   one all other global caches of the code agree on. Global accesses count as work for `useful`.
-- Not covered yet: loops with calls in the body still drop regions without carried values (1b/2a); global
-  values are re-read and re-stored every iteration (no deferred global writes).
+Results of 1a (release JIT, 7 runs, vs the previous build): `loop_0` 18.1 -> 10.2 ms, `loop_0_if` 18.7 ->
+11.4, `loop_1` 36.4 -> 21.7, `loop_2` 40.6 -> 20.4, `loop_3` 110.3 -> 31.6.
 
-Results (release JIT, 7 runs, vs the previous build): `loop_0` 18.1 -> 10.2 ms, `loop_0_if` 18.7 -> 11.4,
-`loop_1` 36.4 -> 21.7, `loop_2` 40.6 -> 20.4, `loop_3` 110.3 -> 31.6 (PyPy: 5.5, 5.6, 45.3, 44.1, 61.7). Every
-other benchmark within noise, memory unchanged. What remains in `loop_0` is the range step itself
-(`ITER_NEXT` re-checks the iterator and keeps the counter in memory each iteration): whole-loop work.
-Tests: `tests/jit/region_globals.py` (retyping, deletion, rehash under a running loop, exceptions, more
-than 16 globals, closures, `exec` with other namespaces); also under `TINYPY_GC_STRESS=1` with
-`TINYPY_GC_EVACUATE=all`.
+**1b: globals in machine registers.** Each global of a region is a pseudo-register of the region state
+(index `nregs + k`), so the existing machinery applies to it unchanged: values stay SSA and writes are
+deferred (`pending`), loop headers get phis, the preheader checks hoisted values once, and every exit
+writes pending values back. Guard and poll exits do it through their resume states: `exit_regs` entries
+with `TINYJIT_EXIT_GLOBAL` name a slot instead of a register, and the stubs write them with
+`emit_value_write()`. Region-exit edges do it with `STORE_SLOT`. Only the leaves differ:
+`region_store`/`region_load` use `STORE_SLOT`/`LOAD_SLOT` (raw words included), globals always survive
+joins and are always observable at exits, and they never alias virtual objects.
+
+- `LOAD_GLOBAL` forwards the value the region holds, else reads the slot under the speculated type.
+  `STORE_GLOBAL` of a number stays pending. An int loop variable known only in memory is read once into
+  a value, so loop variables become deferred globals too. Anything else is copied to the slot at once.
+- Hoisting: a global read before written is checked once on entry. A global the loop writes with one
+  numeric type before reading it is also checked on entry (its value from earlier iterations) and carried
+  as one phi value; that is cheaper than raw words, and a failed check only costs one interpreted
+  iteration. "Written in the loop" counts every block up to the last backedge: blocks before a call (a
+  hole) reach the backedge through a side entry and are not `in_loop`.
+- Loops with calls in the body now form loop regions, because globals count as carried values. The call
+  exits the region (pending globals written back) and the side entry after it re-resolves the slots.
+  This roughly breaks even with islands (3M-iteration call loop: 17.0 ms before 1a, 13.7 with 1a, 14.2
+  with 1b). Inlining (2a) is what removes those exits.
+
+Results of 1b vs 1a: `loop_0` 10.0 -> 7.8 ms, `loop_0_if` 11.0 -> 7.8, `loop_1` 21.5 -> 15.6, `loop_2`
+20.5 -> 15.4, `loop_3` 31.9 -> 30.3. PyPy measures 5.5, 5.6, 45.3, 44.1 and 61.7 on these. Every other
+benchmark is within noise and memory is unchanged. What remains in `loop_0` is the range step itself:
+`ITER_NEXT` re-checks the iterator, keeps the counter in memory, and the loop variable is reloaded from
+`R[a + 1]`. That is whole-loop work (#4).
+
+Tests: `tests/jit/region_globals.py` covers retyping, deletion and rehash under a running loop,
+exceptions with pending global writes, calls that read, write, retype or delete a carried global, bools,
+floats, nested loops, failing entry checks, more than 16 globals, closures, and `exec` with other
+namespaces. It also passes under `TINYPY_GC_STRESS=1` with `TINYPY_GC_EVACUATE=all`.
 
 ## Interpreter regression from superinstructions, fixed (2026-12-11)
 

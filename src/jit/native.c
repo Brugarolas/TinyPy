@@ -1782,7 +1782,13 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
 #define TINYJIT_REGION_MAX_CODE 192
 #define TINYJIT_REGION_MAX_BLOCKS 64
 #define TINYJIT_REGION_MAX_GAP 24
-#define TINYJIT_REGION_SET_WORDS (TINYJIT_MAX_REGS / 64)
+/* Region state: the RegVM registers, then one pseudo-register per module
+ * global (index nregs + k for global slot k), so globals are hoisted, carried
+ * and written back at exits like registers. */
+#define TINYJIT_REGION_STATE (TINYJIT_MAX_REGS + TINYJIT_REGION_MAX_GLOBALS)
+#define TINYJIT_REGION_SET_WORDS ((TINYJIT_REGION_STATE + 63) / 64)
+/* exit_regs entry flag: the low byte is a global slot, not a register. */
+#define TINYJIT_EXIT_GLOBAL 0x800u
 #define TINYJIT_REGION_LOOP_FREQUENCY 8u
 /* Loop-carried registers (checked + raw words) left for raw carrying: the
  * allocator has 6 GPRs and 4 FPRs, and the body needs some for temporaries. */
@@ -1849,14 +1855,15 @@ typedef struct RegionBuild {
     JitBlockId side_mir[TINYJIT_REGION_MAX_BLOCKS];
     RegionReg* side_out[TINYJIT_REGION_MAX_BLOCKS];
     int side_count;
-    RegionReg st[TINYJIT_MAX_REGS];
-    RegionReg pre[TINYJIT_MAX_REGS];
-    uint8_t hoist[TINYJIT_MAX_REGS];  /* RT_INT/RT_FLOAT: checked once in the preheader */
-    uint8_t raw[TINYJIT_MAX_REGS];    /* RT_INT/RT_BOOL/RT_FLOAT: carried as raw words */
-    bool written[TINYJIT_MAX_REGS];   /* written somewhere in the region */
+    unsigned nstate;                  /* nregs + global_count */
+    RegionReg st[TINYJIT_REGION_STATE];
+    RegionReg pre[TINYJIT_REGION_STATE];
+    uint8_t hoist[TINYJIT_REGION_STATE];  /* RT_INT/RT_FLOAT: checked once in the preheader */
+    uint8_t raw[TINYJIT_REGION_STATE];    /* RT_INT/RT_BOOL/RT_FLOAT: carried as raw words */
+    bool written[TINYJIT_REGION_STATE];   /* written somewhere in the region */
     bool in_loop[TINYJIT_REGION_MAX_BLOCKS]; /* the block reaches a backedge */
     int loop_side_entries;            /* side entries into in_loop blocks */
-    bool excluded[TINYJIT_MAX_REGS];  /* never hoist or carry (a previous attempt conflicted) */
+    bool excluded[TINYJIT_REGION_STATE];  /* never hoist or carry (a previous attempt conflicted) */
     bool loop;
     /* Inner loops: a header block h > 0 is reached by backedges from blocks
      * up to inner_end[h]; the registers its loop writes are carried through
@@ -1868,9 +1875,9 @@ typedef struct RegionBuild {
     RegionReg* header_in[TINYJIT_REGION_MAX_BLOCKS]; /* state at an inner header */
     uint64_t inner_live[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS]; /* read before written in its loop */
     uint64_t block_def[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
-    uint8_t entry_type[TINYJIT_MAX_REGS]; /* RT_INT/RT_FLOAT a side entry may load the register as */
-    bool inner_excluded[TINYJIT_MAX_REGS];
-    bool phi_here[TINYJIT_MAX_REGS];  /* region_merge() made a phi for the register */
+    uint8_t entry_type[TINYJIT_REGION_STATE]; /* RT_INT/RT_FLOAT a side entry may load the register as */
+    bool inner_excluded[TINYJIT_REGION_STATE];
+    bool phi_here[TINYJIT_REGION_STATE];  /* region_merge() made a phi for the register */
     int inner_conflict;
     JitValueId dummy;
     JitValueId header_word[RT_RAW];   /* constant first words of int/float/bool values */
@@ -2161,7 +2168,6 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
         while(end < last && member[end - first]) {
             int targets[2];
             work |= kind[end] == TINYJIT_SITE_ISLAND || kind[end] == TINYJIT_SITE_FLOAT_ISLAND ||
-                    is_region_global(RBC_OP(c11__getitem(RegBytecode, &code->code, end))) ||
                     branch_targets(code, end, targets) != 0;
             end += instruction_width(code, end);
         }
@@ -2193,7 +2199,35 @@ static JitValueId region_value(const RegionReg* r) {
     return r->type == RT_FLOAT ? r->fval : r->ival;
 }
 
+/* State index `reg` is a module global's pseudo-register (slot reg - nregs). */
+static bool region_is_global(const RegionBuild* rb, unsigned reg) { return reg >= (unsigned)rb->code->nregs; }
+
+/* Values that outlive a block: locals and globals (temporaries die at joins). */
+static bool region_survives(const RegionBuild* rb, unsigned reg) {
+    return reg < (unsigned)rb->code->temp_base || region_is_global(rb, reg);
+}
+
+static bool region_alias(const RegionBuild* rb, unsigned reg) {
+    return !region_is_global(rb, reg) && reg_may_alias_virtual(rb->ea, reg);
+}
+
+/* STORE_SLOT of one value word (kind as in emit_value_write()). */
+static void region_store_slot(RegionBuild* rb, unsigned k, JitValueId value, unsigned kind) {
+    JitImmediate imm = {.u32 = kind};
+    jit_builder_emit(rb->builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), &value, 1, imm, k);
+}
+
 static void region_store(RegionBuild* rb, unsigned reg, const RegionReg* r) {
+    if(region_is_global(rb, reg)) {
+        const unsigned k = reg - (unsigned)rb->code->nregs;
+        if(r->type == RT_RAW) {
+            region_store_slot(rb, k, r->ival, 4u);
+            region_store_slot(rb, k, r->fval, r->raw == RT_FLOAT ? 6u : 5u);
+        } else {
+            region_store_slot(rb, k, region_value(r), r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u);
+        }
+        return;
+    }
     if(r->type == RT_RAW) {
         mir_store_register(rb->builder, r->ival, reg, 4u, 0);
         mir_store_register(rb->builder, r->fval, reg, r->raw == RT_FLOAT ? 6u : 5u, 0);
@@ -2217,30 +2251,32 @@ static void region_write(RegionBuild* rb, unsigned dst, JitValueId value, uint8_
     r->fval = type == RT_FLOAT ? value : JIT_INVALID_VALUE;
     r->pending = true;
     r->raw = RT_NONE;
-    if(reg_may_alias_virtual(rb->ea, dst)) region_flush(rb, dst);
+    if(region_alias(rb, dst)) region_flush(rb, dst);
 }
 
 static bool region_observable(const RegionBuild* rb, int pc, unsigned reg) {
-    return reg < rb->code->temp_base || temp_read_later(rb->code, rb->entry, pc, reg);
+    return region_survives(rb, reg) || temp_read_later(rb->code, rb->entry, pc, reg);
 }
 
 /* Resume state for an exit at `pc`: the pending writes the interpreter can observe there. */
 static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
-    JitValueId values[2 * TINYJIT_MAX_REGS];
-    uint16_t regs[2 * TINYJIT_MAX_REGS];
+    JitValueId values[2 * TINYJIT_REGION_STATE];
+    uint16_t regs[2 * TINYJIT_REGION_STATE];
     uint32_t count = 0;
-    for(unsigned reg = 0; reg < (unsigned)rb->code->nregs; reg++) {
+    const unsigned nregs = (unsigned)rb->code->nregs;
+    for(unsigned reg = 0; reg < rb->nstate; reg++) {
         const RegionReg* r = &st[reg];
         if(!r->pending || !region_observable(rb, pc, reg)) continue;
+        const unsigned at = reg < nregs ? reg : (reg - nregs) | TINYJIT_EXIT_GLOBAL;
         if(r->type == RT_RAW) {
             values[count] = r->ival;
-            regs[count++] = (uint16_t)(reg | (4u << 8));
+            regs[count++] = (uint16_t)(at | (4u << 8));
             values[count] = r->fval;
-            regs[count++] = (uint16_t)(reg | ((r->raw == RT_FLOAT ? 6u : 5u) << 8));
+            regs[count++] = (uint16_t)(at | ((r->raw == RT_FLOAT ? 6u : 5u) << 8));
             continue;
         }
         values[count] = region_value(r);
-        regs[count++] = (uint16_t)(reg | ((r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u) << 8));
+        regs[count++] = (uint16_t)(at | ((r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u) << 8));
     }
     if(count == 0) return JIT_INVALID_STATE;
     const JitStateId state = jit_region_add_state(rb->region, pc, values, count, NULL, 0);
@@ -2262,8 +2298,10 @@ static JitTypeInfo region_type(uint8_t type) {
 
 static JitValueId region_load(RegionBuild* rb, unsigned reg, uint32_t expected, uint8_t type, JitStateId state) {
     JitImmediate imm = {.u32 = expected};
-    const JitValueId value = jit_builder_emit_value(rb->builder, JIT_OP_GUARDED_REG, region_type(type),
-                                                    NULL, 0, imm, reg);
+    const bool global = region_is_global(rb, reg);
+    const JitValueId value = jit_builder_emit_value(rb->builder, global ? JIT_OP_LOAD_SLOT : JIT_OP_GUARDED_REG,
+                                                    region_type(type), NULL, 0, imm,
+                                                    global ? reg - (unsigned)rb->code->nregs : reg);
     region_def(rb, value)->resume_state = state;
     return value;
 }
@@ -2411,34 +2449,47 @@ static void region_global_slots(RegionBuild* rb, int pc) {
     }
 }
 
-/* LOAD_GLOBAL/LOAD_NONLOCAL (a numeric module global) and STORE_GLOBAL in place. */
+/*
+ * LOAD_GLOBAL/LOAD_NONLOCAL (a numeric module global) and STORE_GLOBAL: moves
+ * between a register and the global's pseudo-register. Stores of numbers stay
+ * pending (written back at exits); loads use the value the region holds, or
+ * read the slot under a type guard.
+ */
 static int region_global(RegionBuild* rb, int pc, RegBytecode word) {
-    const unsigned a = RBC_A(word);
+    const unsigned a = RBC_A(word), nregs = (unsigned)rb->code->nregs;
     const int k = region_global_slot(rb, pc);
-    if(k < 0 || a >= (unsigned)rb->code->nregs) return -1;
-    JitBuilder* builder = rb->builder;
-    if(RBC_OP(word) == RBC_STORE_GLOBAL) {
-        const RegionReg* r = &rb->st[a];
-        const JitValueId value = r->type == RT_RAW ? JIT_INVALID_VALUE : region_value(r);
-        if((r->type == RT_INT || r->type == RT_BOOL || r->type == RT_FLOAT) && value != JIT_INVALID_VALUE) {
-            JitImmediate kind = {.u32 = r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u};
-            jit_builder_emit(builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), &value, 1, kind, (uint32_t)k);
-        } else {
-            /* A value only in memory (or of any type): copy the register. */
-            region_flush(rb, a);
-            JitImmediate kind = {.u32 = 3u | (a << 8)};
-            jit_builder_emit(builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, kind, (uint32_t)k);
-        }
+    if(k < 0 || a >= nregs) return -1;
+    const unsigned g = nregs + (unsigned)k;
+    const bool store = RBC_OP(word) == RBC_STORE_GLOBAL;
+    const unsigned dst = store ? g : a, src = store ? a : g;
+    RegionReg* r = &rb->st[src];
+    if((r->type == RT_INT || r->type == RT_BOOL || r->type == RT_FLOAT) && region_value(r) != JIT_INVALID_VALUE) {
+        const RegionReg value = *r;
+        region_write(rb, dst, region_value(&value), value.type);
+        if(value.type == RT_INT) rb->st[dst].fval = value.fval;
         return 0;
     }
+    if(store) {
+        /* An int or float known only in memory (a loop variable): load it once. */
+        if(r->type == RT_INT || r->type == RT_FLOAT) {
+            const JitValueId value = r->type == RT_INT ? region_int(rb, a, pc) : region_exact_float(rb, a, pc);
+            region_write(rb, g, value, r->type);
+            return 0;
+        }
+        /* Any other value: copy the register into the slot now. */
+        region_flush(rb, a);
+        JitImmediate kind = {.u32 = 3u | (a << 8)};
+        jit_builder_emit(rb->builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, kind, (uint32_t)k);
+        if(rb->st[g].pending) rb->deferred++;
+        rb->st[g] = rb->st[a];
+        rb->st[g].pending = false;
+        return 0;
+    }
+    /* The slot's value, with the type it is speculated to have; another type
+     * resumes the interpreter at this load. */
     const uint8_t type = region_global_type(rb->code, rb->source, pc);
     if(type == RT_NONE) return -1;
-    /* Another type there resumes the interpreter at this load. */
-    const JitStateId state = region_state(rb, rb->st, pc);
-    JitImmediate expected = {.u32 = (uint32_t)(type == RT_FLOAT ? tp_float : tp_int)};
-    const JitValueId value = jit_builder_emit_value(builder, JIT_OP_LOAD_SLOT, region_type(type), NULL, 0, expected,
-                                                    (uint32_t)k);
-    region_def(rb, value)->resume_state = state;
+    const JitValueId value = type == RT_INT ? region_int(rb, g, pc) : region_exact_float(rb, g, pc);
     region_write(rb, a, value, type);
     return 0;
 }
@@ -2713,10 +2764,15 @@ static void region_choose_hoists(RegionBuild* rb) {
     memset(rb->in_loop, 0, sizeof(rb->in_loop));
     rb->loop_side_entries = 0;
     rb->hoisted = rb->carried = 0;
-    uint8_t need[TINYJIT_MAX_REGS] = {0}, wtype[TINYJIT_MAX_REGS] = {0};
-    bool iterator[TINYJIT_MAX_REGS] = {false};
+    const unsigned nstate = rb->nstate;
+    uint8_t need[TINYJIT_REGION_STATE] = {0}, wtype[TINYJIT_REGION_STATE] = {0};
+    bool iterator[TINYJIT_REGION_STATE] = {false};
     unsigned moves[TINYJIT_REGION_MAX_CODE][2];
     int move_count = 0;
+    /* STORE_GLOBAL: global <- register. Unlike register moves, an int loop
+     * variable is read into a value (region_global), so it keeps its type. */
+    unsigned stores[TINYJIT_REGION_MAX_CODE][2];
+    int store_count = 0;
     uint64_t use[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
     uint64_t def[TINYJIT_REGION_MAX_BLOCKS][TINYJIT_REGION_SET_WORDS];
     int succ[TINYJIT_REGION_MAX_BLOCKS][2];
@@ -2799,23 +2855,38 @@ static void region_choose_hoists(RegionBuild* rb) {
                         write_type = op == RBC_FOR_RANGE || op == RBC_FOR_ITER ? RT_INT : RT_CONFLICT;
                         if(a + 1u < nregs) iterator[a] = iterator[a + 1u] = true;
                         break;
-                    case RBC_STORE_GLOBAL:
+                    case RBC_STORE_GLOBAL: {
+                        const int k = region_global_slot(rb, pc);
                         reads[nreads++] = a; /* any value */
+                        if(k < 0) break;
+                        written = (int)nregs + k;
+                        write_type = RT_NONE; /* the source's type, resolved below */
+                        if(store_count < TINYJIT_REGION_MAX_CODE) {
+                            stores[store_count][0] = (unsigned)written;
+                            stores[store_count++][1] = a;
+                        }
                         break;
+                    }
                     default:
                         if(is_region_global_load(op)) {
+                            const int k = region_global_slot(rb, pc);
+                            const uint8_t type = region_global_type(code, rb->source, pc);
+                            if(k >= 0) {
+                                reads[nreads] = nregs + (unsigned)k;
+                                read_types[nreads++] = type;
+                            }
                             written = (int)a;
-                            write_type = region_global_type(code, rb->source, pc);
+                            write_type = type;
                         }
                         break;
                 }
             }
             for(int i = 0; i < nreads; i++) {
-                if(reads[i] >= nregs) continue;
+                if(reads[i] >= nstate) continue;
                 region_need(need, reads[i], read_types[i]);
                 if(!rset_test(def[b], reads[i])) rset_add(use[b], reads[i]);
             }
-            if(written >= 0 && (unsigned)written < nregs) {
+            if(written >= 0 && (unsigned)written < nstate) {
                 rset_add(def[b], (unsigned)written);
                 rb->written[written] = true;
                 if(write_type != RT_NONE) region_merge_type(wtype, (unsigned)written, write_type);
@@ -2876,12 +2947,18 @@ static void region_choose_hoists(RegionBuild* rb) {
     }
     for(int i = 0; i < move_count; i++)
         if(moves[i][0] < nregs && wtype[moves[i][0]] == RT_NONE) wtype[moves[i][0]] = RT_CONFLICT;
-    for(unsigned reg = 0; reg < nregs; reg++) {
+    /* Globals: a store keeps a numeric source's type; other sources are copied. */
+    for(int i = 0; i < store_count; i++) {
+        const unsigned g = stores[i][0], src = stores[i][1];
+        if(src >= nregs) continue;
+        if(!rb->written[src] || wtype[src] == RT_NONE) region_merge_type(wtype, g, RT_CONFLICT);
+        else region_merge_type(wtype, g, wtype[src]);
+    }
+    for(unsigned reg = 0; reg < nstate; reg++) {
         const uint8_t t = wtype[reg] == RT_INT || wtype[reg] == RT_FLOAT ? wtype[reg]
                           : wtype[reg] == RT_NONE && (need[reg] == RT_INT || need[reg] == RT_FLOAT) ? need[reg]
                                                                                                    : RT_NONE;
-        rb->entry_type[reg] = iterator[reg] || reg >= (unsigned)code->temp_base || reg_may_alias_virtual(rb->ea, reg)
-                                  ? RT_NONE : t;
+        rb->entry_type[reg] = iterator[reg] || !region_survives(rb, reg) || region_alias(rb, reg) ? RT_NONE : t;
     }
     if(!rb->loop) return;
     /* Checks are only worth hoisting for reads inside the loop: liveness over
@@ -2927,23 +3004,42 @@ static void region_choose_hoists(RegionBuild* rb) {
             }
         }
     }
+    int last_backedge = rb->first;
+    for(int pc = rb->first; pc < rb->last; pc += instruction_width(code, pc)) {
+        int targets[2];
+        const int count = rb->member[pc - rb->first] ? branch_targets(code, pc, targets) : 0;
+        for(int i = 0; i < count; i++)
+            if(targets[i] == rb->first) last_backedge = pc;
+    }
     unsigned gprs = 0, fprs = 0;
-    for(unsigned reg = 0; reg < nregs && reg < (unsigned)code->temp_base; reg++) {
-        if(rb->excluded[reg] || iterator[reg] || reg_may_alias_virtual(rb->ea, reg)) continue;
-        if(!rset_test(loop_live[0], reg)) continue;
-        if(need[reg] != RT_INT && need[reg] != RT_FLOAT) continue;
-        if(wtype[reg] != RT_NONE && wtype[reg] != need[reg]) continue;
-        rb->hoist[reg] = need[reg];
+    for(unsigned reg = 0; reg < nstate; reg++) {
+        if(!region_survives(rb, reg) || rb->excluded[reg] || iterator[reg] || region_alias(rb, reg)) continue;
+        uint8_t type = need[reg];
+        if(!rset_test(loop_live[0], reg)) {
+            /* A global the loop writes with one numeric type before reading it:
+             * checked to have that type on entry (its value from the iterations
+             * before) and carried as one value, cheaper than raw words. */
+            /* Written in the loop's span: blocks before a call (a hole) reach the
+             * backedge through a side entry, so they are not in_loop. */
+            bool loop_written = false;
+            for(int b = 0; b < rb->block_count && !loop_written; b++)
+                loop_written = rb->blocks[b].start <= last_backedge && rset_test(def[b], reg);
+            if(!region_is_global(rb, reg) || !loop_written) continue;
+            type = wtype[reg];
+        }
+        if(type != RT_INT && type != RT_FLOAT) continue;
+        if(wtype[reg] != RT_NONE && wtype[reg] != type) continue;
+        rb->hoist[reg] = type;
         rb->hoisted++;
-        if(need[reg] == RT_FLOAT) fprs++;
+        if(type == RT_FLOAT) fprs++;
         else gprs++;
     }
     /* A raw register holds two machine registers for the whole loop. It only
      * beats writing the local back on each backedge while the loop's values
      * and its body's temporaries still fit in registers. */
-    for(unsigned reg = 0; reg < nregs && reg < (unsigned)code->temp_base; reg++) {
-        if(rb->hoist[reg] != RT_NONE || rb->excluded[reg] || iterator[reg] || !rb->written[reg] ||
-           rset_test(loop_live[0], reg) || reg_may_alias_virtual(rb->ea, reg))
+    for(unsigned reg = 0; reg < nstate; reg++) {
+        if(!region_survives(rb, reg) || rb->hoist[reg] != RT_NONE || rb->excluded[reg] || iterator[reg] ||
+           !rb->written[reg] || rset_test(loop_live[0], reg) || region_alias(rb, reg))
             continue;
         if(wtype[reg] != RT_INT && wtype[reg] != RT_BOOL && wtype[reg] != RT_FLOAT) continue;
         const unsigned g = gprs + (wtype[reg] == RT_FLOAT ? 1u : 2u), f = fprs + (wtype[reg] == RT_FLOAT ? 1u : 0u);
@@ -2990,11 +3086,10 @@ static void region_merge(RegionBuild* rb, int b, int extra, const bool* memory_o
         outs[n] = rb->side_out[k];
         flush[n++] = NULL; /* nothing is pending at a side entry */
     }
-    const unsigned nregs = (unsigned)rb->code->nregs;
-    for(unsigned reg = 0; reg < nregs; reg++) {
+    for(unsigned reg = 0; reg < rb->nstate; reg++) {
         RegionReg* m = &rb->st[reg];
         *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
-        if(n == 0 || reg >= (unsigned)rb->code->temp_base) continue; /* temporaries die */
+        if(n == 0 || !region_survives(rb, reg)) continue; /* temporaries die */
         const RegionReg* f = &outs[0][reg];
         bool same_type = f->type != RT_NONE, valid = true, same_value = true, same_view = true, pending = false;
         for(int i = 0; i < n; i++) {
@@ -3057,12 +3152,12 @@ static const RegionPhi* region_phi_at(const RegionBuild* rb, int b, unsigned reg
  * without a value here, or that conflicted before, arrive in memory.
  */
 static bool region_enter_inner(RegionBuild* rb, int h) {
-    const unsigned nregs = (unsigned)rb->code->nregs;
+    const unsigned nstate = rb->nstate;
     const int extra = 2 * (rb->inner_end[h] - h + 1);
     region_merge(rb, h, extra, rb->inner_excluded);
     const uint32_t capacity = (uint32_t)(2 * h + rb->side_count + extra);
-    for(unsigned reg = 0; reg < nregs && reg < (unsigned)rb->code->temp_base; reg++) {
-        if(!rset_test(rb->inner_written[h], reg) || rb->inner_excluded[reg]) continue;
+    for(unsigned reg = 0; reg < nstate; reg++) {
+        if(!region_survives(rb, reg) || !rset_test(rb->inner_written[h], reg) || rb->inner_excluded[reg]) continue;
         RegionReg* m = &rb->st[reg];
         if(m->type == RT_RAW) {
             const JitValueId header = region_phi(rb, h, reg, PHI_RAW_HEADER, RT_INT, capacity);
@@ -3081,9 +3176,9 @@ static bool region_enter_inner(RegionBuild* rb, int h) {
             *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
         }
     }
-    rb->header_in[h] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
+    rb->header_in[h] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nstate);
     if(rb->header_in[h] == NULL) return false;
-    memcpy(rb->header_in[h], rb->st, sizeof(RegionReg) * nregs);
+    memcpy(rb->header_in[h], rb->st, sizeof(RegionReg) * nstate);
     return true;
 }
 
@@ -3099,14 +3194,14 @@ static bool region_same_state(const RegionReg* a, const RegionReg* b) {
  * register the header does not hold the same way is written on the edge.
  */
 static bool region_check_inner_backedges(RegionBuild* rb) {
-    const unsigned nregs = (unsigned)rb->code->nregs;
     for(int b = 0; b < rb->block_count; b++) {
         RegionBlock* blk = &rb->blocks[b];
         for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
             const int s = region_block_of(rb, blk->succ[slot]);
             if(s <= 0 || s > b || !rb->inner_header[s] || rb->blocks[s].start != blk->succ[slot]) continue;
             const RegionReg* in = rb->header_in[s];
-            for(unsigned reg = 0; reg < nregs && reg < (unsigned)rb->code->temp_base; reg++) {
+            for(unsigned reg = 0; reg < rb->nstate; reg++) {
+                if(!region_survives(rb, reg)) continue;
                 const RegionReg* r = &blk->out[reg];
                 bool has_phi = false;
                 for(uint8_t part = PHI_VALUE; part <= PHI_RAW_PAYLOAD; part++) {
@@ -3158,7 +3253,7 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
     const int target = blk->succ[slot];
     const int s = region_block_of(rb, target);
     const RegionReg* out = blk->out;
-    const unsigned nregs = (unsigned)rb->code->nregs;
+    const unsigned nstate = rb->nstate;
     const uint32_t frequency = region_frequency(rb, b);
     JitBuilder* builder = rb->builder;
     if(s > 0 && s <= b && rb->inner_header[s] && rb->blocks[s].start == target) {
@@ -3166,8 +3261,8 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         const JitBlockId edge = region_new_block(rb, b, frequency);
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
-        RegionReg carried[TINYJIT_MAX_REGS];
-        for(unsigned reg = 0; reg < nregs; reg++) {
+        RegionReg carried[TINYJIT_REGION_STATE];
+        for(unsigned reg = 0; reg < nstate; reg++) {
             carried[reg] = out[reg];
             if(!rset_test(blk->flush[slot], reg)) continue;
             region_store(rb, reg, &out[reg]);
@@ -3191,7 +3286,7 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         const JitBlockId edge = region_new_block(rb, b, frequency);
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
-        for(unsigned reg = 0; reg < nregs; reg++)
+        for(unsigned reg = 0; reg < nstate; reg++)
             if(rset_test(blk->flush[slot], reg)) region_store(rb, reg, &out[reg]);
         jit_builder_jump(builder, rb->blocks[s].mir);
         return edge;
@@ -3201,12 +3296,12 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         const JitBlockId edge = region_new_block(rb, b, frequency);
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
-        RegionReg carried[TINYJIT_MAX_REGS];
-        for(unsigned reg = 0; reg < nregs; reg++) {
+        RegionReg carried[TINYJIT_REGION_STATE];
+        for(unsigned reg = 0; reg < nstate; reg++) {
             carried[reg] = out[reg];
             if(!out[reg].pending || region_header_phi(rb, reg)) continue;
             carried[reg].pending = false;
-            if(reg < (unsigned)rb->code->temp_base) region_store(rb, reg, &out[reg]);
+            if(region_survives(rb, reg)) region_store(rb, reg, &out[reg]);
         }
         jit_builder_set_source(builder, rb->first, -1);
         const JitStateId state = region_state(rb, carried, rb->first);
@@ -3222,7 +3317,7 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
     const JitBlockId exit = region_new_block(rb, -2, 1u);
     jit_builder_set_block(builder, exit);
     jit_builder_set_source(builder, blk->branch_pc, -1);
-    for(unsigned reg = 0; reg < nregs; reg++)
+    for(unsigned reg = 0; reg < nstate; reg++)
         if(out[reg].pending && region_observable(rb, target, reg)) region_store(rb, reg, &out[reg]);
     JitImmediate zero = {0};
     jit_builder_emit(builder, JIT_OP_RETURN, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, zero,
@@ -3263,9 +3358,9 @@ static void region_reset(RegionBuild* rb) {
 /* Loads of the checked registers (and raw words of carried ones) entering at
  * `pc`. Side entries after the loop load nothing: values are read on demand. */
 static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw, bool checked) {
-    const unsigned nregs = (unsigned)rb->code->nregs;
+    const unsigned nstate = rb->nstate;
     jit_builder_set_source(rb->builder, pc, -1);
-    for(unsigned reg = 0; reg < nregs; reg++) {
+    for(unsigned reg = 0; reg < nstate; reg++) {
         out[reg] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
         if(checked && rb->hoist[reg] != RT_NONE) {
             /* Nothing is pending yet: a failed check resumes at the entry PC. */
@@ -3288,7 +3383,7 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
     int h = t;
     while(h >= 0 && h < rb->block_count && !rb->inner_header[h]) h++;
     if(t < 0 || h <= 0 || h >= rb->block_count) return;
-    for(unsigned reg = 0; reg < nregs; reg++) {
+    for(unsigned reg = 0; reg < nstate; reg++) {
         if(out[reg].type != RT_NONE || rb->entry_type[reg] == RT_NONE || rb->excluded[reg] ||
            rb->inner_excluded[reg] || !rset_test(rb->inner_live[h], reg))
             continue;
@@ -3310,7 +3405,6 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         jit_trace(NULL, "region pc=%d..%d: unsupported block structure", rb->first, rb->last);
         return false;
     }
-    region_choose_hoists(rb);
     rb->global_count = 0;
     for(int pc = rb->first; pc < rb->last; pc += instruction_width(rb->code, pc)) {
         if(!rb->member[pc - rb->first] || !is_region_global(RBC_OP(c11__getitem(RegBytecode, &rb->code->code, pc))))
@@ -3321,13 +3415,15 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             return false;
         }
     }
+    rb->nstate = (unsigned)rb->code->nregs + (unsigned)rb->global_count;
+    region_choose_hoists(rb);
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, rb->code, rb->first, rb->loop ? rb->first : -1);
     jit_region_enable_scratch(&region);
     JitBuilder builder;
     rb->region = &region;
     rb->builder = &builder;
-    const unsigned nregs = (unsigned)rb->code->nregs;
+    const unsigned nstate = rb->nstate;
     const uint32_t frequency = rb->loop ? TINYJIT_REGION_LOOP_FREQUENCY : 1u;
     const JitBlockId preheader = region_new_block(rb, -1, 1u);
     region.entry_block = preheader;
@@ -3352,7 +3448,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     jit_builder_jump(&builder, rb->blocks[0].mir);
     bool ok = true;
     for(int k = 0; k < rb->side_count && ok; k++) {
-        rb->side_out[k] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
+        rb->side_out[k] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nstate);
         if(rb->side_out[k] == NULL) {
             ok = false;
             break;
@@ -3368,9 +3464,9 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         jit_builder_set_block(&builder, blk->mir);
         jit_builder_set_source(&builder, blk->start, -1);
         if(b == 0) {
-            memcpy(rb->st, rb->pre, sizeof(RegionReg) * nregs);
+            memcpy(rb->st, rb->pre, sizeof(RegionReg) * nstate);
             const uint32_t capacity = (uint32_t)(2 * rb->block_count + 2);
-            for(unsigned reg = 0; rb->loop && reg < nregs; reg++) {
+            for(unsigned reg = 0; rb->loop && reg < nstate; reg++) {
                 if(region_hoist_phi(rb, reg)) {
                     const JitValueId phi = region_phi(rb, 0, reg, PHI_VALUE, rb->hoist[reg], capacity);
                     const bool pending = rb->written[reg]; /* unwritten registers match memory */
@@ -3409,19 +3505,19 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             blk->branch_pc = pc;
         }
         if(!ok) break;
-        blk->out = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nregs);
+        blk->out = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nstate);
         if(blk->out == NULL) {
             ok = false;
             break;
         }
-        memcpy(blk->out, rb->st, sizeof(RegionReg) * nregs);
+        memcpy(blk->out, rb->st, sizeof(RegionReg) * nstate);
     }
     /* Every value a backedge brings to a header phi must have the expected type. */
     for(int b = 0; ok && b < rb->block_count; b++) {
         const RegionBlock* blk = &rb->blocks[b];
         for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
             if(blk->succ[slot] != rb->first) continue;
-            for(unsigned reg = 0; reg < nregs; reg++) {
+            for(unsigned reg = 0; reg < nstate; reg++) {
                 const RegionReg* r = &blk->out[reg];
                 bool fits = true;
                 if(region_hoist_phi(rb, reg))
@@ -4175,39 +4271,64 @@ static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitL
     return true;
 }
 
-/* Write one deferred register from its allocated location. */
-static bool emit_deferred_write(TinyJitEmitter* out, const JitLirFunction* lir, JitLirOperand value,
-                                unsigned reg, unsigned kind) {
+/*
+ * Write a value from its allocated location into the py_TValue at [base + at]:
+ * kind 0 int, 1 bool, 2 float (header and payload); a value carried as raw
+ * words writes one word: 4 the first word, 5 a GPR payload, 6 an FPR payload.
+ */
+static bool emit_value_write(TinyJitEmitter* out, const JitLirFunction* lir, JitLirOperand value,
+                             sljit_s32 base, sljit_sw at, unsigned kind) {
+    _Static_assert(offsetof(py_TValue, type) == 0 && offsetof(py_TValue, _i64) == 8, "py_TValue header layout");
     struct sljit_compiler* c = out->compiler;
     sljit_s32 src;
     sljit_sw srcw;
-    if(reg >= TINYJIT_MAX_REGS || !lir_source(lir, value, &src, &srcw)) return false;
+    if(!lir_source(lir, value, &src, &srcw)) return false;
+    const sljit_sw payload = at + (sljit_sw)offsetof(py_TValue, _i64);
     switch(kind) {
-        case 0u: emit_store_int(c, reg, src, srcw); return true;
-        case 1u: emit_store_bool(c, reg, src, srcw); return true;
+        case 0u:
+        case 1u:
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(base), at, SLJIT_IMM,
+                           scalar_header_word(kind == 0u ? tp_int : tp_bool));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            if(kind == 1u) {
+                sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _bool), src, srcw);
+                return true;
+            }
+#endif
+            /* A bool's 0 or 1 fills the whole payload word (no partial store). */
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(base), payload, src, srcw);
+            return true;
         case 2u:
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(reg, 0),
-                           SLJIT_IMM, scalar_header_word(tp_float));
-            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
-                            field_offset(reg, offsetof(py_TValue, _f64)), src, srcw);
-            return true;
-        /* A register carried as raw words: first word, GPR payload, FPR payload. */
-        case 4u:
-        case 5u:
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0),
-                           field_offset(reg, kind == 4u ? 0 : offsetof(py_TValue, _i64)), src, srcw);
-            return true;
         case 6u:
+            if(src == SLJIT_IMM) return false; /* F64 constants keep FPR definitions */
+            if(kind == 2u)
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(base), at, SLJIT_IMM, scalar_header_word(tp_float));
             if(src & SLJIT_MEM) {
                 sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, src, srcw);
                 src = SLJIT_FR0;
                 srcw = 0;
             }
-            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0),
-                            field_offset(reg, offsetof(py_TValue, _f64)), src, srcw);
+            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _f64), src, srcw);
+            return true;
+        case 4u:
+        case 5u:
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(base), kind == 4u ? at : payload, src, srcw);
             return true;
         default: return false;
     }
+}
+
+/* Write one deferred register from its allocated location. */
+static bool emit_deferred_write(TinyJitEmitter* out, const JitLirFunction* lir, JitLirOperand value,
+                                unsigned reg, unsigned kind) {
+    if(reg >= TINYJIT_MAX_REGS) return false;
+    return emit_value_write(out, lir, value, SLJIT_S0, field_offset(reg, 0), kind);
+}
+
+/* R0 = run->global_slots[k] (the NameDict_KV of a region's global). */
+static void emit_global_slot_address(struct sljit_compiler* c, unsigned k) {
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
+                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)));
 }
 
 static void free_exit_stubs(TinyJitEmitter* out) {
@@ -4457,27 +4578,37 @@ static bool emit_region_global_slot(TinyJitEmitter* out, const JitLirInst* inst,
     return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
-/* LOAD_SLOT: the payload of global slot k, which must hold the expected type. */
+/*
+ * LOAD_SLOT: the payload of global slot k, which must hold the expected type
+ * (an int may convert to F64), or one of its raw words (TINYJIT_RAW_WORD0/1:
+ * a global carried raw, unchecked).
+ */
 static bool emit_region_load_slot(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const unsigned k = inst->aux;
-    const py_Type type = (py_Type)inst->imm.u32;
+    const uint32_t expected = inst->imm.u32;
+    const bool raw = expected == TINYJIT_RAW_WORD0 || expected == TINYJIT_RAW_WORD1;
     if(inst->defs.count != 1 || inst->uses.count != 0 || k >= TINYJIT_REGION_MAX_GLOBALS ||
-       (type != tp_int && type != tp_float))
+       (!raw && expected != (uint32_t)tp_int && expected != (uint32_t)tp_float))
         return false;
     const JitLirOperand def = jit_lir_inst_defs(lir, inst)[0];
     const sljit_s32 dst = lir_phys_reg(def);
     if(dst < 0) return false;
     const bool fpr = def.as.preg.bank == JIT_PHYS_FPR_SCRATCH;
-    if(type == tp_float && !fpr) return false;
+    if(expected == (uint32_t)tp_float && !fpr) return false;
     const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
-                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)));
+    emit_global_slot_address(c, k);
+    if(raw) {
+        const sljit_sw at = value + (expected == TINYJIT_RAW_WORD0 ? 0 : (sljit_sw)offsetof(py_TValue, _i64));
+        if(fpr) sljit_emit_fop1(c, SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R0), at);
+        else sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), at);
+        return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, type));
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, type), pc);
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)expected), pc);
     if(fpr) {
-        sljit_emit_fop1(c, type == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R0),
-                        value + (sljit_sw)offsetof(py_TValue, _f64));
+        sljit_emit_fop1(c, expected == (uint32_t)tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0,
+                        SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _f64));
     } else {
         sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _i64));
     }
@@ -4485,19 +4616,19 @@ static bool emit_region_load_slot(TinyJitEmitter* out, const JitLirFunction* lir
 }
 
 /*
- * STORE_SLOT: rebind global slot k. The module namespace is rescanned by the
- * collector (PK_GC_RESCAN), so its slots need no write barrier.
+ * STORE_SLOT: rebind global slot k (kinds of emit_value_write(), or 3: copy
+ * register imm >> 8). The module namespace is rescanned by the collector
+ * (PK_GC_RESCAN), so its slots need no write barrier.
  */
 static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
-    _Static_assert(offsetof(py_TValue, type) == 0 && offsetof(py_TValue, _i64) == 8, "py_TValue header layout");
     struct sljit_compiler* c = out->compiler;
     const unsigned k = inst->aux;
     const unsigned kind = inst->imm.u32 & 0xFFu;
-    if(k >= TINYJIT_REGION_MAX_GLOBALS || kind > 3u || inst->defs.count != 0 || inst->uses.count != (kind == 3u ? 0u : 1u))
+    if(k >= TINYJIT_REGION_MAX_GLOBALS || kind > 6u || inst->defs.count != 0 ||
+       inst->uses.count != (kind == 3u ? 0u : 1u))
         return false;
     const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
-                   RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)));
+    emit_global_slot_address(c, k);
     if(kind == 3u) {
         const unsigned reg = inst->imm.u32 >> 8;
         if(reg >= TINYJIT_MAX_REGS) return false;
@@ -4507,26 +4638,9 @@ static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* li
         }
         return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
     }
-    sljit_s32 src;
-    sljit_sw srcw;
-    if(!lir_source(lir, jit_lir_inst_uses(lir, inst)[0], &src, &srcw)) return false;
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), value, SLJIT_IMM,
-                   scalar_header_word(kind == 0u ? tp_int : kind == 1u ? tp_bool : tp_float));
-    if(kind == 2u) {
-        if(src == SLJIT_IMM) return false; /* F64 constants keep FPR definitions */
-        if(src & SLJIT_MEM) {
-            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, src, srcw);
-            src = SLJIT_FR0;
-            srcw = 0;
-        }
-        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _f64), src, srcw);
-    } else {
-        /* A bool's 0 or 1 fills the whole payload word, as in emit_store_bool(). */
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _i64), src, srcw);
-    }
-    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    return emit_value_write(out, lir, jit_lir_inst_uses(lir, inst)[0], SLJIT_R0, value, kind) &&
+           sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
-
 /* Exit stubs run with the guard's register assignment still intact. */
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
@@ -4539,7 +4653,16 @@ static bool emit_exit_stubs(TinyJitEmitter* out) {
         const uint16_t* regs = stub->island->exit_regs + stub->island->exit_offset[stub->state];
         if(!jump_list_bind((TinyJumpList*)&stub->jumps, sljit_emit_label(c))) return false;
         for(uint32_t k = 0; k < state->locals.count; k++) {
-            if(!emit_deferred_write(out, lir, values[k], regs[k] & 0xFFu, regs[k] >> 8)) return false;
+            const unsigned kind = (regs[k] >> 8) & 7u;
+            if(regs[k] & TINYJIT_EXIT_GLOBAL) {
+                /* A region global's pending value goes back to its slot. */
+                if((regs[k] & 0xFFu) >= TINYJIT_REGION_MAX_GLOBALS) return false;
+                emit_global_slot_address(c, regs[k] & 0xFFu);
+                if(!emit_value_write(out, lir, values[k], SLJIT_R0, (sljit_sw)offsetof(NameDict_KV, value), kind))
+                    return false;
+            } else if(!emit_deferred_write(out, lir, values[k], regs[k] & 0xFFu, kind)) {
+                return false;
+            }
         }
         remember(out, sljit_emit_jump(c, SLJIT_JUMP), stub->pc, true);
     }
