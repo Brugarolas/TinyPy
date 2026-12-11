@@ -570,6 +570,7 @@ void RegCode__ctor(RegCode* self) {
     self->temp_base = 0;
     self->max_call_window = 0;
     self->inplace_calls = NULL;
+    self->fusion = NULL;
     self->trivial_return = 0;
     self->quickened_count = 0;
     self->superinstruction_count = 0;
@@ -582,6 +583,7 @@ void RegCode__ctor(RegCode* self) {
 
 void RegCode__dtor(RegCode* self) {
     if(self->inplace_calls) py_free(self->inplace_calls);
+    if(self->fusion) py_free(self->fusion);
     c11_vector__dtor(&self->code);
     c11_vector__dtor(&self->source_ip);
     c11_vector__dtor(&self->runtime_sites);
@@ -1596,6 +1598,8 @@ static bool lower_impl(RegCode* out,
     out->max_call_window = 0;
     if(out->inplace_calls) py_free(out->inplace_calls);
     out->inplace_calls = NULL;
+    if(out->fusion) py_free(out->fusion);
+    out->fusion = NULL;
     out->trivial_return = 0;
 
     const int32_t n = co->codes.length;
@@ -2285,6 +2289,13 @@ static uint32_t specialize_static_fusions(RegCode* code) {
             }
         }
     }
+    /* Which instructions may form an interpreter superinstruction at run time. */
+    const int length = code->code.length;
+    if(code->fusion) py_free(code->fusion);
+    code->fusion = py_malloc((size_t)(length > 0 ? length : 1));
+    if(code->fusion == NULL) c11__abort("out of memory");
+    const RegBytecode* words = (const RegBytecode*)code->code.data;
+    for(int pc = 0; pc < length; pc++) code->fusion[pc] = reg_fusion_hint(words, length, pc);
     return count;
 }
 

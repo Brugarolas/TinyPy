@@ -298,6 +298,32 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Interpreter regression from superinstructions, fixed (2026-12-11)
+
+`c5fecac` ("More super-instructions") made the interpreter 8-21% slower on almost every benchmark
+(interpreter-only builds, bisected commit by commit from `bd1dec2`; JIT builds were unaffected): `dict_0`
+110 -> 126 ms, `dict_lookup` 53 -> 66 ms, `loop_3` 291 -> 346 ms, `function_0` 445 -> 525 ms. Two causes:
+
+- The handlers of `LOAD_GLOBAL`/`LOAD_NONLOCAL`/`LOAD_ATTR`/`LOAD_METHOD`/`LOAD_SUBSCR`, `ADD/SUB/MUL_I8`
+  and every in-place `FOR_*` looked for a fusible next instruction on every execution (pattern checks and
+  up to three `reg_slow_checks()`), also where no fusion could ever form.
+- Executing the fused second halves inside `reg_run` (`reg_exec_call` twice more, the commit stores, the
+  unpack path in four handlers) doubled its machine code, 30.7 -> 57 KB, and its stack spills,
+  1117 -> 2557: every instruction got slower, fused or not. The fused pairs themselves were slower than
+  two dispatches (`r = c.x + 1` 1.47x, `r += d[7]` 1.33x, `c.x = c.x + 1` 1.28x in isolation).
+
+Fix: the fused opcodes (`_CALL_IC`, `_OP_IC`, `_BRANCH_IC`, `_OP`, `_BRANCH`, `_I8_COMMIT`) run as their base
+instruction in the interpreter, whose handlers are those of `ac211ed` again; `FOR_UNPACK` steps any
+iterator on the shared path and unpacks out of line (`reg_for_unpack`), so `FOR_RANGE`/`LIST`/`TUPLE` stay
+small. Fusibility depends only on opcodes and registers, so it is decided once at preparation
+(`RegCode::fusion`, `reg_fusion_hint()` in `regfusion.h`); the JIT uses it where it relied on the
+interpreter rewriting cached loads into fused forms (attribute + arithmetic islands, method/global + call).
+`reg_run` is now 36 KB. Interpreter-only, against `HEAD`: `dict_lookup` 1.17x, `loop_3` 1.13x,
+`function_0` 1.12x, `dict_0` 1.10x, `dict_1` 1.09x; 2-8% short of `ac211ed` (features added since). JIT
+builds: all 39 benchmarks within noise (`dict_0` 105.0 vs 105.6 ms over 25 runs). Lesson: measure
+`reg_run`'s size (`nm`/`objdump`) when adding to the interpreter loop; superinstructions there must pay
+for their code.
+
 ## Parallel marking and evacuation, phase 5a (2026-12-11)
 
 - GC worker threads (`heap.c`, `PK_GC_PARALLEL`: threads enabled and GCC/Clang atomics; elsewhere serial),

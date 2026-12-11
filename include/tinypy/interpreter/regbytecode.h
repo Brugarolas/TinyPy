@@ -454,6 +454,8 @@ typedef struct RegCode {
     /* Indexed by compiler bytecode ip. The call consumes all live temporaries
      * at or above its window; an interpreted caller may lend this storage. */
     uint8_t* inplace_calls;
+    /* Indexed by register pc: REG_FUSE_* (regfusion.h), decided at preparation. */
+    uint8_t* fusion;
     /* Zero, or the instruction implementing a side-effect-free return. Kept
      * on the callee, not in an unrooted IC that can outlive the function. */
     RegBytecode trivial_return;

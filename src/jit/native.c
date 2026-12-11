@@ -42,6 +42,7 @@
 
 #include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/regbytecode.h"
+#include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regvm_slow.h"
@@ -3598,7 +3599,11 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                global_update_end(code, pc) == pc + 2 && !entry[pc + 1] &&
                kind[pc + 1] == TINYJIT_SITE_ISLAND)
                 last++;
-            if((op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_ATTR_OP_IC) &&
+            /* The interpreter no longer rewrites cached loads into their fused
+             * forms: RegCode::fusion says which ones may group with the next. */
+            const uint8_t fusion = code->fusion != NULL ? code->fusion[pc] : REG_FUSE_NONE;
+            const bool attr_op = op == RBC_LOAD_ATTR_OP_IC || (op == RBC_LOAD_ATTR_IC && fusion == REG_FUSE_OP);
+            if((op == RBC_LOAD_SUBSCR_OP || attr_op) &&
                pc + 1 < code->code.length && !entry[pc + 1] &&
                (kind[pc + 1] == TINYJIT_SITE_ISLAND ||
                 kind[pc + 1] == TINYJIT_SITE_FLOAT_ISLAND ||
@@ -3610,7 +3615,7 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                     (!is_arith_i8(RBC_OP(arithmetic)) && RBC_C(arithmetic) == result);
                 const bool attr_return = pc + 2 < code->code.length &&
                     RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_RETURN;
-                if(uses_result && (op == RBC_LOAD_ATTR_OP_IC ? attr_return
+                if(uses_result && (attr_op ? attr_return
                                    : is_subscript_arithmetic(RBC_OP(arithmetic)))) {
                     last++;
                     floating = kind[pc + 1] == TINYJIT_SITE_FLOAT_ISLAND;
@@ -3663,13 +3668,15 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                     intermediate_arithmetic = true;
                 }
             }
-            if(op == RBC_LOAD_METHOD_CALL_IC && pc + 1 < code->code.length && !entry[pc + 1] &&
+            if((op == RBC_LOAD_METHOD_CALL_IC || (op == RBC_LOAD_METHOD_IC && fusion == REG_FUSE_CALL)) &&
+               pc + 1 < code->code.length && !entry[pc + 1] &&
                (RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_CALL ||
                 RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_CALL_IC) &&
                kind[pc + 1] == TINYJIT_SITE_HELPER)
                 last++;
-            if((op == RBC_LOAD_GLOBAL_CALL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC) &&
-               pc + 2 < code->code.length && !entry[pc + 1] && !entry[pc + 2] &&
+            if((op == RBC_LOAD_GLOBAL_CALL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC ||
+                ((op == RBC_LOAD_GLOBAL_IC || op == RBC_LOAD_NONLOCAL_IC) && fusion == REG_FUSE_CALL)) &&
+               pc + 2 < code->code.length && !entry[pc + 2] && !entry[pc + 1] &&
                RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 1)) == RBC_LOAD_NIL &&
                (RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_CALL ||
                 RBC_OP(c11__getitem(RegBytecode, &code->code, pc + 2)) == RBC_CALL_IC) &&
