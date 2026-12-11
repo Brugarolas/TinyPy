@@ -425,6 +425,7 @@ static bool builtins_ord(int argc, py_Ref argv) {
 static bool builtins_id(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     if(argv->is_ptr) {
+        PyObject__pin(argv->_obj); /* the id is the address: it must stay */
         py_newint(py_retval(), (intptr_t)argv->_obj);
     } else {
         py_newnone(py_retval());

@@ -14,6 +14,19 @@ static bool pk_initialized;
 static bool pk_finalized;
 
 static VM pk_default_vm;
+
+/* VM has cache-line aligned members (the value stack): malloc only guarantees
+ * 16 bytes, so over-allocate and keep the original pointer just before it. */
+static VM* vm_alloc(void) {
+    const size_t align = _Alignof(VM);
+    char* raw = py_malloc(sizeof(VM) + align + sizeof(void*));
+    if(raw == NULL) c11__abort("out of memory");
+    uintptr_t start = ((uintptr_t)raw + sizeof(void*) + align - 1) & ~(uintptr_t)(align - 1);
+    ((void**)start)[-1] = raw;
+    return (VM*)start;
+}
+
+static void vm_free(VM* vm) { py_free(((void**)vm)[-1]); }
 static VM* pk_all_vm[16];
 static py_TValue _True, _False, _None, _NIL;
 static py_AppCallbacks pk_app_callbacks = {
@@ -75,7 +88,7 @@ void py_finalize() {
             // TODO: refactor VM__ctor and VM__dtor
             pk_current_vm = vm;
             VM__dtor(vm);
-            py_free(vm);
+            vm_free(vm);
         }
     }
     pk_current_vm = &pk_default_vm;
@@ -97,7 +110,7 @@ int py_currentvm() { return VM__index(pk_current_vm); }
 void py_switchvm(int index) {
     if(index < 0 || index >= 16) c11__abort("invalid vm index");
     if(!pk_all_vm[index]) {
-        pk_current_vm = pk_all_vm[index] = py_malloc(sizeof(VM));
+        pk_current_vm = pk_all_vm[index] = vm_alloc();
         memset(pk_current_vm, 0, sizeof(VM));
         VM__ctor(pk_all_vm[index]);
     } else {

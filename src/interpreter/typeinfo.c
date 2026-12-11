@@ -122,6 +122,12 @@ py_Type pk_newtype(const char* name,
     TypePointer* pointer = c11_vector__emplace(&pk_current_vm->types);
     pointer->ti = self;
     pointer->dtor = self->dtor;
+    /* Native types are rescanned unless audited (VM__ctor); Python classes add
+     * only shape-backed attributes, which are barriered. */
+    pointer->gc_barriered = is_python && base != 0 &&
+                            c11__getitem(TypePointer, &pk_current_vm->types, base).gc_barriered;
+    pointer->gc_movable = is_python && base != 0 &&
+                          c11__getitem(TypePointer, &pk_current_vm->types, base).gc_movable;
     return index;
 }
 
@@ -154,6 +160,10 @@ py_Type pk_newtypewithmode(py_Name name,
             TypePointer* pointer = c11__at(TypePointer, &pk_current_vm->types, index);
             pointer->ti = self;
             pointer->dtor = self->dtor;
+            pointer->gc_barriered = is_python && base != 0 &&
+                                    c11__getitem(TypePointer, &pk_current_vm->types, base).gc_barriered;
+            pointer->gc_movable = is_python && base != 0 &&
+                                  c11__getitem(TypePointer, &pk_current_vm->types, base).gc_movable;
             return index;
         }
     }

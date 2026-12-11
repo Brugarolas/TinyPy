@@ -298,6 +298,195 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Parallel marking and evacuation, phase 5a (2026-12-11)
+
+- GC worker threads (`heap.c`, `PK_GC_PARALLEL`: threads enabled and GCC/Clang atomics; elsewhere serial),
+  shared by every VM of the process (a collection that finds them busy traces alone), started on the first
+  parallel pass. `TINYPY_GC_THREADS=N` markers including the collecting thread (1: serial; default: the
+  processors, at most 8).
+- When to go parallel: the collecting thread traces alone (objects of a small pass are hot in its cache,
+  cold in the workers'; primes' minors got 2.5x slower in parallel) and continues in parallel when the last
+  pass of the same kind traced 256K values (`PK_GC_PARALLEL_HINT_WORK`, right after the roots), after 128K
+  values with 64 objects still queued, or at a container with more than 256K references. Workers join as
+  they wake up; nobody waits for one still asleep (`gc_par.markers` counts those that joined).
+- Work distribution: each marker drains its own stack (`pk__gc_drain`, vm.c); when others are idle it gives
+  them packets of up to 128 objects from its top (minor seeds travel as seed packets, so external-buffer
+  accounting stays exact). Containers above two chunks (2048 references) are scanned one chunk at a time:
+  the rest is offered as a range packet (list items, dict entries, slots) that takers halve.
+- Marking stays plain stores: two markers may both mark and trace an object (idempotent; counters and the
+  rescan list may rarely count it twice). An earlier version claimed every mark with a CAS on the header
+  and went out of line for every reference: the parallel path alone was 3.5x slower per object than the
+  serial one, and 2 threads were slower than 1. Line marks are written only when they change (neighbouring
+  markers share the table's cache line), which also helped the serial pass.
+- Evacuation needs a claim: the first header word (type, size, mark bits) is swapped to
+  `PK_GC_BUSY_TYPE`, the object copied, the forwarding address written, then type 0 published; markers that
+  meet a busy object wait for the forwarding address. Each marker copies with its own allocators; taking a
+  block from the shared lists takes a spinlock (`ImmixSpace::shared`). Whether an object may move depends
+  only on state fixed during marking, so every marker treats it the same way.
+- `TINYPY_GC_PARALLEL=eager` (testing): every pass with work goes parallel and waits for all workers.
+  `gc.stats()['parallel_marks']`, `tinypy.configmacros['PK_GC_PARALLEL']`. `tests/721_gc_parallel.py`
+  re-runs itself with 4 threads, eager, verified, moving everything or every young survivor; a forwarded
+  reference left unupdated in the parallel path made it fail. Suite passes in all three builds normally,
+  eager, and eager under EVACUATE=all / YOUNG_COPY=all with VERIFY and STRESS (716 times out there as
+  before).
+
+Mark time with 1/2/4/8 threads: gc_live_heap 44.5/27.1/19.4/13.3 ms, a shuffled 1M-object heap
+891/283/158/99 ms. Against phase 4 (5 runs): gc_live_heap 69.2 -> 37.9 ms (1.83x), ldtk_json 1.05x and
+97 -> 81 MB commit, the rest unchanged within noise.
+
+## Young copying, byte pacing and mark prefetch, phase 4 (2026-12-10)
+
+- Young copying (`young_copy_wanted`, `ImmixSpace__select_young`): any collection may move the young
+  survivors (mark state 0) out of the blocks taken since the last sweep (`ImmixBlock::evacuate` =
+  `IMMIX_EVACUATE_YOUNG`; old objects in those blocks stay). Same machinery as phase 3 (forwarding, iterator
+  fixups, conservative line pinning, `gc_movable`). In minor collections the line tables are valid (same
+  epoch), so small copies fill the holes of recyclable blocks (`ImmixSpace::evac_into_holes`): copying each
+  minor's few survivors into a free block of their own leaked a block per minor (vec reached 20 MB), since
+  the dead among them keep it from being free until a major. Remembered or rescanned old objects that are
+  untracked join the fixup pass. Memo dependencies follow forwarding addresses.
+- Copying only pays while few survive: it is on while the young survival of the last representative minor
+  (at least `PK_GC_YOUNG_BYTES / 8` of Immix allocation) is below 25% (`PK_GC_YOUNG_COPY_SURVIVAL`), and
+  starts off (startup builds long-lived data; `ldtk_json` copied 110k objects that all survived). vec copies
+  its one survivor per minor; primes (88% survival) stops after measuring.
+- Byte pacing: `gc_counter`/`gc_threshold` are bytes (`size_t`; native code compares machine words). A minor
+  every `PK_GC_YOUNG_BYTES` (2 MB, replaces `PK_GC_MIN_THRESHOLD`) or `rescan * 4 KB`; large objects count
+  their size. A major when the bytes promoted since the last one reach the live bytes it left times
+  `major_growth` (1..4: doubles while automatic majors find under 25% old garbage, back to 1 above 50%), or
+  the values it traced times 16 bytes, or 8 MB.
+- External accounting: container buffers live outside the heap. `c11_vector__reserve` growth and dict index
+  tables (`c11__vector_growth_hook`) count toward the next collection; marking adds the buffers of the lists
+  and dicts it traces (minor seeds excluded: they sit at the bottom of the mark stack, `PkGcMarker::seeds`) to
+  the promoted and live bytes. A loop building 16 MB temporary lists went from 8988 MB peak commit and zero
+  collections to 226 MB (and 1.45x faster: fewer page faults); `tests/720_gc_external.py` fails on phase 3.
+- Mark prefetch: list items, object slots and dict entries prefetch the object header 32 items ahead
+  (`PK_GC_PREFETCH_DISTANCE`). Measured on mark time: distance 8 -6%, 16 -12%, 32 -28% (gc_live_heap), 64 no
+  better; a shuffled 1M-object heap -7%. Prefetching the block's line-table entry as well did not help.
+- `TINYPY_GC_STRESS=N` now collects every N * 64 bytes; `gc.stats()['threshold']` is the allocation count
+  that surely reaches the threshold (bytes / 16); new keys `evacuated_objects`, `young_copied`.
+  `TINYPY_GC_YOUNG_COPY=0|1|all` (all: every collection copies every movable young survivor and poisons
+  the old copies). `tests/719_gc_young_copy.py` re-runs itself under `YOUNG_COPY=all VERIFY=1 STRESS=64`;
+  dropping the untracked fixup in minors made it fail at once. `901_array2d_extra1` no longer depends on the
+  threshold (it disables automatic collection while creating its garbage) and passes under stress.
+
+Against phase 3 (5 runs, medians): gc_live_heap 90.1 -> 68.4 ms (prefetch), comprehension_build 30.9 -> 13.3
+ms and 87 -> 21 MB commit, dumps_loads_pkl 151 -> 101 ms and 132 -> 20 MB, dumps_loads_json 27 -> 17.5 MB,
+primes/vec/ldtk_json and the rest unchanged within noise. Without the adaptive `major_growth`, primes paid
+a second full major (+23 ms) over its all-live trie once dict buffers counted.
+
+## Immix evacuation, phase 3 (2026-12-10)
+
+Major collections may move objects out of sparse blocks (opportunistic defragmentation):
+
+- Candidates (`ImmixSpace__select_evacuation`): recyclable blocks untouched since the last sweep and at
+  most half full, sparsest first, when their holes are at least 10% of the heap; budget up to a quarter of
+  the heap per collection (copies go to free blocks, growing if needed; each candidate frees at least twice
+  what its copies take).
+- Marking goes through references (`pk__mark_value` -> `pk__gc_mark_value`): an unmarked, evacuable object
+  in a candidate block is copied (`gc_evacuate`, which also fixes an inline shape storage's self pointer),
+  its old copy becomes type 0 plus the forwarding address, and the reference is updated; later references
+  follow the forwarding address. Iterators recompute their raw pointers into the container they hold in
+  slot 0 (`list_iterator::vec`, `tuple_iterator::p`, `DictIterator::dict`). Untracked objects are recorded
+  and, after marking, a fixup pass redirects their references without tracing them. Finalizer lists follow
+  forwarding addresses.
+- Movable (`TypePointer::gc_movable`, Python classes inherit it): instances, list, tuple, dict, slice,
+  range, boundmethod, star_wrapper and the list/tuple/dict/range iterators. Never moved: str/bytes (raw
+  `char*` everywhere in C), functions, types, modules, code (inline caches and native code embed their
+  addresses), rescanned and large objects, and `PK_GC_PINNED` objects: `hash()`/`id()` taken, or in
+  pickle's address-keyed memo. Code constants are int/float/str only, so native code never embeds a movable
+  object.
+- Conservative native roots: before marking, every word of the C stack (from a `setjmp` register spill up
+  to the thread's stack top, `stack_bounds.c`) that points into a candidate block pins its 128-byte line;
+  objects touching pinned lines stay. These words only pin, never keep objects alive (everything live is
+  already reachable precisely). No stack bounds: no evacuation.
+- Free blocks beyond what the next cycle needs are decommitted one by one (`MEM_DECOMMIT` / `madvise`,
+  tracked per chunk so their headers are never read) and recommitted on demand; whole empty chunks are
+  released as before.
+- Testing: `TINYPY_GC_EVACUATE=all` makes every collection major, moves every movable object and poisons
+  the freed lines; `TINYPY_GC_VERIFY=1` also reports references left pointing to moved objects;
+  `TINYPY_GC_EVACUATE=0` disables evacuation. `TINYPY_GC_TRACE=1` prints one line per collection (with
+  process commit). The suite passes under `EVACUATE=all VERIFY=1 STRESS=50` (`901_array2d_extra1` expects
+  one collection to report all its garbage; `716_gc_immix` is too slow there in debug/no-JIT builds).
+  `tests/718_gc_evacuation.py` re-runs itself in that mode. Removing the list-iterator fixup made a test
+  fail at once, as did removing a barrier in phase 2.
+
+A fragmented heap (200k objects, every fourth kept) goes from 50.7 MB to 15.9 MB committed after the second
+major (99,984 objects moved). On the benchmarks nothing is fragmented enough to evacuate: times and memory
+stay at phase 2 levels, except `ldtk_json`'s peak commit (84.6 MB base, 96.9 MB now; peak allocated bytes and
+touched pages are unchanged, it is mimalloc committing more arena pages when its early collection changes
+the interleaving of mallocs and frees).
+
+## Sticky Immix generations, phase 2 (2026-12-10)
+
+Minor collections keep the mark state: old (marked) objects stop tracing, and their lines keep the epoch.
+They start from the roots, the remembered set and the rescan list, mark and promote young survivors, and
+sweep only the blocks the allocators took since the last collection (`ImmixSpace__sweep_minor`). Major
+collections advance the state and epoch as before. No nursery space: young objects fill free lines.
+
+- Write barrier (`object.h`): a marked object of a barriered type gets `PK_GC_UNLOGGED`; the first
+  reference store clears it and appends the object to the remembered set (`pk__gc_remember`). Scalar
+  stores skip it (`PyObject__write_barrier_value`), so numeric arrays are never logged. Barriers: `py_setslot`,
+  list mutators (`PyList.c`), `Dict__set` (after probing, which may run Python and collect),
+  `ShapeStorage__set`, the interpreter's list-store and attribute-store fast paths, and native code:
+  `emit_store_attr`, `emit_list_append`, `emit_dict_add`, the list store of `emit_list_subscr` and the
+  inliner's attribute/list stores. JIT barriers are inline (no call, two registers); a full buffer sets
+  `rs_overflow` and the next collection becomes major.
+- Types without audited barriers (`TypePointer::gc_barriered` false: dict-slotted objects such as modules
+  and types, generators, exceptions, native module types) get `PK_GC_RESCAN`: old ones join
+  `marker.rescan` and every minor traces them again. Python classes inherit the flag from their base;
+  `ManagedHeap__init_barriered_types` lists the audited core types.
+- Pacing: a minor after `max(20000, 64 * rescanned)` allocations; a major once objects promoted since the
+  last one reach `max(live after it, its mark work / 2)`. Free blocks kept after a major are sized by
+  bytes allocated per object times the next threshold.
+- `TINYPY_GC_VERIFY=1`: after each minor, a side-table traversal checks that every reachable object is
+  marked and aborts naming the unmarked object and its referrer (a missing barrier). `TINYPY_GC_STRESS=N`
+  collects every N allocations. The suite passes with both (`901_array2d_extra1` excepted: it expects one
+  collection to report all its garbage). `tests/717_gc_generational.py` re-runs itself in a child with both.
+- `ValueStack::begin` is now 64-byte aligned (extra VMs use an aligned allocation): growing `ManagedHeap`
+  had shifted frame registers across cache lines and cost `list_sroa`/`escape_partial` 7%.
+
+Against `HEAD` + SROA fix (7 runs): `gc_live_heap` 148 -> 88 ms, `vec` 533 -> 484 ms, `primes` 627 -> 609 ms
+(GC 50 -> ~45 ms; 140 ms before scalar stores skipped the barrier and minors swept only used blocks),
+`fib` 50 -> 45 ms; `ldtk_json` 55 -> 58 ms (an early major while the heap grows from nothing); the rest
+within noise. Committed memory stays at phase 1 levels (small scripts 19.4 -> 12.1 MB).
+
+## Immix heap, phase 1 of Sticky Immix (2026-12-10)
+
+`src/interpreter/immix.c` (`immix.h`, geometry in `immix_layout.h`) replaces the size-class pools and the
+nursery vector (`objectpool.c`, deleted). Objects up to 2040 bytes are bump-allocated into the free lines of
+32 KB blocks (128 B lines, 3 header lines); medium objects that miss the current hole use an overflow
+allocator on free blocks; larger objects stay in the malloc'd large object space. Blocks come from the OS
+in 512 KB chunks (VirtualAlloc/mmap); whole free chunks are returned after a collection, keeping as many
+free blocks as the last cycle consumed (without that hysteresis `vec` re-faulted every cycle).
+
+- Header: `size_8b` is the exact size in 8-byte units; `gc_marked` holds a 2-bit mark state (1..3,
+  cycling, new objects 0) so marks are never cleared, plus UNTRACKED, LARGE and FINALIZE bits.
+- Marking (`object.h`): `pk__mark_value` sets the state and the line marks (byte epoch per line, at the
+  start of the block). The state and epoch travel in `PkGcMarker`, whose first member is the mark stack
+  every marking function already receives.
+- Sweep: only the line tables (live lines normalized, dead ones reset to 0) and the finalizer lists. Dead
+  objects are not visited; objects owning native resources (type dtor, NameDict, or a shape storage that
+  left its inline block, hooked in `ShapeStorage__set`) are registered and finalized when dead.
+- Every collection is full for now (`gc.collect_minor()` included); the freed count is derived from the
+  population (`live before + allocated - marked`). The GC debug callback keeps its per-type report through
+  a census enabled only while a callback is installed (a mark-only pass with the third mark state).
+- `TINYPY_GC_STATS=1` prints collection times, live objects and committed memory at exit.
+
+Measured against `HEAD` plus the SROA fix below (same binary otherwise, 5-11 runs, medians):
+`gc_live_heap` 172 -> 95 ms, `vec` 544 -> 479 ms, `primes` 662 -> 643 ms, the rest within noise.
+Committed memory drops almost everywhere (small scripts 19.4 -> 11.9 MB, `vec` 43.5 -> 14.4 MB,
+`dumps_loads_json` 41.5 -> 20.6 MB, `loop_4` 372 -> 293 MB); peak working set is 2-3% higher only in
+`primes` and `dumps_loads_pkl` (no evacuation yet). Tests: `tests/716_gc_immix.py`.
+
+Found on the way: since `c5fecac` (fused subscript superinstructions) escape analysis rejected
+`LOAD_SUBSCR_OP`/`LOAD_SUBSCR_BRANCH` reads of virtual lists/tuples, so `list_sroa` (13.8 -> 46 ms) and
+`escape_partial` lost scalar replacement. `escape.c` now accepts them (with virtuals the JIT emits the
+fused follower separately); `tests/jit/sroa_fused_subscript.py` checks the semantics and, through a child
+process with `TINYPY_JIT_STATS=1`, that the allocation is really replaced.
+
+Next phases: 2) sticky marks + write barrier (minor collections from the remembered set), 3) conservative
+stack roots, pinning, non-moving space, stable identity hash, evacuation, 4) young copying, byte pacing,
+prefetch, 5) parallel and concurrent marking.
+
 ## Automatic memoization of pure functions (2026-12-09)
 
 `src/interpreter/memo.c` (design in `include/tinypy/interpreter/memo.h`) ports Napalm's AutoMemoization.

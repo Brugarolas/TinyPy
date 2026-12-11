@@ -33,6 +33,12 @@ typedef struct WatchdogInfo {
 typedef struct TypePointer {
     py_TypeInfo* ti;
     py_Dtor dtor;
+    /* Every store into its instances' references goes through the write
+     * barrier (heap.h). Otherwise old instances are rescanned by every minor
+     * collection. Python classes inherit it from their base. */
+    bool gc_barriered;
+    /* Evacuation may move its instances (heap.c). Python classes inherit it. */
+    bool gc_movable;
 } TypePointer;
 
 struct RegJitHooks;

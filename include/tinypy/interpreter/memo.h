@@ -10,7 +10,7 @@
  *    iteration, immutable tuples/subscripts/unpacking, asserts, and calls of
  *    values it reads from globals. No attribute access, no global/subscript
  *    stores, no mutable containers, no closures, no try/with/yield/import.
- *  - a memoization candidate: pure, 1 or 2 parameters (no *args/**kwargs,
+ *  - a memoization candidate: pure, 1 or 2 parameters (no *args or **kwargs,
  *    immutable defaults), and worth a lookup: it calls something or loops.
  *
  * Globals are checked at runtime, when a candidate is first called and again

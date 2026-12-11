@@ -30,6 +30,7 @@ py_Ref py_list_getitem(py_Ref self, int i) {
 
 void py_list_setitem(py_Ref self, int i, py_Ref val) {
     List* ud = py_touserdata(self);
+    PyObject__write_barrier_value(self->_obj, val);
     c11__setitem(py_TValue, ud, i, *val);
 }
 
@@ -52,11 +53,14 @@ void py_list_swap(py_Ref self, int i, int j) {
 
 void py_list_append(py_Ref self, py_Ref val) {
     List* ud = py_touserdata(self);
+    PyObject__write_barrier_value(self->_obj, val);
     c11_vector__push(py_TValue, ud, *val);
 }
 
 py_ItemRef py_list_emplace(py_Ref self) {
     List* ud = py_touserdata(self);
+    /* The caller stores into the new item. */
+    PyObject__write_barrier(self->_obj);
     c11_vector__emplace(ud);
     return &c11_vector__back(py_TValue, ud);
 }
@@ -68,6 +72,7 @@ void py_list_clear(py_Ref self) {
 
 void py_list_insert(py_Ref self, int i, py_Ref val) {
     List* ud = py_touserdata(self);
+    PyObject__write_barrier_value(self->_obj, val);
     c11_vector__insert(py_TValue, ud, i, *val);
 }
 
@@ -160,6 +165,7 @@ bool pk_list__setitem__(int argc, py_Ref argv) {
     List* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
     if(!pk__normalize_index(&index, self->length)) return false;
+    PyObject__write_barrier_value(py_arg(0)->_obj, py_arg(2));
     c11__setitem(py_TValue, self, index, *py_arg(2));
     py_newnone(py_retval());
     return true;
@@ -264,6 +270,7 @@ static bool list_extend(int argc, py_Ref argv) {
     py_TValue* p;
     int length = pk_arrayview(py_arg(1), &p);
     if(length >= 0) {
+        PyObject__write_barrier(py_arg(0)->_obj);
         c11_vector__extend(self, p, length);
     } else {
         // get iterator
@@ -275,6 +282,8 @@ static bool list_extend(int argc, py_Ref argv) {
             if (res == 0) break;
             if (res == -1) return false;
             assert(res == 1);
+            /* py_next may have collected: log the list again if needed. */
+            PyObject__write_barrier_value(py_arg(0)->_obj, py_retval());
             c11_vector__push(py_TValue, self, *py_retval());
         }
         py_pop();
@@ -379,6 +388,7 @@ static bool list_insert(int argc, py_Ref argv) {
     if(index < 0) index += self->length;
     if(index < 0) index = 0;
     if(index > self->length) index = self->length;
+    PyObject__write_barrier_value(py_arg(0)->_obj, py_arg(2));
     c11_vector__insert(py_TValue, self, index, *py_arg(2));
     py_newnone(py_retval());
     return true;

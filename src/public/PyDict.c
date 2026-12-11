@@ -46,6 +46,7 @@ static bool Dict__try_alloc_indices(Dict* self, uint32_t capacity) {
     size_t indices_size = (size_t)capacity * (is_short ? sizeof(uint16_t) : sizeof(uint32_t));
     void* indices = py_malloc(indices_size);
     if(indices == NULL) return false;
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
     self->capacity = capacity;
     self->index_is_short = is_short;
     self->null_index_value = is_short ? UINT16_MAX : UINT32_MAX;
@@ -237,11 +238,14 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
         Dict__set_index(self, idx, i);
     }
 }
-static bool Dict__set(Dict* self, py_TValue* key, py_TValue* val) {
+/* owner is the dict object: probing may run Python (__hash__/__eq__) and a
+ * collection, so the write barrier comes after it, right before the store. */
+static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val) {
     uint64_t hash;
     uint32_t idx;
     DictEntry* entry;
     if(!Dict__probe(self, key, &hash, &idx, &entry)) return false;
+    if(key->is_ptr || val->is_ptr) PyObject__write_barrier(owner);
     if(entry) {
         // update existing entry
         entry->val = *val;
@@ -351,7 +355,7 @@ static bool dict__init__(int argc, py_Ref argv) {
         }
         py_Ref key = py_tuple_getitem(tuple, 0);
         py_Ref val = py_tuple_getitem(tuple, 1);
-        if(!Dict__set(self, key, val)) return false;
+        if(!Dict__set(argv->_obj, self, key, val)) return false;
     }
     py_newnone(py_retval());
     return true;
@@ -375,7 +379,7 @@ bool pk_dict__getitem__(int argc, py_Ref argv) {
 bool pk_dict__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     Dict* self = py_touserdata(argv);
-    bool ok = Dict__set(self, py_arg(1), py_arg(2));
+    bool ok = Dict__set(argv->_obj, self, py_arg(1), py_arg(2));
     if(ok) py_newnone(py_retval());
     return ok;
 }
@@ -501,6 +505,8 @@ static bool dict_copy(int argc, py_Ref argv) {
     size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
                                                : self->capacity * sizeof(uint32_t);
     new_dict->indices = py_malloc(indices_size);
+    if(new_dict->indices == NULL) c11__abort("dict index allocation failed");
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
     memcpy(new_dict->indices, self->indices, indices_size);
     return true;
 }
@@ -513,7 +519,7 @@ static bool dict_update(int argc, py_Ref argv) {
     for(int i = 0; i < other->entries.length; i++) {
         DictEntry* entry = c11__at(DictEntry, &other->entries, i);
         if(py_isnil(&entry->key)) continue;
-        if(!Dict__set(self, &entry->key, &entry->val)) return false;
+        if(!Dict__set(argv->_obj, self, &entry->key, &entry->val)) return false;
     }
     py_newnone(py_retval());
     return true;
@@ -691,7 +697,7 @@ int py_dict_getitem(py_Ref self, py_Ref key) {
 bool py_dict_setitem(py_Ref self, py_Ref key, py_Ref val) {
     assert(py_isdict(self));
     Dict* ud = py_touserdata(self);
-    return Dict__set(ud, key, val);
+    return Dict__set(self->_obj, ud, key, val);
 }
 
 int py_dict_delitem(py_Ref self, py_Ref key) {

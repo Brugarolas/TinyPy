@@ -31,9 +31,9 @@
 #define PK_ENABLE_CUSTOM_SNAME      0                
 #endif
 
-// GC min threshold
-#ifndef PK_GC_MIN_THRESHOLD         // can be overridden by cmake
-    #define PK_GC_MIN_THRESHOLD     20000
+// Bytes allocated between two (minor) collections, at least
+#ifndef PK_GC_YOUNG_BYTES           // can be overridden by cmake
+    #define PK_GC_YOUNG_BYTES       (2 << 20)
 #endif
 
 // This is the maximum size of the value stack in py_TValue units
@@ -74,4 +74,14 @@
     #define PK_THREAD_LOCAL _Thread_local
 #else
     #define PK_THREAD_LOCAL
+#endif
+
+/* Parallel garbage collection: GC worker threads (heap.c), with GCC/Clang
+ * atomic builtins on object headers. Elsewhere collections are serial. */
+#ifndef PK_GC_PARALLEL
+    #if PK_ENABLE_THREADS && (defined(__GNUC__) || defined(__clang__))
+        #define PK_GC_PARALLEL 1
+    #else
+        #define PK_GC_PARALLEL 0
+    #endif
 #endif

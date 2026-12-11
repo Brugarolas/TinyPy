@@ -27,12 +27,16 @@ c11_vector c11_vector__copy(const c11_vector* self) {
     return retval;
 }
 
+void (*c11__vector_growth_hook)(size_t bytes) = NULL;
+
 void c11_vector__reserve(c11_vector* self, int capacity) {
     if(capacity < 4) capacity = 4;
     if(capacity <= self->capacity) return;
     // self->elem_size * capacity may overflow
     self->data = py_realloc(self->data, (size_t)self->elem_size * (size_t)capacity);
     if(self->data == NULL) c11__abort("c11_vector__reserve(): out of memory");
+    if(c11__vector_growth_hook != NULL)
+        c11__vector_growth_hook((size_t)self->elem_size * (size_t)(capacity - self->capacity));
     self->capacity = capacity;
 }
 

@@ -104,14 +104,11 @@ assert len(data) == 9
 # ====c11_chunked_array2d__mark
 import gc
 
+gc_reports = []
+
 def gc_collect_callback(statue, msg):
     if statue == 'stop':
-        for line in msg.split('\n'):
-            print(line)
-            if "5290" in line and "str" in line:
-                return
-        print(msg)
-        raise AssertionError("Expected GC output not found")
+        gc_reports.append(msg)
 
 gc.collect()
 gc.setup_debug_callback(gc_collect_callback)
@@ -122,8 +119,22 @@ def create_garbage():
         for y in range(230):
             data[vec2i(x, y)] = "garbage"*100
             
+# No automatic collection in between: the one below must find all 5290.
+gc.disable()
 create_garbage()
+gc.enable()
 gc.collect()
+gc.setup_debug_callback(None)
+# The collection pending since gc.enable() may be the one that finds them.
+found = False
+for report in gc_reports:
+    for line in report.split('\n'):
+        if "5290" in line and "str" in line:
+            found = True
+if not found:
+    for report in gc_reports:
+        print(report)
+assert found, "Expected GC output not found"
 
 
 # ====chunked_array2d_view_chunks

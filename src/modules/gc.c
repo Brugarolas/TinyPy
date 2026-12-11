@@ -50,7 +50,7 @@ static bool gc_collect_hint(int argc, py_Ref argv) {
 static bool gc_setup_debug_callback(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     ManagedHeap* heap = &pk_current_vm->heap;
-    heap->debug_callback = *argv;
+    ManagedHeap__set_debug_callback(heap, argv);
     py_newnone(py_retval());
     return true;
 }
@@ -69,10 +69,18 @@ static bool gc_stats(int argc, py_Ref argv) {
     GC_STAT("minor_collections", heap->total_minor_collections);
     GC_STAT("major_collections", heap->total_major_collections);
     GC_STAT("objects_freed", heap->total_objects_freed);
-    GC_STAT("nursery_small", heap->small_objects.nursery.length);
-    GC_STAT("tenured_small", heap->small_objects.old_objects.length);
+    GC_STAT("live_objects", heap->live_objects);
+    GC_STAT("immix_blocks", heap->immix.block_count);
+    GC_STAT("immix_free_blocks", heap->immix.free_count);
+    GC_STAT("immix_recyclable_blocks", heap->immix.recyclable_count);
+    GC_STAT("finalizable_objects", heap->young_finalizers.length + heap->old_finalizers.length);
     GC_STAT("large_objects", heap->large_objects.length);
-    GC_STAT("threshold", heap->gc_threshold);
+    /* Allocations that surely trigger a collection (the threshold is in bytes). */
+    GC_STAT("threshold", ManagedHeap__threshold_allocations(heap));
+    GC_STAT("evacuated_objects", heap->total_evacuated_objects);
+    GC_STAT("young_copied", heap->total_young_copied);
+    /* Marking passes that continued with GC worker threads. */
+    GC_STAT("parallel_marks", heap->total_parallel_marks);
 #undef GC_STAT
     return true;
 }
@@ -83,7 +91,7 @@ static bool gc_is_tracked(int argc, py_Ref argv) {
         py_newbool(py_retval(), false);
         return true;
     }
-    bool res = !(argv->_obj->gc_marked & 0b10);
+    bool res = !(argv->_obj->gc_marked & PK_GC_UNTRACKED);
     py_newbool(py_retval(), res);
     return true;
 }

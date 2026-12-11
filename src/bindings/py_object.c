@@ -19,6 +19,8 @@ bool pk__object_new(int argc, py_Ref argv) {
 static bool object__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     assert(argv->is_ptr);
+    /* The hash is the address: the object must never move from now on. */
+    PyObject__pin(argv->_obj);
     py_newint(py_retval(), (py_i64)pk_hash_uint64((uint64_t)(uintptr_t)argv->_obj));
     return true;
 }

@@ -4278,9 +4278,9 @@ static bool emit_mir_inline_guard(TinyJitEmitter* out, const TinyJitIsland* isla
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                        offsetof(VM, trace_info.func), SLJIT_IMM, 0), pc);
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
@@ -4926,8 +4926,49 @@ static void emit_load_value(struct sljit_compiler* c, unsigned dst, sljit_s32 sr
     }
 }
 
-/* Copy RegVM register `src` to [dst + offset], via R0. */
-static void emit_store_value(struct sljit_compiler* c, sljit_s32 dst, sljit_sw offset, unsigned src) {
+/*
+ * Write barrier (object.h) for the heap object whose address is in `obj`, to
+ * be emitted before a reference store into it: when it is UNLOGGED, clear the
+ * bit and append it to this VM's remembered set. No call: a full buffer only
+ * sets rs_overflow, which turns the next collection into a major one. Uses
+ * `tmp`; `obj` is preserved.
+ */
+static void emit_write_barrier(struct sljit_compiler* c, sljit_s32 obj, sljit_s32 tmp) {
+    ManagedHeap* heap = &pk_current_vm->heap;
+    const sljit_sw marks = (sljit_sw)offsetof(PyObject, gc_marked);
+    sljit_emit_op1(c, SLJIT_MOV_U8, tmp, 0, SLJIT_MEM1(obj), marks);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, tmp, 0, SLJIT_IMM, PK_GC_UNLOGGED);
+    struct sljit_jump* clean = sljit_emit_jump(c, SLJIT_ZERO);
+    sljit_emit_op2(c, SLJIT_AND, tmp, 0, tmp, 0, SLJIT_IMM, (sljit_sw)(uint8_t)~PK_GC_UNLOGGED);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(obj), marks, tmp, 0);
+    sljit_emit_op1(c, SLJIT_MOV, tmp, 0, SLJIT_MEM0(), (sljit_sw)&heap->rs_cursor);
+    struct sljit_jump* full = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, tmp, 0, SLJIT_MEM0(),
+                                             (sljit_sw)&heap->rs_limit);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(tmp), 0, obj, 0);
+    sljit_emit_op2(c, SLJIT_ADD, tmp, 0, tmp, 0, SLJIT_IMM, (sljit_sw)sizeof(PyObject*));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM0(), (sljit_sw)&heap->rs_cursor, tmp, 0);
+    struct sljit_jump* logged = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* overflow = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM0(), (sljit_sw)&heap->rs_overflow, SLJIT_IMM, 1);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(clean != NULL && full != NULL && logged != NULL && overflow != NULL && done != NULL) {
+        sljit_set_label(clean, done);
+        sljit_set_label(logged, done);
+        sljit_set_label(full, overflow);
+    }
+}
+
+/* The barrier for storing RegVM register `value` into `obj`: skipped at run
+ * time when that register holds a scalar (no heap reference to remember). */
+static void emit_write_barrier_for(struct sljit_compiler* c, sljit_s32 obj, sljit_s32 tmp, unsigned value) {
+    sljit_emit_op1(c, SLJIT_MOV_U8, tmp, 0, SLJIT_MEM1(SLJIT_S0), field_offset(value, offsetof(py_TValue, is_ptr)));
+    struct sljit_jump* scalar = sljit_emit_cmp(c, SLJIT_EQUAL, tmp, 0, SLJIT_IMM, 0);
+    emit_write_barrier(c, obj, tmp);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(scalar != NULL && done != NULL) sljit_set_label(scalar, done);
+}
+
+/* Copy RegVM register `src` to [dst + offset], via R0. */static void emit_store_value(struct sljit_compiler* c, sljit_s32 dst, sljit_sw offset, unsigned src) {
     for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(src, i));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(dst), offset + (sljit_sw)i, SLJIT_R0, 0);
@@ -5089,6 +5130,9 @@ static void emit_store_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     const unsigned a = RBC_A(inst);
     emit_cache_entry(out, pc, REG_IC_KIND_STORE_ATTR);
     emit_shape_guard(out, pc, a + 1);
+    /* R0 = cache, R1 = storage: log the instance (R2) before writing it. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, _obj)));
+    emit_write_barrier_for(c, SLJIT_R2, SLJIT_R3, a);
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(variant));
     struct sljit_jump* plain = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0,
                                               SLJIT_IMM, REG_STORE_ATTR_CACHE_SLOT);
@@ -5856,6 +5900,11 @@ static bool iv_is_boxed(const TinyIv* v) { return v->kind == IV_ARG || v->kind =
 
 /* Builtins, ranges and iterators exist only symbolically. */
 static bool iv_is_object(const TinyIv* v) { return v->kind >= IV_BUILTIN; }
+
+/* May storing it write a heap reference (so it needs the write barrier)? */
+static bool iv_may_reference(const TinyIv* v) {
+    return v->kind == IV_ARG || v->kind == IV_TVAL || v->kind == IV_CONST_VALUE || v->kind == IV_FUNC;
+}
 
 static void iv_mem(const TinyInlineCtx* x, const TinyIv* v, size_t field, sljit_s32* m, sljit_sw* mw) {
     if(v->kind == IV_ARG) {
@@ -6653,6 +6702,15 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
     if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     if(env->effects) {
         /* R0 = the instance's ShapeStorage. */
+        if(IEMIT(x) && iv_may_reference(&value)) {
+            struct sljit_compiler* c = x->out->compiler;
+            sljit_s32 m;
+            sljit_sw mw;
+            iv_mem(x, &object, offsetof(py_TValue, _obj), &m, &mw);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, m, mw);
+            emit_write_barrier(c, SLJIT_R1, SLJIT_R0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(PyObject, flex));
+        }
         if(IEMIT(x))
             inline_store_value(x, &value, SLJIT_R0,
                                (sljit_sw)offsetof(ShapeStorage, values) + (sljit_sw)slot * (sljit_sw)sizeof(py_TValue));
@@ -7753,6 +7811,7 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
         sljit_sw mw;
         iv_mem(x, &store->target, offsetof(py_TValue, _obj), &m, &mw);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+        if(iv_may_reference(&store->value)) emit_write_barrier(c, SLJIT_R0, SLJIT_R1);
         if(store->kind == STORE_ATTR) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
             inline_store_value(x, &store->value, SLJIT_R0,
@@ -8199,6 +8258,21 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 const TinyIv value = env->regs[a], list = env->regs[b], index = env->regs[d];
                 if(!inline_can_store(x, env, &value) || !inline_list_item(x, env, &list, &index, true)) return false;
                 if(env->effects) {
+                    if(iv_may_reference(&value)) {
+                        /* R0 = &list[index]: keep it while logging the list. */
+                        TinyIv saved;
+                        if(!iv_stack(x, env, 8, &saved)) return false;
+                        if(IEMIT(x)) {
+                            struct sljit_compiler* c = x->out->compiler;
+                            sljit_s32 m;
+                            sljit_sw mw;
+                            sljit_emit_op1(c, SLJIT_MOV, saved.loc, saved.locw, SLJIT_R0, 0);
+                            iv_mem(x, &list, offsetof(py_TValue, _obj), &m, &mw);
+                            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
+                            emit_write_barrier(c, SLJIT_R0, SLJIT_R1);
+                            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, saved.loc, saved.locw);
+                        }
+                    }
                     if(IEMIT(x)) inline_store_value(x, &value, SLJIT_R0, 0); /* R0 = &list[index] */
                     break;
                 }
@@ -8365,9 +8439,9 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
         ok &= jump_list_push(&x.dones, sljit_emit_jump(c, SLJIT_JUMP));
     } else {
         /* Preserve CALL's GC safepoint, including Python debug callbacks. */
-        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
-        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
-        ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
+        ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0));
         /* Inlining must still respect the calls' recursion/value-stack limits,
          * nested inlined calls included. */
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
@@ -8743,6 +8817,7 @@ static void emit_list_append(TinyJitEmitter* out, RegBytecode inst, int pc) {
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_list), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_A(inst), offsetof(py_TValue, _obj)));
+    emit_write_barrier_for(c, SLJIT_R3, SLJIT_R0, RBC_B(inst));
     const sljit_sw base = offsetof(PyObject, flex);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, length));
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, capacity));
@@ -8821,6 +8896,7 @@ static void emit_dict_add(TinyJitEmitter* out, RegBytecode inst, int pc) {
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_A(inst), offsetof(py_TValue, _obj)));
+    emit_write_barrier_for(c, SLJIT_R6, SLJIT_R0, RBC_C(inst)); /* the key is an int */
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R6, 0, SLJIT_R6, 0, SLJIT_IMM, offsetof(PyObject, flex));
     emit_load_int(c, RBC_B(inst), SLJIT_R1);
     sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, capacity));
@@ -8909,6 +8985,7 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(b, offsetof(py_TValue, _obj)));
+    if(store) emit_write_barrier_for(c, SLJIT_R0, SLJIT_R1, a);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0),
                    offsetof(PyObject, flex) + offsetof(List, length));
     emit_load_int(c, index, SLJIT_R1);
@@ -9335,9 +9412,9 @@ static void emit_virtual_build(TinyJitEmitter* out, int index, int pc) {
                                     offsetof(VM, trace_info.func), SLJIT_IMM, 0), pc, true);
         sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_enabled));
         struct sljit_jump* gc_disabled = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
-        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
-        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
-        remember(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc, true);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold));
+        remember(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc, true);
         struct sljit_label* gc_ok = sljit_emit_label(c);
         if(gc_disabled == NULL || gc_ok == NULL) { out->failed = true; return; }
         sljit_set_label(gc_disabled, gc_ok);

@@ -1,4 +1,4 @@
-#include "tinypy/interpreter/objectpool.h"
+#include "tinypy/interpreter/heap.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/tinypy.h"
 
@@ -41,8 +41,7 @@ DEF_TVALUE_METHODS(vec2i, _vec2i)
 static bool tinypy_memory_usage(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     ManagedHeap* heap = &pk_current_vm->heap;
-    py_i64 size = MultiPool__total_allocated_bytes(&heap->small_objects);
-    size += heap->large_total_size;
+    py_i64 size = (py_i64)ManagedHeap__committed_bytes(heap);
     size += sizeof(VM);
     py_newint(py_retval(), size);
     return true;
@@ -51,7 +50,6 @@ static bool tinypy_memory_usage(int argc, py_Ref argv) {
 static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
     ManagedHeap* heap = &pk_current_vm->heap;
-    c11_string* small_objects_usage = MultiPool__summary(&heap->small_objects);
     int large_object_count = heap->large_objects.length;
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
@@ -60,8 +58,13 @@ static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     c11_sbuf__write_cstr(&buf, "VM: ");
     c11_sbuf__write_f64(&buf, vm_size_mb, 2);
     c11_sbuf__write_cstr(&buf, " MB\n");
-    c11_sbuf__write_cstr(&buf, "== heap.small_objects ==\n");
-    c11_sbuf__write_cstr(&buf, small_objects_usage->data);
+    c11_sbuf__write_cstr(&buf, "== heap.immix ==\n");
+    pk_sprintf(&buf, "blocks=%d (free %d, recyclable %d)\n", heap->immix.block_count, heap->immix.free_count,
+               heap->immix.recyclable_count);
+    double immix_mb = (double)(ImmixSpace__committed_bytes(&heap->immix) / 1024) / 1024.0;
+    c11_sbuf__write_cstr(&buf, "Total: ");
+    c11_sbuf__write_f64(&buf, immix_mb, 2);
+    c11_sbuf__write_cstr(&buf, " MB\n");
     c11_sbuf__write_cstr(&buf, "== heap.large_objects ==\n");
     pk_sprintf(&buf, "len(large_objects)=%d\n", large_object_count);
     double large_total_size_mb = (size_t)(heap->large_total_size / 1024) / 1024.0;
@@ -69,11 +72,10 @@ static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     c11_sbuf__write_f64(&buf, large_total_size_mb, 2);
     c11_sbuf__write_cstr(&buf, " MB\n");
     c11_sbuf__write_cstr(&buf, "== heap.gc ==\n");
-    pk_sprintf(&buf, "gc_counter=%d\n", heap->gc_counter);
-    pk_sprintf(&buf, "gc_threshold=%d", heap->gc_threshold);
+    pk_sprintf(&buf, "gc_counter=%i\n", (py_i64)heap->gc_counter);
+    pk_sprintf(&buf, "gc_threshold=%i", (py_i64)heap->gc_threshold);
     // c11_sbuf__write_cstr(&buf, "== vm.pool_frame ==\n");
     c11_sbuf__py_submit(&buf, py_retval());
-    c11_string__delete(small_objects_usage);
     return true;
 }
 
@@ -566,7 +568,8 @@ void pk__add_module_tinypy() {
     tinypy_configmacros_add(configmacros, "PK_ENABLE_THREADS", PK_ENABLE_THREADS);
     tinypy_configmacros_add(configmacros, "PK_ENABLE_DETERMINISM", PK_ENABLE_DETERMINISM);
     tinypy_configmacros_add(configmacros, "PK_ENABLE_WATCHDOG", PK_ENABLE_WATCHDOG);
-    tinypy_configmacros_add(configmacros, "PK_GC_MIN_THRESHOLD", PK_GC_MIN_THRESHOLD);
+    tinypy_configmacros_add(configmacros, "PK_GC_YOUNG_BYTES", PK_GC_YOUNG_BYTES);
+    tinypy_configmacros_add(configmacros, "PK_GC_PARALLEL", PK_GC_PARALLEL);
     tinypy_configmacros_add(configmacros, "PK_VM_STACK_SIZE", PK_VM_STACK_SIZE);
 }
 

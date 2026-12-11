@@ -524,6 +524,7 @@ static PK_INLINE bool reg_exec_store_subscr(VM* self, py_Ref object, py_Ref key,
         py_i64 index = key->_i64;
         if(index < 0) index += list->length;
         if((uint64_t)index < (uint64_t)list->length) {
+            PyObject__write_barrier_value(object->_obj, value);
             ((py_TValue*)list->data)[index] = *value;
             return true;
         }
@@ -760,6 +761,7 @@ static PK_INLINE bool reg_store_attr_cache_apply(VM* self,
     } else if(cache->variant != REG_STORE_ATTR_CACHE_SLOT) {
         return false;
     }
+    PyObject__write_barrier_value(object->_obj, value);
     storage->values[cache->index0] = *value;
     return true;
 }
@@ -2435,7 +2437,7 @@ static PK_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, 
             p[i] = R[B + i];
             if(p[i].is_ptr) need_track = true;
         }
-        if(!need_track) R[A]._obj->gc_marked |= 0b10;
+        if(!need_track) R[A]._obj->gc_marked |= PK_GC_UNTRACKED;
         return true;
     }
     py_newlistn(&R[A], (int)count);
@@ -3283,7 +3285,7 @@ reg_loop:
                     p[i] = R[B + i];
                     if(p[i].is_ptr) need_track = true;
                 }
-                if(!need_track) R[A]._obj->gc_marked |= 0b10;
+                if(!need_track) R[A]._obj->gc_marked |= PK_GC_UNTRACKED;
                 REG_DISPATCH_NEXT();
             }
             REG_CASE(RBC_BUILD_LIST)

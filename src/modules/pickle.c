@@ -216,6 +216,8 @@ static bool pkl__try_memo(PickleObject* buf, PyObject* memo_key) {
 }
 
 static void pkl__store_memo(PickleObject* buf, PyObject* memo_key) {
+    /* The memo is keyed by address, and pickling may run Python (and collect). */
+    PyObject__pin(memo_key);
     int index = buf->memo.length;
     c11_smallmap_p2i__set(&buf->memo, memo_key, index);
     pkl__emit_op(buf, PKL_MEMO_SET);

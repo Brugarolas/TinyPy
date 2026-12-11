@@ -89,6 +89,7 @@ py_Ref py_getslot(py_Ref self, int i) {
 void py_setslot(py_Ref self, int i, py_Ref val) {
     assert(self && self->is_ptr);
     assert(i >= 0 && i < self->_obj->slots);
+    PyObject__write_barrier_value(self->_obj, val);
     PyObject__slots(self->_obj)[i] = *val;
 }
 

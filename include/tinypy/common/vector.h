@@ -16,6 +16,9 @@ void c11_vector__ctor(c11_vector* self, int elem_size);
 void c11_vector__dtor(c11_vector* self);
 c11_vector c11_vector__copy(const c11_vector* self);
 void c11_vector__reserve(c11_vector* self, int capacity);
+/* Called with the bytes by which a vector's buffer grew (the GC paces by it:
+ * containers keep their items outside the heap). NULL: no hook. */
+extern void (*c11__vector_growth_hook)(size_t bytes);
 void c11_vector__clear(c11_vector* self);
 void* c11_vector__emplace(c11_vector* self);
 bool c11_vector__contains(const c11_vector* self, void* elem);

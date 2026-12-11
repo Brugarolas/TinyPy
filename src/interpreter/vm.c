@@ -15,6 +15,7 @@
 #include "tinypy/interpreter/types.h"
 #include "tinypy/common/_generated.h"
 #include "tinypy/objects/exception.h"
+#include "tinypy/objects/iterator.h"
 #include "tinypy/tinypy.h"
 #include <stdbool.h>
 #include <assert.h>
@@ -255,6 +256,7 @@ void VM__ctor(VM* self) {
     }
 
     py_newnotimplemented(py_emplacedict(self->builtins, py_name("NotImplemented")));
+    ManagedHeap__init_barriered_types();
 
     pk__add_module_stdc();
     pk__add_module_vmath();
@@ -323,6 +325,7 @@ void VM__dtor(VM* self) {
 #endif
     RegVM__opstats_report();
     Memo__report(self);
+    ManagedHeap__report(&self->heap);
     FrontendArena__trim_cache();
     if(py_appcallbacks()->on_vm_dtor) {
         int index = VM__index(self);
@@ -758,9 +761,12 @@ static void pk__mark_value_func(py_Ref val, void* ctx) {
  * Native subclasses still need the payload dispatch in the main marker. */
 static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
     if(!val->is_ptr) return 0;
+    if(((PkGcMarker*)p_stack)->special) {
+        pk__mark_value(val); /* may move the item: the generic path updates al */
+        return 0;
+    }
     PyObject* obj = val->_obj;
-    if(obj->gc_marked & PK_GC_MARKED) return 0;
-    obj->gc_marked |= PK_GC_MARKED;
+    if(!PyObject__gc_mark(obj, p_stack)) return 0;
     if((obj->gc_marked & PK_GC_UNTRACKED) || !PyObject__gc_has_children(obj)) return 0;
     assert(obj->type > 0 && obj->type < vm->types.length);
     if(obj->slots == PK_OBJ_SHAPED_SLOTS &&
@@ -776,35 +782,254 @@ static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
     return 0;
 }
 
-static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
-    VM* vm = pk_current_vm;
-    c11_vector* p_stack = &self->gc_roots;
-    assert(p_stack->length == 0);
-    self->marks_dirty = true;
-
-    if(minor) {
-        /*
-         * Conservatively treat every tenured object as an additional root.
-         * This scans old-to-young edges even when extensions or native code
-         * bypass public store APIs, so an incomplete write barrier cannot
-         * invalidate the nursery. Unreachable old objects are reclaimed by
-         * the next full collection.
-         */
-        for(int i = 0; i < self->small_objects.old_objects.length; i++) {
-            PyObject* obj = c11__getitem(PyObject*, &self->small_objects.old_objects, i);
-            assert(obj->type != 0 && (obj->gc_marked & PK_GC_OLD));
-            obj->gc_marked |= PK_GC_MARKED;
-            if(!(obj->gc_marked & PK_GC_UNTRACKED) && PyObject__gc_has_children(obj))
-                c11_vector__push(PyObject*, p_stack, obj);
-        }
-        for(int i = 0; i < self->large_objects.length; i++) {
-            PyObject* obj = c11__getitem(PyObject*, &self->large_objects, i);
-            if(!(obj->gc_marked & PK_GC_OLD)) continue;
-            obj->gc_marked |= PK_GC_MARKED;
-            if(!(obj->gc_marked & PK_GC_UNTRACKED) && PyObject__gc_has_children(obj))
-                c11_vector__push(PyObject*, p_stack, obj);
-        }
+/* The references in [start, end) of an array: slots, or a range of them. */
+static size_t scan_values(PkGcMarker* marker, py_TValue* p, int start, int end) {
+    c11_vector* p_stack = &marker->stack;
+    for(int i = start; i < end; i++) {
+        if(i + PK_GC_PREFETCH_DISTANCE < end) pk__gc_prefetch_value(p + i + PK_GC_PREFETCH_DISTANCE);
+        pk__mark_value(p + i);
     }
+    return (size_t)(end - start);
+}
+
+static size_t scan_list_items(VM* vm, PkGcMarker* marker, py_TValue* items, int start, int end) {
+    c11_vector* p_stack = &marker->stack;
+    size_t work = (size_t)(end - start);
+    for(int i = start; i < end; i++) {
+        if(i + PK_GC_PREFETCH_DISTANCE < end) pk__gc_prefetch_value(items + i + PK_GC_PREFETCH_DISTANCE);
+        work += mark_list_value(vm, items + i, p_stack);
+    }
+    return work;
+}
+
+static size_t scan_dict_entries(PkGcMarker* marker, DictEntry* entries, int start, int end) {
+    c11_vector* p_stack = &marker->stack;
+    for(int i = start; i < end; i++) {
+        if(i + PK_GC_PREFETCH_DISTANCE / 2 < end) {
+            DictEntry* ahead = entries + i + PK_GC_PREFETCH_DISTANCE / 2;
+            pk__gc_prefetch_value(&ahead->key);
+            pk__gc_prefetch_value(&ahead->val);
+        }
+        DictEntry* entry = entries + i;
+        if(py_isnil(&entry->key)) continue;
+        pk__mark_value(&entry->key);
+        pk__mark_value(&entry->val);
+    }
+    return (size_t)(end - start) * 2;
+}
+
+void pk__gc_scan_range(PkGcMarker* marker, const PkGcRange* range) {
+    PyObject* obj = range->owner;
+    marker->scanning = obj;
+    switch(range->kind) {
+        case PK_GC_RANGE_SLOTS:
+            marker->work += scan_values(marker, (py_TValue*)obj->flex, range->start, range->end);
+            break;
+        case PK_GC_RANGE_LIST: {
+            List* list = PyObject__userdata(obj);
+            marker->work += scan_list_items(pk_current_vm, marker, list->data, range->start, range->end);
+            break;
+        }
+        case PK_GC_RANGE_DICT: {
+            Dict* dict = PyObject__userdata(obj);
+            marker->work += scan_dict_entries(marker, dict->entries.data, range->start, range->end);
+            break;
+        }
+        default: c11__unreachable();
+    }
+}
+
+/* Parallel marking: scan the first chunk of a big container now and offer
+ * the rest to the other markers. Returns where scanning stops. */
+static int split_container(PkGcMarker* marker, bool parallel, PyObject* obj, int kind, int n) {
+    if(!parallel || n <= 2 * PK_GC_RANGE_CHUNK) return n;
+    pk__gc_publish_range(marker, obj, kind, PK_GC_RANGE_CHUNK, n);
+    return PK_GC_RANGE_CHUNK;
+}
+
+/*
+ * When tracing alone, continue in parallel only for a big pass: waking the
+ * workers costs tens of microseconds, and the objects of a small pass are hot
+ * in this core's cache (young ones just allocated), cold in theirs. A pass
+ * goes parallel after PK_GC_PARALLEL_MIN_WORK values with work still queued,
+ * or at a container with more than PK_GC_PARALLEL_BIG references.
+ */
+#ifndef PK_GC_PARALLEL_MIN_WORK
+#define PK_GC_PARALLEL_MIN_WORK (128u * 1024u)
+#endif
+#define PK_GC_PARALLEL_BIG (128 * PK_GC_RANGE_CHUNK)
+
+void pk__gc_drain(PkGcMarker* marker) {
+    VM* vm = pk_current_vm;
+    c11_vector* p_stack = &marker->stack;
+    const bool parallel = marker->parallel;
+    size_t work = 0;
+    size_t external = 0;
+    /* Seeds sit below everything marking pushes, and are never pushed again:
+     * an object popped from at or below the floor is one. */
+    int seed_floor = marker->seeds;
+    unsigned tick = 0;
+    if(!parallel && (pk__gc_parallel_eager || marker->parallel_hint) && p_stack->length > 0 &&
+       pk__gc_parallel_ready(marker)) {
+        pk__gc_go_parallel(marker);
+        seed_floor = marker->seeds;
+    }
+    while(p_stack->length > 0) {
+        if((++tick & 31u) == 0) {
+            if(parallel) {
+                marker->seeds = seed_floor;
+                pk__gc_share(marker);
+                seed_floor = marker->seeds;
+            } else if((tick & 4095u) == 0 && p_stack->length >= 64 && marker->work + work >= PK_GC_PARALLEL_MIN_WORK &&
+                      pk__gc_parallel_ready(marker)) {
+                goto go_parallel;
+            }
+        }
+        const bool seed = p_stack->length <= seed_floor;
+        if(seed) seed_floor = p_stack->length - 1;
+        PyObject* obj = c11_vector__back(PyObject*, p_stack);
+        c11_vector__pop(p_stack);
+
+        assert(marker->special >= PK_GC_SPECIAL_CENSUS || PyObject__gc_is_marked(obj, marker->mark_state));
+        marker->scanning = obj;
+        work++;
+
+        if(obj->slots > 0) {
+            const int n = obj->slots;
+            if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
+            const int m = split_container(marker, parallel, obj, PK_GC_RANGE_SLOTS, n);
+            work += scan_values(marker, (py_TValue*)obj->flex, 0, m);
+        } else if(obj->slots == -1) {
+            NameDict* dict = (NameDict*)obj->flex;
+            work += (size_t)dict->capacity;
+            for(int i = 0; i < dict->capacity; i++) {
+                NameDict_KV* kv = &dict->items[i];
+                if(kv->key == NULL) continue;
+                pk__mark_value(&kv->value);
+            }
+        } else if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
+            ShapeStorage* storage = *(ShapeStorage**)obj->flex;
+            uint16_t count = ShapeStorage__slot_count(storage);
+            work += count;
+            for(uint16_t i = 0; i < count; i++) {
+                py_Ref value = &storage->values[i];
+                pk__mark_value(value);
+            }
+        }
+
+        if(obj->type > tp_object) {
+            // NOTE: `defaultdict` -> `dict` -> `object`
+            // NOTE: native types must extend from `object`.
+            assert(obj->type < vm->types.length);
+            py_TypeInfo* ti = c11__getitem(TypePointer, &vm->types, obj->type).ti;
+            /* Pure Python classes (including their subclasses) have no native
+             * payload references. Their fields/slots were scanned above.
+             * Python subclasses of C types inherit is_python == false. */
+            if(ti->is_python) continue;
+            while(ti->base != tp_object) {
+                ti = ti->base_ti;
+            }
+
+            void* ud = PyObject__userdata(obj);
+            switch(ti->index) {
+                case tp_list: {
+                    List* self = ud;
+                    const int n = self->length;
+                    if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
+                    if(!seed) external += (size_t)self->capacity * sizeof(py_TValue);
+                    const int m = split_container(marker, parallel, obj, PK_GC_RANGE_LIST, n);
+                    work += scan_list_items(vm, marker, self->data, 0, m);
+                    break;
+                }
+                case tp_dict: {
+                    Dict* self = ud;
+                    const int n = self->entries.length;
+                    if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
+                    if(!seed)
+                        external += (size_t)self->entries.capacity * sizeof(DictEntry) +
+                                    (size_t)self->capacity * (self->index_is_short ? 2u : 4u);
+                    const int m = split_container(marker, parallel, obj, PK_GC_RANGE_DICT, n);
+                    work += scan_dict_entries(marker, self->entries.data, 0, m);
+                    break;
+                }
+                case tp_generator:
+                case tp_coroutine:
+                case tp_async_generator: {
+                    Generator* self = ud;
+                    if(self->frame) Frame__gc_mark(self->frame, p_stack);
+                    break;
+                }
+                case tp_function: {
+                    function__gc_mark(ud, p_stack);
+                    break;
+                }
+                /* Raw pointers into the container in slot 0, which the slot scan above
+                 * may just have moved: recompute them. */
+                case tp_list_iterator: {
+                    list_iterator* it = ud;
+                    it->vec = py_touserdata(PyObject__slots(obj));
+                    break;
+                }
+                case tp_tuple_iterator: {
+                    tuple_iterator* it = ud;
+                    it->p = PyObject__slots(PyObject__slots(obj)[0]._obj);
+                    break;
+                }
+                case tp_dict_iterator: {
+                    DictIterator* it = ud;
+                    it->dict = py_touserdata(PyObject__slots(obj));
+                    break;
+                }
+                case tp_BaseException: {
+                    BaseException* self = ud;
+                    pk__mark_value(&self->args);
+                    pk__mark_value(&self->inner_exc);
+                    c11__foreach(BaseExceptionFrame, &self->stacktrace, frame) {
+                        pk__mark_value(&frame->locals);
+                        pk__mark_value(&frame->globals);
+                    }
+                    break;
+                }
+                case tp_code: {
+                    CodeObject* self = ud;
+                    CodeObject__gc_mark(self, p_stack);
+                    break;
+                }
+                case tp_chunked_array2d: {
+                    c11_chunked_array2d__mark(ud, p_stack);
+                    break;
+                }
+            }
+        }
+        continue;
+    requeue:
+        /* A big container while tracing alone: continue in parallel, where
+         * it is scanned in ranges (its namespace, if any, again: harmless). */
+        c11_vector__push(PyObject*, p_stack, obj);
+        if(seed) seed_floor++;
+        work--;
+    go_parallel:
+        marker->seeds = seed_floor;
+        marker->work += work;
+        marker->external_bytes += external;
+        work = external = 0;
+        pk__gc_go_parallel(marker);
+        seed_floor = marker->seeds;
+    }
+    marker->work += work;
+    marker->external_bytes += external;
+    marker->seeds = 0;
+    marker->scanning = NULL;
+}
+
+/* Trace every object reachable from the roots, with the heap's current mark
+ * state and line epoch (set by the caller). */
+void ManagedHeap__mark(ManagedHeap* self) {
+    VM* vm = pk_current_vm;
+    c11_vector* p_stack = &self->marker.stack;
+    /* A minor collection has already queued its remembered and rescanned objects. */
+    self->marker.scanning = NULL;
+    self->marker.work = 0;
 
     // mark value stack
     for(py_TValue* p = vm->stack.begin; p < vm->stack.sp; p++) {
@@ -847,123 +1072,9 @@ static void ManagedHeap__mark_impl(ManagedHeap* self, bool minor) {
     // mark user func
     if(vm->callbacks.gc_mark) vm->callbacks.gc_mark(pk__mark_value_func, p_stack);
     /*****************************/
-    size_t work = 0;
-    while(p_stack->length > 0) {
-        PyObject* obj = c11_vector__back(PyObject*, p_stack);
-        c11_vector__pop(p_stack);
-
-        assert(obj->gc_marked & 0b01);
-        work++;
-
-        if(obj->slots > 0) {
-            py_TValue* p = (py_TValue*)obj->flex;
-            work += (size_t)obj->slots;
-            for(int i = 0; i < obj->slots; i++)
-                pk__mark_value(p + i);
-        } else if(obj->slots == -1) {
-            NameDict* dict = (NameDict*)obj->flex;
-            work += (size_t)dict->capacity;
-            for(int i = 0; i < dict->capacity; i++) {
-                NameDict_KV* kv = &dict->items[i];
-                if(kv->key == NULL) continue;
-                pk__mark_value(&kv->value);
-            }
-        } else if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
-            ShapeStorage* storage = *(ShapeStorage**)obj->flex;
-            uint16_t count = ShapeStorage__slot_count(storage);
-            work += count;
-            for(uint16_t i = 0; i < count; i++) {
-                py_Ref value = &storage->values[i];
-                pk__mark_value(value);
-            }
-        }
-
-        if(obj->type > tp_object) {
-            // NOTE: `defaultdict` -> `dict` -> `object`
-            // NOTE: native types must extend from `object`.
-            assert(obj->type < vm->types.length);
-            py_TypeInfo* ti = c11__getitem(TypePointer, &vm->types, obj->type).ti;
-            /* Pure Python classes (including their subclasses) have no native
-             * payload references. Their fields/slots were scanned above.
-             * Python subclasses of C types inherit is_python == false. */
-            if(ti->is_python) continue;
-            while(ti->base != tp_object) {
-                ti = ti->base_ti;
-            }
-
-            void* ud = PyObject__userdata(obj);
-            switch(ti->index) {
-                case tp_list: {
-                    List* self = ud;
-                    work += (size_t)self->length;
-                    for(int i = 0; i < self->length; i++) {
-                        py_TValue* val = c11__at(py_TValue, self, i);
-                        work += mark_list_value(vm, val, p_stack);
-                    }
-                    break;
-                }
-                case tp_dict: {
-                    Dict* self = ud;
-                    work += (size_t)self->entries.length * 2;
-                    for(int i = 0; i < self->entries.length; i++) {
-                        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
-                        if(py_isnil(&entry->key)) continue;
-                        pk__mark_value(&entry->key);
-                        pk__mark_value(&entry->val);
-                    }
-                    break;
-                }
-                case tp_generator:
-                case tp_coroutine:
-                case tp_async_generator: {
-                    Generator* self = ud;
-                    if(self->frame) Frame__gc_mark(self->frame, p_stack);
-                    break;
-                }
-                case tp_function: {
-                    function__gc_mark(ud, p_stack);
-                    break;
-                }
-                case tp_BaseException: {
-                    BaseException* self = ud;
-                    pk__mark_value(&self->args);
-                    pk__mark_value(&self->inner_exc);
-                    c11__foreach(BaseExceptionFrame, &self->stacktrace, frame) {
-                        pk__mark_value(&frame->locals);
-                        pk__mark_value(&frame->globals);
-                    }
-                    break;
-                }
-                case tp_code: {
-                    CodeObject* self = ud;
-                    CodeObject__gc_mark(self, p_stack);
-                    break;
-                }
-                case tp_chunked_array2d: {
-                    c11_chunked_array2d__mark(ud, p_stack);
-                    break;
-                }
-            }
-        }
-    }
-    self->last_mark_work = work;
-    Memo__after_mark(vm);
+    pk__gc_drain(&self->marker);
+    self->last_mark_work = self->marker.work;
+    /* Side-table traversals leave the marks alone: nothing to check. */
+    if(self->marker.special < PK_GC_SPECIAL_CENSUS) Memo__after_mark(vm);
 }
 
-/* Both collectors share the exact same Python/native root-tracing logic. */
-void ManagedHeap__mark(ManagedHeap* self) {
-    /* A full sweep clears every surviving mark; allocations start unmarked.
-     * Only minor collections leave old objects marked between collections. */
-    if(self->marks_dirty) {
-        MultiPool__clear_marks(&self->small_objects);
-        for(int i = 0; i < self->large_objects.length; i++) {
-            PyObject* obj = c11__getitem(PyObject*, &self->large_objects, i);
-            obj->gc_marked &= (uint8_t)~PK_GC_MARKED;
-        }
-    }
-    ManagedHeap__mark_impl(self, false);
-}
-
-void ManagedHeap__mark_minor(ManagedHeap* self) {
-    ManagedHeap__mark_impl(self, true);
-}

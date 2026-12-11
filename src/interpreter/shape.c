@@ -2,6 +2,7 @@
 #include "tinypy/interpreter/shape.h"
 
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/vm.h"
 #include "tinypy/objects/object.h"
 
 #include <assert.h>
@@ -165,10 +166,18 @@ void ShapeStorage__set(ShapeArena* arena,
     assert(name != NULL && value != NULL);
 
     ShapeStorage* storage = *self;
+    /* self is the ShapeStorage* starting the owner's flex (ShapeObject__storage_ref). */
+    PyObject* owner = (PyObject*)((char*)self - offsetof(PyObject, flex));
+    PyObject__write_barrier_value(owner, value);
     int slot = Shape__lookup(storage->shape, name);
     if(slot < 0) {
         Shape* next = ShapeArena__transition(arena, storage->shape, name);
+        const bool was_inline = storage->is_inline;
         storage = storage_reserve(storage, next->slot_count);
+        if(was_inline && !storage->is_inline) {
+            /* The object now owns malloc'd storage: free it when it dies. */
+            ManagedHeap__register_finalizer(&pk_current_vm->heap, owner);
+        }
         storage->shape = next;
         slot = next->added_slot;
         *self = storage;

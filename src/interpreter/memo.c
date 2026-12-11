@@ -1,6 +1,6 @@
 #include "tinypy/interpreter/memo.h"
 
-#include "tinypy/interpreter/objectpool.h"
+#include "tinypy/interpreter/heap.h"
 #include "tinypy/interpreter/perf.h"
 #include "tinypy/interpreter/regbytecode.h"
 #include "tinypy/interpreter/vm.h"
@@ -558,16 +558,22 @@ void Memo__init_vm(VM* vm) {
     }
 }
 
-static bool memo_alive(const PyObject* obj) { return (obj->gc_marked & PK_GC_MARKED) != 0; }
+static bool memo_alive(const VM* vm, const PyObject* obj) {
+    return PyObject__gc_is_marked(obj, vm->heap.marker.mark_state);
+}
 
 void Memo__after_mark(VM* vm) {
     for(MemoTable* t = vm->memo_tables; t != NULL; t = t->next) {
         if(t->disabled || t->stale) continue;
         for(int i = 0; i < t->dep_count; i++) {
-            const MemoDep* d = &t->deps[i];
+            MemoDep* d = &t->deps[i];
+            /* Evacuation moved it: follow (the old copy is freed by the sweep). */
+            if(PyObject__is_forwarded(d->owner)) d->owner = PyObject__forwardee(d->owner);
+            if(d->value.is_ptr && PyObject__is_forwarded(d->value._obj))
+                d->value._obj = PyObject__forwardee(d->value._obj);
             /* A dead dependency means its binding changed; its address may be
              * reused, so identity comparisons are no longer meaningful. */
-            if(!memo_alive(d->owner) || (d->value.is_ptr && !memo_alive(d->value._obj))) {
+            if(!memo_alive(vm, d->owner) || (d->value.is_ptr && !memo_alive(vm, d->value._obj))) {
                 t->stale = true;
                 memo_clear(t);
                 break;

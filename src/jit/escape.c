@@ -610,7 +610,11 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
         regs_minus(out, &e.writes);
         return true;
     }
-    if(op == RBC_LOAD_SUBSCR && items && JitEaRegs__has(in, b) && !JitEaRegs__has(in, c) &&
+    /* The fused forms only differ in what the interpreter runs next; with
+     * virtuals the JIT emits that next instruction separately (no fused
+     * islands), so a component read covers all three. */
+    if((op == RBC_LOAD_SUBSCR || op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_SUBSCR_BRANCH) &&
+       items && JitEaRegs__has(in, b) && !JitEaRegs__has(in, c) &&
        canonical_sequence_method(v->kind, __getitem__,
                                  v->kind == JIT_EA_LIST ? pk_list__getitem__ : pk_tuple__getitem__)) {
         int index;
