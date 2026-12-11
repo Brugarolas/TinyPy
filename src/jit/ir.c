@@ -166,6 +166,9 @@ uint32_t jit_opcode_effects(JitOpcode op) {
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_STORE_SLOT:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_HEAP;
+        case JIT_OP_INLINE_CHECK:
+        case JIT_OP_CHECK_METHOD:
+            return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_SAFEPOINT:
         case JIT_OP_POLL:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_CALL |
@@ -282,6 +285,8 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(GLOBAL_SLOT);
         CASE(LOAD_SLOT);
         CASE(STORE_SLOT);
+        CASE(INLINE_CHECK);
+        CASE(CHECK_METHOD);
         CASE(SAFEPOINT);
         CASE(POLL);
         CASE(RETURN);

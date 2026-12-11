@@ -251,6 +251,14 @@ typedef enum JitOpcode {
     JIT_OP_LOAD_SLOT,
     JIT_OP_STORE_SLOT,
 
+    /* Calls inlined into an active native region. INLINE_CHECK (on entry):
+     * exits unless a call could run without tracing, recursion or stack limits;
+     * imm.u32 = registers of the largest inlined callee. CHECK_METHOD: exits
+     * unless the method that LOAD_METHOD at PC imm.u32 binds on register aux is
+     * still the one inlined (receiver type, type version, instance shape). */
+    JIT_OP_INLINE_CHECK,
+    JIT_OP_CHECK_METHOD,
+
     JIT_OP__COUNT,
 } JitOpcode;
 

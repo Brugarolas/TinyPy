@@ -298,6 +298,63 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Python calls inlined into native regions (2026-12-11)
+
+Step 2a of the plan to beat PyPy. Calls used to be holes in loop regions, so every iteration left the
+region, ran the call through an island (the MIR "integer body" inliner or the SLJIT inliner), and came
+back through a side entry. Now a call whose callee is pure becomes a region member, and its body is
+built on the region's own values.
+
+- **Call window.** A window runs from the instruction that loads the callable into `R[A]` up to
+  `CALL A` (`region_call_plan`).
+  - The loader is a global or nonlocal function followed by `LOAD_NIL A+1`, or `LOAD_METHOD_IC` with a
+    `BIND_SELF` cache at the current `type_version`.
+  - The instructions in between only compute arguments into the window's own registers, using pure
+    work: moves, constants, numeric islands, numeric globals.
+  - Nothing branches into the window.
+- **Resuming at the window start.** Inside a window, every guard (argument types, overflow in the
+  callee, method checks) takes the window start as its source PC and its resume state
+  (`region_state`). The interpreter then redoes the whole call, so no frame is rebuilt. The window
+  writes no other register, and the callee has no effects.
+- **Callees.** A callee is either straight-line integer arithmetic on its parameters ending in `RETURN`,
+  or a bare `RETURN_NONE`.
+  - Only the parameters the body reads are guarded.
+  - A `None` result is not materialized, so the call is inlined only when nothing reads the result.
+  - Callees that branch (`inline_branches`) still use the island inliners.
+- **Checks once per region entry.** The preheader and every side entry run these, since nothing inside a
+  region can change them:
+  - `INLINE_CHECK`: no tracing, room for one more frame (recursion depth, VM stack for the largest
+    callee), no watchdog.
+  - The global function's identity (`Function::decl`, no `cfunc`), inside its `GLOBAL_SLOT`.
+  
+  The region must not write that global (checked when it is built). The callee's `FuncDecl` is kept
+  alive by the code (`TinyJitCode::inlined`).
+- **Methods.** `CHECK_METHOD` runs per call:
+  - the receiver has the type cached at compile time;
+  - `type_version` is unchanged;
+  - instance attributes cannot shadow the method: the receiver has no namespace, or it has the shape
+    the site's cache accepted, and that cache still describes this type and version.
+
+  A non-numeric global receiver right before `LOAD_METHOD` (`a.f()` at module level) is copied into its
+  register (`LOAD_SLOT` with `TINYJIT_COPY_SLOT`). Non-numeric global loads are members only in these
+  two roles. Elsewhere, an island's cache is cheaper than resolving one more slot at every side entry.
+
+Results vs 1b (release JIT, 7 runs; suspects rechecked over 21):
+
+| Benchmark | 1b (ms) | 2a (ms) | Speedup |
+| --- | --- | --- | --- |
+| `function_0` | 96.0 | 14.9 | 6.4x |
+| `inline_expressions` | 9.6 | 3.5 | 2.8x |
+| `leaf_calls` | 20.2 | 9.6 | 2.1x |
+| `function_1` | 147.9 | 75.4 | 2.0x |
+
+PyPy runs `function_0` in 44 ms. Everything else is within noise and memory is unchanged.
+
+`tests/jit/region_calls.py` covers: functions rebound during and between loop runs, overflow in the
+callee, arguments that change type, exceptions while computing arguments, `None` results that are
+used, patched and shadowed methods, other receiver types, module-level method calls, and recursion
+limits with inlined calls.
+
 ## Module globals inside native regions (2026-12-11)
 
 Step 1a of the plan to beat PyPy. Loop regions used to stop at every `LOAD_GLOBAL`/`STORE_GLOBAL`, so
