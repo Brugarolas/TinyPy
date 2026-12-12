@@ -3453,6 +3453,8 @@ reg_loop:
             REG_CASE(RBC_CONTAINS)
             REG_CASE(RBC_NOT_CONTAINS)
                 REG_SYNC_IP();
+                /* Container and needle types: native regions probe dicts inline. */
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
                 if(!reg_exec_contains(self, &R[A], &R[B], &R[C], op == RBC_NOT_CONTAINS))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();

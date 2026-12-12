@@ -289,6 +289,12 @@ typedef enum JitOpcode {
     /* operand 1 when operand 0 (a bool) is true, else operand 2 (I64 or F64):
      * the two arms of a branching inlined callee, both computed. */
     JIT_OP_SELECT,
+    /* A dict probe in an active native region: the DictEntry* holding the key
+     * (the operand: an int; or with imm bit 16, the value in register imm &
+     * 0xFFFF) in the exact dict in register aux (0x100 | k: global slot k), or
+     * 0 when absent (imm bit 17: exits instead). Exits when the probe needs
+     * Python (__eq__ of a user key). A leaf call: it cannot raise or allocate. */
+    JIT_OP_DICT_FIND,
 
     JIT_OP__COUNT,
 } JitOpcode;

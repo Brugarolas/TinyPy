@@ -186,6 +186,9 @@ uint32_t jit_opcode_effects(JitOpcode op) {
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_SELECT:
             return JIT_EFFECT_NONE;
+        case JIT_OP_DICT_FIND:
+            /* RAISE: it may leave through its resume state after the call. */
+            return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP | JIT_EFFECT_CALL | JIT_EFFECT_RAISE;
         case JIT_OP_SAFEPOINT:
         case JIT_OP_POLL:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_CALL |
@@ -313,6 +316,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(ITEM_ADDR);
         CASE(ITEM_LOAD);
         CASE(SELECT);
+        CASE(DICT_FIND);
         CASE(SAFEPOINT);
         CASE(POLL);
         CASE(RETURN);
