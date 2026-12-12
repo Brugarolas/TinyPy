@@ -298,6 +298,85 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Fewer exits and checks in regions, step 4b (2026-12-12)
+
+- **Copies instead of memory moves (`RT_COPY`).**
+  - A `MOVE` of an object (unknown type, in memory, nothing pending) and a load of a global object
+    record the destination as a pending copy of the source register or global slot.
+  - The copy is written only when observed: region exits (a `TINYJIT_EXIT_COPY` stub entry, after
+    plain writes), joins where predecessors disagree, inner loop headers, or reads that need the
+    register's memory (`region_flush`).
+  - `region_unshare()` writes pending copies before their source changes. Every writer calls it
+    first: `region_write`, `region_forget`, `region_alias_virtual`, constructions, `ITER_NEXT`, and
+    global stores.
+  - Hot readers redirect to the source instead (`region_source`): `CHECK_METHOD`, `LOAD_FIELD`, a
+    dunder's `CHECK_TYPE`, and further `MOVE`s.
+- **Method checks once per entry.**
+  - Applies when a method's receiver (after redirection) is a local or global the region never writes
+    and the region runs no Python. `no_python` means no construction plans, which may run `__init__`
+    in the interpreter.
+  - In that case `CHECK_METHOD` moves out of the call window into a check block after every entry
+    (`entry_check`, `side_check[k]`), filled in last. A failure resumes at the entry with nothing
+    pending.
+  - `CHECK_METHOD` now also reads a global receiver straight from its slot (`aux = 0x100 | k`).
+  - Holes changing the class, the instance (an attribute shadowing the method) or a global receiver
+    are seen on the way back in, through the side entry's checks.
+- **list/tuple[int] inside regions.**
+  - The interpreter now profiles `LOAD_SUBSCR` container/key types (only while profiling).
+  - `region_item_type` accepts list or tuple with an int key and the builtin `__getitem__`.
+  - `ITEM_ADDR` checks the exact type, `type_version` and the index (negative from the end; out of
+    range resumes the interpreter for its IndexError). It returns the item's address using only
+    R0/R1 and its result register.
+  - `ITEM_LOAD` then reads the item as its consumer's number (an int converts for a float use; other
+    types exit), or copies it into the register.
+  - Global lists/tuples that the next instruction indexes are region-capable now (copied lazily).
+- **Branching inlined callees (if-conversion).**
+  - `region_callee` became a path walker (`callee_walk`/`callee_fork`).
+  - At a conditional branch, both successors are walked on copies of the abstract values.
+  - Where they meet again with no return before (`callee_join`), the differing values become
+    `SELECT`s and the code after the join is walked once, with no restrictions. Paths that only
+    return are combined by selecting their results, which must be both numbers of one type, or both
+    None.
+  - Code on forked paths is arithmetic only: no fields, globals or constructions, since it runs
+    speculatively. A guard failing on the side not taken just redoes the call in the interpreter.
+  - Forks nest up to 3 deep.
+  - An unprofiled compare in a callee (a side that never ran before it was compiled) takes its
+    operands' known types, else int.
+- **Loop locals written where they are defined.** A local without a header phi is written back on
+  every backedge anyway. Writing it right away (`body_store`) frees its value's register early, which
+  fixes spills in register-starved loops.
+- **Bug fixed:** `region_construct` retired its destination only after `CONSTRUCT` had written it, so
+  a carried virtual object living there would have been materialized over the new instance.
+- **Tests.** `tests/jit/region_aliases.py`, `tests/jit/region_items.py` and
+  `tests/jit/region_branches.py`, with method patching and shadowing in holes, global receivers,
+  copies across joins and exits, IndexError, growing lists, and spurious guards on untaken sides.
+
+Measured against step 4a (JIT, 7 runs); memory unchanged:
+
+| Benchmark | Speedup |
+| --- | ---: |
+| function_1 | 5.76x (69.2 → 12.0 ms) |
+| inline_branches | 3.03x (9.8 → 3.2 ms) |
+| leaf_calls | 2.22x (4.8 → 2.2 ms) |
+| tuple_index | 2.22x (5.7 → 2.6 ms) |
+| negation_int | 1.30x |
+
+Everything else is within noise.
+
+Against PyPy 8.1.1, TinyPy now wins 31 of 39 benchmarks (it won 19 before step 1). The losses left,
+as TinyPy/PyPy:
+
+| Benchmark | TinyPy/PyPy |
+| --- | ---: |
+| list_sroa | 4.0x |
+| dict_iteration | 3.7x |
+| escape_partial | 2.5x |
+| dict_lookup | 2.0x |
+| sequence_iteration | 1.46x |
+| float_divmod | 1.24x |
+| primes | 1.04x |
+| dict_1 | 1.03x |
+
 ## Range loops in registers and typed call results, step 4a (2026-12-12)
 
 First part of step 4 (whole-loop regions).

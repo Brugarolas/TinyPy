@@ -277,6 +277,18 @@ typedef enum JitOpcode {
      * one. RANGE_STORE: writes the operand back as the iterator's current. */
     JIT_OP_RANGE_LOAD,
     JIT_OP_RANGE_STORE,
+    /* list/tuple[int] in an active native region. ITEM_ADDR: the address of
+     * the item the operand (an index, negative from the end) selects in the
+     * container in register aux (0x100 | k: global slot k), which must be
+     * exactly of type imm.u32 at the compile-time type_version; exits when out
+     * of range. ITEM_LOAD: the item at the operand address as imm.u32 (tp_int,
+     * or tp_float also taking ints), exiting on other types; imm 0 copies the
+     * whole value into register aux instead (no result). */
+    JIT_OP_ITEM_ADDR,
+    JIT_OP_ITEM_LOAD,
+    /* operand 1 when operand 0 (a bool) is true, else operand 2 (I64 or F64):
+     * the two arms of a branching inlined callee, both computed. */
+    JIT_OP_SELECT,
 
     JIT_OP__COUNT,
 } JitOpcode;

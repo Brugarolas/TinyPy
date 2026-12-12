@@ -3111,6 +3111,8 @@ reg_loop:
             REG_CASE(RBC_LOAD_SUBSCR)
             REG_CASE(RBC_LOAD_SUBSCR_OP)
             REG_CASE(RBC_LOAD_SUBSCR_BRANCH)
+                /* Container and key types: native regions index lists and tuples inline. */
+                if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
                 if(reg_fast_getitem(self, &R[B], &R[C], &R[A])) REG_DISPATCH_NEXT();
                 REG_SYNC_IP();
                 if(!py_getitem(&R[B], &R[C])) REG_FAIL();
