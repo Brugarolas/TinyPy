@@ -7,6 +7,7 @@
 #include <string.h>
 #include "tinypy/common/hash.h"
 #include "tinypy/common/hashmap.h"
+#include "tinypy/common/str.h"
 #include "tinypy/common/threads.h"
 
 #define XXH_STATIC_LINKING_ONLY
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
 #endif
             }
             assert(pk_hash_bytes(data, size) == reference(data, size, 0));
+            /* Short strings hash with an inlined XXH3 (str.c); it must match
+             * the dispatched one, or str.__hash__ and dict probes disagree. */
+            assert(c11__hash_bytes((const char*)data, (int)size) == reference(data, size, 0));
         }
     }
     const unsigned char canonical[] = {1, 2, 3, 4, 5, 6, 7, 8};

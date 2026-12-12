@@ -1,5 +1,7 @@
 #include "tinypy/tinypy.h"
 
+#include <string.h>
+
 #include "tinypy/common/utils.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/types.h"
@@ -100,17 +102,24 @@ static void Dict__set_index(Dict* self, uint32_t index, uint32_t value) {
     }
 }
 
+/* Two strings are equal (pointer and length: no c11_sv aggregates, whose
+ * by-value passing stalls store forwarding in hot probes). */
+static PK_INLINE bool Dict__str_equal(const c11_string* entry, const char* data, int size) {
+    return entry->size == size && memcmp(entry->data, data, (size_t)size) == 0;
+}
 // Dict__probe won't raise exception for string keys
 static bool Dict__probe(Dict* self,
                         py_TValue* key,
                         uint64_t* p_hash,
                         uint32_t* p_idx,
                         DictEntry** p_entry) {
+    const bool key_str = py_isstr(key);
+    const c11_string* key_text = key_str ? pk_tostr(key) : NULL;
     if(key->type == tp_int) {
         // fast path: `int.__hash__` is the identity, so skip the generic dispatch
         *p_hash = (uint64_t)key->_i64;
-    } else if(py_isstr(key)) {
-        *p_hash = c11_sv__hash(py_tosv(key));
+    } else if(key_str) {
+        *p_hash = c11__hash_bytes(key_text->data, key_text->size);
     } else {
         py_i64 h_user;
         if(!py_hash(key, &h_user)) return false;
@@ -137,10 +146,8 @@ static bool Dict__probe(Dict* self,
                     *p_entry = entry;
                     return true;
                 }
-            } else if(py_isstr(&entry->key) && py_isstr(key)) {
-                c11_sv lhs = py_tosv(&entry->key);
-                c11_sv rhs = py_tosv(key);
-                if(c11__sveq(lhs, rhs)) {
+            } else if(key_str && py_isstr(&entry->key)) {
+                if(Dict__str_equal(pk_tostr(&entry->key), key_text->data, key_text->size)) {
                     *p_idx = idx;
                     *p_entry = entry;
                     return true;
@@ -170,13 +177,17 @@ static bool Dict__try_get(Dict* self, py_TValue* key, DictEntry** out) {
     return Dict__probe(self, key, &hash, &idx, out);
 }
 
+
 bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
     uint64_t hash;
-    c11_sv needle = {0};
+    const char* data = NULL;
+    int size = 0;
     if(key->type == tp_int) hash = (uint64_t)key->_i64;
     else if(key->type == tp_str) {
-        needle = py_tosv(key);
-        hash = c11_sv__hash(needle);
+        const c11_string* str = pk_tostr(key);
+        data = str->data;
+        size = str->size;
+        hash = c11__hash_bytes(data, size);
     } else return false;
     Dict* self = py_touserdata(object);
     const uint32_t mask = self->capacity - 1;
@@ -192,7 +203,7 @@ bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
          * Do not call __eq__ here: the ordinary lookup owns all Python effects. */
         if(entry->key.type != key->type) return false;
         const bool equal = key->type == tp_int ? entry->key._i64 == key->_i64
-                                               : c11__sveq(py_tosv(&entry->key), needle);
+                                               : Dict__str_equal(pk_tostr(&entry->key), data, size);
         if(equal) { *out = entry; return true; }
     }
 }

@@ -298,6 +298,68 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## `dict_0` slowdown and float `//`/`%` (2026-12-12)
+
+The `dict_0` slowdown was not a single bad commit. The string-key dictionary path itself was
+expensive:
+
+- **Store-forwarding stall.**
+  - `Dict__probe` and `pk_dict_lookup_primitive` built a 16-byte `c11_sv` and passed it by value to
+    `c11_sv__hash`.
+  - The Windows x64 ABI passes such a struct through memory: two 8-byte stores, then reloads.
+  - Now they hash from a pointer and length (`c11__hash_bytes`) and compare strings with
+    `Dict__str_equal` (size, then `memcmp`).
+- **Hash dispatch.**
+  - Strings of 240 bytes or fewer now hash with an inlined XXH3 in `str.c` (`XXH_INLINE_ALL`); longer
+    ones keep the SIMD dispatch (`pk_hash_bytes`).
+  - XXH3's short-input paths use no SIMD, so both give the same bits.
+  - `tests/hash_test.c` now asserts `c11__hash_bytes` matches the reference for every size and
+    alignment it covers.
+- **`in` on dicts** (`reg_exec_contains`).
+  - Int or str needles probe directly while `dict.__contains__` is still the native one (new flag
+    `REG_BUILTIN_DICT_CONTAINS`).
+  - Used both by the `CONTAINS` handler and by the JIT's simple helpers.
+- **Rejected: a `STORE_SUBSCR` fast path for dicts.** It probed twice on inserts and slowed `dict_1`.
+
+Side finding: `float_divmod` was 1.45x slower than CPython.
+
+- **Interpreter fast path.** `RBC_FLOORDIV`/`RBC_MOD` with a float operand (int/float mixes included)
+  and a non-zero divisor now call `cpy312__float_divmod` directly (`reg_float_divmod`).
+  - Guarded by `REG_BUILTIN_FLOAT_FLOORDIV`/`REG_BUILTIN_FLOAT_MOD`, which are `pk_number_divmod_native`:
+    the int, float and reflected dunders must all be the native ones.
+  - The operand types are read before the store, because A may alias B or C.
+- **`dmath_fmod`** was musl's bitwise loop: one bit per iteration behind a data-dependent branch.
+  - It now reduces the mantissa 11 bits per step with the hardware integer remainder:
+    `mx = (mx << s) % my`, which is safe because `mx < my < 2^53`.
+  - It is exact integer arithmetic, so the result is identical bit for bit. A scratch differential
+    test checked 41.6M cases against the old code: subnormals, inf/nan, signs, and every exponent gap
+    up to 80.
+  - Time per call: 22.6 → 7.1 ns (the CRT's `fmod` is 6.2 ns).
+  - `tests/933_dmath_fmod.py` holds 400 CPython-computed cases for `math.fmod`, `%` and `//`.
+
+Measured against clean `HEAD` (`c42dc46`), alternating runs; memory unchanged:
+
+| Benchmark | Interpreter HEAD → now | JIT HEAD → now | CPython |
+| --- | ---: | ---: | ---: |
+| dict_0 | 117.8 → 105.8 ms (1.11x) | 108.2 → 92.0 ms (1.18x) | — |
+| dict_lookup | 56.3 → 48.9 ms (1.15x) | 24.3 → 24.3 ms | — |
+| float_divmod | 63.0 → 44.8 ms (1.40x) | 43.1 → 37.2 ms (1.16x) | 44 ms |
+| primes | 1342 → 1307 ms | 595 → 551 ms (1.08x) | — |
+
+Every other benchmark stays within noise, confirmed with 21–31 runs where the first pass showed a
+0.94–0.98 ratio. On the `dict_0` loop body (best of 7, 1M iterations), TinyPy takes 90.6 ms
+interpreted and 75.8 ms with the JIT; CPython takes 142.6 ms.
+
+Still slower than CPython in the interpreter:
+
+| Pattern | TinyPy | CPython |
+| --- | ---: | ---: |
+| `a['k'] += 1` | 26.7 ms | 21.5 ms |
+| `'42' in a` | 13.7 ms | 12.5 ms |
+
+CPython caches each str's hash in the object, so a constant key is never rehashed. Closing this gap
+needs a hash field (or a cache) in `c11_string`.
+
 ## Virtual objects in native regions, carried across iterations (2026-12-12)
 
 Step 3 of the plan to beat PyPy: allocation removal inside regions.

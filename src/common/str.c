@@ -8,6 +8,16 @@
 #include <stdio.h>
 #include <assert.h>
 
+/*
+ * XXH3 inlined here (namespaced by XXH_INLINE_ALL): up to 240 bytes it never
+ * uses SIMD, so this gives exactly the dispatched hash (pk_hash_bytes) without
+ * its two calls and CPU-feature dispatch, which dominated hashing short
+ * strings (dict keys). Longer strings keep the vectorized dispatch.
+ */
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#define C11_SV_HASH_INLINE_MAX 240
+
 c11_string* c11_string__new(const char* data) { return c11_string__new2(data, strlen(data)); }
 
 c11_string* c11_string__new2(const char* data, int size) {
@@ -203,10 +213,12 @@ bool c11_sv__endswith(c11_sv self, c11_sv suffix) {
     return memcmp(self.data + self.size - suffix.size, suffix.data, suffix.size) == 0;
 }
 
-uint64_t c11_sv__hash(c11_sv self) {
-    return pk_hash_bytes(self.data, (size_t)self.size);
+uint64_t c11__hash_bytes(const char* data, int size) {
+    if(size <= C11_SV_HASH_INLINE_MAX) return XXH3_64bits(data, (size_t)size);
+    return pk_hash_bytes(data, (size_t)size);
 }
 
+uint64_t c11_sv__hash(c11_sv self) { return c11__hash_bytes(self.data, self.size); }
 c11_vector /* T=c11_sv */ c11_sv__splitwhitespace(c11_sv self) {
     c11_vector retval;
     c11_vector__ctor(&retval, sizeof(c11_sv));

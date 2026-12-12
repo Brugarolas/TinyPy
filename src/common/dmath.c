@@ -136,23 +136,27 @@ double dmath_fmod(double x, double y) {
 		uy.i |= 1ULL << 52;
 	}
 
-	/* x mod y */
-	for (; ex > ey; ex--) {
-		i = uxi - uy.i;
-		if (i >> 63 == 0) {
-			if (i == 0)
-				return 0*x;
-			uxi = i;
-		}
-		uxi <<= 1;
+	/* x mod y: (mx * 2^(ex-ey)) mod my in exact integer arithmetic.
+	 * musl subtracts one bit per iteration behind an unpredictable branch;
+	 * the hardware remainder takes 11 bits per step instead: mx < my < 2^53,
+	 * so mx << 11 still fits in 64 bits. Same exact result, bit for bit. */
+	uxi %= uy.i;
+	while (ex > ey) {
+		int step = ex - ey < 11 ? ex - ey : 11;
+		uxi = (uxi << step) % uy.i;
+		ex -= step;
 	}
-	i = uxi - uy.i;
-	if (i >> 63 == 0) {
-		if (i == 0)
-			return 0*x;
-		uxi = i;
+	if (uxi == 0)
+		return 0*x;
+#if defined(__GNUC__) || defined(__clang__)
+	{
+		int shift = __builtin_clzll(uxi) - 11;
+		uxi <<= shift;
+		ex -= shift;
 	}
+#else
 	for (; uxi>>52 == 0; uxi <<= 1, ex--);
+#endif
 
 	/* scale result */
 	if (ex > 0) {

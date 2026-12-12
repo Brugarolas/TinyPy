@@ -459,6 +459,10 @@ enum {
     REG_BUILTIN_DICT_GET = 1u << 3,
     REG_BUILTIN_DICT_SET = 1u << 4,
     REG_BUILTIN_DICT_DEL = 1u << 5,
+    REG_BUILTIN_DICT_CONTAINS = 1u << 6,
+    /* int/float `//` and `%` (direct and reflected) are the native ones. */
+    REG_BUILTIN_FLOAT_FLOORDIV = 1u << 7,
+    REG_BUILTIN_FLOAT_MOD = 1u << 8,
 };
 
 static bool reg_method_is(py_Type type, py_Name name, py_CFunction fn) {
@@ -474,6 +478,9 @@ static PK_REGVM_COLD uint32_t reg_refresh_builtins(VM* self) {
     if(reg_method_is(tp_dict, __getitem__, pk_dict__getitem__)) flags |= REG_BUILTIN_DICT_GET;
     if(reg_method_is(tp_dict, __setitem__, pk_dict__setitem__)) flags |= REG_BUILTIN_DICT_SET;
     if(reg_method_is(tp_dict, __delitem__, pk_dict__delitem__)) flags |= REG_BUILTIN_DICT_DEL;
+    if(reg_method_is(tp_dict, __contains__, pk_dict__contains__)) flags |= REG_BUILTIN_DICT_CONTAINS;
+    if(pk_number_divmod_native(false)) flags |= REG_BUILTIN_FLOAT_FLOORDIV;
+    if(pk_number_divmod_native(true)) flags |= REG_BUILTIN_FLOAT_MOD;
     self->reg_builtin_flags = flags;
     self->reg_builtin_version = self->type_version;
     return flags;
@@ -514,6 +521,43 @@ static PK_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, py_R
         return true;
     }
     return false;
+}
+
+/*
+ * CONTAINS / NOT_CONTAINS: `needle in container`, inline for an exact dict
+ * whose __contains__ is still the builtin one and an int or str needle (a
+ * lookup that can neither call Python nor raise); anything else, including a
+ * probe that meets a user-defined key, takes the generic path.
+ */
+static PK_REGVM_NOINLINE bool reg_exec_contains(VM* self, py_Ref out, py_Ref container, py_Ref needle,
+                                                bool invert) {
+    if(container->type == tp_dict && (needle->type == tp_int || needle->type == tp_str) &&
+       (reg_builtins(self) & REG_BUILTIN_DICT_CONTAINS)) {
+        DictEntry* entry;
+        if(pk_dict_lookup_primitive(container, needle, &entry)) {
+            py_newbool(out, (entry != NULL) != invert);
+            return true;
+        }
+    }
+    return RegVM__slow_contains(out, container, needle, invert);
+}
+
+/*
+ * `//` and `%` with a float operand (int/float mixes included) and a non-zero
+ * divisor, using the same fmod-based rounding as float.__floordiv__/__mod__.
+ * False (no effects) when the generic path is needed: int/int, zero divisor
+ * (ZeroDivisionError) or a patched numeric dunder.
+ */
+static PK_REGVM_NOINLINE bool reg_float_divmod(VM* self, py_Ref out, py_Ref lhs, py_Ref rhs, bool modulo) {
+    if(!reg_isnum(lhs) || !reg_isnum(rhs)) return false;
+    if(lhs->type != tp_float && rhs->type != tp_float) return false;
+    const py_f64 divisor = reg_tof64(rhs);
+    if(divisor == 0.0) return false;
+    if(!(reg_builtins(self) & (modulo ? REG_BUILTIN_FLOAT_MOD : REG_BUILTIN_FLOAT_FLOORDIV))) return false;
+    double q, r;
+    cpy312__float_divmod(reg_tof64(lhs), divisor, &q, &r);
+    py_newfloat(out, modulo ? r : q);
+    return true;
 }
 
 /* STORE_SUBSCR: object[key] = value, inline for exact lists and dicts. */
@@ -2457,7 +2501,7 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
         }
         case RBC_CONTAINS:
         case RBC_NOT_CONTAINS:
-            return RegVM__slow_contains(&R[A], &R[B], &R[C], op == RBC_NOT_CONTAINS);
+            return reg_exec_contains(self, &R[A], &R[B], &R[C], op == RBC_NOT_CONTAINS);
         case RBC_GET_ITER:
             if(!py_iter(&R[B])) return false;
             R[A] = self->last_retval;
@@ -3176,6 +3220,14 @@ reg_loop:
                     py_newint(&R[A], op == RBC_MOD ? pk_int_mod(lhs, rhs) : pk_int_floordiv(lhs, rhs));
                     REG_DISPATCH_NEXT();
                 }
+                {
+                    /* Read the types first: A may alias B or C. */
+                    const py_Type lhs_type = R[B].type, rhs_type = R[C].type;
+                    if(reg_float_divmod(self, &R[A], &R[B], &R[C], op == RBC_MOD)) {
+                        if(profile_enabled) RegProfile__record_type_pair(rc, here, lhs_type, rhs_type);
+                        REG_DISPATCH_NEXT();
+                    }
+                }
                 goto reg_generic_binary;
             /* Numeric true division (int/float mixes) by a non-zero divisor. */
             REG_CASE(RBC_TRUEDIV)
@@ -3399,7 +3451,7 @@ reg_loop:
             REG_CASE(RBC_CONTAINS)
             REG_CASE(RBC_NOT_CONTAINS)
                 REG_SYNC_IP();
-                if(!RegVM__slow_contains(&R[A], &R[B], &R[C], op == RBC_NOT_CONTAINS))
+                if(!reg_exec_contains(self, &R[A], &R[B], &R[C], op == RBC_NOT_CONTAINS))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 

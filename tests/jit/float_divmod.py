@@ -73,6 +73,24 @@ for a, b in [(9007199254740993, 3.5), (-9007199254740993, -3.5),
     same(right[0], q)
     same(right[1], r)
 
+# The result register may alias an operand (x //= b): an int operand turns
+# into a float result, which must not confuse the type profile.
+def aliased(n, b):
+    x = n
+    y = n
+    for i in range(30):
+        x //= b
+        y %= b
+        x = x + n
+        y = y + n
+    return x, y
+
+
+for i in range(20):
+    assert aliased(1000, 2.5) == aliased(1000.0, 2.5)
+    assert aliased(-7, 0.75) == aliased(-7.0, 0.75)
+assert type(aliased(1000, 3)[0]) is int
+
 # Changed input types must keep integer result types and reflected dispatch.
 assert floor(7, 2) == 3 and type(floor(7, 2)) is int
 assert mod(7, 2) == 1 and type(mod(7, 2)) is int

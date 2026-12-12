@@ -54,6 +54,7 @@ bool pk_range__iter__(int argc, py_Ref argv);
 
 bool pk_dict__getitem__(int argc, py_Ref argv);
 bool pk_dict__setitem__(int argc, py_Ref argv);
+bool pk_dict__contains__(int argc, py_Ref argv);
 bool pk_dict__delitem__(int argc, py_Ref argv);
 bool pk_dict__contains__(int argc, py_Ref argv);
 /* No allocation, Python callbacks or errors. False means generic comparison is

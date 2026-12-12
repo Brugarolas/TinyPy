@@ -78,6 +78,9 @@ int c11_sv__count(c11_sv self, c11_sv sub);
 bool c11_sv__startswith(c11_sv self, c11_sv prefix);
 bool c11_sv__endswith(c11_sv self, c11_sv suffix);
 uint64_t c11_sv__hash(c11_sv self);
+/* The same hash from a pointer and a length: hot callers (dict probes) avoid
+ * building a c11_sv in memory, which an aggregate argument would need. */
+uint64_t c11__hash_bytes(const char* data, int size);
 
 c11_string* c11_sv__replace(c11_sv self, char old, char new_);
 c11_string* c11_sv__replace2(c11_sv self, c11_sv old, c11_sv new_);
