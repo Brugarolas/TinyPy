@@ -271,10 +271,12 @@ typedef enum JitOpcode {
      * operands (its fields) into register aux, or global slot aux & 0xFF when
      * aux & 0x100. */
     JIT_OP_MATERIALIZE,
-    /* A range loop heading an active native region, iterated in registers.
-     * RANGE_LOAD: field imm.u32 (0 current, 1 stop, 2 step) of the range
-     * iterator in register aux; field 0 also exits unless the register holds
-     * one. RANGE_STORE: writes the operand back as the iterator's current. */
+    /* An iterator heading an active native region, iterated in registers.
+     * RANGE_LOAD: kind imm.u32 >> 8 and field imm.u32 & 0xFF, in register aux.
+     * Fields 0/2/3: range current/step/count, sequence index/items/length, or
+     * dict entry/key-or-value-offset/end. Loads guard the iterator layout and
+     * mode; dict field 0 also checks the full Dict backup for mutation.
+     * RANGE_STORE: writes only the current/index/entry back (kind in imm.u32). */
     JIT_OP_RANGE_LOAD,
     JIT_OP_RANGE_STORE,
     /* list/tuple[int] in an active native region. ITEM_ADDR: the address of
@@ -296,6 +298,9 @@ typedef enum JitOpcode {
      * 0 when absent (imm bit 17: exits instead). Exits when the probe needs
      * Python (__eq__ of a user key). A leaf call: it cannot raise or allocate. */
     JIT_OP_DICT_FIND,
+    /* The first live DictEntry* from operand 0 (skipping deleted entries, whose
+     * key is nil) before operand 1 (the end), or the end. */
+    JIT_OP_DICT_NEXT,
 
     JIT_OP__COUNT,
 } JitOpcode;

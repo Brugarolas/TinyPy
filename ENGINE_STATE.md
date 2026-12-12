@@ -298,6 +298,56 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Dict iteration in regions, step 5b (2026-12-12)
+
+`FOR_DICT` and fused `FOR_DICT_UNPACK` can now head native loop regions for
+keys, values and `for key, value in d.items()`. The loop must execute no Python
+and have no holes; other cases retain the baseline iterator/helper path.
+
+- **Iterator state.** `RANGE_ITER_DICT` / `RANGE_ITER_ITEMS` reuse the three
+  pseudo-registers for the current entry pointer, key/value offset and end
+  pointer. This follows the actual `DictIterator` layout, which stores pointers
+  rather than indices. Only the current pointer is written back.
+- **Entry guards.** `RANGE_LOAD` checks the exact iterator type, slot layout,
+  non-null dictionary, iteration mode and the complete `Dict` backup, matching
+  `tinyjit_dict_iter_step`. Checking only length would miss structural changes
+  that preserve the size. Value replacement remains allowed.
+- **Native stepping.** `DICT_NEXT` skips tombstones inline with reserved scratch
+  registers R0/R1 and no helper call. `ITEM_LOAD` reads keys/values with the
+  consumer's numeric guards or copies a complete value. Fused items write the
+  following unpack instruction's two destination registers without a tuple.
+- **Exits.** Failed item guards redo the iterator step with its saved state.
+  Breaks, polls and normal exits write back the current pointer, including the
+  end pointer after trailing tombstones. Tuple-key/value unpacking and unfused
+  items fall back to their original semantics.
+- **Tests.** `tests/jit/region_dicts.py` and `tests/jit/region_dict_iteration.py`
+  cover empty/exhausted iterators, tombstones, break/poll resumption, mixed types,
+  unpack mode changes/errors, boxed values and aliases, and structural/value
+  mutation both before entry and through callbacks in loop holes.
+
+Validation: all 172 Python tests passed in both release and debug, the C
+RegVM-to-MIR tests passed in both configurations, and all 39 benchmarks completed
+with their assertions. The trace confirms regions for all three iteration modes.
+
+Windows x64, GCC MinGW, release `-O3`, mimalloc and JIT enabled, without LTO/PGO:
+21 serial alternating runs against the pre-5b revision `ac059aa`, built separately
+with the same options. Medians in milliseconds:
+
+| Benchmark | Before | After | Timing |
+| --- | ---: | ---: | --- |
+| dict_iteration | 30.110 | 7.948 | warmed workload |
+| dict_lookup | 9.670 | 9.464 | warmed workload |
+| sequence_iteration | 8.649 | 8.619 | warmed workload |
+| dict_0 | 92.487 | 91.499 | process wall time |
+| dict_1 | 154.420 | 152.175 | process wall time |
+
+`dict_iteration` takes 73.6% less time (3.79x speedup). The control workloads show
+no slowdown in this run; their small differences should not be treated as gains.
+Raw samples and executable hashes: `tmp/perf/5b-comparison.json`; test results:
+`tmp/perf/5b-validation.json`; benchmark smoke results: `tmp/perf/5b-benchmarks.json`.
+Reproduce the comparison with `tools/benchmark_compare.py --repeat 21` and
+`--benchmarks dict_iteration dict_lookup sequence_iteration dict_0 dict_1`.
+
 ## Dict lookups in regions, step 5a (2026-12-12)
 
 - **Profiling.** The interpreter now profiles the container/needle types of `CONTAINS`/`NOT_CONTAINS`
@@ -1155,7 +1205,7 @@ Not done yet (in priority order):
 7. Extend copy propagation beyond single-use temporary copies and numeric islands; call windows still
    contain MOVE chains that cross helper boundaries.
 8. Numeric regions: inner loops are members only as a whole (no holes inside them) and only in
-   loop regions; dict and string iteration do not head loop regions; raw carrying is limited by
+   loop regions; string iteration does not head loop regions; raw carrying is limited by
    register pressure; loop-invariant int-to-float conversions inside inner loops are not hoisted.
 
 ## Optimization round 9 (2026-12-06): nested regions, inlined loops with writes, builtins

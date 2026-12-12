@@ -132,6 +132,96 @@ def global_scan(n):
 expected = sum([i & 63 for i in range(300)]) - 5 * len([i for i in range(101, 300) if i & 63 == 5])
 assert global_scan(300) == expected
 
+# Iteration: keys, values and items step the dict iterator in registers.
+def sum_keys(d):
+    total = 0
+    for k in d:
+        total += k
+    return total
+
+
+def sum_values(d):
+    total = 0
+    for v in d.values():
+        total += v
+    return total
+
+
+def sum_items(d):
+    total = 0
+    for k, v in d.items():
+        total += k * v
+    return total
+
+
+def first_key_above(d, limit):
+    for k in d:
+        if k > limit:
+            break
+    return k
+
+
+def fields_of(d):
+    total = 0
+    for v in d.values():
+        total += v.v
+    return total
+
+
+big = {i: i + 1 for i in range(3000)}
+holes = {i: 1 for i in range(3000)}
+for i in range(0, 3000, 3):
+    del holes[i]
+boxed = {i: Box(i) for i in range(500)}
+for _ in range(20):
+    assert sum_keys(big) == sum(range(3000))
+    assert sum_values(big) == sum(range(1, 3001))
+    assert sum_items(big) == sum([i * (i + 1) for i in range(3000)])
+    assert sum_keys(holes) == sum([i for i in range(3000) if i % 3])
+    assert sum_values(holes) == 2000
+    assert first_key_above(big, 2500) == 2501
+    assert fields_of(boxed) == sum(range(500))
+assert sum_keys({}) == 0 and sum_items({}) == 0
+assert sum_values({1: 2.5, 2: 3}) == 5.5
+
+# Resuming an iterator the loop broke out of.
+it = iter(big)
+for k in it:
+    if k == 2990:
+        break
+assert list(it) == list(range(2991, 3000))
+
+
+# The dict changing during iteration: RuntimeError, as in the interpreter.
+def grow_while_iterating(d):
+    count = 0
+    for k in d:
+        if count == 10:
+            d[-1] = 0
+        count += 1
+    return count
+
+
+try:
+    grow_while_iterating({i: i for i in range(100)})
+    assert False
+except RuntimeError:
+    pass
+it = iter(big)
+next(it)
+big[-5] = 1
+try:
+    sum_keys_rest = 0
+    for k in it:
+        sum_keys_rest += k
+    assert False
+except RuntimeError:
+    pass
+del big[-5]
+named = {'a%d' % i: i for i in range(100)}
+assert sum([v for k, v in named.items()]) == sum(range(100))
+
+
 # Patched dict methods (TinyPy allows it; CPython refuses).
 get = dict.__getitem__
 try:
