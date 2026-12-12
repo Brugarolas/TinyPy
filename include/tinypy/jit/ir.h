@@ -258,6 +258,19 @@ typedef enum JitOpcode {
      * still the one inlined (receiver type, type version, instance shape). */
     JIT_OP_INLINE_CHECK,
     JIT_OP_CHECK_METHOD,
+    /* Objects in an active native region. LOAD_FIELD: field plan imm.u32 of the
+     * object in register aux (shape-checked); a numeric result guards its type,
+     * a void one copies the value into register aux >> 8. CHECK_TYPE: exits
+     * unless register aux holds exactly type imm.u32. CONSTRUCT: a new instance
+     * from the region's construction plan imm.u32 (operands: the numeric
+     * arguments), stored into its register; exits when the class changed. */
+    JIT_OP_LOAD_FIELD,
+    JIT_OP_CHECK_TYPE,
+    JIT_OP_CONSTRUCT,
+    /* A region's virtual object made real: virtual plan imm.u32 built from the
+     * operands (its fields) into register aux, or global slot aux & 0xFF when
+     * aux & 0x100. */
+    JIT_OP_MATERIALIZE,
 
     JIT_OP__COUNT,
 } JitOpcode;

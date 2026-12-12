@@ -298,6 +298,130 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Virtual objects in native regions, carried across iterations (2026-12-12)
+
+Step 3 of the plan to beat PyPy: allocation removal inside regions.
+
+- **Virtual objects.**
+  - A construction from numeric arguments (`region_construct_virtual`) allocates nothing. Its state is
+    `RT_VOBJ`, naming a record in `RegionBuild::vrec`: a class plan (`TinyVirtualPlan`, with the
+    fields in `__init__`'s store order and the shape they give) plus the fields' SSA values.
+  - Running `__init__` is replaced by its construction plan while `type_version` holds (checked where
+    the object is made); the class global is checked on entry.
+  - Field reads, the operand type checks of inlined dunders, `MOVE`, and global loads and stores use
+    the record directly. Moving a virtual object just gives it another name.
+- **Materialization.** An object becomes real only where it escapes (`region_store_set`): a flush, a
+  join, an edge into a hole, a loop exit, or a guard exit.
+  - A guard exit encodes it in its resume state: `exit_regs` entries are now 32 bits, with ARG
+    entries writing fields into the VM's scratch area, then BUILD and COPY entries.
+  - Each object is built once, by `tinyjit_region_materialize` (a direct shape-slot store, or
+    `py_setdict` past the inline capacity). Every other name gets a copy of it, so identity holds.
+  - Allocation never collects, so building at exits is safe. Objects never cross joins virtually.
+- **Carried objects.** When a backedge brings an object back virtual in a local or global, the region
+  is built again with that state carried by header phis: one per field, plus a `fresh` flag.
+  - On entry (preheader, and side entries into the loop), the object in memory is unboxed into a
+    record. Its fields are loaded with class, shape and type checks when the loop reads it; otherwise
+    they are left unknown.
+  - `fresh` is 0 until the loop replaces the object. Materializing a record with the flag builds into
+    its home (the carried state) only when fresh; the other names copy the home.
+  - `region_retire` settles a record before its home stops naming it.
+  - Two names of one carried object across the backedge do not carry: the header would split it.
+- **Escape analysis.** Object constructions inside loops that a region can build (`region_call_plan`
+  gives `CALL_CONSTRUCT`) are left out of the baseline escape analysis (`JitEa__analyze_except`), so
+  regions own them.
+- **Global object loads.** A global holding an instance of a Python class is now a region member, so
+  `x = x + v` with a global `x` needs no hole.
+- **Memory.** The scratch area for materializations lives in `TinyJitContext` and is reached through
+  `TinyJitRun::scratch`: `TinyJitRun` sits on the C stack of every native entry, deep recursion
+  included. Code-level virtual plans are allocated on first use.
+
+Results vs 2b (7 runs, suspects rechecked over 21):
+
+- `vec`: 474 -> 14.9 ms (31.9x), commit 14.2 -> 12.7 MB. PyPy takes 43 ms.
+- `x += vec2(1, 1)` with a call in the body: 14.2 -> 8.5 ms.
+- `s = a + b` with a constructing `__add__`: 57 -> 12 ms.
+
+Everything else is within noise and memory is unchanged.
+
+Not covered yet: a constructor called through a moved callable (`MOVE R12 <- R9` before `CALL`, as in
+`acc = acc + V(i, 1)` inside a function) still goes through the escape analysis.
+
+`tests/jit/region_virtuals.py` covers:
+
+- carried objects in globals and locals;
+- the original kept when the loop never replaces it;
+- aliases, mutation through a call, and collections;
+- objects escaping into a list;
+- overflow, and division by zero while virtual;
+- field types changing mid-loop;
+- `__add__` and `__init__` patched mid-loop.
+
+It also passes under `TINYPY_GC_STRESS=1` with `TINYPY_GC_EVACUATE=all`.
+
+## Instances in native regions: fields, dunders, constructors (2026-12-12)
+
+Step 2b of the plan to beat PyPy. It extends the call windows of 2a to object code:
+
+- **Fields.**
+  - `LOAD_ATTR` with a shape-slot cache is a region member when a numeric operation consumes its
+    result. The type it speculates is that consumer's operand type (`region_use_type`).
+  - `LOAD_FIELD` checks the instance's exact type, `type_version`, its shape (a compile-time constant,
+    as in numeric factories) and the field value's type, then reads the payload.
+- **Inlined callees.** `region_callee` walks the callee body over abstract values (numbers,
+  objects held in caller registers, a class, a built instance). With no region it checks the body and
+  records its decisions in the plan; with a region it replays them while building. The two can
+  therefore never disagree. Callee bodies may:
+  - read fields of their object parameters (`self.x`);
+  - compute in F64 on float feedback;
+  - compare, producing bools;
+  - construct and return a new instance of a class global from their own module, which is checked on
+    entry like an inlined function.
+- **Dunder operators.** An arithmetic op or comparison whose left operand is profiled as an instance of
+  a Python class with that method in Python is inlined as a window of one instruction.
+  - TinyPy dispatches on the left operand only (`pk_stack_binaryop`), so `CHECK_TYPE` on it plus the
+    `type_version` check settle which method runs.
+  - Bodies never return `NotImplemented`.
+  - In a compare-branch, the result feeds the branch directly.
+- **Constructors.** A call of a global class whose `__init__` has a construction plan is a region
+  member; so is a construction inside an inlined callee.
+  - `CONSTRUCT` writes the arguments to `TinyJitRun::construct_args`, then calls
+    `native_construct()` through `tinyjit_region_construct`, which revalidates `__new__`/`__init__`
+    and stores the instance into its register. If it declines, the window restarts in the interpreter.
+  - Allocation never collects in TinyPy; collections happen only at the interpreter's safepoints. A
+    region that allocates therefore also leaves at a backedge poll once a collection is due
+    (`POLL` aux 1).
+  - The register allocator now keeps a calling instruction's resume state alive across the call when
+    the instruction can still exit after it.
+  - Sites the baseline escape analysis virtualizes (vec's `vec2(1, 1)`) stay outside regions. Allocation
+    removal in regions is step 3.
+- **Region data.** Globals (namespace, name, function or class check), field plans and construction
+  plans now live in a per-region table (`TinyRegionData`) that the emitter indexes. `GLOBAL_SLOT`
+  no longer needs a caller PC naming the global.
+
+Results (scratchpad microbenchmark, 3M iterations, vs 2a):
+
+| Pattern | 2a (ms) | 2b (ms) |
+| --- | --- | --- |
+| `t += p.x + p.y` | 13.5 | 8.4 |
+| getter methods | 28.7 | 17.6 |
+| `if a < b` with a Python `__lt__` | 82.7 | 6.5 |
+| `s = a + b` with an `__add__` that constructs | 141 | 57 |
+
+The benchmark suite does not use these patterns outside escape-analysed sites: all 39 benchmarks are
+within noise (rechecked over 21 runs), and memory is unchanged.
+
+`tests/jit/region_objects.py` covers:
+
+- fields changing type, shape or presence under a running loop;
+- a class property shadowing a field;
+- other left operand types and a patched dunder;
+- division by zero in a dunder;
+- constructions escaping into globals;
+- `__init__` redefined mid-loop;
+- constructions across `gc.collect()`.
+
+It also passes under `TINYPY_GC_STRESS=1` with `TINYPY_GC_EVACUATE=all`.
+
 ## Python calls inlined into native regions (2026-12-11)
 
 Step 2a of the plan to beat PyPy. Calls used to be holes in loop regions, so every iteration left the

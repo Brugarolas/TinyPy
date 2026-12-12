@@ -440,6 +440,9 @@ static bool build_interference(JitLirFunction* lir,
                     if(operand_allocatable(lir, defs[i]))
                         bitset_clear(current, defs[i].as.vreg);
                 }
+                /* A call that can still fail after returning leaves through its
+                 * resume state: those values must survive the call too. */
+                if((inst->flags & JIT_LIR_FLAG_RAISE) != 0u) add_state_to_live(lir, inst->state, current, graph);
                 mark_live_crosses_call(graph, current);
             }
 

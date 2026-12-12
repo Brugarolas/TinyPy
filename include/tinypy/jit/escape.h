@@ -160,6 +160,9 @@ typedef bool (*JitEaFactoryCheck)(const RegCode* code, int pc,
  */
 void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
                     JitEaFactoryCheck factory_check);
+/* The same, leaving the allocations at PCs with skip_build[pc] set to the caller. */
+void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResult* out,
+                           JitEaFactoryCheck factory_check, const uint8_t* skip_build);
 void JitEa__dtor(JitEaResult* self);
 
 /*

@@ -851,6 +851,11 @@ static uint64_t clear_mask(const EaCtx* ctx, const JitEaVirtual* v, int pc) {
 
 void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
                     JitEaFactoryCheck factory_check) {
+    JitEa__analyze_except(code, co, out, factory_check, NULL);
+}
+
+void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResult* out,
+                           JitEaFactoryCheck factory_check, const uint8_t* skip_build) {
     memset(out, 0, sizeof(*out));
     out->site_count = code->code.length;
     out->sites = calloc((size_t)code->code.length + 1, sizeof(JitEaSite));
@@ -878,6 +883,7 @@ void JitEa__analyze(const RegCode* code, const CodeObject* co, JitEaResult* out,
     FrontendArena follow_scratch = {0};
     for(int pc = 0; pc < ctx.length && out->virtual_count < JIT_EA_MAX_VIRTUALS; pc++) {
         if(ctx.is_payload[pc] || (out->sites[pc].action != JIT_EA_NONE && out->sites[pc].action != JIT_EA_BUILD)) continue;
+        if(skip_build != NULL && skip_build[pc]) continue;
         JitEaVirtual* v = &out->virtuals[out->virtual_count];
         if(!candidate(&ctx, pc, v)) continue;
         if(out->save_count + v->slot_count > JIT_EA_MAX_SAVE) continue;

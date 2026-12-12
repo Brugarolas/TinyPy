@@ -107,6 +107,17 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_MAX_INLINED 32
 /* Distinct module globals one region reads or writes in place. */
 #define TINYJIT_REGION_MAX_GLOBALS 16
+/* Instance fields read and constructions made by one region, and the
+ * arguments of one construction. */
+#define TINYJIT_REGION_MAX_FIELDS 32
+#define TINYJIT_REGION_MAX_CONSTRUCTS 16
+#define TINYJIT_REGION_MAX_ARGS 8
+/* run->construct_args: one construction's arguments, or every field of the
+ * virtual objects an exit materializes. */
+#define TINYJIT_REGION_SCRATCH 32
+#define TINYJIT_REGION_MAX_VPLANS 16
+#define TINYJIT_VIRTUAL_FIELDS 8
+#define TINYJIT_MAX_VPLANS 48
 /* GUARDED_REG immediate of a type_version check (canonical methods assumed). */
 #define TINYJIT_VERSION_CHECK 0x10002u
 #define TINYJIT_EFFECT_SITE UINT64_C(0x544a495445464654)
@@ -150,7 +161,59 @@ typedef struct TinyJitRun {
     /* Module-global slots of the active region (JIT_OP_GLOBAL_SLOT), resolved
      * on every entry into it. */
     NameDict_KV* global_slots[TINYJIT_REGION_MAX_GLOBALS];
+    /* Arguments of the construction a region is making (JIT_OP_CONSTRUCT). */
+    py_TValue construct_args[TINYJIT_REGION_MAX_ARGS];
+    /* Fields of the virtual objects a region materializes: the VM's area (a
+     * build runs no Python code, so activations never share it at once). */
+    py_TValue* scratch;
 } TinyJitRun;
+
+/*
+ * A region's virtual object of a class: built as its __init__ would leave it
+ * (fields in first-store order, which gives `shape`), from field values.
+ */
+typedef struct TinyVirtualPlan {
+    py_Type type;
+    uint8_t nfields;
+    Shape* shape;
+    py_Name names[TINYJIT_VIRTUAL_FIELDS];
+    uint16_t slots[TINYJIT_VIRTUAL_FIELDS];
+} TinyVirtualPlan;
+
+/*
+ * What a region's ops refer to by index, for the emitter. Shapes and types
+ * are compared as compile-time constants (shapes live as long as their type,
+ * as for numeric factories).
+ */
+typedef struct TinyRegionGlobal {
+    NameDict* dict;   /* the namespace seen at compile time */
+    py_Name name;
+    FuncDecl* decl;   /* a function whose calls are inlined (checked on entry) */
+    py_Type klass;    /* a class whose instances are constructed (checked on entry) */
+} TinyRegionGlobal;
+
+typedef struct TinyRegionField {
+    py_Type type;
+    uint16_t slot;
+    Shape* shape;
+    uint64_t version;
+} TinyRegionField;
+
+typedef struct TinyRegionConstruct {
+    py_Type type;
+    uint8_t argc;
+    uint8_t dst;                                /* the register receiving the instance */
+    uint8_t copy[TINYJIT_REGION_MAX_ARGS];      /* argument copied from this register, or 0xFF: an operand */
+} TinyRegionConstruct;
+
+typedef struct TinyRegionData {
+    TinyRegionGlobal globals[TINYJIT_REGION_MAX_GLOBALS];
+    TinyRegionField fields[TINYJIT_REGION_MAX_FIELDS];
+    TinyRegionConstruct constructs[TINYJIT_REGION_MAX_CONSTRUCTS];
+    TinyVirtualPlan vplans[TINYJIT_REGION_MAX_VPLANS];
+    uint32_t field_count, construct_count, vplan_count;
+    bool allocates;
+} TinyRegionData;
 
 /* S0 = RegVM registers, S1 = TinyJitRun*, S2 = entry PC. */
 typedef sljit_sw (*TinyJitEntry)(py_TValue* values, TinyJitRun* run, sljit_sw start_pc);
@@ -233,6 +296,10 @@ typedef struct TinyJitCode {
     uint32_t inlined_count;
     TinyGlobalCell cells[TINYJIT_MAX_GLOBAL_CELLS];
     uint32_t cell_count;
+    /* Virtual objects its regions materialize (read by tinyjit_region_materialize;
+     * allocated with the first). */
+    TinyVirtualPlan* vplans;
+    uint32_t vplan_count;
     struct TinyJitCode* next;
 } TinyJitCode;
 
@@ -296,6 +363,7 @@ typedef struct TinyJitContext {
     uint64_t released; /* code dropped because its function died */
     uint64_t virtual_sites;   /* allocations compiled as scalar-replaced objects */
     uint64_t materialized;    /* virtual objects created for real (deopt/force) */
+    py_TValue scratch[TINYJIT_REGION_SCRATCH]; /* TinyJitRun::scratch */
 } TinyJitContext;
 
 typedef enum TinyJitTarget {
@@ -378,7 +446,7 @@ typedef struct TinyJitIsland {
      * is (kind << 8) | register for the state's i-th local value (kind 0 int,
      * 1 bool, 2 float); the guard's exit stub writes them before resuming.
      */
-    uint16_t* exit_regs;
+    uint32_t* exit_regs;
     uint32_t* exit_offset;
     uint32_t deferred_writes; /* register writes that never reach memory on the fast path */
     /* Regions: member[pc - first_pc] is set for the PCs this region emits (the
@@ -389,6 +457,7 @@ typedef struct TinyJitIsland {
     uint32_t* entry_blocks;
     uint32_t entry_count;
     FuncDecl** inline_decls; /* indexed by PC relative to first_pc */
+    struct TinyRegionData* region; /* regions: globals, fields and constructions their ops index */
     bool hole_island;
 } TinyJitIsland;
 
@@ -1169,7 +1238,7 @@ typedef struct IslandBuilder {
     const bool* entry;
     const JitEaResult* ea;
     IslandWrite pending[TINYJIT_MAX_REGS];
-    c11_vector exit_regs;   /* uint16_t */
+    c11_vector exit_regs;   /* uint32_t */
     c11_vector exit_offset; /* uint32_t, indexed by state id */
     c11_vector keep;        /* JitValueId: raising operations kept even when dead */
     uint32_t deferred;
@@ -1215,7 +1284,7 @@ static JitStateId island_exit_state(IslandBuilder* ib, int pc) {
     const JitStateId state = jit_region_add_state(ib->region, pc, values, count, NULL, 0);
     while((JitStateId)ib->exit_offset.length < state) FrontendArena__push(uint32_t, ib->arena, &ib->exit_offset, 0u);
     FrontendArena__push(uint32_t, ib->arena, &ib->exit_offset, (uint32_t)ib->exit_regs.length);
-    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint16_t, ib->arena, &ib->exit_regs, regs[i]);
+    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint32_t, ib->arena, &ib->exit_regs, regs[i]);
     return state;
 }
 
@@ -1434,7 +1503,7 @@ static bool build_lir_island(TinyJitIsland* island, const RegCode* code, const C
     ib->entry = entry;
     ib->ea = ea;
     for(unsigned i = 0; i < TINYJIT_MAX_REGS; i++) ib->pending[i].value = JIT_INVALID_VALUE;
-    c11_vector__ctor(&ib->exit_regs, sizeof(uint16_t));
+    c11_vector__ctor(&ib->exit_regs, sizeof(uint32_t));
     c11_vector__ctor(&ib->exit_offset, sizeof(uint32_t));
     c11_vector__ctor(&ib->keep, sizeof(JitValueId));
     ib->deferred = 0;
@@ -1637,9 +1706,9 @@ mir_done:
     island->deferred_writes = ib->deferred;
     if(built) {
         /* Ownership of the exit descriptors moves to the island. */
-        island->exit_regs = (uint16_t*)ib->exit_regs.data;
+        island->exit_regs = (uint32_t*)ib->exit_regs.data;
         island->exit_offset = (uint32_t*)ib->exit_offset.data;
-        c11_vector__ctor(&ib->exit_regs, sizeof(uint16_t));
+        c11_vector__ctor(&ib->exit_regs, sizeof(uint32_t));
         c11_vector__ctor(&ib->exit_offset, sizeof(uint32_t));
     }
     jit_region_destroy(&region);
@@ -1790,6 +1859,19 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
 #define TINYJIT_REGION_SET_WORDS ((TINYJIT_REGION_STATE + 63) / 64)
 /* exit_regs entry flag: the low byte is a global slot, not a register. */
 #define TINYJIT_EXIT_GLOBAL 0x800u
+/*
+ * Entries materializing a region's virtual objects, after the plain writes:
+ * ARG writes its value into run->construct_args[low byte] (kind as usual);
+ * BUILD builds virtual plan bits 16-23 from construct_args[bits 24-31...] into
+ * the target in the low byte (+ TINYJIT_EXIT_GLOBAL); COPY copies the target
+ * named by bits 16-23 (+ TINYJIT_EXIT_COPY_GLOBAL) into the low-byte target.
+ */
+#define TINYJIT_EXIT_ARG 0x1000u
+#define TINYJIT_EXIT_BUILD 0x2000u
+#define TINYJIT_EXIT_COPY 0x4000u
+#define TINYJIT_EXIT_COPY_GLOBAL 0x8000u
+/* Virtual objects one region builds (records) and plans (classes and shapes). */
+#define TINYJIT_REGION_MAX_VIRTUALS 64
 #define TINYJIT_REGION_LOOP_FREQUENCY 8u
 /* Loop-carried registers (checked + raw words) left for raw carrying: the
  * allocator has 6 GPRs and 4 FPRs, and the body needs some for temporaries. */
@@ -1804,7 +1886,9 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
 #define TINYJIT_RAW_WORD1 0x10001u
 /* LOAD_SLOT immediate: copy the whole value into register aux >> 8 (no result). */
 #define TINYJIT_COPY_SLOT 0x10003u
-enum { RT_NONE = 0, RT_INT, RT_FLOAT, RT_BOOL, RT_RAW, RT_CONFLICT = 0xFF };
+/* RT_VOBJ: an instance the region has not allocated (ival: its record in
+ * RegionBuild::vrec); `pending` while no memory holds it. */
+enum { RT_NONE = 0, RT_INT, RT_FLOAT, RT_BOOL, RT_RAW, RT_VOBJ, RT_CONFLICT = 0xFF };
 
 typedef struct RegionReg {
     JitValueId ival; /* RT_INT/RT_BOOL value (INVALID: an int known only in memory); RT_RAW: header word */
@@ -1827,7 +1911,8 @@ typedef struct RegionBlock {
     uint64_t flush[2][TINYJIT_REGION_SET_WORDS]; /* registers to write on each outgoing edge */
 } RegionBlock;
 
-enum { PHI_VALUE = 0, PHI_RAW_HEADER, PHI_RAW_PAYLOAD };
+/* PHI_FRESH / PHI_FIELD0 + i: a carried virtual object's flag and fields. */
+enum { PHI_VALUE = 0, PHI_RAW_HEADER, PHI_RAW_PAYLOAD, PHI_FRESH, PHI_FIELD0 };
 
 typedef struct RegionPhi {
     int block;
@@ -1887,19 +1972,19 @@ typedef struct RegionBuild {
     c11_vector phis;        /* RegionPhi */
     c11_vector mir_src;     /* int per MIR block: region block leaving through it, -1 preheader,
                                -2 none, -3 - k side entry k */
-    c11_vector exit_regs;   /* uint16_t */
+    c11_vector exit_regs;   /* uint32_t */
     c11_vector exit_offset; /* uint32_t */
     uint32_t deferred;
     uint32_t hoisted;
     uint32_t carried;
     int cut;
     int conflict;
-    /* Module globals accessed in place: slot k is the first member PC naming it. */
-    int global_pc[TINYJIT_REGION_MAX_GLOBALS];
+    /* Module globals accessed in place (slot k: data.globals[k]), and the
+     * fields and constructions the region's ops index. */
     py_Name global_name[TINYJIT_REGION_MAX_GLOBALS];
     bool global_nonlocal[TINYJIT_REGION_MAX_GLOBALS];
-    FuncDecl* global_decl[TINYJIT_REGION_MAX_GLOBALS]; /* the function a global call inlines */
     int global_count;
+    TinyRegionData data;
     /* Inlined calls: call_of[start - first] is the CALL of the window starting
      * there; call_decl is the callee at both PCs. window_start >= 0 while
      * inside a window: exits there resume at its start. */
@@ -1908,7 +1993,33 @@ typedef struct RegionBuild {
     int window_start, window_call;
     uint32_t inline_frame;  /* registers of the largest inlined callee; 0: none */
     uint32_t inlined_calls;
+    /* Virtual objects (RT_VOBJ states name a record). */
+    struct RegionVirtual {
+        uint8_t plan;          /* data.vplans index */
+        uint8_t ftype[TINYJIT_VIRTUAL_FIELDS];
+        JitValueId field[TINYJIT_VIRTUAL_FIELDS];
+        /* Carried across iterations (loop header): `fresh` is 0 while the
+         * object is still the one memory of `home` holds from before the loop
+         * (nothing to build); built objects have no flag (JIT_INVALID_VALUE).
+         * `opaque`: the fields are not known (not read before written). */
+        JitValueId fresh;
+        int16_t home;
+        bool opaque;
+    } vrec[TINYJIT_REGION_MAX_VIRTUALS];
+    int vrec_count;
+    uint32_t virtuals_made, virtuals_built, virtuals_carried;
+    bool overflow;          /* an exit needed more materialization scratch than there is */
+    /* Virtual objects carried by loop header phis: vcarry[reg] = vplan + 1. */
+    uint8_t vcarry[TINYJIT_REGION_STATE];
+    py_Type vcarry_type[TINYJIT_REGION_STATE]; /* its class (plans are renumbered per attempt) */
+    bool vcarry_live[TINYJIT_REGION_STATE];
+    uint8_t vcarry_ftype[TINYJIT_REGION_STATE][TINYJIT_VIRTUAL_FIELDS];
+    uint64_t header_live[TINYJIT_REGION_SET_WORDS]; /* read before written in the loop */
+    bool retry;             /* new carried objects found: build again */
+    JitValueId one;
 } RegionBuild;
+
+typedef struct RegionVirtual RegionVirtual;
 
 static bool rset_test(const uint64_t* set, unsigned i) { return ((set[i >> 6] >> (i & 63u)) & 1u) != 0; }
 static void rset_add(uint64_t* set, unsigned i) { set[i >> 6] |= UINT64_C(1) << (i & 63u); }
@@ -2047,82 +2158,147 @@ static uint8_t region_global_type(const RegCode* code, const CodeObject* source,
 /*
  * Python calls inlined into a region. The call window runs from the
  * instruction that loads the callable into R[A] (start) to CALL A: a global or
- * nonlocal function (then LOAD_NIL A + 1) or LOAD_METHOD of a method, then the
- * argument computations, which only write the window's own registers and are
- * pure. Every exit inside the window resumes the interpreter at its start, so
- * it redoes the whole call: the callee must be pure as well (straight-line
- * integer arithmetic, or no body at all).
+ * nonlocal function (then LOAD_NIL A + 1), LOAD_METHOD of a method or a
+ * global class (a construction), then the argument computations, which only
+ * write the window's own registers and are pure. An operator on an instance
+ * whose class defines it in Python is a window of its own. Every exit inside a
+ * window resumes the interpreter at its start, so it redoes the whole call:
+ * the callee must be pure as well, apart from constructing new objects
+ * (unobservable until returned): straight-line arithmetic on numbers and
+ * fields of its object parameters (region_callee).
  */
 #define TINYJIT_REGION_CALL_WINDOW 16
+#define TINYJIT_REGION_CALLEE_CODE 64
+#define TINYJIT_REGION_CALLEE_FIELDS 8
+
+enum { CALL_FUNCTION = 0, CALL_METHOD, CALL_DUNDER, CALL_CONSTRUCT };
+/* Abstract values of an inlined callee's registers. */
+enum { CV_UNDEF = 0, CV_PARAM, CV_NUM, CV_REF, CV_CLASS, CV_NIL, CV_BUILT };
 
 typedef struct RegionCallPlan {
-    FuncDecl* decl;
-    const RegCode* callee;
-    int start;          /* window start */
-    int call;           /* the CALL */
-    bool method;        /* LOAD_METHOD: callee register 0 is self (never read) */
-    bool returns_none;  /* RETURN_NONE: the result must be dead */
-    uint32_t params;    /* callee parameters the body reads (bit per register) */
+    uint8_t kind;
+    FuncDecl* decl;           /* the callee; CONSTRUCT: the class's __init__ */
+    const RegCode* callee;    /* NULL for CONSTRUCT */
+    int start, call;          /* the window [start, call] in the caller */
+    unsigned dst;             /* caller register receiving the result */
+    int nparams;
+    unsigned param_reg[TINYJIT_MIR_INLINE_REGS];  /* caller register holding callee parameter i */
+    uint8_t param_kind[TINYJIT_MIR_INLINE_REGS];  /* CV_UNDEF (unused), CV_NUM or CV_REF */
+    uint8_t param_type[TINYJIT_MIR_INLINE_REGS];  /* CV_NUM: RT_INT or RT_FLOAT */
+    uint8_t mode[TINYJIT_REGION_CALLEE_CODE];     /* arithmetic: 1 in F64; LOAD_ATTR: the field's RT type */
+    uint8_t field_of[TINYJIT_REGION_CALLEE_CODE]; /* LOAD_ATTR: index into fields */
+    TinyRegionField fields[TINYJIT_REGION_CALLEE_FIELDS];
+    int field_count;
+    uint8_t result;           /* CV_NUM, CV_BUILT, CV_REF, or CV_UNDEF: None */
+    uint8_t result_type;      /* CV_NUM: RT type */
+    py_Type types[2];         /* DUNDER: the exact left operand type (types[0]) */
+    py_Type klass;            /* the class constructed (CONSTRUCT, or by the callee) */
+    py_Name class_name;       /* the callee's global naming it (0: none) */
+    NameDict* class_dict;     /* the namespace holding it */
+    FuncDecl* init;           /* its __init__ */
+    /* Build: the result (CV_NUM value, or CV_REF caller register to copy). */
+    JitValueId result_value;
+    unsigned result_reg;
 } RegionCallPlan;
 
 static bool is_region_call(RegOpcode op) { return op == RBC_CALL || op == RBC_CALL_IC; }
 
-/* The callee body: straight-line integer arithmetic on its parameters ending
- * in RETURN, or a bare RETURN_NONE. */
-static bool region_call_body(RegionCallPlan* plan) {
-    const RegCode* code = plan->callee;
-    const int nargs = plan->decl->args.length;
-    if(code == NULL || code->nregs > TINYJIT_MIR_INLINE_REGS || code->code.length < 1 ||
-       code->code.length > TINYJIT_LIR_MAX_ISLAND || nargs > code->nregs)
+static const RegInlineCache* region_site_cache(const RegCode* code, int pc) {
+    const uint16_t index = site_cache_index(code, pc);
+    return index != REG_IC_NONE && index < (uint32_t)code->inline_caches.length
+               ? c11__at(RegInlineCache, &code->inline_caches, index) : NULL;
+}
+
+/*
+ * Instances of `type` can be built natively from `argc` arguments, as
+ * native_construct() would build them now: its __init__ is the Python
+ * function `init`, compiled with a construction plan valid for `type`.
+ */
+static bool region_constructible(py_Type type, FuncDecl* init, unsigned argc) {
+    VM* vm = pk_current_vm;
+    py_TypeInfo* ti = pk_typeinfo(type);
+    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    if(ti->cached_init.type != tp_function || argc > TINYJIT_REGION_MAX_ARGS) return false;
+    Function* fn = py_touserdata(&ti->cached_init);
+    RegCode* rc = fn->decl->regcode;
+    if(fn->decl != init || fn->cfunc != NULL || rc == NULL || rc->jit_code == NULL ||
+       init->args.length != (int)argc + 1)
         return false;
-    bool defined[TINYJIT_MIR_INLINE_REGS] = {false};
-    for(int i = plan->method ? 1 : 0; i < nargs; i++) defined[i] = true;
-    plan->params = 0;
-    for(int p = 0; p < code->code.length; p++) {
-        const RegBytecode word = c11__getitem(RegBytecode, &code->code, p);
-        const RegOpcode op = RBC_OP(word);
-        const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word);
-        if(op == RBC_NOP) continue;
-        if(op == RBC_RETURN_NONE) {
-            plan->returns_none = true;
-            return p == code->code.length - 1;
-        }
-        unsigned reads[2];
-        int nreads = 0;
-        if(op == RBC_RETURN) {
-            if(p != code->code.length - 1 || a >= code->nregs || !defined[a]) return false;
-            if((int)a < nargs) plan->params |= 1u << a;
-            plan->returns_none = false;
-            return true;
-        }
-        if(a >= code->nregs) return false;
-        if(op == RBC_LOAD_I16) {
-            defined[a] = true;
-            continue;
-        }
-        if(op == RBC_MOVE) {
-            reads[nreads++] = b;
-        } else {
-            const JitLirOpcode lir_op = int_binary_lir(op);
-            if(lir_op != JIT_LIR_ADD_I64 && lir_op != JIT_LIR_SUB_I64 && lir_op != JIT_LIR_MUL_I64 &&
-               lir_op != JIT_LIR_AND_I64 && lir_op != JIT_LIR_OR_I64 && lir_op != JIT_LIR_XOR_I64)
-                return false;
-            const RegProfileSite* site = RegProfile__site(code, p);
-            uint32_t pair = 0;
-            const uint32_t ints = (uint32_t)(uint16_t)tp_int | ((uint32_t)(uint16_t)tp_int << 16);
-            if(site == NULL || site->types.first_count == 0 ||
-               RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u || pair != ints)
-                return false;
-            reads[nreads++] = b;
-            if(!is_arith_i8(op)) reads[nreads++] = c;
-        }
-        for(int i = 0; i < nreads; i++) {
-            if(reads[i] >= code->nregs || !defined[reads[i]]) return false;
-            if((int)reads[i] < nargs) plan->params |= 1u << reads[i];
-        }
-        defined[a] = true;
+    TinyJitCode* code = (TinyJitCode*)rc->jit_code;
+    JitEaVirtual* plan = code->constructor;
+    if(plan == NULL) return false;
+    if(plan->type != type) {
+        /* As native_construct() revalidates it (its cached shape was another type's). */
+        code->constructor_shape = NULL;
+        plan->type = type;
     }
-    return false;
+    return JitEa__object_valid(plan);
+}
+
+/* The shape-slot field LOAD_ATTR at `pc` read when it was cached (at the current type_version). */
+static bool region_field_site(const RegCode* code, int pc, TinyRegionField* field) {
+    const RegInlineCache* cache = region_site_cache(code, pc);
+    if(cache == NULL || cache->kind != REG_IC_KIND_ATTR || cache->variant != REG_ATTR_CACHE_SHAPE_SLOT ||
+       cache->version0 != pk_current_vm->type_version || cache->guard0 == 0 || cache->index0 > UINT16_MAX)
+        return false;
+    *field = (TinyRegionField){cache->type, (uint16_t)cache->index0, (Shape*)cache->guard0, cache->version0};
+    return true;
+}
+
+static bool is_load_attr(RegOpcode op) {
+    return op == RBC_LOAD_ATTR || op == RBC_LOAD_ATTR_IC || op == RBC_LOAD_ATTR_OP_IC ||
+           op == RBC_LOAD_ATTR_BRANCH_IC;
+}
+
+/*
+ * How the numeric op at `pc` runs natively: 1 in F64 (float feedback), 0 on
+ * ints, -1 not at all. types[] receives its operand types. `kind` (the
+ * caller's site kinds, or NULL in a callee) settles it as region_numeric() does.
+ */
+static int region_op_mode(const RegCode* code, const uint8_t* kind, int pc, RegOpcode op, py_Type types[2]) {
+    types[0] = types[1] = tp_int;
+    if(kind != NULL) {
+        if(kind[pc] == TINYJIT_SITE_FLOAT_ISLAND)
+            return profile_float_inputs(code, pc, op, types) && numeric_mir_opcode(op, true) != JIT_OP_NOP ? 1 : -1;
+        return kind[pc] == TINYJIT_SITE_ISLAND && numeric_mir_opcode(op, false) != JIT_OP_NOP ? 0 : -1;
+    }
+    if(profile_float_inputs(code, pc, op, types)) return numeric_mir_opcode(op, true) != JIT_OP_NOP ? 1 : -1;
+    types[0] = types[1] = tp_int;
+    if(!is_island_op(op) || !profile_expects_int(code, pc, op)) return -1;
+    return numeric_mir_opcode(op, false) != JIT_OP_NOP ? 0 : -1;
+}
+
+static bool is_region_numeric_op(RegOpcode op) {
+    return is_island_op(op) || float_binary_lir(op) != JIT_LIR__COUNT;
+}
+
+/* The type the first instruction from `pc` on that reads `reg` (in
+ * straight-line code) needs it to have as a numeric operand: tp_int,
+ * tp_float, or 0 (another use, or none). */
+static py_Type region_use_type(const RegCode* code, const uint8_t* kind, int pc, unsigned reg) {
+    for(int p = pc; p < code->code.length; p++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
+        const RegOpcode op = RBC_OP(w);
+        int targets[2];
+        if(op == RBC_NOP) continue;
+        if(is_region_numeric_op(op) && !is_identity_op(op)) {
+            const bool immediate = is_arith_i8(op) || is_compare_i8(op);
+            const bool left = RBC_B(w) == reg, right = !immediate && RBC_C(w) == reg;
+            if(left || right) {
+                py_Type types[2];
+                if(region_op_mode(code, kind, p, op, types) < 0) return 0;
+                if(left && right && types[0] != types[1]) return 0;
+                return left ? types[0] : types[1];
+            }
+        } else if(op == RBC_MOVE && RBC_B(w) == reg) {
+            if(RBC_A(w) == reg) continue;
+            return region_use_type(code, kind, p + 1, RBC_A(w));
+        } else if(RBC_A(w) == reg || RBC_B(w) == reg || RBC_C(w) == reg || branch_targets(code, p, targets) != 0) {
+            return 0;
+        }
+        if(RBC_A(w) == reg) return 0;
+    }
+    return 0;
 }
 
 /* Whether any branch of `code` targets a PC in (from, to]. */
@@ -2136,85 +2312,185 @@ static bool region_targets_between(const RegCode* code, int from, int to) {
     return false;
 }
 
-/* The inlining plan of the CALL at `call`, if it can be a region member. */
-static bool region_call_plan(const RegCode* code, const CodeObject* source, const uint8_t* kind,
-                             const JitEaResult* ea, int call, RegionCallPlan* plan) {
-    const RegBytecode word = c11__getitem(RegBytecode, &code->code, call);
-    if(!is_region_call(RBC_OP(word)) || RBC_C(word) != 0) return false;
-    const unsigned a = RBC_A(word), argc = RBC_B(word);
-    const unsigned nregs = (unsigned)code->nregs;
-    if(a + 2u + argc > nregs) return false;
-    for(unsigned r = a; r < a + 2u + argc; r++)
-        if(reg_may_alias_virtual(ea, r)) return false;
-    const uint16_t index = site_cache_index(code, call);
-    if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) return false;
-    const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
-    if(cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_PY_SIMPLE || cache->argc != argc ||
-       cache->guard1 == 0)
-        return false;
-    memset(plan, 0, sizeof(*plan));
-    plan->decl = (FuncDecl*)cache->guard1;
-    plan->call = call;
-    if(plan->decl->type != FuncType_SIMPLE || Memo__guards_calls(plan->decl)) return false;
-    /* Back to the start: the window's other instructions write only argument
-     * registers, with pure work only. */
-    plan->start = -1;
+/* The callee body interpreted on abstract values: rb == NULL checks it and
+ * fills the plan's decisions; otherwise builds it into the region (defined
+ * with the region builder). */
+struct RegionBuild;
+static bool region_callee(struct RegionBuild* rb, RegionCallPlan* plan, int pc);
+
+/* The start of the window closing at CALL `call` (A, argc), or -1. */
+static int region_call_window(const RegCode* code, const CodeObject* source, const uint8_t* kind,
+                              const JitEaResult* ea, int call, unsigned a, unsigned argc) {
     for(int p = call - 1; p >= 0 && p >= call - TINYJIT_REGION_CALL_WINDOW; p--) {
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
         const RegOpcode op = RBC_OP(w);
-        if(RBC_A(w) == a) {
-            plan->start = p;
-            break;
-        }
-        if(op == RBC_SUPER_DATA || RBC_A(w) <= a || RBC_A(w) >= a + 2u + argc) return false;
-        if(kind[p] == TINYJIT_SITE_VIRTUAL || (ea->materialize != NULL && ea->materialize[p])) return false;
-        if(op == RBC_LOAD_NIL || op == RBC_MOVE || op == RBC_LOAD_I16) continue; /* LOAD_NIL: placement checked below */
+        if(RBC_A(w) == a) return region_targets_between(code, p, call) ? -1 : p;
+        if(op == RBC_SUPER_DATA || RBC_A(w) <= a || RBC_A(w) >= a + 2u + argc) return -1;
+        if(kind[p] == TINYJIT_SITE_VIRTUAL || (ea->materialize != NULL && ea->materialize[p])) return -1;
+        if(op == RBC_LOAD_NIL || op == RBC_MOVE || op == RBC_LOAD_I16) continue; /* LOAD_NIL: placement checked later */
         if(op == RBC_LOAD_CONST) {
-            if(RBC_BX(w) >= source->consts.length) return false;
+            if(RBC_BX(w) >= source->consts.length) return -1;
             const py_Type type = c11__at(py_TValue, &source->consts, RBC_BX(w))->type;
-            if(type != tp_int && type != tp_float) return false;
+            if(type != tp_int && type != tp_float) return -1;
             continue;
         }
         if(is_region_global_load(op) && region_global_type(code, source, p) != RT_NONE) continue;
         if(kind[p] == TINYJIT_SITE_ISLAND || kind[p] == TINYJIT_SITE_FLOAT_ISLAND) {
             int targets[2];
-            if(branch_targets(code, p, targets) != 0) return false;
+            if(branch_targets(code, p, targets) != 0) return -1;
             continue;
         }
-        return false;
+        return -1;
     }
-    if(plan->start < 0 || region_targets_between(code, plan->start, call)) return false;
-    const RegBytecode load = c11__getitem(RegBytecode, &code->code, plan->start);
-    const RegOpcode op = RBC_OP(load);
-    const py_TValue* callable = NULL;
-    if(op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD) {
-        const uint16_t m = site_cache_index(code, plan->start);
-        if(m == REG_IC_NONE || m >= (uint32_t)code->inline_caches.length) return false;
-        const RegInlineCache* method = c11__at(RegInlineCache, &code->inline_caches, m);
-        if(method->kind != REG_IC_KIND_METHOD || method->variant != REG_METHOD_CACHE_BIND_SELF ||
-           method->version0 != pk_current_vm->type_version || method->slot == NULL)
-            return false;
-        callable = method->slot;
-        plan->method = true;
-    } else if(is_region_global_load(op)) {
-        if(plan->start + 1 >= call) return false;
-        const RegBytecode nil = c11__getitem(RegBytecode, &code->code, plan->start + 1);
-        if(RBC_OP(nil) != RBC_LOAD_NIL || RBC_A(nil) != a + 1u) return false;
-        if(region_global_dict(code, source, plan->start, &callable) == NULL) return false;
-    } else {
-        return false;
+    return -1;
+}
+
+static void region_plan_params(RegionCallPlan* plan) {
+    for(int i = 0; i < TINYJIT_MIR_INLINE_REGS; i++) {
+        plan->param_reg[i] = UINT32_MAX;
+        plan->param_kind[i] = CV_UNDEF;
+        plan->param_type[i] = RT_NONE;
     }
-    /* LOAD_NIL only right after a global function load. */
-    for(int p = plan->start + 1; p < call; p++) {
-        const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
-        if(RBC_OP(w) == RBC_LOAD_NIL && (plan->method || p != plan->start + 1)) return false;
-    }
+}
+
+/* A Python function `callable` that can be inlined with `nargs` arguments. */
+static bool region_inlinable_function(const py_TValue* callable, FuncDecl* decl, int nargs) {
     if(callable == NULL || callable->type != tp_function) return false;
     const Function* fn = py_touserdata((py_Ref)callable);
-    if(fn->decl != plan->decl || fn->cfunc != NULL) return false;
-    if(plan->decl->args.length != (int)argc + (plan->method ? 1 : 0)) return false;
+    return fn->decl == decl && fn->cfunc == NULL && decl->type == FuncType_SIMPLE && !Memo__guards_calls(decl) &&
+           !decl->nested && decl->args.length == nargs && nargs <= TINYJIT_MIR_INLINE_REGS;
+}
+
+/* The binary operator's magic method name (and whether it is one). */
+static py_Name region_dunder_name(RegOpcode op) {
+    switch(op) {
+        case RBC_ADD: return __add__;
+        case RBC_SUB: return __sub__;
+        case RBC_MUL: return __mul__;
+        case RBC_TRUEDIV: return __truediv__;
+        case RBC_FLOORDIV: return __floordiv__;
+        case RBC_MOD: return __mod__;
+        case RBC_CMP_LT: return __lt__;
+        case RBC_CMP_LE: return __le__;
+        case RBC_CMP_GT: return __gt__;
+        case RBC_CMP_GE: return __ge__;
+        case RBC_CMP_EQ: return __eq__;
+        case RBC_CMP_NE: return __ne__;
+        default: return 0;
+    }
+}
+
+/* An operator on an instance of a class defining it in Python: inlined. */
+static bool region_dunder_plan(const RegCode* code, const uint8_t* kind, const JitEaResult* ea, int pc,
+                               RegionCallPlan* plan) {
+    const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
+    const RegOpcode op = RBC_OP(word);
+    /* A compare-branch tests the operator's result instead of storing it. */
+    const bool branch = op == RBC_CMP_BRANCH;
+    const py_Name name = region_dunder_name(branch ? compare_from_code(RBC_C(word)) : op);
+    const unsigned a = branch ? UINT32_MAX : RBC_A(word);
+    const unsigned b = branch ? RBC_A(word) : RBC_B(word), c = branch ? RBC_B(word) : RBC_C(word);
+    if(name == 0 || kind[pc] == TINYJIT_SITE_ISLAND || kind[pc] == TINYJIT_SITE_FLOAT_ISLAND ||
+       (!branch && (a >= (unsigned)code->nregs || reg_may_alias_virtual(ea, a))) ||
+       (branch && pc + 1 >= code->code.length) ||
+       b >= (unsigned)code->nregs || c >= (unsigned)code->nregs || reg_may_alias_virtual(ea, b) ||
+       reg_may_alias_virtual(ea, c))
+        return false;
+    const RegProfileSite* site = RegProfile__site(code, pc);
+    uint32_t pair = 0;
+    if(site == NULL || site->types.first_count == 0 ||
+       RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u)
+        return false;
+    const py_Type left = (py_Type)(pair & 0xFFFFu);
+    if(left == tp_int || left == tp_float || left == tp_bool || !pk_typeinfo(left)->is_python) return false;
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(left), name);
+    if(method == NULL || method->type != tp_function) return false;
+    const Function* fn = py_touserdata((py_Ref)method);
+    memset(plan, 0, sizeof(*plan));
+    region_plan_params(plan);
+    plan->kind = CALL_DUNDER;
+    plan->decl = fn->decl;
+    if(!region_inlinable_function(method, plan->decl, 2)) return false;
+    plan->start = plan->call = pc;
+    plan->dst = a;
+    plan->types[0] = left;
+    plan->nparams = 2;
+    plan->param_reg[0] = b;
+    plan->param_reg[1] = c;
     plan->callee = RegVM__ensure_code(plan->decl);
-    return region_call_body(plan);
+    if(!region_callee(NULL, plan, pc)) return false;
+    /* A branch needs a number to test (an int or a bool). */
+    return !branch || (plan->result == CV_NUM && plan->result_type != RT_FLOAT);
+}
+
+static bool is_region_dunder_site(RegOpcode op) { return region_dunder_name(op) != 0 || op == RBC_CMP_BRANCH; }
+
+/* The inlining plan of the call at `call` (or the operator there), if it can be a region member. */
+static bool region_call_plan(const RegCode* code, const CodeObject* source, const uint8_t* kind,
+                             const JitEaResult* ea, int call, RegionCallPlan* plan) {
+    const RegBytecode word = c11__getitem(RegBytecode, &code->code, call);
+    if(!is_region_call(RBC_OP(word))) return region_dunder_plan(code, kind, ea, call, plan);
+    if(RBC_C(word) != 0) return false;
+    const unsigned a = RBC_A(word), argc = RBC_B(word);
+    if(a + 2u + argc > (unsigned)code->nregs || argc > TINYJIT_MIR_INLINE_REGS - 1) return false;
+    for(unsigned r = a; r < a + 2u + argc; r++)
+        if(reg_may_alias_virtual(ea, r)) return false;
+    const RegInlineCache* cache = region_site_cache(code, call);
+    if(cache == NULL || cache->kind != REG_IC_KIND_CALL || cache->guard1 == 0) return false;
+    memset(plan, 0, sizeof(*plan));
+    region_plan_params(plan);
+    plan->call = call;
+    plan->dst = a;
+    plan->start = region_call_window(code, source, kind, ea, call, a, argc);
+    if(plan->start < 0) return false;
+    const RegBytecode load = c11__getitem(RegBytecode, &code->code, plan->start);
+    const RegOpcode op = RBC_OP(load);
+    /* LOAD_NIL only right after a global function or class load. */
+    const bool method = op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD;
+    for(int p = plan->start + 1; p < call; p++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
+        if(RBC_OP(w) == RBC_LOAD_NIL && (method || p != plan->start + 1 || RBC_A(w) != a + 1u)) return false;
+    }
+    if(!method) {
+        if(!is_region_global_load(op) || plan->start + 1 >= call) return false;
+        const RegBytecode nil = c11__getitem(RegBytecode, &code->code, plan->start + 1);
+        if(RBC_OP(nil) != RBC_LOAD_NIL || RBC_A(nil) != a + 1u) return false;
+    }
+    if(cache->variant == REG_CALL_CACHE_CONSTRUCT) {
+        /* A global class: its instance built from the arguments (no callee code). */
+        const py_TValue* callable = NULL;
+        if(method || cache->argc != argc || cache->version0 != pk_current_vm->type_version ||
+           region_global_dict(code, source, plan->start, &callable) == NULL || callable->type != tp_type ||
+           py_totype((py_Ref)callable) != cache->type)
+            return false;
+        plan->kind = CALL_CONSTRUCT;
+        plan->klass = cache->type;
+        plan->init = plan->decl = (FuncDecl*)cache->guard1;
+        return region_constructible(plan->klass, plan->init, argc);
+    }
+    if(cache->variant != REG_CALL_CACHE_PY_SIMPLE || cache->argc != argc) return false;
+    plan->decl = (FuncDecl*)cache->guard1;
+    const py_TValue* callable = NULL;
+    if(method) {
+        const RegInlineCache* bound = region_site_cache(code, plan->start);
+        if(bound == NULL || bound->kind != REG_IC_KIND_METHOD || bound->variant != REG_METHOD_CACHE_BIND_SELF ||
+           bound->version0 != pk_current_vm->type_version || bound->slot == NULL)
+            return false;
+        callable = bound->slot;
+        plan->kind = CALL_METHOD;
+        /* self: the receiver, still in R[A] for the interpreter. */
+        plan->param_reg[0] = a;
+        for(unsigned i = 0; i < argc; i++) plan->param_reg[1 + i] = a + 2u + i;
+        plan->nparams = (int)argc + 1;
+    } else {
+        if(region_global_dict(code, source, plan->start, &callable) == NULL) return false;
+        plan->kind = CALL_FUNCTION;
+        for(unsigned i = 0; i < argc; i++) plan->param_reg[i] = a + 2u + i;
+        plan->nparams = (int)argc;
+    }
+    if(!region_inlinable_function(callable, plan->decl, plan->nparams)) return false;
+    plan->callee = RegVM__ensure_code(plan->decl);
+    return region_callee(NULL, plan, call);
 }
 
 /* The inlinable call whose window starts at `start`. */
@@ -2246,12 +2522,24 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
         if(RBC_A(word) >= (unsigned)code->nregs || reg_may_alias_virtual(ea, RBC_A(word))) return false;
         if(op == RBC_STORE_GLOBAL) return region_global_dict(code, source, pc, NULL) != NULL;
         if(region_global_type(code, source, pc) != RT_NONE) return true;
-        if(region_global_dict(code, source, pc, NULL) == NULL) return false;
+        const py_TValue* value = NULL;
+        if(region_global_dict(code, source, pc, &value) == NULL) return false;
+        /* An instance of a Python class: inlined operators and fields use it (a
+         * virtual object carried in the global stays virtual). */
+        if(value->type > tp_bool && !py_isnil(value) && pk_typeinfo(value->type)->is_python) return true;
         if(region_call_from_start(code, source, kind, ea, pc, &plan)) return true;
         if(pc + 1 >= code->code.length) return false;
         const RegBytecode next = c11__getitem(RegBytecode, &code->code, pc + 1);
         return (RBC_OP(next) == RBC_LOAD_METHOD || RBC_OP(next) == RBC_LOAD_METHOD_IC) &&
                RBC_A(next) == RBC_A(word) && region_call_from_start(code, source, kind, ea, pc + 1, &plan);
+    }
+    if(is_region_dunder_site(op) && region_dunder_plan(code, kind, ea, pc, &plan)) return true;
+    if(is_load_attr(op)) {
+        /* A numeric field (its consumer's type) of an instance in a register. */
+        TinyRegionField field;
+        const unsigned a = RBC_A(word);
+        return a < (unsigned)code->nregs && !reg_may_alias_virtual(ea, a) && region_field_site(code, pc, &field) &&
+               region_use_type(code, kind, pc + 1, a) != 0;
     }
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC:
@@ -2260,7 +2548,7 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
             return region_call_from_start(code, source, kind, ea, pc, &plan);
         case RBC_LOAD_NIL:
             return pc > 0 && is_region_global_load(RBC_OP(c11__getitem(RegBytecode, &code->code, pc - 1))) &&
-                   region_call_from_start(code, source, kind, ea, pc - 1, &plan) && !plan.method;
+                   region_call_from_start(code, source, kind, ea, pc - 1, &plan) && plan.kind != CALL_METHOD;
         default: break;
     }
     switch(op) {
@@ -2385,9 +2673,9 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
         bool work = false;
         while(end < last && member[end - first]) {
             int targets[2];
-            work |= kind[end] == TINYJIT_SITE_ISLAND || kind[end] == TINYJIT_SITE_FLOAT_ISLAND ||
-                    is_region_call(RBC_OP(c11__getitem(RegBytecode, &code->code, end))) ||
-                    branch_targets(code, end, targets) != 0;
+            const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, end));
+            work |= kind[end] == TINYJIT_SITE_ISLAND || kind[end] == TINYJIT_SITE_FLOAT_ISLAND || is_region_call(op) ||
+                    is_load_attr(op) || region_dunder_name(op) != 0 || branch_targets(code, end, targets) != 0;
             end += instruction_width(code, end);
         }
         const bool inner = p > first && end < last; /* holes on both sides */
@@ -2403,7 +2691,7 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
         /* Globals read or written in place count as work: islands reach them through caches. */
         const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, p));
         numeric |= kind[p] == TINYJIT_SITE_ISLAND || kind[p] == TINYJIT_SITE_FLOAT_ISLAND ||
-                   is_region_global(op) || is_region_call(op);
+                   is_region_global(op) || is_region_call(op) || is_load_attr(op) || region_dunder_name(op) != 0;
     }
     *useful = control && numeric;
     return last;
@@ -2457,13 +2745,112 @@ static void region_store(RegionBuild* rb, unsigned reg, const RegionReg* r) {
                        r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u, 0);
 }
 
+/* Copy the value of state index `src` (in memory) into state index `dst`. */
+static void region_copy_state(RegionBuild* rb, unsigned dst, unsigned src) {
+    const unsigned nregs = (unsigned)rb->code->nregs;
+    if(dst == src) return;
+    if(!region_is_global(rb, dst) && !region_is_global(rb, src)) {
+        mir_store_register(rb->builder, rb->dummy, dst, 3u, src);
+    } else if(region_is_global(rb, dst) && !region_is_global(rb, src)) {
+        JitImmediate kind = {.u32 = 3u | (src << 8)};
+        jit_builder_emit(rb->builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, kind, dst - nregs);
+    } else if(!region_is_global(rb, dst)) {
+        JitImmediate copy = {.u32 = TINYJIT_COPY_SLOT};
+        const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_LOAD_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0,
+                                                copy, (src - nregs) | (dst << 8));
+        jit_region_inst(rb->region, inst)->effects |= JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_BARRIER;
+    } else {
+        JitImmediate kind = {.u32 = 7u | ((src - nregs) << 8)};
+        jit_builder_emit(rb->builder, JIT_OP_STORE_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, kind, dst - nregs);
+    }
+}
+
+/* Build virtual record `rec` into state index `target` (MATERIALIZE); a
+ * carried one only when fresh (else `target`, its home, still holds it). */
+static void region_build_virtual(RegionBuild* rb, int rec, unsigned target) {
+    const RegionVirtual* v = &rb->vrec[rec];
+    const TinyVirtualPlan* plan = &rb->data.vplans[v->plan];
+    const unsigned nregs = (unsigned)rb->code->nregs;
+    JitValueId operands[TINYJIT_VIRTUAL_FIELDS + 1];
+    uint32_t count = 0;
+    for(int i = 0; i < plan->nfields; i++) operands[count++] = v->field[i];
+    const bool conditional = v->fresh != JIT_INVALID_VALUE;
+    if(conditional) operands[count++] = v->fresh;
+    JitImmediate imm = {.u32 = v->plan};
+    jit_builder_emit(rb->builder, JIT_OP_MATERIALIZE, jit_type_unknown(JIT_TYPE_VOID), operands, count, imm,
+                     (region_is_global(rb, target) ? 0x100u | (target - nregs) : target) | (conditional ? 0x200u : 0u));
+    rb->data.allocates = true;
+    rb->virtuals_built++;
+}
+
+/*
+ * Write the pending states selected by `mask` (all of them when NULL) of `st`
+ * to memory. A virtual object is built once, into its first target (a
+ * carried one into its home), and every other pending state naming it
+ * (selected or not: one object, every alias) gets a copy; they all stop being
+ * pending.
+ */
+static void region_store_set(RegionBuild* rb, RegionReg* st, const bool* mask) {
+    for(unsigned reg = 0; reg < rb->nstate; reg++) {
+        if(!st[reg].pending || st[reg].type == RT_VOBJ || (mask != NULL && !mask[reg])) continue;
+        region_store(rb, reg, &st[reg]);
+        st[reg].pending = false;
+    }
+    for(unsigned reg = 0; reg < rb->nstate; reg++) {
+        if(!st[reg].pending || st[reg].type != RT_VOBJ || (mask != NULL && !mask[reg])) continue;
+        const int rec = (int)st[reg].ival;
+        const RegionVirtual* v = &rb->vrec[rec];
+        unsigned target = reg;
+        if(v->fresh != JIT_INVALID_VALUE) {
+            /* Its home must still name it (region_retire): there it is either
+             * the original object or, fresh, built now. */
+            if(v->home < 0 || st[v->home].type != RT_VOBJ || (int)st[v->home].ival != rec || !st[v->home].pending) {
+                rb->overflow = true;
+                return;
+            }
+            target = (unsigned)v->home;
+        }
+        region_build_virtual(rb, rec, target);
+        st[target].pending = false;
+        for(unsigned other = 0; other < rb->nstate; other++) {
+            if(other == target || !st[other].pending || st[other].type != RT_VOBJ || (int)st[other].ival != rec) continue;
+            region_copy_state(rb, other, target);
+            st[other].pending = false;
+        }
+    }
+}
+
+/* `reg` is about to stop naming what it names: a carried virtual object it is
+ * the home of is settled first while other states still name it (their copy
+ * needs the home's memory). */
+static void region_retire(RegionBuild* rb, unsigned reg);
 static void region_flush(RegionBuild* rb, unsigned reg) {
     if(!rb->st[reg].pending) return;
+    if(rb->st[reg].type == RT_VOBJ) {
+        bool mask[TINYJIT_REGION_STATE] = {false};
+        mask[reg] = true;
+        region_store_set(rb, rb->st, mask);
+        return;
+    }
     region_store(rb, reg, &rb->st[reg]);
     rb->st[reg].pending = false;
 }
 
+static void region_retire(RegionBuild* rb, unsigned reg) {
+    const RegionReg* r = &rb->st[reg];
+    if(r->type != RT_VOBJ || !r->pending) return;
+    const RegionVirtual* v = &rb->vrec[r->ival];
+    if(v->fresh == JIT_INVALID_VALUE || v->home != (int16_t)reg) return;
+    for(unsigned other = 0; other < rb->nstate; other++) {
+        if(other != reg && rb->st[other].pending && rb->st[other].type == RT_VOBJ && rb->st[other].ival == r->ival) {
+            region_flush(rb, reg);
+            return;
+        }
+    }
+}
+
 static void region_write(RegionBuild* rb, unsigned dst, JitValueId value, uint8_t type) {
+    region_retire(rb, dst);
     RegionReg* r = &rb->st[dst];
     if(r->pending) rb->deferred++; /* superseded before anything observed it */
     r->type = type;
@@ -2474,14 +2861,29 @@ static void region_write(RegionBuild* rb, unsigned dst, JitValueId value, uint8_
     if(region_alias(rb, dst)) region_flush(rb, dst);
 }
 
+/* `dst` names the virtual object `src` names: pending while it is (both are
+ * then built once, together); already in memory, it is copied there. */
+static void region_alias_virtual(RegionBuild* rb, unsigned dst, unsigned src) {
+    if(dst == src) return;
+    region_retire(rb, dst);
+    const RegionReg r = rb->st[src];
+    if(r.pending) {
+        region_write(rb, dst, r.ival, RT_VOBJ);
+        return;
+    }
+    if(rb->st[dst].pending) rb->deferred++;
+    region_copy_state(rb, dst, src);
+    rb->st[dst] = r;
+}
+
 static bool region_observable(const RegionBuild* rb, int pc, unsigned reg) {
     return region_survives(rb, reg) || temp_read_later(rb->code, rb->entry, pc, reg);
 }
 
 /* Resume state for an exit at `pc`: the pending writes the interpreter can observe there. */
 static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
-    JitValueId values[2 * TINYJIT_REGION_STATE];
-    uint16_t regs[2 * TINYJIT_REGION_STATE];
+    JitValueId values[4 * TINYJIT_REGION_STATE];
+    uint32_t regs[4 * TINYJIT_REGION_STATE];
     uint32_t count = 0;
     /* Inside an inlined call's window the interpreter redoes the whole call:
      * the window writes only its own registers, so the state is the one at its
@@ -2490,26 +2892,80 @@ static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
     const unsigned nregs = (unsigned)rb->code->nregs;
     for(unsigned reg = 0; reg < rb->nstate; reg++) {
         const RegionReg* r = &st[reg];
-        if(!r->pending || !region_observable(rb, pc, reg)) continue;
+        if(!r->pending || r->type == RT_VOBJ || !region_observable(rb, pc, reg)) continue;
         const unsigned at = reg < nregs ? reg : (reg - nregs) | TINYJIT_EXIT_GLOBAL;
         if(r->type == RT_RAW) {
             values[count] = r->ival;
-            regs[count++] = (uint16_t)(at | (4u << 8));
+            regs[count++] = at | (4u << 8);
             values[count] = r->fval;
-            regs[count++] = (uint16_t)(at | ((r->raw == RT_FLOAT ? 6u : 5u) << 8));
+            regs[count++] = at | ((r->raw == RT_FLOAT ? 6u : 5u) << 8);
             continue;
         }
         values[count] = region_value(r);
-        regs[count++] = (uint16_t)(at | ((r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u) << 8));
+        regs[count++] = at | ((r->type == RT_FLOAT ? 2u : r->type == RT_BOOL ? 1u : 0u) << 8);
+    }
+    /* Virtual objects the interpreter can observe: every field into the
+     * scratch area first (the builds call out), then one build per object into
+     * its first observable state, and copies into the others. */
+    bool done[TINYJIT_REGION_MAX_VIRTUALS] = {false};
+    uint32_t builds[TINYJIT_REGION_STATE], nbuilds = 0, scratch = 0;
+    for(unsigned reg = 0; reg < rb->nstate; reg++) {
+        const RegionReg* r = &st[reg];
+        if(!r->pending || r->type != RT_VOBJ || !region_observable(rb, pc, reg)) continue;
+        const int rec = (int)r->ival;
+        if(done[rec]) continue;
+        done[rec] = true;
+        const RegionVirtual* v = &rb->vrec[rec];
+        const unsigned nfields = rb->data.vplans[v->plan].nfields;
+        const bool conditional = v->fresh != JIT_INVALID_VALUE;
+        unsigned target = reg;
+        if(conditional) {
+            /* A carried object is built into its home only when fresh; its
+             * aliases copy the home either way (see region_store_set). */
+            if(v->home < 0 || st[v->home].type != RT_VOBJ || (int)st[v->home].ival != rec || !st[v->home].pending) {
+                rb->overflow = true;
+                continue;
+            }
+            target = (unsigned)v->home;
+        }
+        if(scratch + nfields + (conditional ? 1u : 0u) > TINYJIT_REGION_SCRATCH) {
+            rb->overflow = true;
+            continue;
+        }
+        for(unsigned i = 0; i < nfields; i++) {
+            values[count] = v->field[i];
+            regs[count++] = TINYJIT_EXIT_ARG | (scratch + i) |
+                            ((v->ftype[i] == RT_FLOAT ? 2u : v->ftype[i] == RT_BOOL ? 1u : 0u) << 8);
+        }
+        if(conditional) {
+            values[count] = v->fresh;
+            regs[count++] = TINYJIT_EXIT_ARG | (scratch + nfields);
+        }
+        const unsigned at = target < nregs ? target : (target - nregs) | TINYJIT_EXIT_GLOBAL;
+        builds[nbuilds++] = TINYJIT_EXIT_BUILD | at | ((conditional ? 1u : 0u) << 8) | ((uint32_t)v->plan << 16) |
+                            (scratch << 24);
+        scratch += nfields + (conditional ? 1u : 0u);
+        /* Copies into the record's other observable states. */
+        for(unsigned other = 0; other < rb->nstate; other++) {
+            const RegionReg* o = &st[other];
+            if(other == target || !o->pending || o->type != RT_VOBJ || (int)o->ival != rec ||
+               !region_observable(rb, pc, other))
+                continue;
+            const unsigned dst = other < nregs ? other : (other - nregs) | TINYJIT_EXIT_GLOBAL;
+            const unsigned src = target < nregs ? target : (target - nregs);
+            builds[nbuilds++] = TINYJIT_EXIT_COPY | dst | (src << 16) | (target < nregs ? 0u : TINYJIT_EXIT_COPY_GLOBAL);
+        }
+    }    for(uint32_t i = 0; i < nbuilds; i++) {
+        values[count] = rb->dummy;
+        regs[count++] = builds[i];
     }
     if(count == 0) return JIT_INVALID_STATE;
     const JitStateId state = jit_region_add_state(rb->region, pc, values, count, NULL, 0);
     while((JitStateId)rb->exit_offset.length < state) FrontendArena__push(uint32_t, rb->arena, &rb->exit_offset, 0u);
     FrontendArena__push(uint32_t, rb->arena, &rb->exit_offset, (uint32_t)rb->exit_regs.length);
-    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint16_t, rb->arena, &rb->exit_regs, regs[i]);
+    for(uint32_t i = 0; i < count; i++) FrontendArena__push(uint32_t, rb->arena, &rb->exit_regs, regs[i]);
     return state;
 }
-
 static JitInst* region_def(RegionBuild* rb, JitValueId value) {
     return jit_region_inst(rb->region, jit_region_value(rb->region, value)->def);
 }
@@ -2635,24 +3091,30 @@ static bool region_neg(RegionBuild* rb, int pc, RegBytecode word) {
     return true;
 }
 
-/* The slot index of the module global the instruction at `pc` names, adding it
- * (-1: too many distinct globals in one region). */
+/* The slot index of global `name` of namespace `dict`, adding it (-1: too
+ * many distinct globals in one region, or another namespace). */
+static int region_global_add_name(RegionBuild* rb, py_Name name, NameDict* dict, bool nonlocal) {
+    for(int k = 0; k < rb->global_count; k++) {
+        if(rb->global_name[k] != name) continue;
+        if(rb->data.globals[k].dict != dict) return -1;
+        rb->global_nonlocal[k] |= nonlocal;
+        return k;
+    }
+    if(rb->global_count == TINYJIT_REGION_MAX_GLOBALS || dict == NULL) return -1;
+    const int k = rb->global_count++;
+    rb->global_name[k] = name;
+    rb->global_nonlocal[k] = nonlocal;
+    rb->data.globals[k] = (TinyRegionGlobal){dict, name, NULL, 0};
+    return k;
+}
+
+/* The slot index of the module global the instruction at `pc` names, adding it. */
 static int region_global_add(RegionBuild* rb, int pc) {
     const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, pc);
     const py_Name name = c11__getitem(py_Name, &rb->source->names, RBC_BX(word));
     const RegOpcode op = RBC_OP(word);
     const bool nonlocal = op == RBC_LOAD_NONLOCAL || op == RBC_LOAD_NONLOCAL_IC || op == RBC_LOAD_NONLOCAL_CALL_IC;
-    for(int k = 0; k < rb->global_count; k++) {
-        if(rb->global_name[k] != name) continue;
-        rb->global_nonlocal[k] |= nonlocal;
-        return k;
-    }
-    if(rb->global_count == TINYJIT_REGION_MAX_GLOBALS) return -1;
-    const int k = rb->global_count++;
-    rb->global_pc[k] = pc;
-    rb->global_name[k] = name;
-    rb->global_nonlocal[k] = nonlocal;
-    return k;
+    return region_global_add_name(rb, name, region_global_dict(rb->code, rb->source, pc, NULL), nonlocal);
 }
 
 static int region_global_slot(const RegionBuild* rb, int pc) {
@@ -2672,19 +3134,18 @@ static void region_global_slots(RegionBuild* rb, int pc) {
         JitImmediate frame = {.u32 = rb->inline_frame};
         jit_builder_emit(rb->builder, JIT_OP_INLINE_CHECK, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, frame, 0);
     }
-    /* A global function whose calls are inlined is also checked here: the
-     * region never writes it (region_build_once). */
+    /* A global function whose calls are inlined (or class whose instances are
+     * constructed) is also checked here: the region never writes it. */
     for(int k = 0; k < rb->global_count; k++) {
-        JitImmediate site = {.u32 = (uint32_t)rb->global_pc[k]};
-        jit_builder_emit(rb->builder, JIT_OP_GLOBAL_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, site,
-                         (uint32_t)k | (rb->global_nonlocal[k] ? 1u << 16 : 0u) |
-                             (rb->global_decl[k] != NULL ? 1u << 17 : 0u));
+        JitImmediate zero = {0};
+        jit_builder_emit(rb->builder, JIT_OP_GLOBAL_SLOT, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, zero,
+                         (uint32_t)k | (rb->global_nonlocal[k] ? 1u << 16 : 0u));
     }
 }
-
 /* A register overwritten without the region holding its new value (memory
  * has it, or an inlined call's window never materializes it). */
 static void region_forget(RegionBuild* rb, unsigned reg) {
+    region_retire(rb, reg);
     if(rb->st[reg].pending) rb->deferred++;
     rb->st[reg] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
 }
@@ -2703,6 +3164,11 @@ static int region_global(RegionBuild* rb, int pc, RegBytecode word) {
     const bool store = RBC_OP(word) == RBC_STORE_GLOBAL;
     const unsigned dst = store ? g : a, src = store ? a : g;
     RegionReg* r = &rb->st[src];
+    /* Numbers move as values; a virtual object as another name for it. */
+    if(r->type == RT_VOBJ) {
+        region_alias_virtual(rb, dst, src);
+        return 0;
+    }
     if((r->type == RT_INT || r->type == RT_BOOL || r->type == RT_FLOAT) && region_value(r) != JIT_INVALID_VALUE) {
         const RegionReg value = *r;
         region_write(rb, dst, region_value(&value), value.type);
@@ -2743,84 +3209,529 @@ static int region_global(RegionBuild* rb, int pc, RegBytecode word) {
     return 0;
 }
 
+/* The region's index of a field plan (shared by equal ones), or -1. */
+static int region_field_index(RegionBuild* rb, const TinyRegionField* field) {
+    TinyRegionData* data = &rb->data;
+    for(uint32_t i = 0; i < data->field_count; i++) {
+        const TinyRegionField* f = &data->fields[i];
+        if(f->type == field->type && f->slot == field->slot && f->shape == field->shape && f->version == field->version)
+            return (int)i;
+    }
+    if(data->field_count == TINYJIT_REGION_MAX_FIELDS) return -1;
+    data->fields[data->field_count] = *field;
+    return (int)data->field_count++;
+}
+
+/* LOAD_FIELD of the instance in state index `reg` (a register, or a global's slot). */
+static JitValueId region_emit_load_field(RegionBuild* rb, unsigned reg, int field, uint8_t type) {
+    const unsigned nregs = (unsigned)rb->code->nregs;
+    JitImmediate imm = {.u64 = (uint64_t)(uint32_t)field |
+                               ((uint64_t)(uint16_t)(type == RT_FLOAT ? tp_float : tp_int) << 32)};
+    return jit_builder_emit_value(rb->builder, JIT_OP_LOAD_FIELD, region_type(type), NULL, 0, imm,
+                                  region_is_global(rb, reg) ? 0x100u | (reg - nregs) : reg);
+}
+
+/* A numeric field of the instance in register `reg` (in memory), of RT type `type`. */
+static JitValueId region_load_field(RegionBuild* rb, unsigned reg, int field, uint8_t type, int pc) {
+    const RegionReg* r = &rb->st[reg];
+    if(r->type == RT_VOBJ) {
+        /* A field of a virtual object: its value, when the read's plan is the
+         * object's class and shape (else the object is built and read). */
+        const RegionVirtual* v = &rb->vrec[r->ival];
+        const TinyVirtualPlan* plan = &rb->data.vplans[v->plan];
+        const TinyRegionField* f = &rb->data.fields[field];
+        for(int i = 0; f->type == plan->type && f->shape == plan->shape && i < plan->nfields; i++) {
+            if(plan->slots[i] != f->slot) continue;
+            if(v->ftype[i] == type) return v->field[i];
+            if(v->ftype[i] == RT_INT && type == RT_FLOAT) {
+                JitImmediate zero = {0};
+                return jit_builder_emit_value(rb->builder, JIT_OP_I64_TO_F64, region_type(RT_FLOAT), &v->field[i], 1,
+                                              zero, 0);
+            }
+            break;
+        }
+    }
+    region_flush(rb, reg);
+    const JitValueId value = region_emit_load_field(rb, reg, field, type);
+    region_def(rb, value)->resume_state = region_state(rb, rb->st, pc);
+    return value;
+}
+
+/* The region's virtual plan for instances of `type` built by construction
+ * plan `cplan` (its __init__'s), or -1. */
+static int region_vplan(RegionBuild* rb, py_Type type, const JitEaVirtual* cplan) {
+    TinyRegionData* data = &rb->data;
+    if(cplan->field_count > TINYJIT_VIRTUAL_FIELDS) return -1;
+    for(uint32_t i = 0; i < data->vplan_count; i++)
+        if(data->vplans[i].type == type) return (int)i;
+    if(data->vplan_count == TINYJIT_REGION_MAX_VPLANS) return -1;
+    TinyVirtualPlan* plan = &data->vplans[data->vplan_count];
+    plan->type = type;
+    plan->nfields = cplan->field_count;
+    ShapeArena* arena = pk_type_shape_arena(type);
+    if(arena == NULL) return -1;
+    Shape* shape = ShapeArena__root(arena);
+    for(int i = 0; i < cplan->field_count; i++) {
+        plan->names[i] = cplan->fields[i].name;
+        shape = ShapeArena__transition(arena, shape, cplan->fields[i].name);
+    }
+    plan->shape = shape;
+    for(int i = 0; i < cplan->field_count; i++) {
+        const int slot = Shape__lookup(shape, plan->names[i]);
+        if(slot < 0) return -1;
+        plan->slots[i] = (uint16_t)slot;
+    }
+    return (int)data->vplan_count++;
+}
+
+static uint8_t region_value_type(RegionBuild* rb, JitValueId value) {
+    const JitType repr = jit_region_value(rb->region, value)->type.representation;
+    return repr == JIT_TYPE_F64 ? RT_FLOAT : repr == JIT_TYPE_BOOL ? RT_BOOL : repr == JIT_TYPE_I64 ? RT_INT : RT_NONE;
+}
+
+/*
+ * An instance of `type` from numeric arguments that the region keeps virtual:
+ * its fields as __init__'s construction plan leaves them (arguments or numeric
+ * constants). Running __init__ is replaced by the plan as long as no class
+ * changed (type_version, checked here; the class itself is checked on entry).
+ */
+static bool region_construct_virtual(RegionBuild* rb, py_Type type, unsigned argc, unsigned dst,
+                                     const JitValueId* values, int pc) {
+    py_TypeInfo* ti = pk_typeinfo(type);
+    if(rb->vrec_count == TINYJIT_REGION_MAX_VIRTUALS || ti->cached_init.type != tp_function) return false;
+    const Function* init = py_touserdata(&ti->cached_init);
+    const RegCode* rc = init->decl->regcode;
+    if(rc == NULL || rc->jit_code == NULL) return false;
+    const JitEaVirtual* cplan = ((const TinyJitCode*)rc->jit_code)->constructor;
+    if(cplan == NULL || cplan->type != type) return false;
+    RegionVirtual v;
+    for(int i = 0; i < cplan->field_count && i < TINYJIT_VIRTUAL_FIELDS; i++) {
+        const JitEaField* field = &cplan->fields[i];
+        if(field->component >= 0) {
+            if((unsigned)field->component >= argc || values[field->component] == JIT_INVALID_VALUE) return false;
+            v.field[i] = values[field->component];
+            v.ftype[i] = region_value_type(rb, v.field[i]);
+            if(v.ftype[i] == RT_NONE) return false;
+        } else if(field->constant.type == tp_int) {
+            v.field[i] = jit_builder_const_i64(rb->builder, field->constant._i64);
+            v.ftype[i] = RT_INT;
+        } else if(field->constant.type == tp_float) {
+            v.field[i] = jit_builder_const_f64(rb->builder, field->constant._f64);
+            v.ftype[i] = RT_FLOAT;
+        } else {
+            return false;
+        }
+    }
+    const int plan = region_vplan(rb, type, cplan);
+    if(plan < 0) return false;
+    v.plan = (uint8_t)plan;
+    region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, region_state(rb, rb->st, pc));
+    v.fresh = JIT_INVALID_VALUE;
+    v.home = -1;
+    v.opaque = false;
+    const int rec = rb->vrec_count++;
+    rb->vrec[rec] = v;
+    region_write(rb, dst, (JitValueId)rec, RT_VOBJ);
+    rb->virtuals_made++;
+    return true;
+}
+
+/* Build an instance of `type` into register `dst` from `argc` arguments: a
+ * numeric value each, or (JIT_INVALID_VALUE) the register copy[i]. */
+static bool region_construct(RegionBuild* rb, py_Type type, unsigned argc, unsigned dst, const JitValueId* values,
+                             const unsigned* copy, int pc) {
+    if(region_construct_virtual(rb, type, argc, dst, values, pc)) return true;
+    TinyRegionData* data = &rb->data;
+    if(data->construct_count == TINYJIT_REGION_MAX_CONSTRUCTS || argc > TINYJIT_REGION_MAX_ARGS) return false;
+    TinyRegionConstruct* plan = &data->constructs[data->construct_count];
+    *plan = (TinyRegionConstruct){type, (uint8_t)argc, (uint8_t)dst, {0}};
+    JitValueId operands[TINYJIT_REGION_MAX_ARGS];
+    uint32_t count = 0;
+    for(unsigned i = 0; i < argc; i++) {
+        if(values[i] != JIT_INVALID_VALUE) {
+            plan->copy[i] = 0xFF;
+            operands[count++] = values[i];
+        } else {
+            plan->copy[i] = (uint8_t)copy[i];
+            region_flush(rb, copy[i]);
+        }
+    }
+    JitImmediate imm = {.u32 = data->construct_count++};
+    const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_CONSTRUCT, jit_type_unknown(JIT_TYPE_VOID), operands,
+                                            count, imm, dst);
+    jit_region_inst(rb->region, inst)->resume_state = region_state(rb, rb->st, pc);
+    data->allocates = true;
+    region_forget(rb, dst); /* the instance is in memory */
+    return true;
+}
+
+typedef struct CalleeVal {
+    uint8_t kind, type;   /* CV_*; CV_NUM: RT type */
+    uint8_t param;        /* CV_PARAM: its index */
+    JitValueId value;     /* CV_NUM (build) */
+} CalleeVal;
+
+/* A callee value as a number of RT type `want` (an int may become F64). */
+static bool callee_number(RegionBuild* rb, RegionCallPlan* plan, CalleeVal* v, uint8_t want, int pc,
+                          JitValueId* out) {
+    if(v->kind == CV_PARAM) {
+        const unsigned i = v->param;
+        if(rb == NULL) {
+            if(plan->param_kind[i] == CV_UNDEF) {
+                plan->param_kind[i] = CV_NUM;
+                plan->param_type[i] = want;
+            } else if(plan->param_kind[i] != CV_NUM ||
+                      !(plan->param_type[i] == want || (plan->param_type[i] == RT_INT && want == RT_FLOAT))) {
+                return false;
+            }
+            v->kind = CV_NUM;
+            v->type = plan->param_type[i];
+        } else {
+            const unsigned reg = plan->param_reg[i];
+            const uint8_t type = plan->param_type[i];
+            v->value = type == RT_INT ? region_int(rb, reg, pc) : region_exact_float(rb, reg, pc);
+            v->kind = CV_NUM;
+            v->type = type;
+        }
+    }
+    if(v->kind != CV_NUM) return false;
+    if(v->type == want) {
+        if(out != NULL) *out = v->value;
+        return true;
+    }
+    if(v->type != RT_INT || want != RT_FLOAT) return false;
+    if(rb != NULL && out != NULL) {
+        JitImmediate zero = {0};
+        *out = jit_builder_emit_value(rb->builder, JIT_OP_I64_TO_F64, region_type(RT_FLOAT), &v->value, 1, zero, 0);
+    }
+    return true;
+}
+
+/* A callee value as an object: the caller register holding it, or UINT32_MAX. */
+static unsigned callee_object(RegionBuild* rb, RegionCallPlan* plan, const CalleeVal* v) {
+    if(v->kind != CV_PARAM) return UINT32_MAX;
+    const unsigned i = v->param;
+    if(rb == NULL) {
+        if(plan->param_kind[i] == CV_UNDEF) plan->param_kind[i] = CV_REF;
+        else if(plan->param_kind[i] != CV_REF) return UINT32_MAX;
+    }
+    return plan->param_reg[i];
+}
+
+/*
+ * The callee body on abstract values (see RegionCallPlan): with rb == NULL it
+ * only checks it and records the decisions (operation modes, parameter and
+ * field types, the class it constructs); otherwise it builds it into the
+ * region at caller PC `pc`, inside the call's window, following the same path.
+ */
+static bool region_callee(RegionBuild* rb, RegionCallPlan* plan, int pc) {
+    const RegCode* code = plan->callee;
+    const FuncDecl* decl = plan->decl;
+    if(code == NULL || code->nregs > TINYJIT_MIR_INLINE_REGS || code->code.length < 1 ||
+       code->code.length > TINYJIT_REGION_CALLEE_CODE || plan->nparams > code->nregs)
+        return false;
+    JitBuilder* builder = rb != NULL ? rb->builder : NULL;
+    CalleeVal v[TINYJIT_MIR_INLINE_REGS];
+    memset(v, 0, sizeof(v));
+    for(int i = 0; i < plan->nparams; i++) v[i] = (CalleeVal){CV_PARAM, 0, (uint8_t)i, JIT_INVALID_VALUE};
+    if(rb == NULL) {
+        plan->field_count = 0;
+        plan->class_name = 0;
+        plan->klass = 0;
+    }
+    int built = -1; /* register holding the instance the callee constructed */
+    for(int p = 0; p < code->code.length; p++) {
+        const RegBytecode word = c11__getitem(RegBytecode, &code->code, p);
+        const RegOpcode op = RBC_OP(word);
+        const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word);
+        if(op == RBC_NOP) continue;
+        if(op == RBC_RETURN_NONE) {
+            plan->result = CV_UNDEF;
+            return p == code->code.length - 1 && built < 0;
+        }
+        if(a >= code->nregs) return false;
+        if(op == RBC_RETURN) {
+            if(p != code->code.length - 1) return false;
+            CalleeVal* r = &v[a];
+            if(built >= 0) {
+                if((int)a != built) return false;
+                plan->result = CV_BUILT;
+                return true;
+            }
+            if(r->kind == CV_NUM) {
+                plan->result = CV_NUM;
+                plan->result_type = r->type;
+                plan->result_value = r->value;
+                return true;
+            }
+            const unsigned reg = callee_object(rb, plan, r);
+            if(reg == UINT32_MAX) return false;
+            plan->result = CV_REF;
+            plan->result_reg = reg;
+            return true;
+        }
+        if(built >= 0) return false; /* a construction is returned at once */
+        if(op == RBC_LOAD_I16) {
+            v[a] = (CalleeVal){CV_NUM, RT_INT, 0, builder != NULL ? jit_builder_const_i64(builder, RBC_SBX(word))
+                                                                   : JIT_INVALID_VALUE};
+            continue;
+        }
+        if(op == RBC_LOAD_CONST) {
+            if(RBC_BX(word) >= decl->code.consts.length) return false;
+            const py_TValue* k = c11__at(py_TValue, &decl->code.consts, RBC_BX(word));
+            if(k->type == tp_int)
+                v[a] = (CalleeVal){CV_NUM, RT_INT, 0, builder != NULL ? jit_builder_const_i64(builder, k->_i64)
+                                                                       : JIT_INVALID_VALUE};
+            else if(k->type == tp_float)
+                v[a] = (CalleeVal){CV_NUM, RT_FLOAT, 0, builder != NULL ? jit_builder_const_f64(builder, k->_f64)
+                                                                         : JIT_INVALID_VALUE};
+            else
+                return false;
+            continue;
+        }
+        if(op == RBC_MOVE) {
+            if(b >= code->nregs) return false;
+            v[a] = v[b];
+            continue;
+        }
+        if(op == RBC_LOAD_NIL) {
+            v[a] = (CalleeVal){CV_NIL, 0, 0, JIT_INVALID_VALUE};
+            continue;
+        }
+        if(is_region_numeric_op(op) && !is_identity_op(op)) {
+            py_Type types[2];
+            const int mode = region_op_mode(code, NULL, p, op, types);
+            if(mode < 0) return false;
+            const bool floating = mode == 1;
+            const bool immediate = is_arith_i8(op) || is_compare_i8(op);
+            if(b >= code->nregs || (!immediate && c >= code->nregs)) return false;
+            const uint8_t want0 = floating ? RT_FLOAT : RT_INT;
+            JitValueId inputs[2] = {JIT_INVALID_VALUE, JIT_INVALID_VALUE};
+            /* An int operand of an F64 operation is converted after its int check. */
+            if(!callee_number(rb, plan, &v[b], floating && types[0] == tp_int ? RT_INT : want0, pc, &inputs[0]) ||
+               !callee_number(rb, plan, &v[b], want0, pc, &inputs[0]))
+                return false;
+            if(immediate) {
+                if(builder != NULL)
+                    inputs[1] = floating ? jit_builder_const_f64(builder, (double)(int8_t)c)
+                                         : jit_builder_const_i64(builder, (int8_t)c);
+            } else if(!callee_number(rb, plan, &v[c], floating && types[1] == tp_int ? RT_INT : want0, pc, &inputs[1]) ||
+                      !callee_number(rb, plan, &v[c], want0, pc, &inputs[1])) {
+                return false;
+            }
+            const JitOpcode mir_op = numeric_mir_opcode(op, floating);
+            const uint8_t type = is_boolean_result(op) ? RT_BOOL : floating ? RT_FLOAT : RT_INT;
+            JitValueId result = JIT_INVALID_VALUE;
+            if(builder != NULL) {
+                const JitStateId state = mir_op_can_exit(mir_op) ? region_state(rb, rb->st, pc) : JIT_INVALID_STATE;
+                JitImmediate zero = {0};
+                result = jit_builder_emit_value(builder, mir_op, region_type(type), inputs, 2, zero, 0);
+                region_def(rb, result)->resume_state = state;
+                if(mir_op_can_raise(mir_op)) region_keep(rb, result);
+            }
+            v[a] = (CalleeVal){CV_NUM, type, 0, result};
+            continue;
+        }
+        if(is_load_attr(op)) {
+            const unsigned reg = callee_object(rb, plan, &v[a]);
+            if(reg == UINT32_MAX) return false;
+            if(rb == NULL) {
+                TinyRegionField field;
+                const py_Type use = region_use_type(code, NULL, p + 1, a);
+                if(plan->field_count == TINYJIT_REGION_CALLEE_FIELDS || use == 0 || !region_field_site(code, p, &field))
+                    return false;
+                plan->field_of[p] = (uint8_t)plan->field_count;
+                plan->fields[plan->field_count++] = field;
+                plan->mode[p] = use == tp_float ? RT_FLOAT : RT_INT;
+                v[a] = (CalleeVal){CV_NUM, plan->mode[p], 0, JIT_INVALID_VALUE};
+            } else {
+                const int field = region_field_index(rb, &plan->fields[plan->field_of[p]]);
+                if(field < 0) return false;
+                v[a] = (CalleeVal){CV_NUM, plan->mode[p], 0, region_load_field(rb, reg, field, plan->mode[p], pc)};
+            }
+            continue;
+        }
+        if(is_region_global_load(op)) {
+            /* Only the class the body constructs (checked on entry into the region). */
+            if(rb == NULL) {
+                const RegInlineCache* cache = region_site_cache(code, p);
+                if(plan->class_name != 0 || RBC_BX(word) >= decl->code.names.length || cache == NULL ||
+                   cache->kind != REG_IC_KIND_GLOBAL || cache->variant != REG_GLOBAL_CACHE_GLOBAL || cache->guard0 == 0)
+                    return false;
+                NameDict* dict = (NameDict*)cache->guard0;
+                const py_Name name = c11__getitem(py_Name, &decl->code.names, RBC_BX(word));
+                const int slot = NameDict__find_index(dict, name);
+                if(slot < 0 || dict->items[slot].value.type != tp_type) return false;
+                plan->class_name = name;
+                plan->class_dict = dict;
+                plan->klass = py_totype(&dict->items[slot].value);
+            }
+            v[a] = (CalleeVal){CV_CLASS, 0, 0, JIT_INVALID_VALUE};
+            continue;
+        }
+        if(is_region_call(op)) {
+            /* Constructing the class loaded above. */
+            const unsigned argc = b;
+            if(RBC_C(word) != 0 || v[a].kind != CV_CLASS || a + 2u + argc > (unsigned)code->nregs ||
+               v[a + 1].kind != CV_NIL || argc > TINYJIT_REGION_MAX_ARGS)
+                return false;
+            if(rb == NULL) {
+                const RegInlineCache* cache = region_site_cache(code, p);
+                if(cache == NULL || cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_CONSTRUCT ||
+                   cache->argc != argc || cache->type != plan->klass ||
+                   cache->version0 != pk_current_vm->type_version || cache->guard1 == 0 ||
+                   !region_constructible(plan->klass, (FuncDecl*)cache->guard1, argc))
+                    return false;
+                plan->init = (FuncDecl*)cache->guard1;
+            }
+            JitValueId values[TINYJIT_REGION_MAX_ARGS];
+            unsigned copy[TINYJIT_REGION_MAX_ARGS];
+            for(unsigned i = 0; i < argc; i++) {
+                CalleeVal* arg = &v[a + 2u + i];
+                values[i] = JIT_INVALID_VALUE;
+                copy[i] = UINT32_MAX;
+                if(arg->kind == CV_NUM) {
+                    values[i] = arg->value;
+                } else {
+                    copy[i] = callee_object(rb, plan, arg);
+                    if(copy[i] == UINT32_MAX) return false;
+                }
+            }
+            if(rb != NULL && !region_construct(rb, plan->klass, argc, plan->dst, values, copy, pc)) return false;
+            v[a] = (CalleeVal){CV_BUILT, 0, 0, JIT_INVALID_VALUE};
+            built = (int)a;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 /* 0: plain instruction, 1: block terminator, -1: the region must end here. */
 static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc);
 
 /* The start of an inlined call's window: the callable is not materialized (a
- * global function was checked on entry into the region); a method is checked
- * here, its receiver staying in R[A] for the interpreter. */
+ * global function or class was checked on entry into the region); a method is
+ * checked here, its receiver staying in R[A] for the interpreter. */
 static int region_call_start(RegionBuild* rb, int pc, RegBytecode word) {
     RegionCallPlan plan;
     const int call = rb->call_of[pc - rb->first];
     if(!region_call_plan(rb->code, rb->source, rb->kind, rb->ea, call, &plan) || plan.start != pc) return -1;
     const unsigned a = RBC_A(word);
     jit_builder_set_source(rb->builder, pc, -1);
-    if(plan.method) region_flush(rb, a);
+    const bool method = plan.kind == CALL_METHOD;
+    if(method) region_flush(rb, a);
     rb->window_start = pc;
     rb->window_call = call;
-    if(plan.method) {
+    if(method) {
         JitImmediate site = {.u32 = (uint32_t)pc};
         const JitInstId check = jit_builder_emit(rb->builder, JIT_OP_CHECK_METHOD, jit_type_unknown(JIT_TYPE_VOID),
                                                  NULL, 0, site, a);
         jit_region_inst(rb->region, check)->resume_state = region_state(rb, rb->st, pc);
         region_forget(rb, a + 1u);
+    } else {
+        region_forget(rb, a);
     }
-    region_forget(rb, a);
     return 0;
 }
 
-/* CALL closing a window: the callee body on the region's values. */
+/* After a callee: close the window and give the caller its result. */
+static int region_call_result(RegionBuild* rb, const RegionCallPlan* plan, int pc) {
+    const unsigned dst = plan->dst;
+    rb->window_start = rb->window_call = -1;
+    jit_builder_set_source(rb->builder, pc, -1);
+    switch(plan->result) {
+        case CV_NUM:
+            region_write(rb, dst, plan->result_value, plan->result_type);
+            if(plan->result_type == RT_BOOL) rb->st[dst].fval = JIT_INVALID_VALUE;
+            break;
+        case CV_REF:
+            /* A parameter object returned: as MOVE copies it (a virtual one by name). */
+            if(plan->result_reg != dst && rb->st[plan->result_reg].type == RT_VOBJ) {
+                region_alias_virtual(rb, dst, plan->result_reg);
+            } else if(plan->result_reg != dst) {
+                region_flush(rb, plan->result_reg);
+                mir_store_register(rb->builder, rb->dummy, dst, 3u, plan->result_reg);
+                rb->st[dst] = rb->st[plan->result_reg];
+                rb->st[dst].pending = false;
+            }
+            break;
+        case CV_BUILT: break; /* already in memory */
+        default:
+            /* A None result is not materialized: nothing may read it. */
+            if(temp_read_later(rb->code, rb->entry, pc + 1, dst)) return -1;
+            region_forget(rb, dst);
+            break;
+    }
+    rb->inlined_calls++;
+    return 0;
+}
+
+/* CALL closing a window: the callee body on the region's values, or the construction. */
 static int region_inline_call(RegionBuild* rb, int pc, RegBytecode word) {
     RegionCallPlan plan;
     if(!region_call_plan(rb->code, rb->source, rb->kind, rb->ea, pc, &plan) || plan.start != rb->window_start)
         return -1;
-    const unsigned a = RBC_A(word);
-    /* A None result is not materialized: nothing may read it. */
-    if(plan.returns_none && temp_read_later(rb->code, rb->entry, pc + 1, a)) return -1;
-    JitBuilder* builder = rb->builder;
-    const RegCode* callee = plan.callee;
-    const unsigned self = plan.method ? 1u : 0u;
-    JitValueId regs[TINYJIT_MIR_INLINE_REGS];
-    for(unsigned i = 0; i < TINYJIT_MIR_INLINE_REGS; i++) regs[i] = JIT_INVALID_VALUE;
-    for(unsigned i = self; i < (unsigned)plan.decl->args.length; i++)
-        if(plan.params & (1u << i)) regs[i] = region_int(rb, a + 2u + i - self, pc);
-    JitValueId result = JIT_INVALID_VALUE;
-    for(int p = 0; p < callee->code.length; p++) {
-        const RegBytecode inst = c11__getitem(RegBytecode, &callee->code, p);
-        const RegOpcode op = RBC_OP(inst);
-        const unsigned x = RBC_A(inst), y = RBC_B(inst), z = RBC_C(inst);
-        if(op == RBC_NOP) continue;
-        if(op == RBC_RETURN_NONE) break;
-        if(op == RBC_RETURN) {
-            result = regs[x];
-            break;
+    if(plan.kind == CALL_CONSTRUCT) {
+        const unsigned a = RBC_A(word), argc = RBC_B(word);
+        JitValueId values[TINYJIT_REGION_MAX_ARGS];
+        unsigned copy[TINYJIT_REGION_MAX_ARGS];
+        for(unsigned i = 0; i < argc; i++) {
+            const RegionReg* r = &rb->st[a + 2u + i];
+            const bool number = (r->type == RT_INT || r->type == RT_FLOAT || r->type == RT_BOOL) &&
+                                region_value(r) != JIT_INVALID_VALUE;
+            values[i] = number ? region_value(r) : JIT_INVALID_VALUE;
+            copy[i] = a + 2u + i;
         }
-        if(op == RBC_MOVE) {
-            regs[x] = regs[y];
-        } else if(op == RBC_LOAD_I16) {
-            regs[x] = jit_builder_const_i64(builder, RBC_SBX(inst));
-        } else {
-            const JitOpcode mir_op = numeric_mir_opcode(op, false);
-            if(mir_op == JIT_OP_NOP) return -1;
-            const JitValueId inputs[2] = {regs[y], is_arith_i8(op) ? jit_builder_const_i64(builder, (int8_t)z) : regs[z]};
-            const JitStateId state = mir_op_can_exit(mir_op) ? region_state(rb, rb->st, pc) : JIT_INVALID_STATE;
-            JitImmediate zero = {0};
-            regs[x] = jit_builder_emit_value(builder, mir_op, region_type(RT_INT), inputs, 2, zero, 0);
-            region_def(rb, regs[x])->resume_state = state;
-            if(mir_op_can_raise(mir_op)) region_keep(rb, regs[x]);
-        }
+        if(!region_construct(rb, plan.klass, argc, a, values, copy, pc)) return -1;
+        plan.result = CV_BUILT;
+        return region_call_result(rb, &plan, pc);
     }
-    rb->window_start = -1;
-    rb->window_call = -1;
-    jit_builder_set_source(builder, pc, -1);
-    if(plan.returns_none) {
-        region_forget(rb, a);
-    } else {
-        if(result == JIT_INVALID_VALUE) return -1;
-        region_write(rb, a, result, RT_INT);
+    if(!region_callee(rb, &plan, pc)) return -1;
+    return region_call_result(rb, &plan, pc);
+}
+
+/* An operator dispatched to a Python dunder: a window of its own, checking the
+ * left operand's exact type (which picks the method) and the class versions.
+ * A compare-branch then branches on the result (1: block terminator). */
+static int region_dunder(RegionBuild* rb, RegionBlock* blk, int pc) {
+    RegionCallPlan plan;
+    if(!region_call_plan(rb->code, rb->source, rb->kind, rb->ea, pc, &plan) || plan.kind != CALL_DUNDER) return -1;
+    jit_builder_set_source(rb->builder, pc, -1);
+    /* Virtual operands stay virtual: their class is known. */
+    const RegionReg* left = &rb->st[plan.param_reg[0]];
+    const bool known = left->type == RT_VOBJ && rb->data.vplans[rb->vrec[left->ival].plan].type == plan.types[0];
+    if(!known) region_flush(rb, plan.param_reg[0]);
+    if(rb->st[plan.param_reg[1]].type != RT_VOBJ) region_flush(rb, plan.param_reg[1]);
+    rb->window_start = rb->window_call = pc;
+    const JitStateId state = region_state(rb, rb->st, pc);
+    if(!known) {
+        JitImmediate type = {.u32 = (uint32_t)plan.types[0]};
+        const JitInstId check = jit_builder_emit(rb->builder, JIT_OP_CHECK_TYPE, jit_type_unknown(JIT_TYPE_VOID), NULL,
+                                                 0, type, plan.param_reg[0]);
+        jit_region_inst(rb->region, check)->resume_state = state;
     }
+    region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, state);
+    if(!region_callee(rb, &plan, pc)) return -1;
+    if(plan.dst != UINT32_MAX) return region_call_result(rb, &plan, pc);
+    rb->window_start = rb->window_call = -1;
     rb->inlined_calls++;
-    return 0;
+    const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, pc);
+    const RegBytecode ext = c11__getitem(RegBytecode, &rb->code->code, pc + 1);
+    JitValueId cond = plan.result_value;
+    if(plan.result_type == RT_INT) {
+        /* An int result is tested for truth. */
+        JitImmediate zero = {0};
+        const JitValueId inputs[2] = {cond, jit_builder_const_i64(rb->builder, 0)};
+        cond = jit_builder_emit_value(rb->builder, JIT_OP_NE_I64, region_type(RT_BOOL), inputs, 2, zero, 0);
+    }
+    const bool on_true = (RBC_C(word) & REG_CMP_BRANCH_TRUE) != 0;
+    const int target = pc + 1 + RBC_SBX(ext), other = pc + 2 + RBC_A(ext);
+    blk->term = TERM_BRANCH;
+    blk->cond = cond;
+    blk->succ[0] = on_true ? target : other;
+    blk->succ[1] = on_true ? other : target;
+    return 1;
 }
 
 static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
@@ -2830,8 +3741,20 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word);
     const unsigned nregs = (unsigned)code->nregs;
     JitBuilder* builder = rb->builder;
-    if(rb->call_of[pc - rb->first] >= 0) return region_call_start(rb, pc, word);
+    if(rb->call_of[pc - rb->first] >= 0)
+        return rb->call_of[pc - rb->first] == pc ? region_dunder(rb, blk, pc) : region_call_start(rb, pc, word);
     jit_builder_set_source(builder, rb->window_start >= 0 ? rb->window_start : pc, -1);
+    if(is_load_attr(op)) {
+        /* A numeric field, typed for its consumer (region_capable). */
+        TinyRegionField field;
+        const py_Type use = region_use_type(code, rb->kind, pc + 1, a);
+        if(a >= nregs || use == 0 || !region_field_site(code, pc, &field)) return -1;
+        const int index = region_field_index(rb, &field);
+        if(index < 0) return -1;
+        const uint8_t type = use == tp_float ? RT_FLOAT : RT_INT;
+        region_write(rb, a, region_load_field(rb, a, index, type, pc), type);
+        return 0;
+    }
     switch(op) {
         case RBC_NOP: return 0;
         case RBC_LOAD_NIL:
@@ -2878,6 +3801,10 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
         case RBC_MOVE: {
             if(a >= nregs || b >= nregs) return -1;
             const RegionReg src = rb->st[b];
+            if(src.type == RT_VOBJ) {
+                region_alias_virtual(rb, a, b);
+                return 0;
+            }
             if(src.type != RT_NONE && src.type != RT_RAW && region_value(&src) != JIT_INVALID_VALUE) {
                 region_write(rb, a, region_value(&src), src.type);
                 if(src.type == RT_INT) rb->st[a].fval = src.fval;
@@ -3173,13 +4100,14 @@ static void region_choose_hoists(RegionBuild* rb) {
                         break;
                     case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH: {
                         py_Type types[2] = {tp_int, tp_int};
-                        region_compare_types(code, pc, types);
+                        /* Without numeric feedback it is an inlined operator on objects: any values. */
+                        const bool numbers = region_compare_types(code, pc, types) || op == RBC_CMP_I8_BRANCH;
                         const bool floating = !(types[0] == tp_int && types[1] == tp_int);
                         reads[nreads] = a;
-                        read_types[nreads++] = floating && types[0] == tp_float ? RT_FLOAT : RT_INT;
+                        read_types[nreads++] = !numbers ? RT_NONE : floating && types[0] == tp_float ? RT_FLOAT : RT_INT;
                         if(op == RBC_CMP_BRANCH) {
                             reads[nreads] = x;
-                            read_types[nreads++] = floating && types[1] == tp_float ? RT_FLOAT : RT_INT;
+                            read_types[nreads++] = !numbers ? RT_NONE : floating && types[1] == tp_float ? RT_FLOAT : RT_INT;
                         }
                         break;
                     }
@@ -3202,6 +4130,9 @@ static void region_choose_hoists(RegionBuild* rb) {
                         }
                         break;
                     }
+                    case RBC_CALL: case RBC_CALL_IC:
+                        written = (int)a; /* an inlined call's result: any value */
+                        break;
                     default:
                         if(is_region_global_load(op)) {
                             const int k = region_global_slot(rb, pc);
@@ -3212,6 +4143,16 @@ static void region_choose_hoists(RegionBuild* rb) {
                             }
                             written = (int)a;
                             write_type = type;
+                        } else if(is_load_attr(op)) {
+                            const py_Type use = region_use_type(code, rb->kind, pc + 1, a);
+                            reads[nreads++] = a;
+                            written = (int)a;
+                            write_type = use == tp_float ? RT_FLOAT : use == tp_int ? RT_INT : RT_CONFLICT;
+                        } else if(region_dunder_name(op) != 0) {
+                            /* An inlined operator: reads both operands, writes any value. */
+                            reads[nreads++] = x;
+                            reads[nreads++] = y;
+                            written = (int)a;
                         }
                         break;
                 }
@@ -3339,6 +4280,7 @@ static void region_choose_hoists(RegionBuild* rb) {
             }
         }
     }
+    memcpy(rb->header_live, loop_live[0], sizeof(rb->header_live));
     int last_backedge = rb->first;
     for(int pc = rb->first; pc < rb->last; pc += instruction_width(code, pc)) {
         int targets[2];
@@ -3442,6 +4384,25 @@ static void region_merge(RegionBuild* rb, int b, int extra, const bool* memory_o
         if(memory_only != NULL && memory_only[reg]) {
             for(int i = 0; i < n; i++)
                 if(outs[i][reg].pending && flush[i] != NULL) rset_add(flush[i], reg);
+            continue;
+        }
+        if(f->type == RT_VOBJ || (n > 0 && outs[n - 1][reg].type == RT_VOBJ)) {
+            /* Virtual objects do not cross joins: each predecessor builds its own
+             * (region_store_set gives every alias there the same object). The
+             * fields stay known while every path holds the same record. */
+            bool virtual_everywhere = true;
+            for(int i = 0; i < n; i++) {
+                const RegionReg* r = &outs[i][reg];
+                virtual_everywhere &= r->type == RT_VOBJ && r->ival == f->ival;
+                /* Inner loop headers (extra > 0) also get backedges later. */
+                if(r->pending && (n > 1 || extra > 0) && flush[i] != NULL) rset_add(flush[i], reg);
+            }
+            if(n == 1 && extra == 0) {
+                *m = *f; /* one predecessor: the object stays virtual */
+            } else if(virtual_everywhere) {
+                *m = *f;
+                m->pending = false;
+            }
             continue;
         }
         if(!same_type || !valid) {
@@ -3577,9 +4538,27 @@ static bool region_hoist_phi(const RegionBuild* rb, unsigned reg) {
     return rb->hoist[reg] != RT_NONE && (rb->written[reg] || rb->loop_side_entries > 0);
 }
 
+/* A backedge state can feed the header phis of carried object `reg`: the same
+ * class with the same field types, named by no other state that outlives the
+ * iteration (the header would give each its own object). */
+static bool region_carry_fits(const RegionBuild* rb, const RegionReg* out, unsigned reg) {
+    const RegionReg* r = &out[reg];
+    if(r->type != RT_VOBJ) return false;
+    const RegionVirtual* v = &rb->vrec[r->ival];
+    if(v->plan + 1u != rb->vcarry[reg]) return false;
+    const TinyVirtualPlan* plan = &rb->data.vplans[v->plan];
+    for(int i = 0; i < plan->nfields; i++)
+        if(v->ftype[i] != rb->vcarry_ftype[reg][i]) return false;
+    for(unsigned other = 0; other < rb->nstate; other++) {
+        if(other == reg || out[other].type != RT_VOBJ || out[other].ival != r->ival) continue;
+        if(region_survives(rb, other) && (out[other].pending || rb->vcarry[other] != 0)) return false;
+    }
+    return true;
+}
+
 /* Registers whose value the loop header receives through a phi. */
 static bool region_header_phi(const RegionBuild* rb, unsigned reg) {
-    return region_hoist_phi(rb, reg) || rb->raw[reg] != RT_NONE;
+    return region_hoist_phi(rb, reg) || rb->raw[reg] != RT_NONE || (rb->loop && rb->vcarry[reg] != 0);
 }
 
 /* The MIR successor of edge `slot` of block `b`, creating edge/exit blocks. */
@@ -3597,17 +4576,17 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
         RegionReg carried[TINYJIT_REGION_STATE];
+        bool mask[TINYJIT_REGION_STATE] = {false};
         for(unsigned reg = 0; reg < nstate; reg++) {
             carried[reg] = out[reg];
-            if(!rset_test(blk->flush[slot], reg)) continue;
-            region_store(rb, reg, &out[reg]);
-            carried[reg].pending = false;
+            mask[reg] = rset_test(blk->flush[slot], reg);
         }
+        region_store_set(rb, carried, mask);
         jit_builder_set_source(builder, target, -1);
         const JitStateId state = region_state(rb, carried, target);
         JitImmediate zero = {0};
         const JitInstId poll = jit_builder_emit(builder, JIT_OP_POLL, jit_type_unknown(JIT_TYPE_VOID),
-                                                NULL, 0, zero, 0);
+                                                NULL, 0, zero, rb->data.allocates ? 1u : 0u);
         JitInst* inst = jit_region_inst(rb->region, poll);
         inst->effects = JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME;
         inst->resume_state = state;
@@ -3621,8 +4600,13 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         const JitBlockId edge = region_new_block(rb, b, frequency);
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
-        for(unsigned reg = 0; reg < nstate; reg++)
-            if(rset_test(blk->flush[slot], reg)) region_store(rb, reg, &out[reg]);
+        RegionReg written[TINYJIT_REGION_STATE];
+        bool mask[TINYJIT_REGION_STATE] = {false};
+        for(unsigned reg = 0; reg < nstate; reg++) {
+            written[reg] = out[reg];
+            mask[reg] = rset_test(blk->flush[slot], reg);
+        }
+        region_store_set(rb, written, mask);
         jit_builder_jump(builder, rb->blocks[s].mir);
         return edge;
     }
@@ -3632,17 +4616,20 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
         RegionReg carried[TINYJIT_REGION_STATE];
+        bool mask[TINYJIT_REGION_STATE] = {false};
         for(unsigned reg = 0; reg < nstate; reg++) {
             carried[reg] = out[reg];
-            if(!out[reg].pending || region_header_phi(rb, reg)) continue;
-            carried[reg].pending = false;
-            if(region_survives(rb, reg)) region_store(rb, reg, &out[reg]);
+            mask[reg] = out[reg].pending && !region_header_phi(rb, reg) && region_survives(rb, reg);
         }
+        region_store_set(rb, carried, mask);
+        /* Dead temporaries are dropped, not written. */
+        for(unsigned reg = 0; reg < nstate; reg++)
+            if(carried[reg].pending && !region_header_phi(rb, reg)) carried[reg].pending = false;
         jit_builder_set_source(builder, rb->first, -1);
         const JitStateId state = region_state(rb, carried, rb->first);
         JitImmediate zero = {0};
         const JitInstId poll = jit_builder_emit(builder, JIT_OP_POLL, jit_type_unknown(JIT_TYPE_VOID),
-                                                NULL, 0, zero, 0);
+                                                NULL, 0, zero, rb->data.allocates ? 1u : 0u);
         JitInst* inst = jit_region_inst(rb->region, poll);
         inst->effects = JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME; /* no call: values stay in registers */
         inst->resume_state = state;
@@ -3652,8 +4639,13 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
     const JitBlockId exit = region_new_block(rb, -2, 1u);
     jit_builder_set_block(builder, exit);
     jit_builder_set_source(builder, blk->branch_pc, -1);
-    for(unsigned reg = 0; reg < nstate; reg++)
-        if(out[reg].pending && region_observable(rb, target, reg)) region_store(rb, reg, &out[reg]);
+    RegionReg left[TINYJIT_REGION_STATE];
+    bool mask[TINYJIT_REGION_STATE] = {false};
+    for(unsigned reg = 0; reg < nstate; reg++) {
+        left[reg] = out[reg];
+        mask[reg] = out[reg].pending && region_observable(rb, target, reg);
+    }
+    region_store_set(rb, left, mask);
     JitImmediate zero = {0};
     jit_builder_emit(builder, JIT_OP_RETURN, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, zero,
                      (uint32_t)target + 1u);
@@ -3663,6 +4655,15 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
 /* The value a predecessor state contributes to one part of a phi. */
 static JitValueId region_phi_input(const RegionBuild* rb, const RegionPhi* phi, const RegionReg* r) {
     if(phi->part == PHI_VALUE) return phi->floating ? r->fval : r->ival;
+    if(phi->part >= PHI_FRESH) {
+        /* A carried virtual object: the same class, with its fields' types. */
+        if(r->type != RT_VOBJ || rb->vcarry[phi->reg] == 0) return JIT_INVALID_VALUE;
+        const RegionVirtual* v = &rb->vrec[r->ival];
+        if(v->plan + 1u != rb->vcarry[phi->reg]) return JIT_INVALID_VALUE;
+        if(phi->part == PHI_FRESH) return v->fresh == JIT_INVALID_VALUE ? rb->one : v->fresh;
+        const unsigned i = phi->part - PHI_FIELD0;
+        return v->ftype[i] == rb->vcarry_ftype[phi->reg][i] ? v->field[i] : JIT_INVALID_VALUE;
+    }
     const uint8_t raw = rb->raw[phi->reg];
     if(r->type == RT_RAW) return r->raw == raw ? (phi->part == PHI_RAW_HEADER ? r->ival : r->fval) : JIT_INVALID_VALUE;
     if(r->type != raw || region_value(r) == JIT_INVALID_VALUE) return JIT_INVALID_VALUE;
@@ -3709,6 +4710,37 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
             const JitValueId header = region_load(rb, reg, TINYJIT_RAW_WORD0, RT_INT, JIT_INVALID_STATE);
             const JitValueId payload = region_load(rb, reg, TINYJIT_RAW_WORD1, rb->raw[reg], JIT_INVALID_STATE);
             out[reg] = (RegionReg){header, payload, RT_RAW, false, rb->raw[reg]};
+        } else if((raw || checked) && rb->loop && rb->vcarry[reg] != 0 && rb->vrec_count < TINYJIT_REGION_MAX_VIRTUALS) {
+            /* A carried virtual object enters as the instance memory holds, not
+             * fresh: its fields loaded (checked to be of the loop's class,
+             * shape and field types) when the loop reads it, else unknown. */
+            const unsigned plan_index = rb->vcarry[reg] - 1u;
+            const TinyVirtualPlan* plan = &rb->data.vplans[plan_index];
+            RegionVirtual v;
+            memset(&v, 0, sizeof(v));
+            v.plan = (uint8_t)plan_index;
+            v.home = (int16_t)reg;
+            v.opaque = !rb->vcarry_live[reg];
+            v.fresh = rb->dummy;
+            for(int i = 0; i < plan->nfields; i++) {
+                const uint8_t type = rb->vcarry_ftype[reg][i];
+                v.ftype[i] = type;
+                if(v.opaque) {
+                    v.field[i] = type == RT_FLOAT ? jit_builder_const_f64(rb->builder, 0.0) : rb->dummy;
+                    continue;
+                }
+                const TinyRegionField field = {plan->type, plan->slots[i], plan->shape, pk_current_vm->type_version};
+                const int index = region_field_index(rb, &field);
+                if(index < 0) {
+                    rb->overflow = true;
+                    v.field[i] = rb->dummy;
+                    continue;
+                }
+                v.field[i] = region_emit_load_field(rb, reg, index, type); /* fails: resume at the entry */
+            }
+            const int rec = rb->vrec_count++;
+            rb->vrec[rec] = v;
+            out[reg] = (RegionReg){(JitValueId)rec, JIT_INVALID_VALUE, RT_VOBJ, false, RT_NONE};
         }
     }
     if(raw) return; /* the preheader */
@@ -3742,6 +4774,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         return false;
     }
     rb->global_count = 0;
+    memset(&rb->data, 0, sizeof(rb->data));
     for(int pc = rb->first; pc < rb->last; pc += instruction_width(rb->code, pc)) {
         if(!rb->member[pc - rb->first] || !is_region_global(RBC_OP(c11__getitem(RegBytecode, &rb->code->code, pc))))
             continue;
@@ -3751,17 +4784,35 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             return false;
         }
     }
-    /* Inlined calls: windows wholly inside the region. Their global functions
-     * are checked on entry, so the region must not write them. */
+    /* Inlined calls and operators: windows wholly inside the region. The global
+     * functions and classes they use are checked on entry, so the region must
+     * not write them. */
     rb->inline_frame = 0;
     rb->inlined_calls = 0;
+    rb->vrec_count = 0;
+    rb->virtuals_made = rb->virtuals_built = rb->virtuals_carried = 0;
+    rb->overflow = false;
+    /* Carried objects' plans first: the header and entries need them before the body. */
+    for(unsigned reg = 0; reg < TINYJIT_REGION_STATE; reg++) {
+        if(rb->vcarry[reg] == 0) continue;
+        int index = -1;
+        py_TypeInfo* ti = pk_typeinfo(rb->vcarry_type[reg]);
+        if(ti->cached_init.type == tp_function) {
+            const Function* init = py_touserdata(&ti->cached_init);
+            const RegCode* rc = init->decl->regcode;
+            const JitEaVirtual* cplan = rc != NULL && rc->jit_code != NULL ? ((const TinyJitCode*)rc->jit_code)->constructor
+                                                                           : NULL;
+            if(cplan != NULL && cplan->type == rb->vcarry_type[reg]) index = region_vplan(rb, rb->vcarry_type[reg], cplan);
+        }
+        rb->vcarry[reg] = index < 0 ? 0 : (uint8_t)(index + 1);
+    }
     rb->window_start = rb->window_call = -1;
     memset(rb->call_of, 0xFF, sizeof(rb->call_of));
     memset(rb->call_decl, 0, sizeof(rb->call_decl));
-    memset(rb->global_decl, 0, sizeof(rb->global_decl));
     for(int pc = rb->first; pc < rb->last; pc += instruction_width(rb->code, pc)) {
         RegionCallPlan plan;
-        if(!rb->member[pc - rb->first] || !is_region_call(RBC_OP(c11__getitem(RegBytecode, &rb->code->code, pc))) ||
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &rb->code->code, pc));
+        if(!rb->member[pc - rb->first] || (!is_region_call(op) && !is_region_dunder_site(op)) ||
            !region_call_plan(rb->code, rb->source, rb->kind, rb->ea, pc, &plan) || plan.start < rb->first)
             continue;
         bool whole = true;
@@ -3769,21 +4820,32 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         if(!whole) continue;
         rb->call_of[plan.start - rb->first] = (int16_t)pc;
         rb->call_decl[plan.start - rb->first] = rb->call_decl[pc - rb->first] = plan.decl;
-        if((uint32_t)plan.callee->nregs > rb->inline_frame) rb->inline_frame = (uint32_t)plan.callee->nregs;
-        if(!plan.method) {
+        if(plan.callee != NULL && (uint32_t)plan.callee->nregs > rb->inline_frame)
+            rb->inline_frame = (uint32_t)plan.callee->nregs;
+        /* A construction may skip running __init__ (virtual objects): checked like a call. */
+        if(plan.init != NULL && plan.init->regcode != NULL && (uint32_t)plan.init->regcode->nregs > rb->inline_frame)
+            rb->inline_frame = (uint32_t)plan.init->regcode->nregs;
+        if(plan.kind == CALL_FUNCTION || plan.kind == CALL_CONSTRUCT) {
             const int k = region_global_slot(rb, plan.start);
             if(k < 0) return false;
-            rb->global_decl[k] = plan.decl;
-            rb->global_pc[k] = plan.start;
+            if(plan.kind == CALL_FUNCTION) rb->data.globals[k].decl = plan.decl;
+            else rb->data.globals[k].klass = plan.klass;
+        }
+        if(plan.class_name != 0) {
+            const int k = region_global_add_name(rb, plan.class_name, plan.class_dict, false);
+            if(k < 0) {
+                rb->cut = plan.start;
+                return false;
+            }
+            rb->data.globals[k].klass = plan.klass;
         }
     }
     for(int pc = rb->first; pc < rb->last; pc += instruction_width(rb->code, pc)) {
         const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, pc);
         if(!rb->member[pc - rb->first] || RBC_OP(word) != RBC_STORE_GLOBAL) continue;
         const int k = region_global_slot(rb, pc);
-        if(k >= 0 && rb->global_decl[k] != NULL) {
-            rb->cut = pc;
-            jit_trace(NULL, "region pc=%d..%d: writes an inlined global function", rb->first, rb->last);
+        if(k >= 0 && (rb->data.globals[k].decl != NULL || rb->data.globals[k].klass != 0)) {
+            rb->cut = pc;            jit_trace(NULL, "region pc=%d..%d: writes an inlined global function", rb->first, rb->last);
             return false;
         }
     }
@@ -3815,6 +4877,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     rb->header_word[RT_INT] = jit_builder_const_i64(&builder, scalar_header_word(tp_int));
     rb->header_word[RT_FLOAT] = jit_builder_const_i64(&builder, scalar_header_word(tp_float));
     rb->header_word[RT_BOOL] = jit_builder_const_i64(&builder, scalar_header_word(tp_bool));
+    rb->one = jit_builder_const_i64(&builder, 1);
     region_global_slots(rb, rb->first);
     region_entry_state(rb, rb->pre, rb->first, true, true);
     jit_builder_jump(&builder, rb->blocks[0].mir);
@@ -3849,6 +4912,19 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
                     const JitValueId header = region_phi(rb, 0, reg, PHI_RAW_HEADER, RT_INT, capacity);
                     const JitValueId payload = region_phi(rb, 0, reg, PHI_RAW_PAYLOAD, rb->raw[reg], capacity);
                     rb->st[reg] = (RegionReg){header, payload, RT_RAW, true, rb->raw[reg]};
+                } else if(rb->vcarry[reg] != 0 && rb->pre[reg].type == RT_VOBJ &&
+                          rb->vrec_count < TINYJIT_REGION_MAX_VIRTUALS) {
+                    /* A carried virtual object: its fields and freshness are phis. */
+                    const RegionVirtual* entry = &rb->vrec[rb->pre[reg].ival];
+                    RegionVirtual v = *entry;
+                    const TinyVirtualPlan* plan = &rb->data.vplans[v.plan];
+                    for(int i = 0; i < plan->nfields; i++)
+                        v.field[i] = region_phi(rb, 0, reg, (uint8_t)(PHI_FIELD0 + i), v.ftype[i], capacity);
+                    v.fresh = region_phi(rb, 0, reg, PHI_FRESH, RT_INT, capacity);
+                    const int rec = rb->vrec_count++;
+                    rb->vrec[rec] = v;
+                    rb->st[reg] = (RegionReg){(JitValueId)rec, JIT_INVALID_VALUE, RT_VOBJ, true, RT_NONE};
+                    rb->virtuals_carried++;
                 }
             }
         } else if(rb->inner_header[b]) {
@@ -3903,6 +4979,8 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
                 else if(rb->raw[reg] != RT_NONE)
                     fits = (r->type == RT_RAW && r->raw == rb->raw[reg]) ||
                            (r->type == rb->raw[reg] && region_value(r) != JIT_INVALID_VALUE);
+                else if(rb->loop && rb->vcarry[reg] != 0)
+                    fits = region_carry_fits(rb, blk->out, reg);
                 if(!fits) {
                     rb->conflict = (int)reg;
                     ok = false;
@@ -3911,6 +4989,35 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
             }
         }
     }
+    /* Objects a backedge brings back virtual: carried by header phis instead of
+     * being built every iteration (build again). */
+    for(int b = 0; ok && rb->loop && b < rb->block_count; b++) {
+        const RegionBlock* blk = &rb->blocks[b];
+        for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
+            if(blk->succ[slot] != rb->first) continue;
+            for(unsigned reg = 0; reg < nstate; reg++) {
+                const RegionReg* r = &blk->out[reg];
+                if(!r->pending || r->type != RT_VOBJ || rb->vcarry[reg] != 0 || rb->excluded[reg] ||
+                   !region_survives(rb, reg) || region_header_phi(rb, reg))
+                    continue;
+                const RegionVirtual* v = &rb->vrec[r->ival];
+                const TinyVirtualPlan* plan = &rb->data.vplans[v->plan];
+                bool numbers = true;
+                for(int i = 0; i < plan->nfields; i++) numbers &= v->ftype[i] == RT_INT || v->ftype[i] == RT_FLOAT;
+                if(!numbers) continue;
+                rb->vcarry[reg] = (uint8_t)(v->plan + 1u);
+                rb->vcarry_type[reg] = plan->type;
+                rb->vcarry_live[reg] = rset_test(rb->header_live, reg);
+                memcpy(rb->vcarry_ftype[reg], v->ftype, sizeof(rb->vcarry_ftype[reg]));
+                if(!region_carry_fits(rb, blk->out, reg)) {
+                    rb->vcarry[reg] = 0;
+                    continue;
+                }
+                rb->retry = true;
+            }
+        }
+    }
+    if(rb->retry) ok = false;
     if(ok && !region_check_inner_backedges(rb)) ok = false;
     for(int b = 0; ok && b < rb->block_count; b++) {
         RegionBlock* blk = &rb->blocks[b];
@@ -3920,6 +5027,10 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         jit_builder_set_source(&builder, blk->branch_pc, -1);
         if(blk->term == TERM_BRANCH) jit_builder_branch(&builder, blk->cond, s0, s1);
         else jit_builder_jump(&builder, s0);
+    }
+    if(ok && rb->overflow) {
+        jit_trace(NULL, "region pc=%d..%d: an exit materializes too many virtual fields", rb->first, rb->last);
+        ok = false;
     }
     if(ok) {
         /* Phi operands follow the final predecessor order (edge blocks included). */
@@ -3991,7 +5102,7 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
     memcpy(rb->member, member, sizeof(rb->member));
     c11_vector__ctor(&rb->phis, sizeof(RegionPhi));
     c11_vector__ctor(&rb->mir_src, sizeof(int));
-    c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
+    c11_vector__ctor(&rb->exit_regs, sizeof(uint32_t));
     c11_vector__ctor(&rb->exit_offset, sizeof(uint32_t));
     bool built = false;
     for(int attempt = 0; attempt < 16 && rb->last > first; attempt++) {
@@ -4004,8 +5115,11 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
         memset(&island->lir, 0, sizeof(island->lir));
         jit_trace(NULL, "region pc=%d..%d attempt %d failed (cut=%d conflict=%d inner conflict=%d)", first,
                   rb->last, attempt, rb->cut, rb->conflict, rb->inner_conflict);
-        if(rb->conflict >= 0) {
+        if(rb->retry) {
+            rb->retry = false; /* objects to carry across iterations were found */
+        } else if(rb->conflict >= 0) {
             rb->excluded[rb->conflict] = true;
+            rb->vcarry[rb->conflict] = 0;
         } else if(rb->inner_conflict >= 0 && !rb->inner_excluded[rb->inner_conflict]) {
             rb->inner_excluded[rb->inner_conflict] = true;
         } else if(rb->cut > first) {
@@ -4037,23 +5151,27 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
                 island->entry_blocks[k] = rb->side_mir[k];
             }
             island->entry_count = (uint32_t)rb->side_count;
+            island->region = FrontendArena__alloc(island->arena, sizeof(TinyRegionData));
+            if(island->region != NULL) *island->region = rb->data;
             if(rb->inline_frame != 0) {
                 /* The callees the emitter checks and keeps alive (by window start and CALL PC). */
                 island->inline_decls = FrontendArena__calloc(island->arena, (size_t)span, sizeof(*island->inline_decls));
                 if(island->inline_decls != NULL)
                     for(int i = 0; i < span; i++) island->inline_decls[i] = rb->call_decl[i];
             }
-            island->exit_regs = (uint16_t*)rb->exit_regs.data;
+            island->exit_regs = (uint32_t*)rb->exit_regs.data;
             island->exit_offset = (uint32_t*)rb->exit_offset.data;
-            c11_vector__ctor(&rb->exit_regs, sizeof(uint16_t));
+            c11_vector__ctor(&rb->exit_regs, sizeof(uint32_t));
             c11_vector__ctor(&rb->exit_offset, sizeof(uint32_t));
             if(jit_trace_enabled()) {
                 int inner = 0;
                 for(int b = 1; b < rb->block_count; b++) inner += rb->inner_header[b] ? 1 : 0;
                 jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d inner loops, %d side entries, %u hoisted checks, "
-                                "%u carried raw, %u deferred writes, %d module globals, %u inlined calls",
+                                "%u carried raw, %u deferred writes, %d module globals, %u inlined calls, "
+                                "%u virtual objects (%u builds, %u carried)",
                           first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", inner, rb->side_count,
-                          rb->hoisted, rb->carried, rb->deferred, rb->global_count, rb->inlined_calls);
+                          rb->hoisted, rb->carried, rb->deferred, rb->global_count, rb->inlined_calls,
+                          rb->virtuals_made, rb->virtuals_built, rb->virtuals_carried);
             }
             *last = rb->last;
             stored = true;
@@ -4925,20 +6043,17 @@ static bool emit_region_global_slot(TinyJitEmitter* out, const TinyJitIsland* is
     struct sljit_compiler* c = out->compiler;
     const unsigned k = inst->aux & 0xFFFFu;
     const bool nonlocal = ((inst->aux >> 16) & 1u) != 0;
-    const bool function = ((inst->aux >> 17) & 1u) != 0;
-    const int site = (int)inst->imm.u32;
     TinyJitCode* target = (TinyJitCode*)out->target;
     if(inst->defs.count != 0 || inst->uses.count != 0 || k >= TINYJIT_REGION_MAX_GLOBALS || target == NULL ||
-       site < 0 || site >= out->code->code.length)
+       island->region == NULL)
         return false;
-    FuncDecl* decl = function ? region_inlined_decl(island, site) : NULL;
-    if(function && decl == NULL) return false;
+    const TinyRegionGlobal* global = &island->region->globals[k];
+    FuncDecl* decl = global->decl;
     /* No room to keep the callee alive: this region never runs inlined code. */
     const bool held = decl == NULL || region_hold_decl(out, decl);
-    NameDict* dict = region_global_dict(out->code, target->source, site, NULL);
+    NameDict* dict = global->dict;
+    const py_Name name = global->name;
     if(dict == NULL) return false;
-    const py_Name name = c11__getitem(py_Name, &target->source->names,
-                                      RBC_BX(c11__getitem(RegBytecode, &out->code->code, site)));
     TinyGlobalCell* cell = NULL;
     for(uint32_t i = 0; i < target->cell_count && cell == NULL; i++) {
         TinyGlobalCell* existing = &target->cells[i];
@@ -4953,7 +6068,7 @@ static bool emit_region_global_slot(TinyJitEmitter* out, const TinyJitIsland* is
         cell->index = NameDict__find_index(dict, name);
         cell->version = dict->version;
     }
-    struct sljit_jump* fails[9];
+    struct sljit_jump* fails[10];
     int nfails = 0;
     if(!held) fails[nfails++] = sljit_emit_jump(c, SLJIT_JUMP);
     /* LOAD_NONLOCAL reads the module namespace only without a closure. */
@@ -4981,6 +6096,16 @@ static bool emit_region_global_slot(TinyJitEmitter* out, const TinyJitIsland* is
                                          SLJIT_IMM, (sljit_sw)(uintptr_t)decl);
         fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, cfunc),
                                          SLJIT_IMM, 0);
+    }
+    if(global->klass != 0) {
+        /* The class whose instances are constructed: a type object of that type
+         * (py_totype: its userdata is the py_TypeInfo). */
+        const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, type));
+        fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_type);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _obj));
+        fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM,
+                                         (sljit_sw)(uintptr_t)pk_typeinfo(global->klass)->self._obj);
     }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1),
                    RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)), SLJIT_R0, 0);
@@ -5024,6 +6149,196 @@ static bool emit_region_inline_check(TinyJitEmitter* out, const JitLirInst* inst
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                         offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc);
 #endif
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+static void emit_region_target(struct sljit_compiler* c, unsigned target, bool global, sljit_s32 scratch,
+                               sljit_s32* base, sljit_sw* at);
+
+/*
+ * LOAD_FIELD: field plan `index` of the instance in register `reg`, which must
+ * be of the plan's type with its shape (at its type_version, so no class
+ * attribute shadows the field), holding a value of the expected type.
+ */
+static bool emit_region_load_field(TinyJitEmitter* out, const TinyJitIsland* island, const JitLirFunction* lir,
+                                   const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned reg = inst->aux & 0xFFu;
+    const bool global = (inst->aux & 0x100u) != 0;
+    const uint32_t index = (uint32_t)(inst->imm.u64 & 0xFFFFFFFFu);
+    const py_Type expected = (py_Type)(inst->imm.u64 >> 32);
+    if(inst->defs.count != 1 || inst->uses.count != 0 || (global && reg >= TINYJIT_REGION_MAX_GLOBALS) ||
+       island->region == NULL || index >= island->region->field_count || (expected != tp_int && expected != tp_float))
+        return false;
+    const TinyRegionField* field = &island->region->fields[index];
+    const JitLirOperand def = jit_lir_inst_defs(lir, inst)[0];
+    const sljit_s32 dst = lir_phys_reg(def);
+    if(dst < 0) return false;
+    const bool fpr = def.as.preg.bank == JIT_PHYS_FPR_SCRATCH;
+    if(expected == tp_float && !fpr) return false;
+    sljit_s32 base;
+    sljit_sw at;
+    emit_region_target(c, reg, global, SLJIT_R0, &base, &at);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, type));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, field->type), pc);
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                                        SLJIT_IMM, (sljit_sw)field->version), pc);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, is_ptr));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _obj));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
+                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape),
+                                        SLJIT_IMM, (sljit_sw)(uintptr_t)field->shape), pc);
+    const sljit_sw value = (sljit_sw)offsetof(ShapeStorage, values) + (sljit_sw)field->slot * (sljit_sw)sizeof(py_TValue);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, type));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, expected), pc);
+    if(fpr) {
+        sljit_emit_fop1(c, expected == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R0),
+                        value + (sljit_sw)offsetof(py_TValue, _f64));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _i64));
+    }
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv);
+
+/* The compiled code's index of a region's virtual plan (kept with the code:
+ * exits build objects long after compilation), or -1. */
+static int region_code_vplan(TinyJitEmitter* out, const TinyJitIsland* island, unsigned index) {
+    TinyJitCode* target = (TinyJitCode*)out->target;
+    if(target == NULL || island->region == NULL || index >= island->region->vplan_count) return -1;
+    const TinyVirtualPlan* plan = &island->region->vplans[index];
+    for(uint32_t i = 0; i < target->vplan_count; i++)
+        if(target->vplans[i].type == plan->type && target->vplans[i].shape == plan->shape) return (int)i;
+    if(target->vplan_count == TINYJIT_MAX_VPLANS) return -1;
+    if(target->vplans == NULL) {
+        target->vplans = malloc(sizeof(TinyVirtualPlan) * TINYJIT_MAX_VPLANS);
+        if(target->vplans == NULL) return -1;
+    }
+    target->vplans[target->vplan_count] = *plan;
+    return (int)target->vplan_count++;
+}
+
+/*
+ * Build a region's virtual object: packed = code vplan | scratch base << 8 |
+ * target << 16 | global << 24. Its fields are in run->construct_args from the
+ * base on. Allocation never collects, so nothing moves meanwhile.
+ */
+static void SLJIT_FUNC tinyjit_region_materialize(TinyJitRun* run, sljit_sw packed) {
+    const TinyVirtualPlan* plan = &run->compiled->vplans[packed & 0xFF];
+    const py_TValue* fields = run->scratch + ((packed >> 8) & 0xFF);
+    const unsigned target = (unsigned)((packed >> 16) & 0xFF);
+    /* A carried object not reassigned since the loop began is still in memory. */
+    if(((packed >> 25) & 1) && fields[plan->nfields]._i64 == 0) return;
+    py_TValue object;
+    py_newobject(&object, plan->type, PK_OBJ_SHAPED_SLOTS, 0);
+    ShapeStorage* storage = ShapeObject__storage(object._obj);
+    if(storage != NULL && storage->capacity >= plan->nfields) {
+        storage->shape = plan->shape;
+        for(int i = 0; i < plan->nfields; i++) storage->values[plan->slots[i]] = fields[i];
+    } else {
+        for(int i = 0; i < plan->nfields; i++) py_setdict(&object, plan->names[i], (py_Ref)&fields[i]);
+    }
+    if((packed >> 24) & 1) run->global_slots[target]->value = object;
+    else run->frame->locals[target] = object;
+}
+
+static void emit_region_build_call(struct sljit_compiler* c, int plan, unsigned base, unsigned target, bool global,
+                                   bool conditional) {
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM,
+                   (sljit_sw)((uint32_t)plan | (base << 8) | ((target & 0xFFu) << 16) | ((global ? 1u : 0u) << 24) |
+                              ((conditional ? 1u : 0u) << 25)));
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2V(P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_region_materialize));
+}
+
+/* The py_TValue of a register (S0) or global slot (through `scratch`) as [base + at]. */
+static void emit_region_target(struct sljit_compiler* c, unsigned target, bool global, sljit_s32 scratch,
+                               sljit_s32* base, sljit_sw* at) {
+    if(global) {
+        sljit_emit_op1(c, SLJIT_MOV, scratch, 0, SLJIT_MEM1(SLJIT_S1),
+                       RUN_FIELD(global_slots) + (sljit_sw)(target * sizeof(NameDict_KV*)));
+        *base = scratch;
+        *at = (sljit_sw)offsetof(NameDict_KV, value);
+    } else {
+        *base = SLJIT_S0;
+        *at = field_offset(target, 0);
+    }
+}
+
+/* Copy one py_TValue between registers / global slots (R0, R1). */
+static void emit_region_copy(struct sljit_compiler* c, unsigned dst, bool dst_global, unsigned src, bool src_global) {
+    sljit_s32 db, sb;
+    sljit_sw dw, sw;
+    emit_region_target(c, src, src_global, SLJIT_R1, &sb, &sw);
+    emit_region_target(c, dst, dst_global, SLJIT_R0, &db, &dw);
+    for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t))
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(db), dw + (sljit_sw)i, SLJIT_MEM1(sb), sw + (sljit_sw)i);
+}
+
+/* MATERIALIZE: the fields into the scratch area, then the object into its target. */
+static bool emit_region_materialize(TinyJitEmitter* out, const TinyJitIsland* island, const JitLirFunction* lir,
+                                    const JitLirInst* inst) {
+    struct sljit_compiler* c = out->compiler;
+    const int plan = region_code_vplan(out, island, inst->imm.u32);
+    if(plan < 0 || inst->defs.count != 0 || inst->uses.count > TINYJIT_REGION_SCRATCH) return false;
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    /* R0 = run->scratch (the writes use only FR0 besides). */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(scratch));
+    for(uint32_t i = 0; i < inst->uses.count; i++) {
+        const unsigned kind = uses[i].type.representation == JIT_TYPE_F64 ? 2u
+                              : uses[i].type.representation == JIT_TYPE_BOOL ? 1u : 0u;
+        if(!emit_value_write(out, lir, uses[i], SLJIT_R0, (sljit_sw)(i * sizeof(py_TValue)), kind)) return false;
+    }
+    emit_region_build_call(c, plan, 0, inst->aux & 0xFFu, (inst->aux & 0x100u) != 0, (inst->aux & 0x200u) != 0);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/* CONSTRUCT's call: packed = type | argc << 16 | register << 24. Returns 0
+ * when native_construct() declines (the class changed): nothing happened. */
+static sljit_sw SLJIT_FUNC tinyjit_region_construct(TinyJitRun* run, sljit_sw packed) {
+    const py_Type type = (py_Type)(packed & 0xFFFF);
+    const int argc = (int)((packed >> 16) & 0xFF);
+    const unsigned dst = (unsigned)((packed >> 24) & 0xFF);
+    VM* vm = run->vm;
+    if(!native_construct(vm, type, argc, run->construct_args)) return 0;
+    run->frame->locals[dst] = vm->last_retval;
+    return 1;
+}
+
+/* CONSTRUCT: the arguments into run->construct_args, then the instance. */
+static bool emit_region_construct(TinyJitEmitter* out, const TinyJitIsland* island, const JitLirFunction* lir,
+                                  const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const uint32_t index = inst->imm.u32;
+    if(inst->defs.count != 0 || island->region == NULL || index >= island->region->construct_count) return false;
+    const TinyRegionConstruct* plan = &island->region->constructs[index];
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    uint32_t used = 0;
+    for(unsigned i = 0; i < plan->argc; i++) {
+        const sljit_sw at = RUN_FIELD(construct_args) + (sljit_sw)(i * sizeof(py_TValue));
+        if(plan->copy[i] != 0xFF) {
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(plan->copy[i], w));
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), at + (sljit_sw)w, SLJIT_R0, 0);
+            }
+            continue;
+        }
+        if(used >= inst->uses.count) return false;
+        const JitLirOperand value = uses[used++];
+        const unsigned kind = value.type.representation == JIT_TYPE_F64 ? 2u
+                              : value.type.representation == JIT_TYPE_BOOL ? 1u : 0u;
+        if(!emit_value_write(out, lir, value, SLJIT_S1, at, kind)) return false;
+    }
+    if(used != inst->uses.count) return false;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM,
+                   (sljit_sw)((uint32_t)(uint16_t)plan->type | ((uint32_t)plan->argc << 16) | ((uint32_t)plan->dst << 24)));
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_region_construct));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), pc);
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
@@ -5145,10 +6460,16 @@ static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* li
     struct sljit_compiler* c = out->compiler;
     const unsigned k = inst->aux;
     const unsigned kind = inst->imm.u32 & 0xFFu;
-    if(k >= TINYJIT_REGION_MAX_GLOBALS || kind > 6u || inst->defs.count != 0 ||
-       inst->uses.count != (kind == 3u ? 0u : 1u))
+    if(k >= TINYJIT_REGION_MAX_GLOBALS || kind > 7u || inst->defs.count != 0 ||
+       inst->uses.count != (kind == 3u || kind == 7u ? 0u : 1u))
         return false;
     const sljit_sw value = (sljit_sw)offsetof(NameDict_KV, value);
+    if(kind == 7u) {
+        /* A copy of another global slot (a virtual object's alias). */
+        if((inst->imm.u32 >> 8) >= TINYJIT_REGION_MAX_GLOBALS) return false;
+        emit_region_copy(c, k, true, inst->imm.u32 >> 8, true);
+        return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
     emit_global_slot_address(c, k);
     if(kind == 3u) {
         const unsigned reg = inst->imm.u32 >> 8;
@@ -5171,11 +6492,24 @@ static bool emit_exit_stubs(TinyJitEmitter* out) {
         if(stub->state >= (JitLirStateId)lir->states.length) return false;
         const JitLirState* state = c11__at(JitLirState, &lir->states, stub->state);
         const JitLirOperand* values = jit_lir_state_locals(lir, state);
-        const uint16_t* regs = stub->island->exit_regs + stub->island->exit_offset[stub->state];
+        const uint32_t* regs = stub->island->exit_regs + stub->island->exit_offset[stub->state];
         if(!jump_list_bind((TinyJumpList*)&stub->jumps, sljit_emit_label(c))) return false;
         for(uint32_t k = 0; k < state->locals.count; k++) {
             const unsigned kind = (regs[k] >> 8) & 7u;
-            if(regs[k] & TINYJIT_EXIT_GLOBAL) {
+            const bool global = (regs[k] & TINYJIT_EXIT_GLOBAL) != 0;
+            if(regs[k] & TINYJIT_EXIT_ARG) {
+                /* A field of a virtual object, before any build calls out. */
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(scratch));
+                if(!emit_value_write(out, lir, values[k], SLJIT_R0, (sljit_sw)((regs[k] & 0xFFu) * sizeof(py_TValue)), kind))
+                    return false;
+            } else if(regs[k] & TINYJIT_EXIT_BUILD) {
+                const int plan = region_code_vplan(out, stub->island, (regs[k] >> 16) & 0xFFu);
+                if(plan < 0) return false;
+                emit_region_build_call(c, plan, regs[k] >> 24, regs[k] & 0xFFu, global, kind == 1u);
+            } else if(regs[k] & TINYJIT_EXIT_COPY) {
+                emit_region_copy(c, regs[k] & 0xFFu, global, (regs[k] >> 16) & 0xFFu,
+                                 (regs[k] & TINYJIT_EXIT_COPY_GLOBAL) != 0);
+            } else if(global) {
                 /* A region global's pending value goes back to its slot. */
                 if((regs[k] & 0xFFu) >= TINYJIT_REGION_MAX_GLOBALS) return false;
                 emit_global_slot_address(c, regs[k] & 0xFFu);
@@ -5309,6 +6643,19 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel),
                            SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel), SLJIT_IMM, 1);
             emit_guard_exit(out, sljit_emit_jump(c, SLJIT_ZERO), pc);
+            if(inst->aux == 1u) {
+                /* A region that allocates: leave once a collection is due, so the
+                 * interpreter's next safepoint runs it (allocation never collects). */
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+                sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_enabled));
+                struct sljit_jump* disabled = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+                emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
+                                                    offsetof(VM, heap.gc_threshold)), pc);
+                struct sljit_label* enabled_done = sljit_emit_label(c);
+                if(disabled == NULL || enabled_done == NULL) return false;
+                sljit_set_label(disabled, enabled_done);
+            }
         } else if(inst->op == JIT_LIR_RUNTIME) {
             if(inst->imm.u64 == TINYJIT_INLINE_SITE) {
                 if(inst->defs.count != 0 || inst->uses.count != 0 ||
@@ -5333,6 +6680,17 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_inline_check(out, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_CHECK_METHOD) {
                 if(!emit_region_check_method(out, island, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_LOAD_FIELD) {
+                if(!emit_region_load_field(out, island, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_CHECK_TYPE) {
+                if(inst->defs.count != 0 || inst->uses.count != 0 || inst->aux >= TINYJIT_MAX_REGS) return false;
+                sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                               field_offset(inst->aux, offsetof(py_TValue, type)));
+                emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)inst->imm.u32), pc);
+            } else if(inst->aux3 == (uint32_t)JIT_OP_CONSTRUCT) {
+                if(!emit_region_construct(out, island, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_MATERIALIZE) {
+                if(!emit_region_materialize(out, island, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_LOAD_SLOT) {
                 if(!emit_region_load_slot(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_STORE_SLOT) {
@@ -11051,7 +12409,29 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     /* Escape analysis: allocations whose objects never escape are removed. */
     JitEaResult ea;
     const int64_t escape_t0 = time_monotonic_ns();
-    JitEa__analyze(code, &decl->code, &ea, factory_accepts_virtual);
+    /* Constructions inside loops that a native region builds itself (as virtual
+     * objects, which may also live across iterations) are left out of escape
+     * analysis: its virtual objects never enter regions. */
+    uint8_t* skip_build = calloc((size_t)code->code.length + 1, 1);
+    if(skip_build != NULL) {
+        JitEaResult none;
+        memset(&none, 0, sizeof(none));
+        for(int pc = 0; pc < code->code.length; pc++) {
+            RegionCallPlan plan;
+            if(!is_region_call(RBC_OP(c11__getitem(RegBytecode, &code->code, pc))) ||
+               !region_call_plan(code, &decl->code, kind, &none, pc, &plan) || plan.kind != CALL_CONSTRUCT)
+                continue;
+            bool looped = false;
+            for(int q = pc; q < code->code.length && !looped; q += instruction_width(code, q)) {
+                int targets[2];
+                const int count = branch_targets(code, q, targets);
+                for(int i = 0; i < count; i++) looped |= targets[i] <= plan.start;
+            }
+            skip_build[pc] = looped ? 1u : 0u;
+        }
+    }
+    JitEa__analyze_except(code, &decl->code, &ea, factory_accepts_virtual, skip_build);
+    free(skip_build);
     tinyjit_phase_ns[PHASE_ESCAPE] += time_monotonic_ns() - escape_t0;
     uint32_t virtual_sites = 0;
     for(int pc = 0; ea.sites != NULL && pc < code->code.length; pc++) {
@@ -11255,7 +12635,10 @@ failure:
               out.compiler != NULL ? (int)sljit_get_compiler_error(out.compiler) : -1);
     if(out.compiler != NULL) sljit_free_compiler(out.compiler);
     JitEa__dtor(&ea);
-    if(result != NULL) release_inlined(result);
+    if(result != NULL) {
+        release_inlined(result);
+        free(result->vplans);
+    }
     free(result);
     free_exit_stubs(&out);
     free_lir_islands(islands, island_count);
@@ -11290,6 +12673,7 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
      */
     JitEa__dtor(&code->ea);
     release_inlined(code);
+    free(code->vplans);
     free(code);
 }
 
@@ -11463,6 +12847,7 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
     TinyJitRun run;
     run.fuel = TINYJIT_LOOP_FUEL;
     run.vm = vm;
+    run.scratch = ((TinyJitContext*)userdata)->scratch;
     run.frame = frame;
     run.code = code;
     run.helper_calls = 0;
