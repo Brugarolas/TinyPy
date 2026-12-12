@@ -271,6 +271,12 @@ typedef enum JitOpcode {
      * operands (its fields) into register aux, or global slot aux & 0xFF when
      * aux & 0x100. */
     JIT_OP_MATERIALIZE,
+    /* A range loop heading an active native region, iterated in registers.
+     * RANGE_LOAD: field imm.u32 (0 current, 1 stop, 2 step) of the range
+     * iterator in register aux; field 0 also exits unless the register holds
+     * one. RANGE_STORE: writes the operand back as the iterator's current. */
+    JIT_OP_RANGE_LOAD,
+    JIT_OP_RANGE_STORE,
 
     JIT_OP__COUNT,
 } JitOpcode;

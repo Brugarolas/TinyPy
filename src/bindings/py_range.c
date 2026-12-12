@@ -73,7 +73,7 @@ int range_iterator__iternext(py_Ref self) {
         return 0;
     }
     py_newint(py_retval(), ud->current);
-    ud->current += ud->range.step;
+    ud->current = RangeIterator__advance(ud, ud->current);
     return 1;
 }
 

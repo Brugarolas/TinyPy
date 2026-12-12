@@ -298,6 +298,83 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Range loops in registers and typed call results, step 4a (2026-12-12)
+
+First part of step 4 (whole-loop regions).
+
+- **Range loops in registers.**
+  - **Region state.** A region headed by `FOR_RANGE` holds the iterator's state as three pseudo-states
+    after the globals (`range_base + RANGE_CUR/STEP/COUNT`).
+  - **Entries.** The preheader and side entries load them with `RANGE_LOAD`. Each load checks that
+    the register holds a slot-less `range_iterator`.
+  - **Count.** `COUNT` is the number of values left, an unsigned `(span - 1) / |step| + 1`. It is
+    computed inline with `SLJIT_DIV_UW`, which touches only R0/R1. A helper call there made every
+    value live across the entry spill for the whole loop.
+  - **Header.** It tests `count != 0` and writes nothing, so leaving the loop keeps the loop
+    variable and the iterator.
+  - **Body.** Its first block (reachable only from the header: `region_range_fits`) applies the
+    iteration: `R[a+1] = cur`, `cur += step`, `count -= 1`. Both operations are overflow-checked and
+    resume the interpreter before the iteration (`range_state`).
+  - **Write-back.** Only `CUR` is ever written back: by `RANGE_STORE` on exit edges, and by a new
+    `exit_regs` flag `TINYJIT_EXIT_RANGE` on guard exits.
+  - **Holes.** Loops with side entries inside the loop keep stepping in memory (`ITER_NEXT`):
+    every re-entry would reload the iterator, which costs more than a memory step.
+- **Typed phis for values the pre-pass cannot type.** `region_choose_hoists` sees results of inlined
+  calls (and copies of them) as untyped.
+  - After a build, a register that every backedge brings back as one numeric value is recorded in
+    `RegionBuild::promote`, and the region is built again.
+  - If it is read before written, it is checked on entry and carried by a typed phi; otherwise it is
+    carried raw.
+  - Example: leaf_calls' `total` stopped being reloaded and type-checked every iteration.
+- **Register allocator bug (all regions).**
+  - The interference graph had edges between GPR and FPR values, and colors are numbered per bank.
+    Live floats therefore took GPR colors away, and integer values spilled while GPRs sat unused.
+  - Edges now only join values of one class. Spill slots are per value, so no slot is shared across
+    classes.
+- **Range overflow bug (interpreter too).**
+  - `current += step` wrapped around past the end of the ints. `range(2**63 - 20, 2**63 - 1, 7)` never
+    ended: it ran out of memory.
+  - `RangeIterator__advance()` now stops at the stop on overflow. It is used by `__next__` and
+    `FOR_RANGE`; `emit_range_advance` and the inliner's range loop do the same in the JIT.
+- **GC safepoint skipped by inlined calls (latent since step 2a).**
+  - An inlined call skips `CALL`'s collection safepoint. A collection only becomes due outside the
+    region or through region allocations, which already poll at backedges.
+  - `INLINE_CHECK`, run at every entry, now also exits when a collection is due.
+  - Range loops exposed this: regions that used to be rejected (nothing carried) are now kept.
+- **Tests.**
+  - New: `tests/jit/region_range.py`, covering exits, `break`, explicit iterators, negative and huge
+    steps, int64 ends, guard exits, promoted call results, holes, nested loops and module level.
+
+Measured against the step-3 binary (JIT, 7 runs, then 31 runs for small differences); memory unchanged:
+
+| Benchmark | Speedup |
+| --- | ---: |
+| leaf_calls | 2.04x (9.8 → 4.8 ms) |
+| loop_0 | 1.90x |
+| loop_0_if | 1.84x |
+| float_branches | 1.34x |
+| inline_expressions | 1.33x |
+| function_0 | 1.30x |
+| float_divmod | 1.29x |
+| vec | 1.26x |
+| loop_1, loop_2 | 1.25x |
+| negation_float | 1.21x |
+| negation_int | 1.18x |
+| dict_0 | 1.17x |
+| function_1 | 1.08x |
+| primes | 1.07x |
+
+Everything else is within noise (0.99–1.01 at 31 runs). Against PyPy, loop_0 and loop_0_if now win
+(4.2 vs 5.6 ms) and leaf_calls went from 2.7x to 1.33x behind.
+
+Left for step 4:
+- `CHECK_METHOD` runs every iteration, though the receiver is loop-invariant.
+- Moves of objects copy the value in memory (`SYNC_STATE` copy) instead of aliasing it.
+- The loop variable is written to memory on every backedge.
+- Holes cost an exit and a re-entry per iteration: tuple/list subscripts, branching callees
+  (`inline_branches`), list allocations (`list_sroa`, `escape_partial`).
+- Inner range loops still step in memory.
+
 ## `dict_0` slowdown and float `//`/`%` (2026-12-12)
 
 The `dict_0` slowdown was not a single bad commit. The string-key dictionary path itself was

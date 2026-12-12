@@ -27,3 +27,13 @@ typedef struct RangeIterator {
     Range range;
     py_i64 current;
 } RangeIterator;
+
+/* The current once `current` has been produced. A step that overflows lands
+ * beyond every int, so beyond the stop too: the iterator is then exhausted
+ * (it stays at the stop) instead of wrapping around and going on. The native
+ * JIT does the same on its overflow flag. */
+static inline py_i64 RangeIterator__advance(const RangeIterator* it, py_i64 current) {
+    const py_i64 step = it->range.step;
+    const py_i64 next = (py_i64)((uint64_t)current + (uint64_t)step);
+    return (step > 0 ? next < current : next > current) ? it->range.stop : next;
+}

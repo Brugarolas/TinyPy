@@ -1854,11 +1854,18 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
 #define TINYJIT_REGION_MAX_GAP 24
 /* Region state: the RegVM registers, then one pseudo-register per module
  * global (index nregs + k for global slot k), so globals are hoisted, carried
- * and written back at exits like registers. */
-#define TINYJIT_REGION_STATE (TINYJIT_MAX_REGS + TINYJIT_REGION_MAX_GLOBALS)
+ * and written back at exits like registers. A region headed by a range loop
+ * iterated in registers adds the iterator's state last (range_base + RANGE_*):
+ * its current (written back into the iterator at exits), its step, and the
+ * count of values it has left (computed at every entry, never written back). */
+enum { RANGE_CUR = 0, RANGE_STEP, RANGE_COUNT, TINYJIT_RANGE_STATES };
+#define TINYJIT_REGION_STATE (TINYJIT_MAX_REGS + TINYJIT_REGION_MAX_GLOBALS + TINYJIT_RANGE_STATES)
 #define TINYJIT_REGION_SET_WORDS ((TINYJIT_REGION_STATE + 63) / 64)
 /* exit_regs entry flag: the low byte is a global slot, not a register. */
 #define TINYJIT_EXIT_GLOBAL 0x800u
+/* exit_regs entry flag (plain entries only): the value is the current of the
+ * range iterator in the low-byte register. */
+#define TINYJIT_EXIT_RANGE 0x10000u
 /*
  * Entries materializing a region's virtual objects, after the plain writes:
  * ARG writes its value into run->construct_args[low byte] (kind as usual);
@@ -2017,6 +2024,17 @@ typedef struct RegionBuild {
     uint64_t header_live[TINYJIT_REGION_SET_WORDS]; /* read before written in the loop */
     bool retry;             /* new carried objects found: build again */
     JitValueId one;
+    /* A range loop at `first` iterated in registers: FOR_RANGE on range_reg
+     * (-1: none), its state at range_base + RANGE_*. range_cur is the value
+     * the header produces; range_state resumes before the iteration. */
+    int range_reg;
+    unsigned range_base;
+    bool range_off;         /* a previous attempt could not iterate it in registers */
+    JitValueId range_cur;
+    JitStateId range_state;
+    /* Registers a backedge brought back as one numeric type: carried by a
+     * typed header phi on the next attempt (the pre-pass saw no type). */
+    uint8_t promote[TINYJIT_REGION_STATE];
 } RegionBuild;
 
 typedef struct RegionVirtual RegionVirtual;
@@ -2707,16 +2725,23 @@ static JitValueId region_value(const RegionReg* r) {
     return r->type == RT_FLOAT ? r->fval : r->ival;
 }
 
-/* State index `reg` is a module global's pseudo-register (slot reg - nregs). */
-static bool region_is_global(const RegionBuild* rb, unsigned reg) { return reg >= (unsigned)rb->code->nregs; }
+/* State index `reg` is part of the range loop's state (range_base + RANGE_*). */
+static bool region_is_range(const RegionBuild* rb, unsigned reg) {
+    return rb->range_reg >= 0 && reg >= rb->range_base;
+}
 
-/* Values that outlive a block: locals and globals (temporaries die at joins). */
+/* State index `reg` is a module global's pseudo-register (slot reg - nregs). */
+static bool region_is_global(const RegionBuild* rb, unsigned reg) {
+    return reg >= (unsigned)rb->code->nregs && !region_is_range(rb, reg);
+}
+
+/* Values that outlive a block: locals, globals and the range state (temporaries die at joins). */
 static bool region_survives(const RegionBuild* rb, unsigned reg) {
-    return reg < (unsigned)rb->code->temp_base || region_is_global(rb, reg);
+    return reg < (unsigned)rb->code->temp_base || reg >= (unsigned)rb->code->nregs;
 }
 
 static bool region_alias(const RegionBuild* rb, unsigned reg) {
-    return !region_is_global(rb, reg) && reg_may_alias_virtual(rb->ea, reg);
+    return reg < (unsigned)rb->code->nregs && reg_may_alias_virtual(rb->ea, reg);
 }
 
 /* STORE_SLOT of one value word (kind as in emit_value_write()). */
@@ -2726,6 +2751,15 @@ static void region_store_slot(RegionBuild* rb, unsigned k, JitValueId value, uns
 }
 
 static void region_store(RegionBuild* rb, unsigned reg, const RegionReg* r) {
+    if(region_is_range(rb, reg)) {
+        /* Only the current is ever written: it goes back into the iterator. */
+        if(reg - rb->range_base != RANGE_CUR || r->type != RT_INT) return;
+        const JitValueId value = r->ival;
+        JitImmediate zero = {0};
+        jit_builder_emit(rb->builder, JIT_OP_RANGE_STORE, jit_type_unknown(JIT_TYPE_VOID), &value, 1, zero,
+                         (uint32_t)rb->range_reg);
+        return;
+    }
     if(region_is_global(rb, reg)) {
         const unsigned k = reg - (unsigned)rb->code->nregs;
         if(r->type == RT_RAW) {
@@ -2893,6 +2927,13 @@ static JitStateId region_state(RegionBuild* rb, const RegionReg* st, int pc) {
     for(unsigned reg = 0; reg < rb->nstate; reg++) {
         const RegionReg* r = &st[reg];
         if(!r->pending || r->type == RT_VOBJ || !region_observable(rb, pc, reg)) continue;
+        if(region_is_range(rb, reg)) {
+            /* The iterator's current: the interpreter's FOR_RANGE goes on from it. */
+            if(reg - rb->range_base != RANGE_CUR || r->type != RT_INT) continue;
+            values[count] = r->ival;
+            regs[count++] = TINYJIT_EXIT_RANGE | (unsigned)rb->range_reg;
+            continue;
+        }
         const unsigned at = reg < nregs ? reg : (reg - nregs) | TINYJIT_EXIT_GLOBAL;
         if(r->type == RT_RAW) {
             values[count] = r->ival;
@@ -3734,6 +3775,100 @@ static int region_dunder(RegionBuild* rb, RegionBlock* blk, int pc) {
     return 1;
 }
 
+/*
+ * A range loop heading the region, iterated in registers. Entries (the
+ * preheader, side entries into the loop) load the iterator's current, step and
+ * stop; nothing is pending there, so a failed check resumes at the entry.
+ */
+static void region_range_entry(RegionBuild* rb, RegionReg* out) {
+    JitBuilder* builder = rb->builder;
+    JitValueId field[4];
+    for(uint32_t f = 0; f < 4; f++) {
+        if(f == 1) continue; /* the stop only matters through the count */
+        JitImmediate imm = {.u32 = f};
+        field[f] = jit_builder_emit_value(builder, JIT_OP_RANGE_LOAD, region_type(RT_INT), NULL, 0, imm,
+                                          (uint32_t)rb->range_reg);
+        region_def(rb, field[f])->resume_state = JIT_INVALID_STATE;
+    }
+    const unsigned base = rb->range_base;
+    out[base + RANGE_CUR] = (RegionReg){field[0], JIT_INVALID_VALUE, RT_INT, false, RT_NONE};
+    out[base + RANGE_STEP] = (RegionReg){field[2], JIT_INVALID_VALUE, RT_INT, false, RT_NONE};
+    out[base + RANGE_COUNT] = (RegionReg){field[3], JIT_INVALID_VALUE, RT_INT, false, RT_NONE};
+}
+
+/* The header: continue while values are left. Nothing is written here, so
+ * leaving the loop keeps the loop variable and the iterator as they were. */
+static int region_range_header(RegionBuild* rb, RegionBlock* blk, int pc, RegBytecode word) {
+    const unsigned base = rb->range_base;
+    const RegionReg* cur = &rb->st[base + RANGE_CUR];
+    const RegionReg* step = &rb->st[base + RANGE_STEP];
+    const RegionReg* count = &rb->st[base + RANGE_COUNT];
+    if(cur->type != RT_INT || step->type != RT_INT || count->type != RT_INT || cur->ival == JIT_INVALID_VALUE ||
+       step->ival == JIT_INVALID_VALUE || count->ival == JIT_INVALID_VALUE) {
+        rb->range_off = true; /* build again iterating in memory */
+        rb->retry = true;
+        return -1;
+    }
+    /* The interpreter redoes this iteration from here (see region_range_body). */
+    rb->range_state = region_state(rb, rb->st, pc);
+    rb->range_cur = cur->ival;
+    JitImmediate zero = {0};
+    /* The count is unsigned (a range may hold up to 2^64 - 1 values): only
+     * compared with zero. */
+    const JitValueId compare[2] = {count->ival, jit_builder_const_i64(rb->builder, 0)};
+    const JitValueId more = jit_builder_emit_value(rb->builder, JIT_OP_NE_I64, region_type(RT_BOOL), compare, 2,
+                                                   zero, 0);
+    blk->term = TERM_BRANCH;
+    blk->cond = more;
+    blk->succ[0] = pc + 1;
+    blk->succ[1] = pc + RBC_SBX(word);
+    return 1;
+}
+
+/* The body's first block: the loop variable gets the current, which advances
+ * by the step, and one value fewer is left. An overflowing advance (past the
+ * end of the ints: the last value) or count (2^63 values left) resumes the
+ * interpreter before the iteration, with the current written back. */
+static void region_range_body(RegionBuild* rb) {
+    const unsigned base = rb->range_base;
+    const RegionReg* step = &rb->st[base + RANGE_STEP];
+    const RegionReg* count = &rb->st[base + RANGE_COUNT];
+    const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, rb->first);
+    region_write(rb, RBC_A(word) + 1u, rb->range_cur, RT_INT);
+    JitBuilder* builder = rb->builder;
+    jit_builder_set_source(builder, rb->first, -1);
+    JitImmediate zero = {0};
+    const JitValueId advance[2] = {rb->range_cur, step->ival};
+    const JitValueId next = jit_builder_emit_value(builder, JIT_OP_ADD_I64, region_type(RT_INT), advance, 2, zero, 0);
+    region_def(rb, next)->resume_state = rb->range_state;
+    const JitValueId fewer[2] = {count->ival, rb->one};
+    const JitValueId left = jit_builder_emit_value(builder, JIT_OP_SUB_I64, region_type(RT_INT), fewer, 2, zero, 0);
+    region_def(rb, left)->resume_state = rb->range_state;
+    jit_builder_set_source(builder, rb->first + 1, -1);
+    rb->st[base + RANGE_CUR] = (RegionReg){next, JIT_INVALID_VALUE, RT_INT, true, RT_NONE};
+    rb->st[base + RANGE_COUNT] = (RegionReg){left, JIT_INVALID_VALUE, RT_INT, true, RT_NONE};
+}
+
+/* Can the range loop at `first` be iterated in registers? Its body's first
+ * block must be reached only from the header (it applies the iteration). */
+static bool region_range_fits(const RegionBuild* rb) {
+    const RegCode* code = rb->code;
+    const RegBytecode word = c11__getitem(RegBytecode, &code->code, rb->first);
+    if(!rb->loop || rb->range_off || RBC_OP(word) != RBC_FOR_RANGE || RBC_A(word) + 1u >= (unsigned)code->nregs ||
+       rb->first + 1 >= rb->last || !rb->member[1])
+        return false;
+    for(int k = 0; k < rb->side_count; k++)
+        if(rb->side_pc[k] == rb->first + 1) return false;
+    for(int pc = rb->first + 1; pc < rb->last; pc += instruction_width(code, pc)) {
+        int targets[2];
+        const int count = rb->member[pc - rb->first] ? branch_targets(code, pc, targets) : 0;
+        for(int i = 0; i < count; i++)
+            if(targets[i] == rb->first + 1) return false;
+    }
+    /* Holes jump back into members only through side entries (checked above). */
+    return true;
+}
+
 static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     const RegCode* code = rb->code;
     const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
@@ -3877,6 +4012,8 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
             return 1;
         }
         case RBC_FOR_ITER: case RBC_FOR_RANGE: case RBC_FOR_LIST: case RBC_FOR_TUPLE: {
+            if(op == RBC_FOR_RANGE && rb->range_reg >= 0 && pc == rb->first && blk->start == pc)
+                return region_range_header(rb, blk, pc, word);
             if(blk->start != pc || a + 1u >= nregs ||
                (pc != rb->first && !rb->inner_header[blk - rb->blocks]))
                 return -1;
@@ -4116,7 +4253,9 @@ static void region_choose_hoists(RegionBuild* rb) {
                         read_types[nreads++] = RT_CONFLICT;
                         written = (int)a + 1;
                         write_type = op == RBC_FOR_RANGE || op == RBC_FOR_ITER ? RT_INT : RT_CONFLICT;
-                        if(a + 1u < nregs) iterator[a] = iterator[a + 1u] = true;
+                        if(a + 1u < nregs) iterator[a] = true;
+                        /* A range iterated in registers gives an int value, not memory. */
+                        if(a + 1u < nregs && !(rb->range_reg == (int)a && pc == rb->first)) iterator[a + 1u] = true;
                         break;
                     case RBC_STORE_GLOBAL: {
                         const int k = region_global_slot(rb, pc);
@@ -4290,8 +4429,20 @@ static void region_choose_hoists(RegionBuild* rb) {
     }
     unsigned gprs = 0, fprs = 0;
     for(unsigned reg = 0; reg < nstate; reg++) {
-        if(!region_survives(rb, reg) || rb->excluded[reg] || iterator[reg] || region_alias(rb, reg)) continue;
-        uint8_t type = need[reg];
+        if(!region_survives(rb, reg) || rb->excluded[reg] || iterator[reg] || region_alias(rb, reg) ||
+           region_is_range(rb, reg))
+            continue;
+        /* A previous attempt saw the loop bring it back as one type. */
+        const bool promoted = rb->promote[reg] == RT_INT || rb->promote[reg] == RT_FLOAT;
+        uint8_t type = promoted ? rb->promote[reg] : need[reg];
+        if(promoted && rset_test(loop_live[0], reg)) {
+            rb->hoist[reg] = type;
+            rb->hoisted++;
+            if(type == RT_FLOAT) fprs++;
+            else gprs++;
+            continue;
+        }
+        if(promoted) continue; /* not read before written: carried raw below */
         if(!rset_test(loop_live[0], reg)) {
             /* A global the loop writes with one numeric type before reading it:
              * checked to have that type on entry (its value from the iterations
@@ -4314,16 +4465,27 @@ static void region_choose_hoists(RegionBuild* rb) {
     /* A raw register holds two machine registers for the whole loop. It only
      * beats writing the local back on each backedge while the loop's values
      * and its body's temporaries still fit in registers. */
+    /* The range state: current and count travel through header phis (the
+     * loop writes them); the step only changes at side entries. All three
+     * hold machine registers for the whole loop. */
+    if(rb->range_reg >= 0) {
+        for(unsigned i = 0; i < TINYJIT_RANGE_STATES; i++) rb->hoist[rb->range_base + i] = RT_INT;
+        rb->written[rb->range_base + RANGE_CUR] = true;
+        rb->written[rb->range_base + RANGE_COUNT] = true;
+        rb->hoisted++;
+        gprs += TINYJIT_RANGE_STATES;
+    }
     for(unsigned reg = 0; reg < nstate; reg++) {
         if(!region_survives(rb, reg) || rb->hoist[reg] != RT_NONE || rb->excluded[reg] || iterator[reg] ||
-           !rb->written[reg] || rset_test(loop_live[0], reg) || region_alias(rb, reg))
+           !rb->written[reg] || rset_test(loop_live[0], reg) || region_alias(rb, reg) || region_is_range(rb, reg))
             continue;
-        if(wtype[reg] != RT_INT && wtype[reg] != RT_BOOL && wtype[reg] != RT_FLOAT) continue;
-        const unsigned g = gprs + (wtype[reg] == RT_FLOAT ? 1u : 2u), f = fprs + (wtype[reg] == RT_FLOAT ? 1u : 0u);
+        const uint8_t type = rb->promote[reg] != RT_NONE ? rb->promote[reg] : wtype[reg];
+        if(type != RT_INT && type != RT_BOOL && type != RT_FLOAT) continue;
+        const unsigned g = gprs + (type == RT_FLOAT ? 1u : 2u), f = fprs + (type == RT_FLOAT ? 1u : 0u);
         if(g > TINYJIT_REGION_RAW_GPRS || f > TINYJIT_REGION_RAW_FPRS) continue;
         gprs = g;
         fprs = f;
-        rb->raw[reg] = wtype[reg];
+        rb->raw[reg] = type;
         rb->carried++;
     }
 }
@@ -4690,6 +4852,9 @@ static void region_reset(RegionBuild* rb) {
     rb->cut = -1;
     rb->conflict = -1;
     rb->window_start = rb->window_call = -1;
+    rb->range_reg = -1;
+    rb->range_cur = JIT_INVALID_VALUE;
+    rb->range_state = JIT_INVALID_STATE;
 }
 
 /* Loads of the checked registers (and raw words of carried ones) entering at
@@ -4699,6 +4864,7 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
     jit_builder_set_source(rb->builder, pc, -1);
     for(unsigned reg = 0; reg < nstate; reg++) {
         out[reg] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
+        if(region_is_range(rb, reg)) continue; /* below */
         if(checked && rb->hoist[reg] != RT_NONE) {
             /* Nothing is pending yet: a failed check resumes at the entry PC. */
             const bool f = rb->hoist[reg] == RT_FLOAT;
@@ -4743,6 +4909,8 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
             out[reg] = (RegionReg){(JitValueId)rec, JIT_INVALID_VALUE, RT_VOBJ, false, RT_NONE};
         }
     }
+    /* The range loop's state, wherever the loop is entered. */
+    if(rb->range_reg >= 0 && checked) region_range_entry(rb, out);
     if(raw) return; /* the preheader */
     /* A side entry flowing into an inner loop also loads what that loop reads
      * before writing, unless written on the way: its header phis (or the
@@ -4850,7 +5018,20 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         }
     }
     rb->nstate = (unsigned)rb->code->nregs + (unsigned)rb->global_count;
+    if(region_range_fits(rb)) {
+        rb->range_reg = (int)RBC_A(c11__getitem(RegBytecode, &rb->code->code, rb->first));
+        rb->range_base = rb->nstate;
+        rb->nstate += TINYJIT_RANGE_STATES;
+    }
     region_choose_hoists(rb);
+    if(rb->range_reg >= 0 && rb->loop_side_entries > 0) {
+        /* Holes inside the loop: every way back in would reload the iterator
+         * (a division for the count); stepping it in memory is cheaper. */
+        rb->range_reg = -1;
+        rb->range_off = true;
+        rb->nstate -= TINYJIT_RANGE_STATES;
+        region_choose_hoists(rb);
+    }
     JitRegion region;
     jit_region_init(&region, JIT_REGION_FUNCTION, rb->code, rb->first, rb->loop ? rb->first : -1);
     jit_region_enable_scratch(&region);
@@ -4881,7 +5062,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     region_global_slots(rb, rb->first);
     region_entry_state(rb, rb->pre, rb->first, true, true);
     jit_builder_jump(&builder, rb->blocks[0].mir);
-    bool ok = true;
+    bool ok = true, range_applied = false;
     for(int k = 0; k < rb->side_count && ok; k++) {
         rb->side_out[k] = FrontendArena__alloc(&rb->scratch, sizeof(RegionReg) * nstate);
         if(rb->side_out[k] == NULL) {
@@ -4935,6 +5116,17 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         } else {
             region_merge(rb, b, 0, NULL);
         }
+        if(rb->range_reg >= 0 && blk->start == rb->first + 1) {
+            /* Only the header reaches it (region_range_fits): apply its iteration. */
+            if(rb->range_cur == JIT_INVALID_VALUE) {
+                rb->range_off = true;
+                rb->retry = true;
+                ok = false;
+                break;
+            }
+            region_range_body(rb);
+            range_applied = true;
+        }
         blk->term = TERM_FALL;
         blk->succ[0] = blk->end;
         blk->succ[1] = -1;
@@ -4987,6 +5179,44 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
                     break;
                 }
             }
+        }
+    }
+    if(ok && rb->range_reg >= 0 && !range_applied) {
+        rb->range_off = true; /* no block applied the iteration: iterate in memory */
+        rb->retry = true;
+        ok = false;
+    }
+    /* Registers every backedge brings back as one numeric value that the
+     * pre-pass could not type (results of inlined calls, copies of them):
+     * build again with a typed header phi. Read before written in the loop,
+     * they are checked on entry; otherwise carried raw. */
+    if(ok && rb->loop) {
+        uint8_t seen[TINYJIT_REGION_STATE];
+        memset(seen, RT_NONE, sizeof(seen));
+        for(int b = 0; b < rb->block_count; b++) {
+            const RegionBlock* blk = &rb->blocks[b];
+            for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
+                if(blk->succ[slot] != rb->first) continue;
+                for(unsigned reg = 0; reg < nstate; reg++) {
+                    const RegionReg* r = &blk->out[reg];
+                    const uint8_t t = (r->type == RT_INT || r->type == RT_FLOAT || r->type == RT_BOOL) &&
+                                              region_value(r) != JIT_INVALID_VALUE
+                                          ? r->type
+                                          : RT_CONFLICT;
+                    seen[reg] = seen[reg] == RT_NONE || seen[reg] == t ? t : RT_CONFLICT;
+                }
+            }
+        }
+        for(unsigned reg = 0; reg < nstate; reg++) {
+            const uint8_t t = seen[reg];
+            if(t == RT_NONE || t == RT_CONFLICT || !region_survives(rb, reg) || rb->excluded[reg] ||
+               region_alias(rb, reg) || region_is_range(rb, reg) || region_header_phi(rb, reg) ||
+               rb->promote[reg] != RT_NONE || rb->hoist[reg] != RT_NONE)
+                continue;
+            const bool live = rset_test(rb->header_live, reg);
+            if(live ? t == RT_BOOL : !rb->written[reg]) continue;
+            rb->promote[reg] = t;
+            rb->retry = true;
         }
     }
     /* Objects a backedge brings back virtual: carried by header phis instead of
@@ -5168,10 +5398,11 @@ static bool build_region(TinyJitIsland* island, const RegCode* code, const CodeO
                 for(int b = 1; b < rb->block_count; b++) inner += rb->inner_header[b] ? 1 : 0;
                 jit_trace(NULL, "region pc=%d..%d: %d blocks%s, %d inner loops, %d side entries, %u hoisted checks, "
                                 "%u carried raw, %u deferred writes, %d module globals, %u inlined calls, "
-                                "%u virtual objects (%u builds, %u carried)",
+                                "%u virtual objects (%u builds, %u carried)%s",
                           first, rb->last, rb->block_count, rb->loop ? " (loop)" : "", inner, rb->side_count,
                           rb->hoisted, rb->carried, rb->deferred, rb->global_count, rb->inlined_calls,
-                          rb->virtuals_made, rb->virtuals_built, rb->virtuals_carried);
+                          rb->virtuals_made, rb->virtuals_built, rb->virtuals_carried,
+                          rb->range_reg >= 0 ? ", range in registers" : "");
             }
             *last = rb->last;
             stored = true;
@@ -5882,6 +6113,18 @@ static bool emit_lir_copy(TinyJitEmitter* out, const JitLirFunction* lir, const 
     return true;
 }
 
+/* The range iterator at [obj] goes on from `cur` (clobbered): current = cur +
+ * step, or the stop when that overflows, like RangeIterator__advance(). */
+static void emit_range_advance(struct sljit_compiler* c, sljit_s32 obj, sljit_s32 cur, sljit_sw current,
+                               sljit_sw stop, sljit_sw step) {
+    sljit_emit_op2(c, SLJIT_ADD | SLJIT_SET_OVERFLOW, cur, 0, cur, 0, SLJIT_MEM1(obj), step);
+    struct sljit_jump* fine = sljit_emit_jump(c, SLJIT_NOT_OVERFLOW);
+    sljit_emit_op1(c, SLJIT_MOV, cur, 0, SLJIT_MEM1(obj), stop);
+    struct sljit_label* store = sljit_emit_label(c);
+    if(fine != NULL && store != NULL) sljit_set_label(fine, store);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(obj), current, cur, 0);
+}
+
 /* FOR_ITER/FOR_RANGE heading a loop region: advance a range iterator in place,
  * write R[a + 1] and set the result to 1, or 0 once exhausted. Only R0/R1 are
  * touched, so region values stay in their registers. */
@@ -5963,8 +6206,7 @@ static bool emit_region_iter_next(TinyJitEmitter* out, const JitLirFunction* lir
                                                   SLJIT_MEM1(SLJIT_R0), stop);
     struct sljit_label* value = sljit_emit_label(c);
     emit_store_int(c, a + 1u, SLJIT_R1, 0);
-    /* Like the interpreter, current += step wraps without a check. */
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(SLJIT_R0), current, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), step);
+    emit_range_advance(c, SLJIT_R0, SLJIT_R1, current, stop, step);
     sljit_emit_op1(c, SLJIT_MOV, dst, dstw, SLJIT_IMM, 1);
     struct sljit_jump* next = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* exhausted = sljit_emit_label(c);
@@ -6149,6 +6391,18 @@ static bool emit_region_inline_check(TinyJitEmitter* out, const JitLirInst* inst
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                         offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc);
 #endif
+    /* An inlined call skips CALL's collection safepoint. A collection only
+     * becomes due outside the region (code before an entry, holes) or through
+     * its own allocations (which poll at backedges), so checking here keeps
+     * the interpreter's safepoints: when one is due, it runs from the entry. */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_enabled));
+    struct sljit_jump* disabled = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
+                                        offsetof(VM, heap.gc_threshold)), pc);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(disabled == NULL || done == NULL) return false;
+    sljit_set_label(disabled, done);
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
@@ -6483,6 +6737,92 @@ static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* li
     return emit_value_write(out, lir, jit_lir_inst_uses(lir, inst)[0], SLJIT_R0, value, kind) &&
            sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
+/* RangeIterator fields RANGE_LOAD reads (0 current, 1 stop, 2 step). */
+static sljit_sw range_field_offset(uint32_t field) {
+    const sljit_sw ud = (sljit_sw)offsetof(PyObject, flex);
+    return ud + (sljit_sw)(field == 0 ? offsetof(RangeIterator, current)
+                           : field == 1 ? offsetof(RangeIterator, range.stop)
+                                        : offsetof(RangeIterator, range.step));
+}
+
+/*
+ * dst = how many values the range iterator at R0 has left, as an unsigned
+ * count (FOR_RANGE's test: cur < stop going up, cur > stop going down):
+ * (span - 1) / |step| + 1 with span = |stop - cur| in unsigned arithmetic.
+ * Only R0/R1 are clobbered (the division uses just them).
+ */
+static void emit_range_count(struct sljit_compiler* c, sljit_s32 dst) {
+    const sljit_sw cur = range_field_offset(0), stop = range_field_offset(1), step = range_field_offset(2);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), step);
+    sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), cur);
+    struct sljit_jump* down = sljit_emit_cmp(c, SLJIT_SIG_LESS_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    /* Going up: none left once cur >= stop. */
+    struct sljit_jump* none_up = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, dst, 0, SLJIT_MEM1(SLJIT_R0), stop);
+    sljit_emit_op2(c, SLJIT_SUB, dst, 0, SLJIT_MEM1(SLJIT_R0), stop, dst, 0);
+    struct sljit_jump* divide = sljit_emit_jump(c, SLJIT_JUMP);
+    /* Going down: none left once cur <= stop; the stride is -step. */
+    struct sljit_label* down_label = sljit_emit_label(c);
+    struct sljit_jump* none_down = sljit_emit_cmp(c, SLJIT_SIG_LESS_EQUAL, dst, 0, SLJIT_MEM1(SLJIT_R0), stop);
+    sljit_emit_op2(c, SLJIT_SUB, dst, 0, dst, 0, SLJIT_MEM1(SLJIT_R0), stop);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_IMM, 0, SLJIT_R1, 0);
+    struct sljit_label* divide_label = sljit_emit_label(c);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, dst, 0, SLJIT_IMM, 1);
+    sljit_emit_op0(c, SLJIT_DIV_UW);
+    sljit_emit_op2(c, SLJIT_ADD, dst, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* none_label = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_IMM, 0);
+    struct sljit_label* done_label = sljit_emit_label(c);
+    if(down == NULL || none_up == NULL || divide == NULL || down_label == NULL || none_down == NULL ||
+       divide_label == NULL || done == NULL || none_label == NULL || done_label == NULL)
+        return;
+    sljit_set_label(down, down_label);
+    sljit_set_label(divide, divide_label);
+    sljit_set_label(none_up, none_label);
+    sljit_set_label(none_down, none_label);
+    sljit_set_label(done, done_label);
+}
+
+/*
+ * RANGE_LOAD: a field of the range iterator in register aux, or (imm 3) the
+ * count of values it has left. Each load checks the register (entries only:
+ * the loop never writes it), so none reads an object of another layout
+ * whatever order they end up in.
+ */
+static bool emit_region_range_load(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned a = inst->aux;
+    if(inst->defs.count != 1 || inst->uses.count != 0 || a >= TINYJIT_MAX_REGS || inst->imm.u32 > 3u ||
+       inst->imm.u32 == 1u)
+        return false;
+    const sljit_s32 dst = lir_phys_reg(jit_lir_inst_defs(lir, inst)[0]);
+    if(dst < 0) return false;
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_range_iterator), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)));
+    /* Userdata directly follows the header only when the object has no slots. */
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
+                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, 0), pc);
+    if(inst->imm.u32 == 3u) {
+        emit_range_count(c, dst);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), range_field_offset(inst->imm.u32));
+    }
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/* The current of the range iterator in register `reg` becomes `value`. */
+static bool emit_range_current_write(TinyJitEmitter* out, const JitLirFunction* lir, JitLirOperand value,
+                                     unsigned reg) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_s32 src;
+    sljit_sw srcw;
+    if(reg >= TINYJIT_MAX_REGS || !lir_source(lir, value, &src, &srcw)) return false;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(reg, offsetof(py_TValue, _obj)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), range_field_offset(0), src, srcw);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* Exit stubs run with the guard's register assignment still intact. */
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
@@ -6509,6 +6849,9 @@ static bool emit_exit_stubs(TinyJitEmitter* out) {
             } else if(regs[k] & TINYJIT_EXIT_COPY) {
                 emit_region_copy(c, regs[k] & 0xFFu, global, (regs[k] >> 16) & 0xFFu,
                                  (regs[k] & TINYJIT_EXIT_COPY_GLOBAL) != 0);
+            } else if(regs[k] & TINYJIT_EXIT_RANGE) {
+                /* A range loop iterated in registers: the iterator goes on from here. */
+                if(!emit_range_current_write(out, lir, values[k], regs[k] & 0xFFu)) return false;
             } else if(global) {
                 /* A region global's pending value goes back to its slot. */
                 if((regs[k] & 0xFFu) >= TINYJIT_REGION_MAX_GLOBALS) return false;
@@ -6695,6 +7038,12 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_load_slot(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_STORE_SLOT) {
                 if(!emit_region_store_slot(out, lir, inst)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_LOAD) {
+                if(!emit_region_range_load(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_STORE) {
+                if(inst->defs.count != 0 || inst->uses.count != 1 ||
+                   !emit_range_current_write(out, lir, uses[0], inst->aux))
+                    return false;
             } else {
                 return false;
             }
@@ -7176,9 +7525,7 @@ static void emit_range_iteration(TinyJitEmitter* out, RegBytecode inst, int pc) 
                                                   SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), stop);
     struct sljit_label* value = sljit_emit_label(c);
     emit_store_int(c, a + 1, SLJIT_R1, 0);
-    /* Like the interpreter, current += step wraps without a check. */
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(SLJIT_R0), current,
-                   SLJIT_R1, 0, SLJIT_R2, 0);
+    emit_range_advance(c, SLJIT_R0, SLJIT_R1, current, stop, step);
     struct sljit_jump* next = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* exhausted = sljit_emit_label(c);
     if(descending == NULL || done_up == NULL || produce == NULL || down == NULL ||
@@ -9770,8 +10117,14 @@ static bool inline_for(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, int
             done = sljit_emit_cmp(c, o->c.k.i > 0 ? SLJIT_SIG_GREATER_EQUAL : SLJIT_SIG_LESS_EQUAL,
                                   SLJIT_R0, 0, stop, stopw);
             sljit_emit_op1(c, SLJIT_MOV, item.loc, item.locw, SLJIT_R0, 0);
-            /* Like the interpreter, current += step wraps without a check. */
-            sljit_emit_op2(c, SLJIT_ADD, o->a.loc, o->a.locw, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)o->c.k.i);
+            /* Like RangeIterator__advance(): an overflowing step ends at the stop. */
+            sljit_emit_op2(c, SLJIT_ADD | SLJIT_SET_OVERFLOW, o->a.loc, o->a.locw, SLJIT_R0, 0, SLJIT_IMM,
+                           (sljit_sw)o->c.k.i);
+            struct sljit_jump* fine = sljit_emit_jump(c, SLJIT_NOT_OVERFLOW);
+            sljit_emit_op1(c, SLJIT_MOV, o->a.loc, o->a.locw, stop, stopw);
+            struct sljit_label* advanced = sljit_emit_label(c);
+            if(fine == NULL || advanced == NULL) return false;
+            sljit_set_label(fine, advanced);
         }
     } else {
         const bool list = o->kind == OBJ_LIST_ITER;

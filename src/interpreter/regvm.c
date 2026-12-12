@@ -3530,7 +3530,7 @@ reg_loop:
                     if(PK_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
-                        it->current = current + it->range.step;
+                        it->current = RangeIterator__advance(it, current);
                         py_newint(&R[A + 1], current);
                         REG_FOR_STORE_ITEM();
                     } else {

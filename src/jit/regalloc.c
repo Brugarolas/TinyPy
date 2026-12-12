@@ -29,6 +29,7 @@ typedef struct ColorGraph {
     uint32_t words;
     uint64_t* adjacency;
     bool* allocatable;
+    uint8_t* reg_class; /* JitVRegClass: only values of one class compete for registers */
     bool* crosses_call;
     uint64_t* allowed;
     double* cost;
@@ -332,13 +333,14 @@ static bool graph_init(ColorGraph* graph, FrontendArena* arena, uint32_t n) {
     if(graph->words != 0u && matrix_words / graph->words != n) return false;
     if(matrix_words != 0u) graph->adjacency = FrontendArena__calloc(arena, matrix_words, sizeof(uint64_t));
     graph->allocatable = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
+    graph->reg_class = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(uint8_t));
     graph->crosses_call = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
     graph->allowed = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(uint64_t));
     graph->cost = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(double));
     graph->parent = FrontendArena__alloc(arena, sizeof(uint32_t) * (n == 0u ? 1u : n));
     graph->color = FrontendArena__alloc(arena, sizeof(int32_t) * (n == 0u ? 1u : n));
     graph->spilled = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
-    if((matrix_words != 0u && graph->adjacency == NULL) || graph->allocatable == NULL ||
+    if((matrix_words != 0u && graph->adjacency == NULL) || graph->allocatable == NULL || graph->reg_class == NULL ||
        graph->crosses_call == NULL || graph->allowed == NULL || graph->cost == NULL ||
        graph->parent == NULL || graph->color == NULL || graph->spilled == NULL) {
         return false;
@@ -367,8 +369,13 @@ static bool graph_has_edge(const ColorGraph* graph, uint32_t a, uint32_t b) {
     return bitset_test(row_const(graph->adjacency, graph->words, a), b);
 }
 
+/* Values of different classes (GPR, FPR) never share a register: colors are
+ * numbered per bank, so an edge between them would only make one bank's
+ * colors look taken by the other's values (spilling integers next to live
+ * floats with free GPRs left). */
 static void graph_add_edge(ColorGraph* graph, uint32_t a, uint32_t b) {
     if(a == b || a >= graph->n || b >= graph->n) return;
+    if(graph->reg_class[a] != graph->reg_class[b]) return;
     if(graph_has_edge(graph, a, b)) return;
     bitset_set(row(graph->adjacency, graph->words, a), b);
     bitset_set(row(graph->adjacency, graph->words, b), a);
@@ -417,6 +424,7 @@ static bool build_interference(JitLirFunction* lir,
     for(uint32_t i = 0; i < graph->n; i++) {
         const JitVReg* vreg = c11__at(JitVReg, &lir->vregs, i);
         graph->allocatable[i] = allocatable_vreg(lir, i);
+        graph->reg_class[i] = (uint8_t)vreg->reg_class;
         graph->cost[i] = vreg->spill_weight <= 0.0 ? 0.001 : vreg->spill_weight;
     }
 
