@@ -283,7 +283,8 @@ typedef enum JitOpcode {
      * exactly of type imm.u32 at the compile-time type_version; exits when out
      * of range. ITEM_LOAD: the item at the operand address as imm.u32 (tp_int,
      * or tp_float also taking ints), exiting on other types; imm 0 copies the
-     * whole value into register aux instead (no result). */
+     * whole value into register aux instead (no result). With imm bit 16 the
+     * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value. */
     JIT_OP_ITEM_ADDR,
     JIT_OP_ITEM_LOAD,
     /* operand 1 when operand 0 (a bool) is true, else operand 2 (I64 or F64):

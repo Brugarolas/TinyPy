@@ -298,6 +298,32 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Dict lookups in regions, step 5a (2026-12-12)
+
+- **Profiling.** The interpreter now profiles the container/needle types of `CONTAINS`/`NOT_CONTAINS`
+  (`LOAD_SUBSCR` already was).
+- **Which sites.** `region_dict_site` accepts an exact dict with int or str keys, while
+  `dict.__contains__`/`__getitem__` are still the builtin ones (checked again by `type_version`:
+  `entry_version` on entry, or inline).
+- **`DICT_FIND`.**
+  - A leaf call to `pk_dict_lookup_primitive` (`tinyjit_dict_find_int`/`_value`) after an exact-type
+    guard. It returns the `DictEntry*` or 0.
+  - A probe that would need Python (a user key with an equal hash) exits.
+  - It has CALL+RAISE effects, so its resume state survives the call in S3/S4.
+- **Uses of the entry.**
+  - `in` / `not in` become `entry != 0` / `entry == 0`.
+  - `d[k]` is an `ITEM_LOAD` with `TINYJIT_ITEM_ENTRY`: 0 resumes the interpreter (KeyError,
+    `__missing__`), otherwise it reads `entry->val` as the consumer's number or copies it.
+- **One probe per pair.** `dict_cache` keeps the last probe (dict register, key) through its block
+  and the blocks only it reaches (`region_single_pred`). `region_unshare` drops it when either
+  register changes.
+- **Bug fixed (interpreter):** `hash(1.0) != hash(1)`, so `1 in {1.0: 5}` was False. An integral
+  float within int range now hashes as that int.
+- **Test.** `tests/jit/region_dicts.py`.
+
+Measured against step 4c: dict_lookup 2.54x (24.8 → 9.8 ms; PyPy 11 ms). Everything else is within
+noise (21 runs).
+
 ## Lists and tuples in regions, step 4c (2026-12-12)
 
 - **Virtual lists and tuples.**

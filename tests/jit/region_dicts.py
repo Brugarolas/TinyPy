@@ -1,0 +1,155 @@
+"""Dict lookups inside native regions (DICT_FIND + ITEM_LOAD on the entry).
+
+`key in d` and `d[key]` probe once; absent keys, user keys, subclasses and
+patched dict methods all resume the interpreter, which does the real thing.
+"""
+
+ints = {i: i * 2 for i in range(256)}
+
+
+def scan(d, n):
+    result = 0
+    for i in range(n):
+        key = i & 255
+        if key in d:
+            result += d[key]
+    return result
+
+
+def misses(d, n):
+    count = 0
+    for i in range(n):
+        if (i & 511) not in d:
+            count += 1
+    return count
+
+
+def strict(d, n):
+    total = 0
+    for i in range(n):
+        total += d[i & 255]
+    return total
+
+
+def floats(d, n):
+    total = 0.0
+    for i in range(n):
+        total += d[i & 7] * 0.5
+    return total
+
+
+for _ in range(20):
+    assert scan(ints, 2560) == 10 * sum(range(256)) * 2
+    assert misses(ints, 2048) == 1024
+    assert strict(ints, 2560) == 10 * sum(range(256)) * 2
+    assert floats({i: i * 1.5 for i in range(8)}, 800) == 100 * sum([i * 1.5 for i in range(8)]) * 0.5
+
+# An absent key on the strict path: KeyError from the interpreter.
+partial = {i: 1 for i in range(200)}
+try:
+    strict(partial, 300)
+    assert False
+except KeyError:
+    pass
+
+
+# A subclass with __missing__ is not an exact dict.
+class Defaulted(dict):
+    def __missing__(self, key):
+        return 7
+
+
+assert strict(Defaulted(list(partial.items())), 256) == 200 + 56 * 7
+
+# Equal keys of another type: 1.0 finds 1 (equal numbers hash alike).
+assert hash(1.0) == hash(1) and hash(-0.0) == hash(0) and hash(-3.0) == hash(-3)
+assert 1 in {1.0: 5} and 1.0 in {1: 5} and {2: 'x'}[2.0] == 'x'
+assert scan({1.0: 5, 2: 6}, 3) == 5 + 6
+
+
+# User keys whose __eq__ the probe would have to call.
+class Key:
+    def __init__(self, v):
+        self.v = v
+
+    def __hash__(self):
+        return self.v
+
+    def __eq__(self, other):
+        return other == self.v
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+odd = {Key(i): i for i in range(4)}
+assert scan(odd, 4) == 0 + 1 + 2 + 3
+
+
+# str keys and object values (copied into the register).
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+
+names = {'k%d' % i: Box(i) for i in range(16)}
+keys = ['k%d' % (i & 15) for i in range(64)]
+
+
+def boxes(d, ks):
+    total = 0
+    for k in ks:
+        if k in d:
+            total += d[k].v
+    return total
+
+
+for _ in range(20):
+    assert boxes(names, keys) == 4 * sum(range(16))
+assert boxes(names, ['k1', 'zz', 'k2']) == 3
+
+
+# A global dict, and a key deleted in a hole mid-loop.
+table = {i: i for i in range(64)}
+
+
+def drop(i):
+    if i == 100:
+        del table[5]
+    return [i]
+
+
+def global_scan(n):
+    total = 0
+    for i in range(n):
+        drop(i)
+        key = i & 63
+        if key in table:
+            total += table[key]
+    return total
+
+
+expected = sum([i & 63 for i in range(300)]) - 5 * len([i for i in range(101, 300) if i & 63 == 5])
+assert global_scan(300) == expected
+
+# Patched dict methods (TinyPy allows it; CPython refuses).
+get = dict.__getitem__
+try:
+    dict.__getitem__ = lambda self, key: 1
+    patched = True
+except TypeError:
+    patched = False
+if patched:
+    assert strict(ints, 10) == 10
+    dict.__getitem__ = get
+    assert strict(ints, 10) == sum(range(10)) * 2
+contains = dict.__contains__
+try:
+    dict.__contains__ = lambda self, key: False
+    patched = True
+except TypeError:
+    patched = False
+if patched:
+    assert misses(ints, 10) == 10
+    dict.__contains__ = contains
+    assert misses(ints, 10) == 0

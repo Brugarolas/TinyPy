@@ -1896,6 +1896,8 @@ enum { RANGE_ITER_RANGE = 0, RANGE_ITER_LIST, RANGE_ITER_TUPLE };
  * range iterator (or index of the list/tuple iterator: RANGE_ITER_* in bits
  * 17-18) in the low-byte register. */
 #define TINYJIT_EXIT_RANGE 0x10000u
+/* ITEM_LOAD imm flag: the operand is a DictEntry* (0: absent, exit). */
+#define TINYJIT_ITEM_ENTRY 0x10000u
 /* Userdata of list/tuple iterators: after their one slot (the sequence). */
 #define TINYJIT_SEQ_ITER_UD ((sljit_sw)(offsetof(PyObject, flex) + sizeof(py_TValue)))
 /*
@@ -2093,6 +2095,15 @@ typedef struct RegionBuild {
     JitBlockId entry_check;
     JitBlockId side_check[TINYJIT_REGION_MAX_BLOCKS];
     bool body_store;        /* building a block of the loop that reaches its backedge */
+    /* The last dict probe (region_dict_find): valid in its block and in blocks
+     * only it reaches, until the dict's or key's register changes. */
+    struct RegionDictCache {
+        bool valid;
+        unsigned container, key_reg;
+        JitValueId key_value, entry;
+    } dict_cache;
+    int dict_cache_block;
+    int cur_block;          /* the block being built */
 } RegionBuild;
 
 typedef struct RegionVirtual RegionVirtual;
@@ -2332,6 +2343,28 @@ static py_Type region_item_type(const RegCode* code, int pc) {
        method->_cfunc != (container == tp_list ? pk_list__getitem__ : pk_tuple__getitem__))
         return 0;
     return container;
+}
+
+/*
+ * The key kind a dict probe at `pc` (CONTAINS when `contains`, else a
+ * subscript) handles inline: the interpreter's profile mostly saw an exact
+ * dict with an int (DICT_KEY_INT) or str key, and the dict method it stands
+ * for is still the builtin one (checked again by type_version).
+ */
+enum { DICT_KEY_NONE = 0, DICT_KEY_INT, DICT_KEY_STR };
+static int region_dict_site(const RegCode* code, int pc, bool contains) {
+    const RegProfileSite* site = RegProfile__site(code, pc);
+    uint32_t pair = 0;
+    if(site == NULL || site->types.first_count == 0 ||
+       RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u)
+        return DICT_KEY_NONE;
+    const py_Type container = (py_Type)(pair & 0xFFFFu), key = (py_Type)(pair >> 16);
+    if(container != tp_dict || (key != tp_int && key != tp_str)) return DICT_KEY_NONE;
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), contains ? __contains__ : __getitem__);
+    if(method == NULL || method->type != tp_nativefunc ||
+       method->_cfunc != (contains ? pk_dict__contains__ : pk_dict__getitem__))
+        return DICT_KEY_NONE;
+    return key == tp_int ? DICT_KEY_INT : DICT_KEY_STR;
 }
 
 static bool region_field_site(const RegCode* code, int pc, TinyRegionField* field) {
@@ -2680,7 +2713,14 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
         /* list/tuple[int] (see JIT_OP_ITEM_ADDR). */
         const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word), nregs = (unsigned)code->nregs;
         return a < nregs && b < nregs && c < nregs && !reg_may_alias_virtual(ea, a) &&
-               !reg_may_alias_virtual(ea, b) && region_item_type(code, pc) != 0;
+               !reg_may_alias_virtual(ea, b) &&
+               (region_item_type(code, pc) != 0 || region_dict_site(code, pc, false) != DICT_KEY_NONE);
+    }
+    if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) {
+        /* key in dict (see JIT_OP_DICT_FIND). */
+        const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word), nregs = (unsigned)code->nregs;
+        return a < nregs && b < nregs && c < nregs && !reg_may_alias_virtual(ea, a) &&
+               region_dict_site(code, pc, true) != DICT_KEY_NONE;
     }
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC:
@@ -3043,6 +3083,8 @@ static void region_flush(RegionBuild* rb, unsigned reg) {
 /* `reg` is about to change (its memory or its state): copies of it that are
  * still pending are written first, from the value it holds now. */
 static void region_unshare(RegionBuild* rb, unsigned reg) {
+    if(rb->dict_cache.valid && (rb->dict_cache.container == reg || rb->dict_cache.key_reg == reg))
+        rb->dict_cache.valid = false; /* another dict or key from now on */
     for(unsigned other = 0; other < rb->nstate; other++) {
         const RegionReg* o = &rb->st[other];
         if(other != reg && o->type == RT_COPY && o->pending && (unsigned)o->ival == reg) region_flush(rb, other);
@@ -4336,6 +4378,90 @@ static int region_dunder(RegionBuild* rb, RegionBlock* blk, int pc) {
 }
 
 /*
+ * The DictEntry* of key register `key` in the dict in register `container`
+ * (0: absent), probing once per block and pair (`key in d` then `d[key]`):
+ * nothing changes a dict inside a region that runs no Python.
+ */
+static JitValueId region_dict_find(RegionBuild* rb, int pc, unsigned container, unsigned key, int kind) {
+    if(rb->st[container].type == RT_VOBJ) return JIT_INVALID_VALUE; /* not a dict */
+    const unsigned source = region_source(rb, container);
+    region_flush(rb, source);
+    JitValueId key_value = JIT_INVALID_VALUE;
+    uint32_t imm = 0;
+    unsigned key_reg = UINT32_MAX;
+    if(kind == DICT_KEY_INT) {
+        key_value = region_int(rb, key, pc);
+    } else {
+        key_reg = region_source(rb, key);
+        if(key_reg >= (unsigned)rb->code->nregs) key_reg = key; /* the probe reads a register */
+        region_flush(rb, key_reg);
+        imm = key_reg | 0x10000u;
+    }
+    if(rb->no_python && rb->dict_cache.valid && rb->dict_cache.container == source &&
+       rb->dict_cache.key_value == key_value && rb->dict_cache.key_reg == key_reg)
+        return rb->dict_cache.entry;
+    /* The builtin dict methods it stands for: checked on entry (or here). */
+    if(rb->no_python) rb->entry_version = true;
+    else region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, region_state(rb, rb->st, pc));
+    JitImmediate how = {.u32 = imm};
+    const JitValueId entry = jit_builder_emit_value(rb->builder, JIT_OP_DICT_FIND, region_type(RT_INT), &key_value,
+                                                    key_value != JIT_INVALID_VALUE ? 1u : 0u, how,
+                                                    region_operand_reg(rb, source));
+    region_def(rb, entry)->resume_state = region_state(rb, rb->st, pc);
+    rb->dict_cache = (struct RegionDictCache){true, source, key_reg, key_value, entry};
+    rb->dict_cache_block = rb->cur_block;
+    return entry;
+}
+
+/* CONTAINS/NOT_CONTAINS A = R[C] in R[B] on a dict (region_dict_site). */
+static bool region_dict_contains(RegionBuild* rb, int pc, RegBytecode word) {
+    const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word), nregs = (unsigned)rb->code->nregs;
+    const int kind = region_dict_site(rb->code, pc, true);
+    if(a >= nregs || b >= nregs || c >= nregs || kind == DICT_KEY_NONE) return false;
+    const JitValueId entry = region_dict_find(rb, pc, b, c, kind);
+    if(entry == JIT_INVALID_VALUE) return false;
+    JitImmediate zero = {0};
+    const JitValueId inputs[2] = {entry, rb->dummy};
+    const JitValueId found = jit_builder_emit_value(rb->builder,
+                                                    RBC_OP(word) == RBC_NOT_CONTAINS ? JIT_OP_EQ_I64 : JIT_OP_NE_I64,
+                                                    region_type(RT_BOOL), inputs, 2, zero, 0);
+    region_write(rb, a, found, RT_BOOL);
+    return true;
+}
+
+/* R[A] = R[B][R[C]] on a dict: the probe's entry, its value as the consumer's
+ * number or copied into R[A]; an absent key resumes the interpreter (KeyError). */
+static bool region_dict_get(RegionBuild* rb, int pc, RegBytecode word) {
+    const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word);
+    const int kind = region_dict_site(rb->code, pc, false);
+    if(kind == DICT_KEY_NONE) return false;
+    const JitValueId entry = region_dict_find(rb, pc, b, c, kind);
+    if(entry == JIT_INVALID_VALUE) return false;
+    const JitStateId state = region_state(rb, rb->st, pc);
+    const py_Type use = region_use_type(rb->code, rb->kind, pc + 1, a);
+    if(use == tp_int || use == tp_float) {
+        JitImmediate expected = {.u32 = (uint32_t)use | TINYJIT_ITEM_ENTRY};
+        const uint8_t rt = use == tp_float ? RT_FLOAT : RT_INT;
+        const JitValueId item = jit_builder_emit_value(rb->builder, JIT_OP_ITEM_LOAD, region_type(rt), &entry, 1,
+                                                       expected, 0);
+        region_def(rb, item)->resume_state = state;
+        region_write(rb, a, item, rt);
+        return true;
+    }
+    region_unshare(rb, a);
+    region_retire(rb, a);
+    JitImmediate copy = {.u32 = TINYJIT_ITEM_ENTRY};
+    const JitInstId load = jit_builder_emit(rb->builder, JIT_OP_ITEM_LOAD, jit_type_unknown(JIT_TYPE_VOID), &entry, 1,
+                                            copy, a);
+    JitInst* inst = jit_region_inst(rb->region, load);
+    inst->effects |= JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_BARRIER;
+    inst->resume_state = state;
+    if(rb->st[a].pending) rb->deferred++;
+    rb->st[a] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
+    return true;
+}
+
+/*
  * R[A] = R[B][R[C]] on a list or tuple (region_item_type): the item's address,
  * then the item as its consumer's number (guarded) or copied into R[A]. A
  * failed check resumes the interpreter at the subscript.
@@ -4355,7 +4481,7 @@ static bool region_subscript(RegionBuild* rb, int pc, RegBytecode word) {
         return true;
     }
     const py_Type container = region_item_type(rb->code, pc);
-    if(container == 0) return false;
+    if(container == 0) return region_dict_get(rb, pc, word);
     if(rb->st[b].type == RT_VOBJ) region_flush(rb, b); /* indexed for real */
     const JitValueId index = region_int(rb, c, pc);
     const unsigned source = region_source(rb, b);
@@ -4584,6 +4710,7 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     if(is_load_subscr(op)) return region_subscript(rb, pc, word) ? 0 : -1;
     if(op == RBC_BUILD_LIST || op == RBC_BUILD_TUPLE) return region_build_seq(rb, word) ? 0 : -1;
     if(op == RBC_STORE_SUBSCR) return region_seq_store(rb, pc, word) ? 0 : -1;
+    if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) return region_dict_contains(rb, pc, word) ? 0 : -1;
     switch(op) {
         case RBC_NOP: return 0;
         case RBC_LOAD_NIL:
@@ -5010,6 +5137,12 @@ static void region_choose_hoists(RegionBuild* rb) {
                             /* A virtual list or tuple of the items read. */
                             for(unsigned i = 0; i < y && i < TINYJIT_VIRTUAL_FIELDS; i++) reads[nreads++] = x + i;
                             written = (int)a;
+                        } else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) {
+                            reads[nreads++] = x;
+                            reads[nreads] = y;
+                            read_types[nreads++] = region_dict_site(code, pc, true) == DICT_KEY_INT ? RT_INT : RT_NONE;
+                            written = (int)a;
+                            write_type = RT_BOOL;
                         } else if(op == RBC_STORE_SUBSCR) {
                             reads[nreads++] = a;
                             reads[nreads++] = x;
@@ -5019,7 +5152,11 @@ static void region_choose_hoists(RegionBuild* rb) {
                             const py_Type use = region_use_type(code, rb->kind, pc + 1, a);
                             reads[nreads++] = x;
                             reads[nreads] = y;
-                            read_types[nreads++] = RT_INT;
+                            /* An int index, or a dict key of the profiled kind. */
+                            read_types[nreads++] = region_item_type(code, pc) != 0 ||
+                                                           region_dict_site(code, pc, false) == DICT_KEY_INT
+                                                       ? RT_INT
+                                                       : RT_NONE;
                             written = (int)a;
                             write_type = use == tp_float ? RT_FLOAT : use == tp_int ? RT_INT : RT_CONFLICT;
                         } else if(region_dunder_name(op) != 0) {
@@ -5671,6 +5808,8 @@ static void region_reset(RegionBuild* rb) {
     rb->range_cur = JIT_INVALID_VALUE;
     rb->range_state = JIT_INVALID_STATE;
     rb->body_store = false;
+    rb->dict_cache.valid = false;
+    rb->dict_cache_block = -1;
 }
 
 /* Loads of the checked registers (and raw words of carried ones) entering at
@@ -5763,6 +5902,25 @@ static void region_entry_checks(RegionBuild* rb, JitBlockId block, int pc, JitBl
         jit_region_inst(rb->region, check)->resume_state = JIT_INVALID_STATE;
     }
     jit_builder_jump(rb->builder, target);
+}
+
+/* The one block (by a forward edge) reaching block `b`, or -1: none, several,
+ * a side entry, or a loop header (backedges arrive later). */
+static int region_single_pred(const RegionBuild* rb, int b) {
+    if(b == 0 || rb->inner_header[b]) return -1;
+    const int start = rb->blocks[b].start;
+    for(int k = 0; k < rb->side_count; k++)
+        if(rb->side_pc[k] == start) return -1;
+    int pred = -1;
+    for(int p = 0; p < b; p++) {
+        const RegionBlock* blk = &rb->blocks[p];
+        for(int slot = 0; slot < (blk->term == TERM_BRANCH ? 2 : 1); slot++) {
+            if(blk->succ[slot] != start) continue;
+            if(pred >= 0) return -1;
+            pred = p;
+        }
+    }
+    return pred;
 }
 
 /* One attempt over [first, last). On failure rb->cut / rb->conflict say how to retry. */
@@ -5928,6 +6086,9 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         jit_builder_set_block(&builder, blk->mir);
         jit_builder_set_source(&builder, blk->start, -1);
         rb->body_store = rb->loop && rb->in_loop[b];
+        /* A dict probe stays known in blocks only its own block reaches. */
+        if(rb->dict_cache.valid && region_single_pred(rb, b) != rb->dict_cache_block) rb->dict_cache.valid = false;
+        rb->dict_cache_block = rb->cur_block = b;
         if(b == 0) {
             memcpy(rb->st, rb->pre, sizeof(RegionReg) * nstate);
             const uint32_t capacity = (uint32_t)(2 * rb->block_count + 2);
@@ -7773,10 +7934,59 @@ static bool emit_region_item_addr(TinyJitEmitter* out, const JitLirFunction* lir
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* DICT_FIND's probes: the entry holding the key, 0 when absent, or -1 when
+ * only Python can decide (a user-defined key on the probe's way). */
+static sljit_sw SLJIT_FUNC tinyjit_dict_find_int(sljit_sw dict, sljit_sw key) {
+    py_TValue k;
+    py_newint(&k, (py_i64)key);
+    DictEntry* entry;
+    if(!pk_dict_lookup_primitive((py_Ref)dict, &k, &entry)) return -1;
+    return (sljit_sw)(uintptr_t)entry;
+}
+
+static sljit_sw SLJIT_FUNC tinyjit_dict_find_value(sljit_sw dict, sljit_sw key) {
+    DictEntry* entry;
+    if(!pk_dict_lookup_primitive((py_Ref)dict, (py_Ref)key, &entry)) return -1;
+    return (sljit_sw)(uintptr_t)entry;
+}
+
+/* DICT_FIND: the container must be an exact dict (the profile's); see ir.h. */
+static bool emit_region_dict_find(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned reg = inst->aux;
+    const bool global = (reg & 0x100u) != 0, memory_key = (inst->imm.u32 & 0x10000u) != 0;
+    const unsigned key_reg = inst->imm.u32 & 0xFFFFu;
+    if(inst->defs.count != 1 || inst->uses.count != (memory_key ? 0u : 1u) ||
+       (global ? (reg & 0xFFu) >= TINYJIT_REGION_MAX_GLOBALS || reg > 0x1FFu : reg >= TINYJIT_MAX_REGS) ||
+       (memory_key && key_reg >= TINYJIT_MAX_REGS))
+        return false;
+    const sljit_s32 dst = lir_phys_reg(jit_lir_inst_defs(lir, inst)[0]);
+    sljit_s32 key = SLJIT_IMM;
+    sljit_sw keyw = 0;
+    if(dst < 0 || (!memory_key && !lir_source(lir, jit_lir_inst_uses(lir, inst)[0], &key, &keyw))) return false;
+    if(global) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1),
+                       RUN_FIELD(global_slots) + (sljit_sw)((reg & 0xFFu) * sizeof(NameDict_KV*)));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(NameDict_KV, value));
+    } else {
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(reg, 0));
+    }
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(py_TValue, type));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_dict), pc);
+    if(memory_key) sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(key_reg, 0));
+    else sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, key, keyw);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, W, W), SLJIT_IMM,
+                     memory_key ? SLJIT_FUNC_ADDR(tinyjit_dict_find_value) : SLJIT_FUNC_ADDR(tinyjit_dict_find_int));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, -1), pc);
+    sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_R0, 0);
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* ITEM_LOAD: the item at the address operand, as a number or copied into a register. */
 static bool emit_region_item_load(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
     struct sljit_compiler* c = out->compiler;
-    const uint32_t expected = inst->imm.u32;
+    const uint32_t expected = inst->imm.u32 & 0xFFFFu;
+    const bool entry = (inst->imm.u32 & TINYJIT_ITEM_ENTRY) != 0;
     sljit_s32 addr;
     sljit_sw addrw;
     if((inst->uses.count != 1 && inst->uses.count != 2) ||
@@ -7791,6 +8001,11 @@ static bool emit_region_item_load(TinyJitEmitter* out, const JitLirFunction* lir
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, addr, addrw);
     } else {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, addr, addrw);
+    }
+    if(entry) {
+        /* A dict entry: absent (KeyError or __missing__) resumes the interpreter. */
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)offsetof(DictEntry, val));
     }
     if(expected == 0) {
         if(inst->defs.count != 0 || inst->aux >= TINYJIT_MAX_REGS) return false;
@@ -8097,6 +8312,8 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_item_addr(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_LOAD) {
                 if(!emit_region_item_load(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_DICT_FIND) {
+                if(!emit_region_dict_find(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_SELECT) {
                 if(!emit_region_select(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_STORE) {

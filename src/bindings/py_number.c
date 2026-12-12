@@ -370,6 +370,12 @@ static bool int__hash__(int argc, py_Ref argv) {
 static bool float__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
+    /* Equal numbers hash alike: an integral float within int range hashes as
+     * that int (int.__hash__ is the identity), so 1.0 finds the key 1. */
+    if(val >= -9223372036854775808.0 && val < 9223372036854775808.0 && val == (py_f64)(py_i64)val) {
+        py_newint(py_retval(), (py_i64)val);
+        return true;
+    }
     py_i64 h_user;
     memcpy(&h_user, &val, sizeof(py_f64));
     py_newint(py_retval(), h_user);
