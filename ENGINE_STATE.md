@@ -298,6 +298,79 @@ recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
   mostly miss use helpers instead of compiling guards that always fail. Entries the JIT gives up on are
   reported back (`RegJitExit::disable`) and the interpreter stops trying them.
 
+## Lists and tuples in regions, step 4c (2026-12-12)
+
+- **Virtual lists and tuples.**
+  - `BUILD_LIST`/`BUILD_TUPLE` of numbers build a region virtual object. Its plan is the type, no
+    shape, and `nfields` = length (`region_seq_plan`).
+  - A subscript at a constant index (an I64 constant) reads the field (`region_subscript`).
+  - A store into a virtual list makes a new version of its record (`region_seq_store`): states saved
+    before keep the old one, and every current name moves to the new one. This is only allowed while
+    no name has the object in memory.
+  - Reads and writes stand for the builtin `__getitem__`/`__setitem__`. They are checked when compiling,
+    and by `type_version` at each entry (`entry_version`, when the region runs no Python) or inline.
+  - Any other use materializes the object (`tinyjit_region_materialize` builds lists with
+    `py_newlistn` and tuples with `py_newtuple`). `region_code_vplan` now also matches `nfields`.
+  - Lists and tuples that the loop does not read before writing are carried across iterations
+    (`vcarry_count`), so they are only built at an exit.
+  - Escape analysis leaves a build alone when a region owns it: it is in a loop that is entirely
+    region-capable (`region_owns_build`). `STORE_SUBSCR` is capable on a list built just before, at a
+    constant index (`region_seq_defined`).
+- **Partial escapes across joins.**
+  - Virtual objects used to be built on every edge into a join.
+  - Now a register naming the same record on every path is decided after the other registers' writes
+    (they may build it on an edge, through an alias).
+  - Virtual everywhere, it stays virtual. Built everywhere, it is in memory. Mixed, it gets a new
+    record whose `fresh` flag is a phi (`PHI_JOIN_FRESH`): 0 from the blocks where it was built, 1
+    elsewhere. Its home is the first name, so it is only built at an exit when it still must be, and
+    identity is preserved.
+  - escape_partial's `saved = p` now costs the hot path one constant.
+- **List/tuple loops in registers.**
+  - The range mechanism now also covers `FOR_LIST`/`FOR_TUPLE` (`range_kind`) when the region runs no
+    Python and has no holes in the loop.
+  - The state is index, items and length, loaded at entries (`RANGE_LOAD` kinds); only the index is
+    written back at exits (`TINYJIT_EXIT_RANGE` bits 17-18).
+  - The item is an `ITEM_LOAD` of (items, index): typed for a numeric consumer, otherwise copied into
+    the loop variable's register.
+- **Smaller fixes.**
+  - The iterated value's register (`R[a+1]`), when only the `MOVE` after the header reads it, is never
+    written (`region_iter_target_dead`).
+  - `body_store` only applies to numbers: a virtual object written to a local stays virtual.
+  - The region virtual objects count in the `virtual_allocations` statistic.
+- **Callee-saved registers for the allocator.**
+  - S3 and S4 are now allocatable (`TINYJIT_LIR_EXTRA_SAVED`); they are declared on entry only when an
+    island uses them.
+  - Values living across calls (a `MATERIALIZE` on a cold path) were all spilled before.
+  - The raw-carry budget rose from 4 to 6 GPRs.
+- **Tests.** `tests/jit/region_sequences.py`: partial escapes with identity, stores, variable indices,
+  a patched `__setitem__`, list/tuple loops with `break` and resumed iterators, mixed item types,
+  object items, empty sequences and a list growing in a hole.
+
+Measured against step 4b (JIT, 7 runs; 21 runs for 0.93–0.96 ratios, all noise); memory unchanged:
+
+| Benchmark | Speedup |
+| --- | ---: |
+| list_sroa | 7.0x (13.0 → 1.9 ms) |
+| escape_partial | 3.6x (9.0 → 2.5 ms) |
+| leaf_calls | 1.21x |
+| negation_int | 1.09x |
+| tuple_index | 1.06x |
+
+Against PyPy, TinyPy now loses only these five benchmarks (TinyPy/PyPy):
+
+| Benchmark | TinyPy/PyPy |
+| --- | ---: |
+| dict_iteration | 3.9x |
+| dict_lookup | 2.1x |
+| sequence_iteration | 1.4x |
+| float_divmod | 1.24x |
+| primes | 1.04x |
+
+sequence_iteration's loop is already tight, at 0.73 ns per item against PyPy's 0.40. Most of the gap
+is data layout: PyPy keeps int lists unboxed (8 bytes per item), TinyPy uses `py_TValue` (24 bytes).
+The other part is the `POLL` read-modify-write on `fuel` every backedge (about 0.5 cycle per
+iteration in tight loops; it could live in a register).
+
 ## Fewer exits and checks in regions, step 4b (2026-12-12)
 
 - **Copies instead of memory moves (`RT_COPY`).**
