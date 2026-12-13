@@ -129,6 +129,7 @@ const useMimalloc = allocator === 'mimalloc';
 const mimallocSource = join(root, 'lib', 'mimalloc', 'src', 'static.c');
 const mimallocHeader = join(root, 'lib', 'mimalloc', 'include', 'mimalloc.h');
 const mimallocBootstrap = join(root, 'build', 'mimalloc_bootstrap.c');
+const mimallocRealloc = join(root, 'build', 'mimalloc_realloc.c');
 const sljitSource = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.c');
 const sljitHeader = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.h');
 const nativeSource = join(root, 'src', 'jit', 'native.c');
@@ -150,10 +151,10 @@ if (!inspectionOnly) {
 }
 
 if (useMimalloc && !inspectionOnly) {
-  for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap]) {
+  for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap, mimallocRealloc]) {
     if (!existsSync(filename)) {
       throw new Error(`Mimalloc integration requires ${filename}. ` +
-        'Check lib/mimalloc and install build/mimalloc_bootstrap.c, or pass --allocator system.');
+        'Check lib/mimalloc and the build/mimalloc_*.c integration files, or pass --allocator system.');
     }
   }
 }
@@ -213,9 +214,10 @@ if (jit === 'on') {
 }
 
 if (useMimalloc) {
-  // Official supported single-source build: do not compile src/**/*.c here.
+  // Official single-source mimalloc build plus our noinline realloc boundary.
+  // Keep the boundary here so it does not inherit interpreterCodegenFlags.
   builder.addStaticLibrary('mimalloc', {
-    sources: ['lib/mimalloc/src/static.c'],
+    sources: ['lib/mimalloc/src/static.c', 'build/mimalloc_realloc.c'],
     includeDirs: ['lib/mimalloc/include'],
     defines: { MI_STATIC_LIB: 1 },
     // Mimalloc's native Windows dependencies; the builder propagates these

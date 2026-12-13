@@ -1,3 +1,13 @@
+/* Anonymous mappings and madvise are extensions hidden by strict C/POSIX
+ * modes. Feature-test macros must precede every system header (including
+ * those reached through our own headers). */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include "tinypy/interpreter/immix.h"
 
 #include "tinypy/config.h"
@@ -13,14 +23,12 @@
 #include <windows.h>
 #elif defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#if defined(MAP_ANONYMOUS)
 #define IMMIX_MMAP 1
 #endif
-
-#if !defined(MADV_DONTNEED) && defined(POSIX_MADV_DONTNEED)  // QNX
-#define MADV_DONTNEED  POSIX_MADV_DONTNEED
-#endif
-#if !defined(MADV_FREE) && defined(POSIX_MADV_FREE)  // QNX
-#define MADV_FREE  POSIX_MADV_FREE
 #endif
 
 #define IMMIX_CHUNK_BLOCKS 16 /* 512 KB per OS allocation */
@@ -113,11 +121,11 @@ static bool immix_decommit(ImmixSpace* self, ImmixChunk* chunk, int i) {
     void* block = immix_block_at(chunk, i);
 #if defined(_WIN32)
     if(!VirtualFree(block, PK_IMMIX_BLOCK_SIZE, MEM_DECOMMIT)) return false;
-#elif defined(IMMIX_MMAP)
+#elif defined(IMMIX_MMAP) && defined(MADV_DONTNEED)
     if(madvise(block, PK_IMMIX_BLOCK_SIZE, MADV_DONTNEED) != 0) return false;
 #else
     (void)block;
-    return false; /* malloc'd chunks cannot give memory back block by block */
+    return false; /* Retain the block when the platform cannot discard it. */
 #endif
     chunk->decommitted |= 1u << i;
     self->decommitted_count++;

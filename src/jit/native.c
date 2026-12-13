@@ -6942,6 +6942,23 @@ static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, slj
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN), pc);
+#if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
+    /* x86-64 division is substantially cheaper at 32 bits. Nonnegative
+     * operands in this range also need no Python floor-sign correction.
+     * Unsigned comparisons reject negative values as well as large ones. */
+    struct sljit_jump* wide_lhs = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0, SLJIT_IMM, UINT32_MAX);
+    struct sljit_jump* wide_rhs = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, SLJIT_IMM, UINT32_MAX);
+    sljit_emit_op0(c, SLJIT_DIVMOD_U32);
+    sljit_emit_op1(c, SLJIT_MOV_U32, dst, dstw, op == JIT_LIR_DIV_I64 ? SLJIT_R0 : SLJIT_R1, 0);
+    struct sljit_jump* narrow_done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* wide = sljit_emit_label(c);
+    if(wide_lhs == NULL || wide_rhs == NULL || narrow_done == NULL || wide == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(wide_lhs, wide);
+    sljit_set_label(wide_rhs, wide);
+#endif
     /* Only R0, R1 and SLJIT's private temporary are touched; colored values survive. */
     sljit_emit_op0(c, SLJIT_DIVMOD_SW); /* R0 = truncated quotient, R1 = remainder */
 
@@ -6969,6 +6986,11 @@ static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, slj
     sljit_set_label(same_sign_pos, done);
     sljit_set_label(same_sign_neg, done);
     sljit_emit_op1(c, SLJIT_MOV, dst, dstw, op == JIT_LIR_DIV_I64 ? SLJIT_R0 : SLJIT_R1, 0);
+#if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
+    struct sljit_label* finished = sljit_emit_label(c);
+    if(finished == NULL) out->failed = true;
+    else sljit_set_label(narrow_done, finished);
+#endif
 }
 
 /* Hacker's Delight signed magic number for 64-bit division by d >= 3, d not a power of 2. */
@@ -7018,6 +7040,37 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
         else sljit_emit_op2(c, SLJIT_AND, dst, dstw, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(d - 1));
         return;
     }
+#if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
+    struct sljit_jump* narrow_done = NULL;
+    if(d <= INT32_MAX) {
+        unsigned log = 0;
+        for(uint64_t v = (uint64_t)d; v > 1; v >>= 1) log++;
+        const uint64_t scale = UINT64_C(1) << (32 + log);
+        const uint64_t multiplier = (scale + (uint64_t)d - 1) / (uint64_t)d;
+        /* When the rounding error is below 2^log, the rounded-up reciprocal
+         * gives floor(n/d) for every uint32 n. Otherwise retain the general
+         * signed magic path below. The 32x32 product fits in one 64-bit GPR. */
+        if(multiplier * (uint64_t)d - scale < (UINT64_C(1) << log)) {
+            struct sljit_jump* wide = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0,
+                                                    SLJIT_IMM, UINT32_MAX);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)multiplier);
+            sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+            sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 32 + log);
+            if(!div) {
+                sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)d);
+                sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+            }
+            sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? SLJIT_R1 : SLJIT_R0, 0);
+            narrow_done = sljit_emit_jump(c, SLJIT_JUMP);
+            struct sljit_label* wide_label = sljit_emit_label(c);
+            if(wide == NULL || narrow_done == NULL || wide_label == NULL) {
+                out->failed = true;
+                return;
+            }
+            sljit_set_label(wide, wide_label);
+        }
+    }
+#endif
     int64_t magic;
     int shift;
     divisor_magic(d, &magic, &shift);
@@ -7040,6 +7093,13 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
     }
     sljit_set_label(floor_ok, done);
     sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? SLJIT_R1 : SLJIT_R0, 0);
+#if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
+    if(narrow_done != NULL) {
+        struct sljit_label* finished = sljit_emit_label(c);
+        if(finished == NULL) out->failed = true;
+        else sljit_set_label(narrow_done, finished);
+    }
+#endif
 }
 
 static bool emit_lir_int_binary(TinyJitEmitter* out, const JitLirFunction* lir,
@@ -11805,7 +11865,15 @@ static int64_t inline_loop_trips(const RegCode* rc, int header, int end) {
     }
     /* Never seen leaving while profiled: long if it got hot inside one entry,
      * unknown when the profile is too short to tell. */
-    if(exits == 0) return total >= 4u * TINYJIT_INLINE_MAX_TRIPS ? INT64_MAX : -1;
+    if(exits == 0) {
+        /* A loop can compile during its first activation, freezing feedback
+         * before the old long-loop threshold is reached. With no completed
+         * trip sample, keep its existing native loop instead of expanding a
+         * potentially unbounded loop into the inliner's stack temporaries. */
+        const bool early_loop = rc->function_jit_state == REG_JIT_COMPILED &&
+                                rc->function_entries == 1 && total >= PK_JIT_LOOP_THRESHOLD;
+        return early_loop || total >= 4u * TINYJIT_INLINE_MAX_TRIPS ? INT64_MAX : -1;
+    }
     return (int64_t)(total / exits);
 }
 

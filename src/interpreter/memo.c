@@ -468,13 +468,15 @@ int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* c
     return MEMO_MISS;
 }
 
-static void memo_insert(MemoEntry* entries, uint32_t capacity, const MemoEntry* entry) {
+/* Return whether this is a new key, so storing a result probes only once. */
+static bool memo_insert(MemoEntry* entries, uint32_t capacity, const MemoEntry* entry) {
     const uint32_t mask = capacity - 1;
     for(uint32_t i = entry->hash & mask;; i = (i + 1) & mask) {
         MemoEntry* e = &entries[i];
         if(e->kinds == KIND_EMPTY || (e->kinds == entry->kinds && e->a == entry->a && e->b == entry->b)) {
+            const bool added = e->kinds == KIND_EMPTY;
             *e = *entry;
-            return;
+            return added;
         }
     }
 }
@@ -502,19 +504,8 @@ void Memo__store(const MemoCall* call, const py_TValue* result) {
     }
     const MemoEntry entry = {call->a, call->b, word, (uint32_t)call->hash, (uint8_t)call->kinds,
                              (uint8_t)vkind, 0};
-    const uint32_t before = t->count;
     /* Count only new keys (a nested call may have stored this one already). */
-    const uint32_t mask = t->capacity - 1;
-    bool exists = false;
-    for(uint32_t i = entry.hash & mask; t->entries[i].kinds != KIND_EMPTY; i = (i + 1) & mask) {
-        const MemoEntry* e = &t->entries[i];
-        if(e->kinds == entry.kinds && e->a == entry.a && e->b == entry.b) {
-            exists = true;
-            break;
-        }
-    }
-    memo_insert(t->entries, t->capacity, &entry);
-    t->count = before + (exists ? 0u : 1u);
+    t->count += memo_insert(t->entries, t->capacity, &entry) ? 1u : 0u;
 }
 
 bool Memo__guards_calls(const FuncDecl* decl) {

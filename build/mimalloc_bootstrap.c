@@ -1,6 +1,8 @@
 #include "tinypy/tinypy.h"
 #include "mimalloc.h"
 
+void* tinypy_mimalloc_realloc(void* ptr, size_t size);
+
 /*
  * The executable redirects py_initialize() to this function at compile time.
  * Install the allocation callbacks before the VM allocates its first object.
@@ -18,7 +20,7 @@ void tinypy_initialize_mimalloc(void) {
     mi_option_set_default(mi_option_purge_delay, -1);
     py_AppCallbacks* callbacks = py_appcallbacks();
     callbacks->malloc = mi_malloc;
-    callbacks->realloc = mi_realloc;
+    callbacks->realloc = tinypy_mimalloc_realloc;
     callbacks->free = mi_free;
     py_initialize();
 }

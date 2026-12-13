@@ -1,5 +1,70 @@
 # TinyPy lightweight tracing-region JIT
 
+## Dictionary mutation, bulk realloc and platform compilation (2026-12-13)
+
+`dict_1.py` now uses guarded primitive set/delete calls from the JIT. Failed
+probes have no effects: mixed/user-key comparisons, missing deletions and
+patched methods use ordinary dispatch. The shared dictionary implementation
+reuses the index buffer during same-capacity compaction, compares load limits
+with integer arithmetic, and clears trailing tombstones when deleting the end
+of a probe cluster. This leaves an emptied index table clean without scanning
+its full capacity, while preserving insertion order and GC write barriers.
+
+`loop_4.py` spends most of its time building the 2M-entry dictionary; iteration
+takes about 7 ms. The previous PGO build averaged 136.3 ms in an initial 15-run
+measurement, versus roughly 110 ms without LTO/PGO. The emitted JIT code and
+compilation counts were identical. Disassembly showed the actual difference:
+GCC inlined `mi_realloc` into `c11_vector__reserve`, then used the interpreter's
+`-mstringop-strategy=unrolled_loop` for multi-megabyte copies. The reserve
+function had 260 assembly lines, including a scalar 32-byte copy loop.
+
+`build/mimalloc_realloc.c` provides a noinline allocator boundary, compiled as
+part of the mimalloc target without the interpreter's string-operation flags.
+The bootstrap installs it as the realloc callback. In the final PGO binary,
+vector reserve has 51 assembly lines and the allocator boundary calls `memcpy`;
+small TValue copies in the interpreter keep their existing tuning. Container
+growth factors and memory-reservation policy have not changed.
+
+Final Windows x64 release/mimalloc/JIT/full-LTO/PGO process-wall measurements
+with `hyperfine --warmup 2 --runs 21 --shell none`:
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| loop_4 | 142.4 +/- 11.2 ms | 107.8 +/- 8.5 ms |
+| dict_1 | 149.0 +/- 4.5 ms | 122.7 +/- 3.1 ms |
+| inline_builtins (control) | 19.2 +/- 0.5 ms | 18.9 +/- 0.4 ms |
+
+An alternating five-run comparison of all 39 benchmarks reports medians of
+136.094 -> 104.139 ms for loop_4 and 148.736 -> 125.434 ms for dict_1. Seven
+controls with noisy initial results were repeated over 31 alternating runs;
+their remaining median slowdowns were at most 3%. No benchmark was modified.
+PGO used the normal 214-script training set and recorded 109 profiles.
+
+The `immix.c` compilation fix defines Linux/Darwin feature-test macros before
+all headers, accepts MAP_ANON where necessary, and enables mmap/madvise paths
+only when their constants are available. It removes the incorrect aliases
+between MADV_* and POSIX_MADV_*: the latter do not establish that madvise is
+declared or provide the same discard contract. Windows retains VirtualAlloc
+and VirtualFree. Without an available discard operation, free blocks remain
+committed and reusable instead of pretending that the OS discarded them.
+
+Validation: 174 Python tests pass in release, debug and final LTO+PGO builds;
+all 39 benchmarks and the debug MIR/frontend tests pass. The new dict mutation
+test also passes without JIT, under CPython, and in debug with GC verification,
+young copying and allocation stress enabled. `immix.c` cross-compiles with Zig
+in strict C11 mode for Linux x64 (glibc), Windows x64, macOS x64 and macOS ARM64;
+Unix targets also use `_POSIX_C_SOURCE=200809L` and reject implicit declarations.
+The previous source fails that Linux check on the undeclared madvise call.
+Runtime tests were executed on Windows, not on Linux/macOS.
+
+Evidence under `tmp/perf`: `loop4-final-hyperfine.json`,
+`dict1-final-hyperfine.json`, `loop4-inline-builtins-control.json`,
+`dict-loop-final-all.json`, `dict-loop-controls.json`,
+`dict-loop-validation.json`, `dict-loop-pgo-validation.json`,
+`dict-loop-mir.txt`, `loop4-{before-pgo,final}.asm`, `immix-*.o` and
+`immix-before-linux.txt`. The final executable remains
+`build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+
 ## inline_builtins runtime optimization (2026-12-13)
 
 The follow-up recovers the historical 19.7 ms process-wall target without

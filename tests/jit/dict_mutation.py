@@ -69,6 +69,9 @@ class Collision:
     def __eq__(self, other):
         return isinstance(other, Collision) and self.value == other.value
 
+    def __ne__(self, other):
+        return not self == other
+
 
 keys = [Collision(i) for i in range(80)]
 for reverse in [False, True]:
@@ -97,6 +100,9 @@ class UserKey:
         events.append(other)
         return other == 7
 
+    def __ne__(self, other):
+        return not self == other
+
 
 stored = UserKey()
 d = {stored: 1}
@@ -119,14 +125,26 @@ class BadHash:
     def __hash__(self):
         raise ValueError('hash')
 
+    def __eq__(self, other):
+        return False
+
+    def __ne__(self, other):
+        return True
+
 
 for key in [[], BadHash()]:
-    for action in [lambda: put({}, key, 1), lambda: drop({}, key)]:
-        try:
-            action()
-            assert False
-        except (TypeError, ValueError):
-            pass
+    d = {}
+    try:
+        put(d, key, 1)
+        assert False
+    except (TypeError, ValueError):
+        pass
+    try:
+        drop(d, key)
+        assert False
+    except (TypeError, ValueError):
+        pass
+    assert d == {}
 try:
     drop({}, 'absent')
     assert False
