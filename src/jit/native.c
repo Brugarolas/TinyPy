@@ -9639,6 +9639,10 @@ static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStep
         result = 1;
     }
     if(result < 0) return tinyjit_helper_step(run, pc, step);
+    /* A callee may become native before this site's interpreter cache warmed.
+     * Keep successful calls visible to subsequent compilations of the caller;
+     * otherwise cold calls inside early-compiled loops never become inlinable. */
+    if(result && RBC_OP(inst) == RBC_CALL) RegVM__jit_cache_call(run->code, (int32_t)pc, callbase);
     if(result) *callbase = vm->last_retval;
     run->caches = (RegInlineCache*)run->code->inline_caches.data;
     run->type_version = vm->type_version;
@@ -12471,11 +12475,130 @@ static void inline_env_init(TinyInlineEnv* env, FuncDecl* decl, RegCode* rc) {
     env->next_id = (uint8_t)decl->args.length;
 }
 
+/* Direct numeric builtin calls need no Python frame or argument tuple. Select
+ * only a profiled canonical callable, then check the live callable and call
+ * shape before touching the destination. Mixed/user operands use the helper. */
+static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    const unsigned a = RBC_A(inst), argc = RBC_B(inst);
+    if(RBC_C(inst) != 0 || (argc != 1 && argc != 2) || a + 2u + argc > (unsigned)out->code->nregs) return false;
+    const RegProfileSite* site = RegProfile__site(out->code, pc);
+    uintptr_t identity = 0;
+    if(site == NULL || site->calls.first_count == 0 ||
+       RegProfile__call_confidence_16(&site->calls, &identity) < 0xC000u) return false;
+    py_CFunction builtin = NULL;
+    FuncDecl* decl = NULL;
+    if(argc == 1 && identity == (uintptr_t)pk_builtins_abs &&
+       inline_canonical(tp_int, __abs__, pk_int__abs__) &&
+       inline_canonical(tp_float, __abs__, pk_float__abs__)) {
+        builtin = pk_builtins_abs;
+    } else if(argc == 2) {
+        const char* names[] = {"min", "max"};
+        const py_CFunction functions[] = {pk_builtins_min, pk_builtins_max};
+        for(unsigned k = 0; k < 2; k++) {
+            py_ItemRef value = py_getdict(pk_current_vm->builtins, py_name(names[k]));
+            if(value == NULL || value->type != tp_function || (uintptr_t)value->_obj != identity) continue;
+            const Function* fn = py_touserdata((py_Ref)value);
+            if(fn->cfunc != functions[k]) continue;
+            builtin = functions[k];
+            decl = fn->decl;
+            break;
+        }
+    }
+    if(builtin == NULL || (decl != NULL && !region_hold_decl(out, decl))) return false;
+
+    const bool absolute = builtin == pk_builtins_abs, maximum = builtin == pk_builtins_max;
+    struct sljit_compiler* c = out->compiler;
+    TinyJumpList fails = {.arena = out->arena};
+    bool ok = true;
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM,
+                                               absolute ? tp_nativefunc : tp_function));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)));
+    if(!absolute) {
+        ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                             offsetof(PyObject, flex) + offsetof(Function, decl), SLJIT_IMM, (sljit_sw)(uintptr_t)decl));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
+                       offsetof(PyObject, flex) + offsetof(Function, cfunc));
+    }
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM,
+                                               (sljit_sw)(uintptr_t)builtin));
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32,
+                         SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, type)), SLJIT_IMM, tp_nil));
+    /* Preserve CALL's collection safepoint and the generic stack limit. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                               offsetof(VM, trace_info.func), SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0,
+                                               SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold)));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
+                   (out->code->nregs + 2u + argc) * sizeof(py_TValue));
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
+                                               SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
+    if(absolute) {
+        ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                             offsetof(VM, type_version), SLJIT_IMM, (sljit_sw)pk_current_vm->type_version));
+    }
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, type)));
+    if(!absolute) {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0),
+                       field_offset(a + 3, offsetof(py_TValue, type)));
+        ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0));
+    }
+    struct sljit_jump* floating = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_float);
+    ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, _i64)));
+    struct sljit_jump* keep;
+    if(absolute) {
+        keep = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+        sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_OVERFLOW, SLJIT_R0, 0, SLJIT_IMM, 0, SLJIT_R0, 0);
+        ok &= jump_list_push(&fails, sljit_emit_jump(c, SLJIT_OVERFLOW));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 3, offsetof(py_TValue, _i64)));
+        keep = sljit_emit_cmp(c, maximum ? SLJIT_SIG_LESS_EQUAL : SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R0, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R1, 0);
+    }
+    struct sljit_label* integer_done = sljit_emit_label(c);
+    emit_store_int(c, a, SLJIT_R0, 0);
+    struct sljit_jump* done_int = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* float_start = sljit_emit_label(c);
+    sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, _f64)));
+    struct sljit_jump* keep_float = NULL;
+    if(absolute) {
+        sljit_emit_fop1(c, SLJIT_ABS_F64, SLJIT_FR0, 0, SLJIT_FR0, 0);
+    } else {
+        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 3, offsetof(py_TValue, _f64)));
+        keep_float = sljit_emit_fcmp(c, maximum ? SLJIT_UNORDERED_OR_LESS_EQUAL : SLJIT_UNORDERED_OR_GREATER_EQUAL,
+                                    SLJIT_FR1, 0, SLJIT_FR0, 0);
+        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_FR1, 0);
+    }
+    struct sljit_label* float_done = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, 0), SLJIT_IMM, scalar_header_word(tp_float));
+    sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _f64)), SLJIT_FR0, 0);
+    struct sljit_jump* done_float = sljit_emit_jump(c, SLJIT_JUMP);
+    ok &= jump_list_bind(&fails, sljit_emit_label(c));
+    emit_helper_call(out, pc);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(floating == NULL || keep == NULL || integer_done == NULL || done_int == NULL || float_start == NULL ||
+       float_done == NULL || (!absolute && keep_float == NULL) || done_float == NULL || done == NULL) ok = false;
+    if(ok) {
+        sljit_set_label(floating, float_start);
+        sljit_set_label(keep, integer_done);
+        if(keep_float != NULL) sljit_set_label(keep_float, float_done);
+        sljit_set_label(done_int, done);
+        sljit_set_label(done_float, done);
+        jit_trace(NULL, "native %s at caller pc=%d", absolute ? "abs" : maximum ? "max" : "min", pc);
+    } else {
+        out->failed = true;
+    }
+    jump_list_free(&fails);
+    return true;
+}
+
 /*
- * CALL[_IC] A, B, 0 whose call cache names a plain Python function: while R[A]
- * is still a function of that exact FuncDecl (retained by the compiled code,
- * so the identity cannot be recycled), with the cached arity and no tracer,
- * emit the callee's body inline. Anything else runs the ordinary call helper.
+ * CALL[_IC] A, B, 0: specialize numeric builtins or, when the call cache names
+ * a plain Python function, emit the callee's body inline. Guard the retained
+ * FuncDecl, cached arity and tracing state. Anything else uses the call helper.
  * Returns false when the site does not qualify.
  */
 static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int pc);
@@ -12488,6 +12611,7 @@ static bool emit_trivial_call(TinyJitEmitter* out, RegBytecode inst, int pc) {
 }
 
 static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    if(emit_numeric_builtin_call(out, inst, pc)) return true;
     const RegCode* code = out->code;
     TinyJitCode* target = (TinyJitCode*)out->target;
     const unsigned a = RBC_A(inst), argc = RBC_B(inst);
@@ -13254,6 +13378,49 @@ static void emit_is(TinyJitEmitter* out, RegBytecode inst, int pc) {
     sljit_set_label(done, after);
 }
 
+/* A rejected primitive probe has no effects. Resizing uses raw buffers and
+ * cannot collect or execute Python, so the frame/caches need no refresh here. */
+static sljit_sw SLJIT_FUNC tinyjit_dict_mutate(TinyJitRun* run, sljit_sw word) {
+    const RegBytecode inst = (RegBytecode)word;
+    py_TValue* R = run->frame->locals;
+    if(RBC_OP(inst) == RBC_STORE_SUBSCR)
+        return pk_dict_setitem_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &R[RBC_A(inst)]);
+    return pk_dict_delitem_primitive(&R[RBC_A(inst)], &R[RBC_B(inst)]);
+}
+
+static void emit_dict_mutate(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const bool store = RBC_OP(inst) == RBC_STORE_SUBSCR;
+    const unsigned object = store ? RBC_B(inst) : RBC_A(inst);
+    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), store ? __setitem__ : __delitem__);
+    if(method == NULL || method->type != tp_nativefunc ||
+       method->_cfunc != (store ? pk_dict__setitem__ : pk_dict__delitem__)) {
+        emit_helper_call(out, pc);
+        return;
+    }
+    struct sljit_jump* fail[3];
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(object, offsetof(py_TValue, type)));
+    fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
+    fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, inst);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_dict_mutate));
+    fail[2] = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(done == NULL || slow == NULL) { out->failed = true; return; }
+    for(int i = 0; i < 3; i++) {
+        if(fail[i] == NULL) { out->failed = true; return; }
+        sljit_set_label(fail[i], slow);
+    }
+    emit_helper_call(out, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
+}
+
 static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const bool load = RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
@@ -13804,6 +13971,7 @@ static void emit_slow_path(TinyJitEmitter* out, int pc) {
     const RegBytecode inst = c11__getitem(RegBytecode, &out->code->code, pc);
     if(RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
        RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH) emit_tuple_load(out, inst, pc);
+    else if(RBC_OP(inst) == RBC_STORE_SUBSCR) emit_dict_mutate(out, inst, pc);
     else emit_helper_call(out, pc);
     struct sljit_label* after = sljit_emit_label(c);
     if(done == NULL || out->slow[pc] == NULL || after == NULL) {
@@ -13819,6 +13987,10 @@ static bool emit_lir_effect(TinyJitEmitter* out, int pc) {
     if(out->kind[pc] == TINYJIT_SITE_HELPER) {
         if((op == RBC_CALL || op == RBC_CALL_IC) && emit_trivial_call(out, word, pc))
             return !out->failed;
+        if(op == RBC_DELETE_SUBSCR) {
+            emit_dict_mutate(out, word, pc);
+            return !out->failed;
+        }
         if(op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK) {
             const int offset = iter_unpack_offset(out, pc);
             if(offset) {
@@ -13953,6 +14125,7 @@ static bool emit_instructions(TinyJitEmitter* out,
             else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
             else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) emit_dict_lookup(out, inst, pc);
             else if(op == RBC_IS || op == RBC_IS_NOT) emit_is(out, inst, pc);
+            else if(op == RBC_DELETE_SUBSCR) emit_dict_mutate(out, inst, pc);
             else emit_helper_call(out, pc);
             if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
             continue;

@@ -84,6 +84,8 @@ void RegVM__opstats_report(void);
 
 /* Reserve stable indices so cold attribute/global sites can warm up natively. */
 void RegVM__prepare_jit_caches(RegCode* code);
+/* A successful native call can warm a site before its interpreter IC did. */
+void RegVM__jit_cache_call(RegCode* code, int32_t pc, py_Ref callable);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -112,7 +112,8 @@ static bool Dict__probe(Dict* self,
                         py_TValue* key,
                         uint64_t* p_hash,
                         uint32_t* p_idx,
-                        DictEntry** p_entry) {
+                        DictEntry** p_entry,
+                        bool primitive_only) {
     const bool key_str = py_isstr(key);
     const c11_string* key_text = key_str ? pk_tostr(key) : NULL;
     if(key->type == tp_int) {
@@ -121,6 +122,7 @@ static bool Dict__probe(Dict* self,
     } else if(key_str) {
         *p_hash = c11__hash_bytes(key_text->data, key_text->size);
     } else {
+        if(primitive_only) return false;
         py_i64 h_user;
         if(!py_hash(key, &h_user)) return false;
         *p_hash = (uint64_t)h_user;
@@ -153,6 +155,7 @@ static bool Dict__probe(Dict* self,
                     return true;
                 }
             } else {
+                if(primitive_only) return false;
                 int res = py_equal(&entry->key, key);
                 if(res == 1) {
                     *p_idx = idx;
@@ -174,7 +177,7 @@ static bool Dict__probe(Dict* self,
 static bool Dict__try_get(Dict* self, py_TValue* key, DictEntry** out) {
     uint64_t hash;
     uint32_t idx;
-    return Dict__probe(self, key, &hash, &idx, out);
+    return Dict__probe(self, key, &hash, &idx, out, false);
 }
 
 
@@ -233,11 +236,17 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
 
     // `entries` is already dense, so it keeps its buffer and its layout;
     // only the index array has to be rebuilt for the new capacity
-    py_free(self->indices);
-    if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
-        new_capacity *= 2;
+    if(new_capacity == self->capacity && !reserve_more) {
+        /* Compaction keeps the index width and capacity. Reuse its buffer. */
+        memset(self->indices, -1, (size_t)new_capacity *
+               (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t)));
     } else {
-        Dict__alloc_indices(self, new_capacity);
+        py_free(self->indices);
+        if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
+            new_capacity *= 2;
+        } else {
+            Dict__alloc_indices(self, new_capacity);
+        }
     }
     uint32_t mask = new_capacity - 1;
     for(int i = 0; i < self->entries.length; i++) {
@@ -251,16 +260,13 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
 }
 /* owner is the dict object: probing may run Python (__hash__/__eq__) and a
  * collection, so the write barrier comes after it, right before the store. */
-static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val) {
-    uint64_t hash;
-    uint32_t idx;
-    DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry)) return false;
+static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
+                        uint64_t hash, uint32_t idx, DictEntry* entry) {
     if(key->is_ptr || val->is_ptr) PyObject__write_barrier(owner);
     if(entry) {
         // update existing entry
         entry->val = *val;
-        return true;
+        return;
     }
     // insert new entry
     DictEntry* new_entry = c11_vector__emplace(&self->entries);
@@ -274,9 +280,12 @@ static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* va
      * tombstones of deleted ones still in `entries`), so bounding it keeps an
      * empty slot on every probe path. Grow only if live entries need it.
      */
-    const float max_load = self->index_is_short ? 0.4f : 0.5f;
-    if((float)self->entries.length / self->capacity > max_load) {
-        bool grow = (float)self->length / self->capacity > max_load * 0.5f;
+    /* Compare the 2/5 (short) or 1/2 load limits with integer arithmetic;
+     * a floating-point division on every insertion is unnecessary. */
+    const uint32_t max_entries = self->index_is_short ? self->capacity * 2 / 5 : self->capacity / 2;
+    if((uint32_t)self->entries.length > max_entries) {
+        bool grow = (uint32_t)self->length >
+                    (self->index_is_short ? self->capacity / 5 : self->capacity / 4);
         /* Bound speculative memory and avoid it for tombstone-heavy dicts. */
         bool reserve_more = grow && self->length == self->entries.length &&
                             self->capacity >= Dict__LARGE_CAPACITY &&
@@ -284,31 +293,78 @@ static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* va
         uint32_t capacity = grow ? Dict__next_cap(self->capacity) : self->capacity;
         Dict__rebuild(self, capacity, reserve_more);
     }
-    return true;
 }
 
-/// Delete an entry from the dict.
-/// -1: error, 0: not found, 1: found and deleted
-static int Dict__pop(Dict* self, py_Ref key) {
-    // Dict__log_index(self, "before pop");
+static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val) {
     uint64_t hash;
     uint32_t idx;
     DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry)) return -1;
-    if(!entry) return 0;  // not found
+    if(!Dict__probe(self, key, &hash, &idx, &entry, false)) return false;
+    Dict__store(owner, self, key, val, hash, idx, entry);
+    return true;
+}
 
+static void Dict__erase(Dict* self, uint32_t idx, DictEntry* entry) {
     // found the entry, delete and return it
     py_assign(py_retval(), &entry->val);
-    Dict__set_index(self, idx, Dict__dummy_index(self));
+    /* A tombstone is needed only if a later probe may cross this slot. At
+     * the end of a cluster, empty it and any preceding tombstones instead.
+     * Each tombstone is cleared at most once, without shifting live entries. */
+    const uint32_t mask = self->capacity - 1;
+    if(Dict__get_index(self, Dict__step(idx)) == self->null_index_value) {
+        Dict__set_index(self, idx, self->null_index_value);
+        idx = (idx - 1) & mask;
+        while(Dict__get_index(self, idx) == Dict__dummy_index(self)) {
+            Dict__set_index(self, idx, self->null_index_value);
+            idx = (idx - 1) & mask;
+        }
+    } else {
+        Dict__set_index(self, idx, Dict__dummy_index(self));
+    }
     py_newnil(&entry->key);
     py_newnil(&entry->val);
     self->length--;
 
     // compact entries (and drop tombstones) when most of them are deleted
-    if(self->entries.length > 16 && (self->length < self->entries.length >> 1)) {
+    if(self->length == 0) {
+        /* Cluster-tail cleanup has removed every index tombstone. Retain the
+         * buffers without scanning a potentially large, already empty table. */
+        c11_vector__clear(&self->entries);
+    } else if(self->entries.length > 16 && (self->length < self->entries.length >> 1)) {
         Dict__rebuild(self, self->capacity, false);
-    }    // Dict__log_index(self, "after pop");
+    }
+}
+
+/// Delete an entry from the dict.
+/// -1: error, 0: not found, 1: found and deleted
+static int Dict__pop(Dict* self, py_Ref key) {
+    uint64_t hash;
+    uint32_t idx;
+    DictEntry* entry;
+    if(!Dict__probe(self, key, &hash, &idx, &entry, false)) return -1;
+    if(!entry) return 0;
+    Dict__erase(self, idx, entry);
     return 1;
+}
+
+bool pk_dict_setitem_primitive(py_Ref object, py_Ref key, py_Ref value) {
+    Dict* self = py_touserdata(object);
+    uint64_t hash;
+    uint32_t idx;
+    DictEntry* entry;
+    if(!Dict__probe(self, key, &hash, &idx, &entry, true)) return false;
+    Dict__store(object->_obj, self, key, value, hash, idx, entry);
+    return true;
+}
+
+bool pk_dict_delitem_primitive(py_Ref object, py_Ref key) {
+    Dict* self = py_touserdata(object);
+    uint64_t hash;
+    uint32_t idx;
+    DictEntry* entry;
+    if(!Dict__probe(self, key, &hash, &idx, &entry, true) || entry == NULL) return false;
+    Dict__erase(self, idx, entry);
+    return true;
 }
 
 static void DictIterator__ctor(DictIterator* self, Dict* dict, int mode) {

@@ -1,5 +1,111 @@
 # TinyPy lightweight tracing-region JIT
 
+## inline_builtins runtime optimization (2026-12-13)
+
+The follow-up recovers the historical 19.7 ms process-wall target without
+changing the benchmark, its reference calculation, assertions or timing scope.
+With `hyperfine --warmup 2 --runs 31 --shell none` on this Windows x64 machine:
+
+| Release/mimalloc/JIT/full-LTO/PGO executable | Mean wall time |
+| --- | ---: |
+| Original executable, before the build correction below | 44.5 +/- 2.0 ms |
+| Corrected GCC codegen, before runtime changes | 31.1 +/- 1.9 ms |
+| Runtime changes, freshly trained PGO | 19.0 +/- 0.7 ms |
+
+A separate 31-run hyperfine measurement of the final executable averaged
+19.4 +/- 0.8 ms. The alternating Python subprocess runner reports medians of
+31.907 -> 20.275 ms; its process launch/capture overhead differs from hyperfine.
+All these measurements include `reference()` and startup, not just the printed
+`Time =` for `run()`.
+
+Three general changes remove overhead in ordinary builtin/function calls:
+
+- `VM__vectorcall` shares the builtin's exact homogeneous two-number min/max
+  comparison, avoiding the varargs tuple and default-argument binder. Other
+  signatures and types retain normal dispatch.
+- The native emitter specializes profiled numeric `min`, `max` and `abs` calls.
+  It guards the live callable, argument types and call shape, tracing, GC and
+  stack limits; `abs` also guards the numeric method version. Mixed or user
+  types and integer abs overflow fall back before overwriting arguments. Ties,
+  unordered NaNs and signed zeros retain the builtin's behavior.
+- Successful native calls now warm an unquickened CALL inline cache. Previously
+  an early inner-loop compilation could bypass interpreter cache filling forever,
+  so later caller compilations could not inline an already-native callee. The
+  benchmark's `sum(items)` now inlines through the existing guarded inliner.
+
+Validation: 173 Python tests pass in release, debug and final LTO+PGO builds;
+all 39 benchmarks pass; the standalone debug MIR/frontend tests pass. The new
+`tests/jit/numeric_builtin_calls.py` also passes with JIT disabled and CPython,
+covering numeric edge cases, callable replacement, custom comparisons, keyword
+binding, patched numeric methods and cold native call sites. PGO uses the
+normal repository-wide training set, not a benchmark-specific profile.
+
+A five-run alternating comparison covers all 39 benchmarks. Six controls were
+then measured over 31 alternating runs: five stayed within 3% of the previous
+build (mostly below 1%); `dict_1` was 2.2% slower by median, 145.365 -> 148.562 ms.
+This small difference remains in the final build and is not included in the
+inline_builtins speedup claim.
+
+The final executable is
+`build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+Rebuild with
+`bun run build/tinypy.build.ts --release --lto full --pgo-train --compiler mingw --jit on --allocator mimalloc`.
+Raw evidence is under `tmp/perf`: `builtins-opt-final-comparison-hyperfine.json`,
+`builtins-opt-final3-hyperfine.json`, `builtins-opt-final3.json`,
+`builtins-opt-final3-all.json`, `builtins-opt-final3-validation.json`,
+`builtins-opt-final3-controls.json`,
+`builtins-opt-tests3.txt`, `builtins-opt-mir-test.txt` and `builtins-opt-trace3.txt`.
+
+## inline_builtins build investigation (2026-12-13)
+
+The reported 44 ms was reproduced with the existing release/mimalloc/JIT/full-LTO/PGO
+executable. `inline_builtins.py` has two different timing scopes: process wall time
+includes `reference(200000, 8)`, while its printed `Time =` measures only `run()`.
+The latter still takes about 5-6 ms. Most of the extra time was in `reference()`,
+whose builtin calls use the VM helpers, rather than the inlined Buffer methods.
+
+The PGO executable's compile database lacked `-mstringop-strategy=unrolled_loop`.
+`tinypy.build.ts` enabled that option only when the literal command line contained
+`--compiler mingw` or `--compiler gcc`. Omitting the option, or passing
+`--compiler auto`, silently lost it even when discovery selected the same GCC.
+The build now uses `detectToolchain` with the parsed compiler and toolchain
+directory, and applies the option only to a resolved x86/x64 GCC interpreter
+library. Help, doctor and clean retain their inspection behavior.
+
+Disassembly of `VM__vectorcall` showed 13 `rep movs`/`rep stos` sites in the old
+PGO executable and none in the rebuilt one. The existing profile data was reused
+for this rebuild; no JIT/runtime or benchmark code was changed. Automatic,
+`--compiler=auto`, `--compiler mingw`, and `--compiler gcc` with an explicit
+toolchain directory now reuse the same configured GCC objects.
+
+21 serial alternating process-wall measurements on this Windows x64 machine:
+
+| Build | inline_builtins |
+| --- | ---: |
+| Existing current LTO+PGO binary, missing the option | 44.086 ms |
+| Current LTO+PGO rebuilt with the option | 30.898 ms |
+| Historical `e60f6d2` (December 6), rebuilt with LTO+PGO and the option | 34.816 ms |
+
+The historical build was trained using its own 187-script training set and
+recorded 101 profile files (one training script exited nonzero). Separate
+non-PGO builds also did not reproduce the README's 19.7 ms: 36.565 ms at
+`e60f6d2`, 37.015 ms at `5137695`, and 33.723 ms at current HEAD, in an earlier
+11-run alternating comparison. These results identify a build-configuration
+penalty, but do not establish the conditions behind the original 19.7 ms value
+or a source commit responsible for that full difference.
+
+Validation: all 172 Python tests and all 39 benchmarks pass with the corrected
+LTO+PGO executable. The broad builder suite also ran, but is not fully green on
+this machine: it contains a POSIX-path expectation, requires unavailable Clang
+toolchains, and its real Zig test hits a cache permission error. GCC build/PGO
+integration checks passed. Those unrelated builder tests were left unchanged.
+
+Evidence: `tmp/perf/builtins-final.json` (raw wall/workload samples and executable
+hashes), `builtins-history.json`, `builtins-pgo-tests.json`,
+`builtins-benchmark-smoke.json`, `builtins-vectorcall-{before,after}.asm`, and
+`builtins-builder-tests.txt`, all under `tmp/perf`. Use
+`tools/benchmark_compare.py --timing wall` to reproduce the reported timing scope.
+
 ## Frontend temporary memory
 
 Source compilation and register-bytecode lowering each own a separate temporary

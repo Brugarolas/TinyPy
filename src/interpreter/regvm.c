@@ -980,6 +980,15 @@ static bool reg_call_cache_fill(py_Ref callable,
     return true;
 }
 
+void RegVM__jit_cache_call(RegCode* code, int32_t pc, py_Ref callable) {
+    const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
+    if(RBC_OP(inst) != RBC_CALL || RBC_C(inst) != 0) return;
+    RegRuntimeSite* site = reg_runtime_site(code, pc);
+    RegInlineCache* cache = reg_cache_alloc(code, site, REG_IC_KIND_CALL);
+    if(cache != NULL && reg_call_cache_fill(callable, RBC_B(inst), 0, cache))
+        reg_mark_quickened(code, pc, RBC_CALL_IC);
+}
+
 static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
 
 /* A simple call of a memoized function (interpreter/memo.h), out of line. */

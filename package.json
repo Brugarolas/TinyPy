@@ -8,7 +8,7 @@
     "build:bun": "bun build/tinypy.build.ts",
     "build:tinypy": "bun run build/tinypy.build.ts --release --compiler mingw --jit on",
     "build:tinypy:lto": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on",
-    "build:tinypy:pgo": "bun run build/tinypy.build.ts --release --lto full --pgo-train --compiler mingw --jit on",
+    "build:tinypy:pgo": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on --pgo-train",
     "doctor": "bun run build/tinypy.build.ts --doctor",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test build/tests/*.test.js"

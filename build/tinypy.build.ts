@@ -9,6 +9,7 @@
  */
 import ProjectBuilder, { CLANG_MERGED_PROFILE, isClangDriver, sourceTree } from './main-builder.ts';
 import { parseCli, runBuildCli } from './cli.ts';
+import { detectToolchain } from './src/toolchains.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, rm } from 'node:fs/promises';
@@ -232,15 +233,20 @@ if (useMimalloc) {
  * libc memcpy/memset for its large copies (a global flag slowed big dicts).
  * TINYPY_LIB_CFLAGS adds further flags to this library only (experiments).
  */
-const compilerArg = (() => {
-  const argv = process.argv;
-  const index = argv.indexOf('--compiler');
-  if (index >= 0) return argv[index + 1];
-  return argv.find(arg => arg.startsWith('--compiler='))?.slice('--compiler='.length);
+const interpreterCodegenFlags = (() => {
+  // Match the builder's resolved compiler, including auto mode and an explicit
+  // toolchain directory. Looking only at the spelling of --compiler silently
+  // dropped this optimization from otherwise identical GCC builds.
+  if (inspectionOnly) return [];
+  const options = parseCli(cliArgs);
+  if (options === 'help') return [];
+  const compiler = detectToolchain(options.toolchain ?? 'auto', {
+    toolchainDir: options.toolchainDir,
+  });
+  const gccX86 = (compiler.name === 'mingw' || compiler.name === 'gcc') &&
+    (compiler.hostArch === 'x64' || compiler.hostArch === 'x86');
+  return gccX86 ? ['-mstringop-strategy=unrolled_loop'] : [];
 })();
-const gccX86 = (compilerArg === 'mingw' || compilerArg === 'gcc') &&
-  (process.arch === 'x64' || process.arch === 'ia32');
-const interpreterCodegenFlags = gccX86 ? ['-mstringop-strategy=unrolled_loop'] : [];
 
 const interpreterSources = sourceTree('src', {
   extensions: ['.c'],

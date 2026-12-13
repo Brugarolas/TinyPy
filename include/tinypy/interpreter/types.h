@@ -45,6 +45,8 @@ bool pk_builtins_len(int argc, py_Ref argv);
 bool pk_builtins_abs(int argc, py_Ref argv);
 bool pk_builtins_min(int argc, py_Ref argv); /* min(*args, key=None), bound with a signature */
 bool pk_builtins_max(int argc, py_Ref argv);
+/* Exact homogeneous numbers only; false means use normal min/max dispatch. */
+bool pk_builtins_minmax2(py_Ref a, py_Ref b, bool is_max);
 bool pk_int__abs__(int argc, py_Ref argv);
 bool pk_float__abs__(int argc, py_Ref argv);
 bool pk_list__iter__(int argc, py_Ref argv);
@@ -61,6 +63,11 @@ bool pk_dict__contains__(int argc, py_Ref argv);
  * required; true writes either the found entry or NULL for a missing key.
  * The returned pointer is valid only until the dictionary is mutated. */
 bool pk_dict_lookup_primitive(py_Ref self, py_Ref key, DictEntry** out);
+/* Exact dict mutations with primitive comparisons only. False has no effects
+ * and requires ordinary dispatch (including KeyError for a missing deletion).
+ * May resize buffers and pace GC, but never collect, call Python or raise. */
+bool pk_dict_setitem_primitive(py_Ref self, py_Ref key, py_Ref value);
+bool pk_dict_delitem_primitive(py_Ref self, py_Ref key);
 
 void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack);
 void function__gc_mark(void* ud, c11_vector* p_stack);

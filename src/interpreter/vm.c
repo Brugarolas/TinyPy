@@ -577,6 +577,17 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
             return RES_ERROR;
         }
 
+        /* min/max of two exact numbers need neither a varargs tuple nor the
+         * keyword/default binder. Use the same primitive comparison as the
+         * builtin, including first-operand ties and unordered NaNs. All other
+         * call shapes and operand types retain the ordinary dispatch below. */
+        if(kwargc == 0 && p1 - argv == 2 &&
+           (fn->cfunc == pk_builtins_min || fn->cfunc == pk_builtins_max) &&
+           pk_builtins_minmax2(argv, argv + 1, fn->cfunc == pk_builtins_max)) {
+            self->stack.sp = p0;
+            return RES_RETURN;
+        }
+
         FuncType call_type = fn->decl->type;
         if(call_type == FuncType_SIMPLE && kwargc) call_type = FuncType_NORMAL;
         switch(call_type) {

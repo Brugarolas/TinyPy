@@ -60,6 +60,19 @@ bool pk_builtins_len(int argc, py_Ref argv) {
  * several are the candidates; an item replaces the current one only when it
  * compares strictly lower (min) or higher (max), so the first wins ties.
  */
+bool pk_builtins_minmax2(py_Ref a, py_Ref b, bool is_max) {
+    bool replace;
+    if(a->type == tp_int && b->type == tp_int) {
+        replace = is_max ? b->_i64 > a->_i64 : b->_i64 < a->_i64;
+    } else if(a->type == tp_float && b->type == tp_float) {
+        replace = is_max ? b->_f64 > a->_f64 : b->_f64 < a->_f64;
+    } else {
+        return false;
+    }
+    py_assign(py_retval(), replace ? b : a);
+    return true;
+}
+
 static bool builtins_minmax(py_Ref argv, bool is_max) {
     const char* name = is_max ? "max" : "min";
     PY_CHECK_ARG_TYPE(0, tp_tuple);
@@ -69,20 +82,7 @@ static bool builtins_minmax(py_Ref argv, bool is_max) {
     py_TValue* items = py_tuple_data(args);
     const bool keyed = !py_isnone(key);
     if(n == 0) return TypeError("%s expected at least 1 argument, got 0", name);
-    if(n == 2 && !keyed) {
-        py_TValue* a = &items[0];
-        py_TValue* b = &items[1];
-        if(a->type == tp_int && b->type == tp_int) {
-            const bool replace = is_max ? b->_i64 > a->_i64 : b->_i64 < a->_i64;
-            py_assign(py_retval(), replace ? b : a);
-            return true;
-        }
-        if(a->type == tp_float && b->type == tp_float) {
-            const bool replace = is_max ? b->_f64 > a->_f64 : b->_f64 < a->_f64;
-            py_assign(py_retval(), replace ? b : a);
-            return true;
-        }
-    }
+    if(n == 2 && !keyed && pk_builtins_minmax2(&items[0], &items[1], is_max)) return true;
     /* Rooted temporaries: the iterator, the current item and both keys. */
     py_StackRef iter = py_pushtmp();
     py_newnil(iter);
