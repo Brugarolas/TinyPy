@@ -48,7 +48,7 @@ These platforms are officially tested.
 
 ## Performance
 
-### CPython (TODO - Update with latest changes)
+### CPython
 
 | Benchmark            | CPython v3.15.2 | TinyPy v0.3.0 | TinyPy vs CPython       |
 | -------------------- | --------------- | ------------- | ----------------------- |
@@ -87,12 +87,12 @@ These platforms are officially tested.
 | vec.py               | 1.423  s        | 0.500  s      | -64.8% (  2.8x faster)  |
 | __TOTAL__            | 9.863  s        | 2.678  s      | -72.9% (  3.7x faster)  |
 
-### PyPy (TODO - Fix regressions)
+### PyPy
 
 | Benchmark            | PyPy v8.1.1     | TinyPy v0.4.0 | TinyPy vs PyPy          |
 | -------------------- | --------------- | ------------- | ----------------------- |
 | dict_0.py            |  93.9 ms        |  79.0 ms      | -15.9%                  |
-| dict_1.py            | 140.2 ms        | 144.0 ms      | + 2.7%                  |
+| dict_1.py            | 140.9 ms        | 123.5 ms      | -12.4%                  |
 | dict_lookup.py       |  47.2 ms        |  14.2 ms      | -70.0% (  3.3x faster)  |
 | escape_partial.py    |  39.1 ms        |   9.9 ms      | -74.6% (  3.9x faster)  |
 | fib.py               | 117.4 ms        |   7.2 ms      | -93.9% ( 16.4x faster)  |
@@ -102,29 +102,28 @@ These platforms are officially tested.
 | function_1.py        |  43.8 ms        |  12.6 ms      | -71.2% (  3.5x faster)  |
 | gc_live_heap.py      | 185.5 ms        |  51.0 ms      | -72.5% (  3.6x faster)  |
 | inline_branches.py   |  43.3 ms        |  10.8 ms      | -75.0% (  4.0x faster)  |
-
-| inline_builtins.py   |  58.5 ms        |  19.7 ms      | -87.6% (  8.0x faster)  |
-| inline_expressions.py| 158.2 ms        |  19.7 ms      | -87.6% (  8.0x faster)  |
-| leaf_calls.py        | 151.8 ms        |  31.8 ms      | -79.1% (  4.8x faster)  |
-| list_sroa.py         | 118.9 ms        |  22.0 ms      | -81.5% (  5.4x faster)  |
-| loop_0_if.py         | 215.0 ms        |  36.4 ms      | -83.1% (  5.9x faster)  |
-| loop_0.py            | 138.5 ms        |  26.6 ms      | -80.8% (  5.2x faster)  |
-| loop_1.py            | 248.6 ms        |  35.5 ms      | -85.7% (  7.0x faster)  |
-| loop_2.py            | 294.4 ms        |  39.1 ms      | -86.7% (  7.5x faster)  |
-| loop_3.py            | 1.092  s        | 0.139  s      | -87.2% (  7.8x faster)  |
-| loop_4.py            | 157.9 ms        | 125.6 ms      | -20.4%                  |
-| negation_float.py    | 122.3 ms        |  11.5 ms      | -90.6% ( 10.6x faster)  |
-| negation_int.py      |  96.7 ms        |  11.9 ms      | -87.7% (  8.1x faster)  |
-| nested_loops.py      | 135.9 ms        |  11.1 ms      | -91.8% ( 12.2x faster)  |
-| numeric_redundancy.py| 179.8 ms        |  14.5 ms      | -92.0% ( 12.4x faster)  |
-| primes.py            | 1.275  s        | 0.597  s      | -53.2% (  2.1x faster)  |
-| recursive.py         |  19.5 ms        |   7.5 ms      | -61.5% (  2.6x faster)  |
-| sequence_iteration.py|  92.9 ms        |  17.1 ms      | -81.5% (  5.4x faster)  |
-| simple.py            | 101.4 ms        |  19.5 ms      | -80.7% (  5.2x faster)  |
-| sort.py              |  92.4 ms        |  34.9 ms      | -62.2% (  2.6x faster)  |
-| sum.py               |  19.6 ms        |   8.0 ms      | -59.2% (  2.5x faster)  |
-| tuple_index.py       |  56.9 ms        |  12.9 ms      | -77.3% (  4.4x faster)  |
-| vec.py               | 1.423  s        | 0.500  s      | -64.8% (  2.8x faster)  |
-| __TOTAL__            | 9.863  s        | 2.678  s      | -72.9% (  3.7x faster)  |
+| inline_builtins.py   |  58.5 ms        |  19.7 ms      | -66.4% (  3.0x faster)  |
+| inline_expressions.py|  40.4 ms        |   9.8 ms      | -75.7% (  4.1x faster)  |
+| leaf_calls.py        |  39.7 ms        |   9.2 ms      | -76.8% (  4.3x faster)  |
+| list_sroa.py         |  39.6 ms        |   9.2 ms      | -76.7% (  4.3x faster)  |
+| loop_0_if.py         |  41.7 ms        |  11.7 ms      | -71.8% (  3.6x faster)  |
+| loop_0.py            |  41.0 ms        |  11.8 ms      | -71.1% (  3.5x faster)  |
+| loop_1.py            |  43.2 ms        |  11.6 ms      | -73.2% (  3.7x faster)  |
+| loop_2.py            |  42.7 ms        |  11.7 ms      | -72.5% (  3.6x faster)  |
+| loop_3.py            |  61.1 ms        |  28.9 ms      | -52.7% (  2.1x faster)  |
+| loop_4.py            | 212.2 ms        | 125.6 ms      | -40.8% (  1.6x faster)  |
+| negation_float.py    |  41.0 ms        |  10.9 ms      | -73.6% (  3.8x faster)  |
+| negation_int.py      |  39.9 ms        |  10.0 ms      | -75.0% (  4.0x faster)  |
+| nested_loops.py      |  42.4 ms        |  11.1 ms      | -73.8% (  3.8x faster)  |
+| numeric_redundancy.py|  45.0 ms        |  14.3 ms      | -68.2% (  3.1x faster)  |
+| primes.py            | 561.5 ms        | 606.7 ms      | + 8.0%                  |
+| recursive.py         |  36.2 ms        |   7.8 ms      | -78.4% (  4.6x faster)  |
+| sequence_iteration.py|  45.4 ms        |  17.3 ms      | -62.0% (  2.6x faster)  |
+| simple.py            |  53.5 ms        |  19.5 ms      | -61.2% (  2.6x faster)  |
+| sort.py              |  92.5 ms        |  28.4 ms      | -69.3% (  3.3x faster)  |
+| sum.py               |  37.6 ms        |   7.8 ms      | -79.2% (  4.8x faster)  |
+| tuple_index.py       |  40.3 ms        |  10.0 ms      | -75.1% (  4.0x faster)  |
+| vec.py               |  81.4 ms        |  19.0 ms      | -76.6% (  4.3x faster)  |
+| __TOTAL__            | 2.575  s        | 1.356  s      | -47.3% (  1.90 faster)  |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)

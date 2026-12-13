@@ -16,6 +16,13 @@
 #define IMMIX_MMAP 1
 #endif
 
+#if !defined(MADV_DONTNEED) && defined(POSIX_MADV_DONTNEED)  // QNX
+#define MADV_DONTNEED  POSIX_MADV_DONTNEED
+#endif
+#if !defined(MADV_FREE) && defined(POSIX_MADV_FREE)  // QNX
+#define MADV_FREE  POSIX_MADV_FREE
+#endif
+
 #define IMMIX_CHUNK_BLOCKS 16 /* 512 KB per OS allocation */
 #define IMMIX_CHUNK_SIZE ((size_t)IMMIX_CHUNK_BLOCKS * PK_IMMIX_BLOCK_SIZE)
 
