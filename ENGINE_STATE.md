@@ -1,5 +1,68 @@
 # TinyPy lightweight tracing-region JIT
 
+## Integer division and loop inlining follow-up (2026-12-14)
+
+Four reported regressions were checked against fixed copies of optimized
+executables. An initial copy caught a concurrent PGO training build; its
+instrumented measurements (`four-initial.json`) are excluded. The subsequent
+baseline (`four-baseline.json`) showed a small simple slowdown against the
+earlier executable, but did not reproduce the other three reported regressions.
+No benchmark source or assertion was changed.
+
+The x86-64 region and inline emitters now use unsigned 32-bit division when
+both integer operands fit in uint32. Negative/large operands retain signed
+64-bit division and Python floor correction; zero and INT64_MIN retain the
+existing exits. Results are extended in a register before a full-width store,
+including when the destination is a stack temporary. For suitable positive
+constant divisors, a bounded uint32 numerator can instead use a 32x32-to-64
+reciprocal multiplication. The compile-time rounding-error check admits only
+exact multipliers; other constants retain the existing signed-magic path.
+Both changes are restricted to x86-64.
+
+The inliner now recognizes a profile truncated by compilation inside a loop's
+first activation. Previously, profiling stopped after 10 backedges, but the
+long-loop heuristic required 64 observations without an exit. As a result,
+long list/tuple loops were expanded into stack temporaries despite having a
+better compiled callee with registers allocated across the loop. Short loops
+with observed exits retain the existing decision. In sequence_iteration,
+`total` and `total_tuple` now use their compiled callees. Memo result insertion
+also counts new keys in the insertion probe, removing a duplicate lookup.
+
+Windows x64 release/mimalloc/JIT/full-LTO/PGO, process wall time measured with
+`hyperfine --warmup 2 --runs 31 --shell none`:
+
+| Benchmark | Before (mean +/- stddev) | After |
+| --- | ---: | ---: |
+| simple | 20.03 +/- 0.62 ms | 15.12 +/- 1.57 ms |
+| sequence_iteration | 16.30 +/- 1.39 ms | 13.23 +/- 0.44 ms |
+| primes | 598.03 +/- 13.53 ms | 569.42 +/- 12.10 ms |
+| recursive | 7.03 +/- 0.27 ms | 7.14 +/- 0.30 ms |
+
+Only the simple and sequence_iteration gains were consistent across measurement
+methods (about 23-25% and 19%). Do not claim a stable primes or recursive speedup:
+a follow-up with 21 alternating process launches gave primes medians of
+576.44 -> 583.35 ms (sample standard deviations 22.48/27.34 ms), and recursive
+7.56 -> 7.86 ms (0.62/0.58 ms). The latter's timed recursion itself changed only
+from 0.422 to 0.416 ms; startup dominates its process time. Temporary per-phase
+instrumentation of primes found calculation 318.0 -> 312.0 ms and trie building
+179.6 -> 173.6 ms, but this did not establish a repeatable total-time gain.
+
+All 39 benchmarks pass in a five-run alternating comparison. A possible loop_2
+slowdown in that short run did not reproduce over 21 repeats (11.85 -> 11.62 ms).
+All 175 Python tests pass in release/debug and the final LTO+PGO build, as do the
+debug MIR/frontend tests. The new integer division test compares hot variable
+and constant paths against the independent C int-divmod implementation, including
+width boundaries, negative values, zero, float fallback and stack temporaries.
+It also passes with JIT disabled and CPython. The native emitter cross-compiles
+for Linux ARM64. PGO used the normal 215 scripts and recorded 109 profiles.
+
+Evidence under `tmp/perf`: `four-final-*-hyperfine.json`, `four-final-all.json`,
+`four-final-controls.json`, `four-primes-phase-comparison.json`,
+`four-validation.json`, `four-pgo-validation.json`, `four-mir.txt`,
+`four-sequence-final-trace.txt` and `four-arm64-build.txt`. The measured binaries
+are `four-before-pgo.exe` and `four-final-pgo.exe`; the final executable is also
+at `build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+
 ## Dictionary mutation, bulk realloc and platform compilation (2026-12-13)
 
 `dict_1.py` now uses guarded primitive set/delete calls from the JIT. Failed

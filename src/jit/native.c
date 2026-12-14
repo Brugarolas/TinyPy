@@ -6949,7 +6949,11 @@ static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, slj
     struct sljit_jump* wide_lhs = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0, SLJIT_IMM, UINT32_MAX);
     struct sljit_jump* wide_rhs = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, SLJIT_IMM, UINT32_MAX);
     sljit_emit_op0(c, SLJIT_DIVMOD_U32);
-    sljit_emit_op1(c, SLJIT_MOV_U32, dst, dstw, op == JIT_LIR_DIV_I64 ? SLJIT_R0 : SLJIT_R1, 0);
+    const sljit_s32 narrow_result = op == JIT_LIR_DIV_I64 ? SLJIT_R0 : SLJIT_R1;
+    /* MOV_U32 to memory writes only four bytes. Extend in a register first,
+     * then write the full value even when the allocator chose a spill slot. */
+    sljit_emit_op1(c, SLJIT_MOV_U32, narrow_result, 0, narrow_result, 0);
+    sljit_emit_op1(c, SLJIT_MOV, dst, dstw, narrow_result, 0);
     struct sljit_jump* narrow_done = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* wide = sljit_emit_label(c);
     if(wide_lhs == NULL || wide_rhs == NULL || narrow_done == NULL || wide == NULL) {

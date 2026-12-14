@@ -72,3 +72,26 @@ for a in sequence:
     expected_r += r
 for i in range(20):
     assert accumulate(sequence, 12) == (expected_q, expected_r)
+
+
+# Keep enough quotients live to exercise stack temporaries, then reuse the
+# compiled frame with narrow values after large or negative ones.
+def pressure(a, b, out):
+    q0 = a // b
+    q1 = (a + 1) // b
+    q2 = (a + 2) // b
+    q3 = (a + 3) // b
+    q4 = (a + 4) // b
+    q5 = (a + 5) // b
+    q6 = (a + 6) // b
+    q7 = (a + 7) // b
+    out[0] = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7
+
+
+for i in range(30):
+    for a in [-1099511627776, 4294967280, 0, 1099511627776, 7]:
+        expected = 0
+        for offset in range(8):
+            expected += divmod(a + offset, 3)[0]
+        pressure(a, 3, out)
+        assert out[0] == expected
