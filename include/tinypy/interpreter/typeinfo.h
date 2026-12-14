@@ -49,6 +49,13 @@ typedef struct py_TypeInfo {
      */
     py_MagicCacheEntry magic_cache[PK_MAGIC_CACHE_SIZE];
 
+    /* Descriptor slots, including absent slots, resolved together. Pointers
+     * into class dictionaries are only valid at descriptor_version. */
+    uint64_t descriptor_version;
+    py_ItemRef descr_get;
+    py_ItemRef descr_set;
+    py_ItemRef descr_delete;
+
     py_TValue annotations;
     py_Dtor dtor;  // destructor for this type, NULL if no dtor
     void (*on_end_subclass)(struct py_TypeInfo*);  // backdoor for enum module
@@ -59,6 +66,10 @@ py_ItemRef pk_tpfindname(py_TypeInfo* ti, py_Name name);
 py_ItemRef pk_tpfindmagic_cached(py_TypeInfo* ti, py_Name name);
 /// Re-resolve `cached_new`/`cached_init` against the current `type_version`.
 void pk_tpresolvemagics(py_TypeInfo* ti);
+py_TypeInfo* pk_descrtype(py_Ref descriptor);
+bool pk_is_data_descriptor(py_Ref descriptor);
+bool pk_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra);
+bool pk_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name);
 ShapeArena* pk_type_shape_arena(py_Type type);
 #define pk_tpfindmagic pk_tpfindmagic_cached
 

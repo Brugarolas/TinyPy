@@ -164,8 +164,8 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
      * does not define the name. Read from a class, functions stay unbound.
      */
     py_Ref meta_var = type == tp_type && self_bak.type == tp_type ? pk_tpfindname(ti, name) : NULL;
-    /* ...except metaclass data descriptors (properties), as in py_getattr(). */
-    if(type == tp_type && self_bak.type == tp_type && (meta_var == NULL || !py_istype(meta_var, tp_property))) {
+    /* ...except metaclass data descriptors, as in py_getattr(). */
+    if(type == tp_type && self_bak.type == tp_type && !pk_is_data_descriptor(meta_var)) {
         py_Ref attr = pk_tpfindname(py_touserdata(&self_bak), name);
         if(attr != NULL) {
             switch(attr->type) {
@@ -178,6 +178,7 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
                     self[1] = self_bak;
                     return true;
                 default:
+                    if(pk_descrtype(attr)->descr_get != NULL) return false;
                     self[0] = *attr;
                     self[1] = *py_NIL();
                     return true;

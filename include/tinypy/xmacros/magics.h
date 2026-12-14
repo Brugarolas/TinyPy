@@ -66,5 +66,8 @@ MAGIC_METHOD(__aiter__)
 MAGIC_METHOD(__anext__)
 MAGIC_METHOD(__aenter__)
 MAGIC_METHOD(__aexit__)
+MAGIC_METHOD(__get__)
+MAGIC_METHOD(__set__)
+MAGIC_METHOD(__delete__)
 
 #endif

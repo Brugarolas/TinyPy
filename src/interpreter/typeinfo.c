@@ -52,6 +52,24 @@ py_ItemRef pk_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
     return value;
 }
 
+py_TypeInfo* pk_descrtype(py_Ref descriptor) {
+    py_TypeInfo* ti = pk_typeinfo(descriptor->type);
+    if(ti->descriptor_version != pk_current_vm->type_version) {
+        ti->descr_get = pk_tpfindname(ti, __get__);
+        ti->descr_set = pk_tpfindname(ti, __set__);
+        ti->descr_delete = pk_tpfindname(ti, __delete__);
+        ti->descriptor_version = pk_current_vm->type_version;
+    }
+    return ti;
+}
+
+bool pk_is_data_descriptor(py_Ref descriptor) {
+    if(descriptor == NULL) return false;
+    if(descriptor->type == tp_property) return true;
+    py_TypeInfo* ti = pk_descrtype(descriptor);
+    return ti->descr_set != NULL || ti->descr_delete != NULL;
+}
+
 PK_INLINE py_TypeInfo* pk_typeinfo(py_Type type) {
 #ifndef NDEBUG
     int length = pk_current_vm->types.length;
@@ -97,6 +115,8 @@ static void py_TypeInfo__common_init(py_Name name,
     self->cached_init = *py_NIL();
     self->magics_version = 0;  // never resolved
     memset(self->magic_cache, 0, sizeof(self->magic_cache));
+    self->descriptor_version = 0;
+    self->descr_get = self->descr_set = self->descr_delete = NULL;
     self->annotations = *py_NIL();
     self->dtor = dtor;
     self->on_end_subclass = NULL;

@@ -322,11 +322,15 @@ typedef enum RegInlineCacheKind {
  * STORE_ATTR on a shape-backed instance. guard0 is the expected Shape*, index0
  * the slot. A transition additionally moves the instance to Shape* guard1 and
  * only applies while the storage has spare capacity (no reallocation).
+ * DESCRIPTOR instead uses slot = class attribute, guard1 = resolved __set__;
+ * version0 guards both dictionaries. The ATTR descriptor variants similarly
+ * keep the resolved __get__ in guard1 and the descriptor in slot.
  */
 typedef enum RegStoreAttrCacheVariant {
     REG_STORE_ATTR_CACHE_NONE = 0,
     REG_STORE_ATTR_CACHE_SLOT,
     REG_STORE_ATTR_CACHE_TRANSITION,
+    REG_STORE_ATTR_CACHE_DESCRIPTOR,
 } RegStoreAttrCacheVariant;
 
 typedef enum RegGlobalCacheVariant {
@@ -345,6 +349,8 @@ typedef enum RegAttrCacheVariant {
     REG_ATTR_CACHE_STATICMETHOD,
     REG_ATTR_CACHE_CLASSMETHOD,
     REG_ATTR_CACHE_CLASS_VALUE,
+    REG_ATTR_CACHE_DATA_DESCRIPTOR,
+    REG_ATTR_CACHE_DESCRIPTOR,
 } RegAttrCacheVariant;
 
 typedef enum RegMethodCacheVariant {

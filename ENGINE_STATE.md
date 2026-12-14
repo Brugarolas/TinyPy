@@ -1,5 +1,63 @@
 # TinyPy lightweight tracing-region JIT
 
+## General descriptors and native forwarding accessors (2026-12-14)
+
+Attribute lookup/store now supports user-defined `__get__` and `__set__`, along
+with `__delete__`. Special methods are resolved on the descriptor's type and
+inherited bases, not its instance dictionary. A getter with a setter/deleter
+takes priority over instance storage; getter-only descriptors can be shadowed.
+A setter-only descriptor does not intercept reads. Class reads pass `None` and
+the accessed class; inherited instance and `super()` reads pass the actual
+receiver type. Descriptor results used as methods are called without an extra
+receiver. Getter `AttributeError` can reach the receiver's `__getattr__`.
+See the [Python descriptor protocol](https://docs.python.org/3/howto/descriptor.html#descriptor-protocol).
+
+Descriptor slots (including absent slots) have a small per-type cache. Attribute
+ICs additionally cache the class attribute and resolved getter/setter pointers,
+guarded by `VM::type_version`. Changing the owner class, descriptor class or a
+descriptor base invalidates them. Ordinary shape ICs retain their fast paths;
+the inliner and escape analysis now reject all data descriptors when proving
+that a field is plain instance storage.
+
+Compiled callers run general descriptors through these guarded ICs and resume
+native code after the call. Simple Python forwarding getters/setters can instead
+be emitted as direct shape-slot reads/writes. The recognized getter bodies are
+`return obj._field`, optionally preceded by `if obj is None: return self`; the
+setter is `obj._field = value`. This optimization currently requires three
+required positional arguments. Other signatures/bodies retain ordinary calls.
+Guards cover type/version, layout, missing fields, non-data shadowing, tracing,
+watchdogs, GC safepoints and recursion/stack limits. Stores retain the GC write
+barrier. Every guard precedes the effect, so fallback never repeats a setter.
+
+Windows x64 MinGW release/mimalloc, without LTO/PGO: 31 alternating measured
+runs after two warmup runs of `benchmarks/descriptors.py` (500,000 write/read
+pairs, time measured inside the benchmark):
+
+| Implementation | Median |
+| --- | ---: |
+| New descriptor ICs, before native forwarding specialization | 28.788 ms |
+| Native forwarding specialization | 2.444 ms |
+| JIT disabled | 28.826 ms |
+
+The specialization is about 11.8x faster on this microbenchmark; this is not a
+comparison against the old interpreter, which did not implement descriptors.
+Existing benchmarks were left unchanged. Paired checks of simple, loop_4,
+inline_builtins, vec, function_0, inline_expressions and sequence_iteration found
+no material regression. A 31-run recheck measured plain attribute pairs at
+1.877 -> 1.838 ms, properties at 29.526 -> 29.838 ms, inline_builtins process
+time at 18.996 -> 18.920 ms, and inline_expressions at 9.214 -> 9.148 ms. Small
+differences of this size should not be advertised as improvements.
+
+Validation: 178 Python tests passed in release/JIT, release/no-JIT and debug/JIT;
+40 benchmarks and the RegVM-to-MIR tests passed. The two descriptor test files
+also pass CPython (TinyPy-specific profiling/GC checks are conditional). Tests
+cover inherited slots, precedence, callable results, class/super access,
+exceptions, descriptor-method binding, GC, warm-cache mutations, native field
+invalidation, virtualization and tracing. After the final public-API receiver
+alias fix, the descriptor, shape, IC and tracing tests were rerun in all three
+builds. Raw measurements are in `tmp/perf/descriptors-accessors-final.json`,
+`descriptors-final-times.json` and `descriptors-recheck-times.json`.
+
 ## Value-based match/case (2026-12-14)
 
 TinyPy's existing `match subject: case expression:` syntax compares the subject

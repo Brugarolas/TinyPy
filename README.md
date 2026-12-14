@@ -52,6 +52,7 @@ These platforms are officially tested.
 
 | Benchmark            | CPython v3.15.2 | TinyPy v0.4.0 | TinyPy vs CPython       |
 | -------------------- | --------------- | ------------- | ----------------------- |
+| descriptors.py       |  57.3 ms        |   9.4 ms      | -83.6% (  6.1x faster)  |
 | dict_0.py            | 212.8 ms        |  79.5 ms      | -62.6% (  2.7x faster)  |
 | dict_1.py            | 292.7 ms        | 123.2 ms      | -57.9% (  2.4x faster)  |
 | dict_lookup.py       |  80.8 ms        |  14.5 ms      | -82.0% (  5.6x faster)  |
@@ -85,12 +86,13 @@ These platforms are officially tested.
 | sum.py               |  20.2 ms        |   7.7 ms      | -62.1% (  2.6x faster)  |
 | tuple_index.py       |  57.7 ms        |   9.8 ms      | -83.1% (  5.9x faster)  |
 | vec.py               | 1.401  s        | 0.019  s      | -98.6% ( 72.6x faster)  |
-| __TOTAL__            | 9.795  s        | 1.291  s      | -86.8% (  7.6x faster)  |
+| __TOTAL__            | 9.852  s        | 1.300  s      | -86.8% (  7.6x faster)  |
 
 ### PyPy
 
 | Benchmark            | PyPy v8.1.1     | TinyPy v0.4.0 | TinyPy vs PyPy          |
 | -------------------- | --------------- | ------------- | ----------------------- |
+| descriptors.py       |  38.3 ms        |   9.4 ms      | -75.4% (  4.1x faster)  |
 | dict_0.py            |  93.9 ms        |  79.0 ms      | -15.9%                  |
 | dict_1.py            | 140.9 ms        | 123.5 ms      | -12.4%                  |
 | dict_lookup.py       |  47.2 ms        |  14.2 ms      | -70.0% (  3.3x faster)  |
@@ -116,7 +118,7 @@ These platforms are officially tested.
 | negation_int.py      |  39.9 ms        |  10.0 ms      | -75.0% (  4.0x faster)  |
 | nested_loops.py      |  42.4 ms        |  11.1 ms      | -73.8% (  3.8x faster)  |
 | numeric_redundancy.py|  45.0 ms        |  14.3 ms      | -68.2% (  3.1x faster)  |
-| primes.py            | 561.5 ms        | 606.7 ms      | + 8.0%                  |
+| primes.py            | 563.1 ms        | 564.3 ms      | + 0.2%                  |
 | recursive.py         |  36.2 ms        |   7.8 ms      | -78.4% (  4.6x faster)  |
 | sequence_iteration.py|  45.4 ms        |  17.3 ms      | -62.0% (  2.6x faster)  |
 | simple.py            |  53.5 ms        |  19.5 ms      | -61.2% (  2.6x faster)  |
@@ -124,6 +126,6 @@ These platforms are officially tested.
 | sum.py               |  37.6 ms        |   7.8 ms      | -79.2% (  4.8x faster)  |
 | tuple_index.py       |  40.3 ms        |  10.0 ms      | -75.1% (  4.0x faster)  |
 | vec.py               |  81.4 ms        |  19.0 ms      | -76.6% (  4.3x faster)  |
-| __TOTAL__            | 2.635  s        | 1.326  s      | -49.3% (  2.0x faster)  |
+| __TOTAL__            | 2.631  s        | 1.307  s      | -50.3% (  2.0x faster)  |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)

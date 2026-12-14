@@ -423,7 +423,7 @@ bool JitEa__object_valid(const JitEaVirtual* v) {
     if(init->decl != v->init_decl || init->cfunc != NULL) return false;
     for(int i = 0; i < v->field_count; i++) {
         py_Ref cls_var = pk_tpfindname(ti, v->fields[i].name);
-        if(cls_var != NULL && cls_var->type == tp_property) return false;
+        if(pk_is_data_descriptor(cls_var)) return false;
     }
     return true;
 }

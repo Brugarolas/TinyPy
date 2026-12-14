@@ -9294,8 +9294,132 @@ static void emit_shape_slot_address(struct sljit_compiler* c) {
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
 }
 
-/* LOAD_ATTR[_IC] A, Bx (in place): the REG_ATTR_CACHE_SHAPE_SLOT variant. */
+static void emit_helper_call(TinyJitEmitter* out, int pc);
+
+/* Descriptors execute Python through the shared, guarded IC, then resume native
+ * code. Select this at compilation so ordinary shape loads/stores pay no extra
+ * run-time branch. The helper also handles later cache/type changes. */
+static bool descriptor_attr_site(const RegCode* code, int pc, bool store) {
+    const uint16_t index = site_cache_index(code, pc);
+    if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) return false;
+    const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
+    if(store)
+        return cache->kind == REG_IC_KIND_STORE_ATTR && cache->variant == REG_STORE_ATTR_CACHE_DESCRIPTOR;
+    return cache->kind == REG_IC_KIND_ATTR &&
+           (cache->variant == REG_ATTR_CACHE_DATA_DESCRIPTOR || cache->variant == REG_ATTR_CACHE_DESCRIPTOR);
+}
+
+static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name, int slot);
+
+/* Inline the common forwarding descriptor: return obj._field / obj._field =
+ * value. All guards precede the read/write; any mismatch invokes the original
+ * descriptor. No descriptor body or instance value is cached as a result. */
+static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc, bool store) {
+    const RegInlineCache* outer = c11__at(RegInlineCache, &out->code->inline_caches,
+                                         site_cache_index(out->code, pc));
+    const uint64_t version = pk_current_vm->type_version;
+    if(outer->version0 != version) return false;
+    py_Ref method = (py_Ref)outer->guard1;
+    if(method == NULL || method->type != tp_function) return false;
+    Function* fn = py_touserdata(method);
+    const FuncDecl* decl = fn->decl;
+    if(fn->cfunc != NULL || decl == NULL || decl->type != FuncType_SIMPLE ||
+       decl->args.length != 3 || decl->regcode_state != REGCODE_READY) return false;
+    const RegCode* rc = decl->regcode;
+    const RegBytecode* words = rc->code.data;
+    int start = 0, field_pc;
+    if(!store && rc->code.length == 7) {
+        /* if obj is None: return self; return obj._field */
+        if(outer->type == tp_NoneType || RBC_OP(words[0]) != RBC_LOAD_NONE ||
+           RBC_OP(words[1]) != RBC_IS || RBC_B(words[1]) != 1 ||
+           RBC_C(words[1]) != RBC_A(words[0]) ||
+           RBC_OP(words[2]) != RBC_JUMP_IF_FALSE || RBC_A(words[2]) != RBC_A(words[1]) ||
+           RBC_SBX(words[2]) != 2 || RBC_OP(words[3]) != RBC_RETURN || RBC_A(words[3]) != 0)
+            return false;
+        start = 4;
+    }
+    if(store) {
+        if(rc->code.length != 4 || RBC_OP(words[0]) != RBC_MOVE || RBC_B(words[0]) != 2 ||
+           RBC_OP(words[1]) != RBC_MOVE || RBC_B(words[1]) != 1 ||
+           RBC_A(words[1]) != RBC_A(words[0]) + 1u ||
+           (RBC_OP(words[2]) != RBC_STORE_ATTR && RBC_OP(words[2]) != RBC_STORE_ATTR_IC) ||
+           RBC_A(words[2]) != RBC_A(words[0]) || RBC_OP(words[3]) != RBC_RETURN_NONE)
+            return false;
+        field_pc = 2;
+    } else {
+        if(rc->code.length != start + 3 || RBC_OP(words[start]) != RBC_MOVE || RBC_B(words[start]) != 1 ||
+           (RBC_OP(words[start + 1]) != RBC_LOAD_ATTR && RBC_OP(words[start + 1]) != RBC_LOAD_ATTR_IC) ||
+           RBC_A(words[start + 1]) != RBC_A(words[start]) ||
+           RBC_OP(words[start + 2]) != RBC_RETURN || RBC_A(words[start + 2]) != RBC_A(words[start]))
+            return false;
+        field_pc = start + 1;
+    }
+    const uint16_t index = site_cache_index(rc, field_pc);
+    if(index == REG_IC_NONE || index >= (uint32_t)rc->inline_caches.length) return false;
+    const RegInlineCache* field = c11__at(RegInlineCache, &rc->inline_caches, index);
+    if(field->kind != (store ? REG_IC_KIND_STORE_ATTR : REG_IC_KIND_ATTR) ||
+       field->variant != (store ? REG_STORE_ATTR_CACHE_SLOT : REG_ATTR_CACHE_SHAPE_SLOT) ||
+       field->version0 != version || field->type != outer->type ||
+       RBC_BX(words[field_pc]) >= decl->code.names.length) return false;
+    const py_Name name = c11__getitem(py_Name, &decl->code.names, RBC_BX(words[field_pc]));
+    if(!inline_shape_slot_valid(field->type, field->guard0, name, (int)field->index0) ||
+       (store && pk_typeinfo(field->type)->setattribute != NULL)) return false;
+    if(!store && outer->variant == REG_ATTR_CACHE_DESCRIPTOR) {
+        const py_Name public_name = c11__getitem(py_Name, &out->target->source->names, RBC_BX(inst));
+        if(Shape__lookup((const Shape*)field->guard0, public_name) >= 0) return false;
+    }
+
+    struct sljit_compiler* c = out->compiler;
+    const unsigned a = RBC_A(inst), object = a + (store ? 1u : 0u);
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
+                              SLJIT_IMM, (sljit_sw)version), pc);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, type)));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, field->type), pc);
+    /* Preserve call safepoints, tracing, watchdogs and recursion/stack limits. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), offsetof(VM, trace_info.func), SLJIT_IMM, 0), pc);
+#if PK_ENABLE_WATCHDOG
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), offsetof(VM, watchdog_info.max_reset_time),
+                              SLJIT_IMM, 0), pc);
+#endif
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_counter));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0,
+                              SLJIT_MEM1(SLJIT_R0), offsetof(VM, heap.gc_threshold)), pc);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, recursion_depth));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
+                   (out->code->nregs + 2u + rc->nregs) * sizeof(py_TValue));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
+                              SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)), pc);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, is_ptr)));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, _obj)));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, slots));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, flex));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), offsetof(ShapeStorage, shape),
+                              SLJIT_IMM, (sljit_sw)field->guard0), pc);
+    const sljit_sw offset = offsetof(ShapeStorage, values) + field->index0 * sizeof(py_TValue);
+    if(store) {
+        emit_write_barrier_for(c, SLJIT_R2, SLJIT_R0, a);
+        emit_store_value(c, SLJIT_R1, offset, a);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), offset + offsetof(py_TValue, type));
+        ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil), pc);
+        emit_load_value(c, a, SLJIT_R1, offset);
+    }
+    jit_trace(NULL, "inlined descriptor %s at pc=%d", store ? "setter" : "getter", pc);
+    return true;
+}
+
+/* LOAD_ATTR[_IC] A, Bx (in place): instance slot or cached descriptor call. */
 static void emit_load_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    if(descriptor_attr_site(out->code, pc, false)) {
+        if(!emit_descriptor_field(out, inst, pc, false)) emit_helper_call(out, pc);
+        return;
+    }
     struct sljit_compiler* c = out->compiler;
     const unsigned a = RBC_A(inst);
     const sljit_sw values = (sljit_sw)offsetof(ShapeStorage, values);
@@ -9312,6 +9436,10 @@ static void emit_load_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
 
 /* STORE_ATTR[_IC] A, Bx: R[A + 1].name = R[A]; mirrors reg_store_attr_cache_apply(). */
 static void emit_store_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    if(descriptor_attr_site(out->code, pc, true)) {
+        if(!emit_descriptor_field(out, inst, pc, true)) emit_helper_call(out, pc);
+        return;
+    }
     struct sljit_compiler* c = out->compiler;
     const unsigned a = RBC_A(inst);
     emit_cache_entry(out, pc, REG_IC_KIND_STORE_ATTR);
@@ -9908,7 +10036,7 @@ typedef struct TinyInlineEnv {
     uint8_t loop_count; /* loops being expanded, outermost first */
     TinyInlineLoop loops[TINYJIT_INLINE_LOOPS];
     uint8_t next_id;
-    uint8_t gprs;
+    uint32_t gpr_mask;
     uint8_t fprs;
     uint16_t stack;
     uint16_t frame_regs;  /* registers of the nested frames being expanded */
@@ -10062,9 +10190,12 @@ static bool iv_new(TinyInlineCtx* x, TinyInlineEnv* env, TinyIvKind kind, TinyIv
     switch(kind) {
         case IV_I64:
         case IV_BOOL:
-            if(env->gprs < TINYJIT_INLINE_GPRS) {
-                v->loc = SLJIT_R(2 + env->gprs++);
-                return true;
+            for(unsigned i = 0; i < TINYJIT_INLINE_GPRS; i++) {
+                if((env->gpr_mask & (1u << i)) == 0) {
+                    env->gpr_mask |= 1u << i;
+                    v->loc = SLJIT_R(2 + i);
+                    return true;
+                }
             }
             return iv_stack(x, env, 8, v);
         case IV_F64:
@@ -10710,7 +10841,7 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
     py_TypeInfo* ti = pk_typeinfo(type);
     if(ti == NULL || ti->getattribute != NULL) return false;
     py_Ref cls_var = pk_tpfindname(ti, name);
-    return cls_var == NULL || cls_var->type != tp_property; /* data descriptors win */
+    return !pk_is_data_descriptor(cls_var); /* data descriptors win */
 }
 
 /* Candidate type and shape of an instance when its site cache says nothing:
@@ -10887,7 +11018,7 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
         return inline_reject(x, "no valid instance slot for the attribute write");
     py_TypeInfo* ti = pk_typeinfo(type);
     py_Ref cls_var = ti != NULL ? pk_tpfindname(ti, name) : NULL;
-    if(ti == NULL || ti->setattribute != NULL || (cls_var != NULL && cls_var->type == tp_property))
+    if(ti == NULL || ti->setattribute != NULL || pk_is_data_descriptor(cls_var))
         return inline_reject(x, "attribute writes are customized");
     if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     if(env->effects) {
@@ -12231,8 +12362,43 @@ static int inline_pop_frame(TinyInlineEnv* env, const TinyIv* v) {
     return frame->return_pc;
 }
 
+/* Reuse registers between instructions, retaining every alias that can still
+ * be read or reconstructed (including pending writes and loop backedges).
+ * Within an instruction iv_new reserves temporaries until the next boundary. */
+static uint32_t inline_gpr_bit(const TinyIv* v) {
+    if((v->kind != IV_I64 && v->kind != IV_BOOL) || (v->loc & SLJIT_MEM)) return 0;
+    for(unsigned i = 0; i < TINYJIT_INLINE_GPRS; i++)
+        if(v->loc == SLJIT_R(2 + i)) return 1u << i;
+    return 0;
+}
+
+static void inline_reclaim_gprs(TinyInlineEnv* env) {
+    uint32_t live = 0;
+    for(unsigned i = 0; i < TINYJIT_INLINE_REGS; i++) live |= inline_gpr_bit(&env->regs[i]);
+    for(unsigned d = 0; d < env->depth; d++)
+        for(unsigned i = 0; i < TINYJIT_INLINE_REGS; i++) live |= inline_gpr_bit(&env->frames[d].regs[i]);
+    for(unsigned i = 0; i < env->field_count; i++) live |= inline_gpr_bit(&env->fields[i].value);
+    for(unsigned i = 0; i < env->store_count; i++) {
+        live |= inline_gpr_bit(&env->stores[i].target);
+        live |= inline_gpr_bit(&env->stores[i].index);
+        live |= inline_gpr_bit(&env->stores[i].value);
+    }
+    for(unsigned i = 0; i < env->object_count; i++) {
+        live |= inline_gpr_bit(&env->objects[i].a);
+        live |= inline_gpr_bit(&env->objects[i].b);
+        live |= inline_gpr_bit(&env->objects[i].c);
+    }
+    for(unsigned i = 0; i < env->loop_count; i++) {
+        live |= inline_gpr_bit(&env->loops[i].counter);
+        for(unsigned r = 0; r < TINYJIT_INLINE_REGS; r++)
+            if(env->loops[i].carried[r]) live |= inline_gpr_bit(&env->loops[i].regs[r]);
+    }
+    env->gpr_mask = live;
+}
+
 static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned depth) {
     for(;;) {
+        inline_reclaim_gprs(env);
         RegCode* rc = env->rc;
         if(pc < 0 || pc >= rc->code.length) return inline_reject(x, "falls off the end of the body");
         if(++x->visits > TINYJIT_INLINE_VISITS) return inline_reject(x, "body too large");

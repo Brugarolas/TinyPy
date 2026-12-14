@@ -188,18 +188,120 @@ bool py_repr(py_Ref val) { return pk_callmagic(__repr__, 1, val); }
 
 bool py_len(py_Ref val) { return pk_callmagic(__len__, 1, val); }
 
+/* Root every argument before invoking Python. Resolve special methods on the
+ * descriptor's type, never on its instance dictionary. */
+static bool call_descr_get(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref owner);
+
+bool pk_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra) {
+    if(method->type == tp_function || method->type == tp_nativefunc) {
+        py_push(method);
+        py_push(descriptor);
+    } else if(method->type == tp_staticmethod) {
+        py_push(py_getslot(method, 0));
+        py_pushnil();
+    } else if(method->type == tp_classmethod) {
+        py_push(py_getslot(method, 0));
+        py_push(py_tpobject(descriptor->type));
+    } else {
+        py_Ref getter = pk_descrtype(method)->descr_get;
+        if(getter != NULL) {
+            /* A descriptor may itself supply the __set__/__delete__ method.
+             * Keep the operation's arguments rooted across this binding. */
+            py_StackRef args = py_peek(0);
+            py_push(instance);
+            if(extra != NULL) py_push(extra);
+            bool ok = call_descr_get(getter, method, descriptor, py_tpobject(descriptor->type));
+            if(ok) {
+                py_push(py_retval());
+                py_pushnil();
+                py_push(args);
+                if(extra != NULL) py_push(args + 1);
+                ok = py_vectorcall(extra != NULL ? 2 : 1, 0);
+            }
+            py_shrink(extra != NULL ? 2 : 1);
+            return ok;
+        }
+        py_push(method);
+        py_pushnil();
+    }
+    py_push(instance);
+    if(extra != NULL) py_push(extra);
+    return py_vectorcall(extra != NULL ? 2 : 1, 0);
+}
+
+static bool call_descr_get(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref owner) {
+    /* __get__ is called as type(descriptor).__get__(descriptor, obj, owner).
+     * Unlike the setter, its slot does not bind the method to descriptor. */
+    py_push(method->type == tp_staticmethod ? py_getslot(method, 0) : method);
+    py_pushnil();
+    py_push(descriptor);
+    py_push(instance);
+    py_push(owner);
+    return py_vectorcall(3, 0);
+}
+
+bool pk_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name) {
+    /* Public callers may pass py_retval(), which the getter overwrites. */
+    py_TValue receiver_copy = *receiver;
+    receiver = &receiver_copy;
+    py_Ref instance = class_access ? py_None() : receiver;
+    py_Ref owner = class_access ? receiver : py_tpobject(receiver->type);
+    if(call_descr_get(method, descriptor, instance, owner)) return true;
+    /* A descriptor's AttributeError can be handled by the receiver's __getattr__. */
+    py_Ref fallback = py_tpfindmagic(receiver->type, __getattr__);
+    if(fallback == NULL || !py_matchexc(tp_AttributeError)) return false;
+    py_clearexc(NULL);
+    py_push(fallback);
+    py_push(receiver);
+    py_push(py_name2ref(name));
+    return py_vectorcall(1, 0);
+}
+
+static bool super_getattr(py_Ref self, py_Name name) {
+    py_Type start = *(py_Type*)py_touserdata(self);
+    py_Ref instance = py_getslot(self, 0);
+    py_Ref owner = py_tpobject(instance->type);
+    py_Ref attr = pk_tpfindname(pk_typeinfo(start), name);
+    if(attr == NULL) return AttributeError(self, name);
+    if(attr->type == tp_property) return py_call(py_getslot(attr, 0), 1, instance);
+    py_Ref getter = pk_descrtype(attr)->descr_get;
+    if(getter != NULL) return call_descr_get(getter, attr, instance, owner);
+    switch(attr->type) {
+        case tp_function:
+        case tp_nativefunc:
+            if(name == __new__) break;
+            py_newboundmethod(py_retval(), instance, attr);
+            return true;
+        case tp_staticmethod:
+            py_assign(py_retval(), py_getslot(attr, 0));
+            return true;
+        case tp_classmethod:
+            py_newboundmethod(py_retval(), owner, py_getslot(attr, 0));
+            return true;
+        default: break;
+    }
+    py_assign(py_retval(), attr);
+    return true;
+}
+
 bool py_getattr(py_Ref self, py_Name name) {
+    if(self->type == tp_super) return super_getattr(self, name);
     // https://docs.python.org/3/howto/descriptor.html#invocation-from-an-instance
     py_TypeInfo* ti = pk_typeinfo(self->type);
     if(ti->getattribute) return ti->getattribute(self, name);
 
     py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref descr_get = NULL;
     if(cls_var) {
         // handle descriptor
         if(py_istype(cls_var, tp_property)) {
             py_Ref getter = py_getslot(cls_var, 0);
             return py_call(getter, 1, self);
         }
+        py_TypeInfo* dt = pk_descrtype(cls_var);
+        descr_get = dt->descr_get;
+        if(descr_get != NULL && (dt->descr_set != NULL || dt->descr_delete != NULL))
+            return pk_descriptor_get(descr_get, cls_var, self, false, name);
     }
     // handle instance __dict__
     if(self->is_ptr && PyObject__has_namespace(self->_obj)) {
@@ -216,11 +318,16 @@ bool py_getattr(py_Ref self, py_Name name) {
             if(res) {
                 if(py_istype(res, tp_staticmethod)) {
                     res = py_getslot(res, 0);
+                    py_assign(py_retval(), res);
+                    return true;
                 } else if(py_istype(res, tp_classmethod)) {
                     res = py_getslot(res, 0);
                     py_newboundmethod(py_retval(), self, res);
                     return true;
                 }
+                py_Ref getter = pk_descrtype(res)->descr_get;
+                if(getter != NULL)
+                    return pk_descriptor_get(getter, res, self, true, name);
                 py_assign(py_retval(), res);
                 return true;
             }
@@ -228,6 +335,8 @@ bool py_getattr(py_Ref self, py_Name name) {
     }
 
     if(cls_var) {
+        if(descr_get != NULL)
+            return pk_descriptor_get(descr_get, cls_var, self, false, name);
         // bound method is non-data descriptor
         switch(cls_var->type) {
             case tp_function: {
@@ -300,6 +409,10 @@ bool py_setattr(py_Ref self, py_Name name, py_Ref val) {
                 return TypeError("readonly attribute: '%n'", name);
             }
         }
+        py_TypeInfo* dt = pk_descrtype(cls_var);
+        if(dt->descr_set != NULL)
+            return pk_call_descriptor(dt->descr_set, cls_var, self, val);
+        if(dt->descr_delete != NULL) return AttributeError(cls_var, __set__);
     }
 
     // handle instance __dict__
@@ -314,6 +427,13 @@ bool py_setattr(py_Ref self, py_Name name, py_Ref val) {
 bool py_delattr(py_Ref self, py_Name name) {
     py_TypeInfo* ti = pk_typeinfo(self->type);
     if(ti->delattribute) return ti->delattribute(self, name);
+
+    py_Ref cls_var = pk_tpfindname(ti, name);
+    if(cls_var != NULL && pk_is_data_descriptor(cls_var)) {
+        py_Ref deleter = pk_descrtype(cls_var)->descr_delete;
+        if(deleter == NULL) return AttributeError(cls_var, __delete__);
+        return pk_call_descriptor(deleter, cls_var, self, NULL);
+    }
 
     if(self->is_ptr && PyObject__has_namespace(self->_obj)) {
         if(py_deldict(self, name)) return true;

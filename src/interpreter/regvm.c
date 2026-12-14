@@ -647,10 +647,14 @@ static bool reg_attr_cache_fill(VM* self,
     uint8_t variant = REG_ATTR_CACHE_NONE;
     ShapeStorage* shaped = NULL;
     int shaped_slot = -1;
+    py_TypeInfo* dt = cls_var != NULL ? pk_descrtype(cls_var) : NULL;
 
     /* Data descriptors still win over instance storage. */
     if(cls_var != NULL && cls_var->type == tp_property) {
         variant = REG_ATTR_CACHE_PROPERTY;
+    } else if(dt != NULL && dt->descr_get != NULL &&
+              (dt->descr_set != NULL || dt->descr_delete != NULL)) {
+        variant = REG_ATTR_CACHE_DATA_DESCRIPTOR;
     } else {
         if(object->is_ptr && object->_obj->slots == PK_OBJ_SHAPED_SLOTS) {
             shaped = ShapeObject__storage(object->_obj);
@@ -661,12 +665,16 @@ static bool reg_attr_cache_fill(VM* self,
         }
 
         if(variant == REG_ATTR_CACHE_NONE && cls_var != NULL) {
-            switch(cls_var->type) {
-                case tp_function: variant = REG_ATTR_CACHE_FUNCTION; break;
-                case tp_nativefunc: variant = REG_ATTR_CACHE_NATIVE_FUNCTION; break;
-                case tp_staticmethod: variant = REG_ATTR_CACHE_STATICMETHOD; break;
-                case tp_classmethod: variant = REG_ATTR_CACHE_CLASSMETHOD; break;
-                default: variant = REG_ATTR_CACHE_CLASS_VALUE; break;
+            if(dt->descr_get != NULL) {
+                variant = REG_ATTR_CACHE_DESCRIPTOR;
+            } else {
+                switch(cls_var->type) {
+                    case tp_function: variant = REG_ATTR_CACHE_FUNCTION; break;
+                    case tp_nativefunc: variant = REG_ATTR_CACHE_NATIVE_FUNCTION; break;
+                    case tp_staticmethod: variant = REG_ATTR_CACHE_STATICMETHOD; break;
+                    case tp_classmethod: variant = REG_ATTR_CACHE_CLASSMETHOD; break;
+                    default: variant = REG_ATTR_CACHE_CLASS_VALUE; break;
+                }
             }
         } else if(variant == REG_ATTR_CACHE_NONE && object->is_ptr && object->_obj->slots == -1) {
             variant = REG_ATTR_CACHE_INSTANCE_FIRST;
@@ -681,6 +689,8 @@ static bool reg_attr_cache_fill(VM* self,
     cache->type = object->type;
     cache->version0 = self->type_version;
     cache->slot = cls_var;
+    if(variant == REG_ATTR_CACHE_DESCRIPTOR || variant == REG_ATTR_CACHE_DATA_DESCRIPTOR)
+        cache->guard1 = (uintptr_t)dt->descr_get;
     if(variant == REG_ATTR_CACHE_SHAPE_SLOT) {
         cache->guard0 = (uintptr_t)ShapeStorage__shape(shaped);
         cache->index0 = (uint32_t)shaped_slot;
@@ -708,7 +718,6 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
         *out = self->last_retval;
         return 1;
     }
-
     if(cache->variant == REG_ATTR_CACHE_SHAPE_SLOT) {
         if(!object->is_ptr || object->_obj->slots != PK_OBJ_SHAPED_SLOTS) return 0;
         ShapeStorage* shaped = ShapeObject__storage(object->_obj);
@@ -716,6 +725,12 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
         py_Ref value = ShapeStorage__slot(shaped, (uint16_t)cache->index0);
         if(value == NULL || py_isnil(value)) return 0;
         *out = *value;
+        return 1;
+    }
+
+    if(cache->variant == REG_ATTR_CACHE_DATA_DESCRIPTOR) {
+        if(!pk_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
+        *out = self->last_retval;
         return 1;
     }
 
@@ -728,6 +743,10 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
     }
 
     switch(cache->variant) {
+        case REG_ATTR_CACHE_DESCRIPTOR:
+            if(!pk_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
+            *out = self->last_retval;
+            return 1;
         case REG_ATTR_CACHE_FUNCTION:
         case REG_ATTR_CACHE_NATIVE_FUNCTION:
             py_newboundmethod(out, object, cache->slot);
@@ -750,19 +769,33 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
  * STORE_ATTR inline cache over shapes. Filled after a successful generic store
  * from the shape observed before and after it: an unchanged shape is a plain
  * slot store, a one-step child is a transition. Types with setattr hooks or a
- * data descriptor (property) of that name are never cached; type_version
- * guards both facts.
+ * data descriptor of that name never use the slot/transition variants;
+ * general descriptor setters cache their method instead. type_version guards
+ * both the receiver's class and the descriptor's class/MRO.
  */
 static bool reg_store_attr_cache_fill(VM* self,
                                       py_Ref object,
                                       py_Name name,
                                       Shape* before,
                                       RegInlineCache* cache) {
-    if(before == NULL || !object->is_ptr || object->_obj->slots != PK_OBJ_SHAPED_SLOTS) return false;
+    if(object->type == tp_type || object->type == tp_super) return false;
     py_TypeInfo* ti = pk_typeinfo(object->type);
     if(ti->setattribute != NULL) return false;
     py_Ref cls_var = pk_tpfindname(ti, name);
     if(cls_var != NULL && cls_var->type == tp_property) return false;
+    if(pk_is_data_descriptor(cls_var)) {
+        py_Ref setter = pk_descrtype(cls_var)->descr_set;
+        if(setter == NULL) return false;
+        memset(cache, 0, sizeof(*cache));
+        cache->kind = REG_IC_KIND_STORE_ATTR;
+        cache->variant = REG_STORE_ATTR_CACHE_DESCRIPTOR;
+        cache->type = object->type;
+        cache->version0 = self->type_version;
+        cache->slot = cls_var;
+        cache->guard1 = (uintptr_t)setter;
+        return true;
+    }
+    if(before == NULL || !object->is_ptr || object->_obj->slots != PK_OBJ_SHAPED_SLOTS) return false;
 
     Shape* after = ShapeStorage__shape(ShapeObject__storage(object->_obj));
     uint8_t variant;
@@ -2324,6 +2357,13 @@ static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc
             site->misses = 0;
             return true;
         }
+        if(cache != NULL && cache->variant == REG_STORE_ATTR_CACHE_DESCRIPTOR &&
+           cache->kind == REG_IC_KIND_STORE_ATTR && object->type == cache->type &&
+           self->type_version == cache->version0) {
+            frame->ip = source_ip;
+            site->misses = 0;
+            return pk_call_descriptor((py_Ref)cache->guard1, cache->slot, object, &R[A]);
+        }
         (void)reg_specialization_miss(rc, here, RBC_STORE_ATTR);
     }
     frame->ip = source_ip;
@@ -2331,7 +2371,7 @@ static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc
                         ? ShapeStorage__shape(ShapeObject__storage(object->_obj))
                         : NULL;
     if(!py_setattr(object, name, &R[A])) return false;
-    if(before != NULL && reg_observe(site, (uint32_t)(uintptr_t)before)) {
+    if(reg_observe(site, (uint32_t)(uint16_t)object->type)) {
         RegInlineCache* cache = reg_cache_alloc(rc, site, REG_IC_KIND_STORE_ATTR);
         if(cache != NULL && reg_store_attr_cache_fill(self, object, name, before, cache)) {
             reg_mark_quickened(rc, here, RBC_STORE_ATTR_IC);
