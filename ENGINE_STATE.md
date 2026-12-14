@@ -1,5 +1,52 @@
 # TinyPy lightweight tracing-region JIT
 
+## Primes: container allocation and native iteration (2026-12-14)
+
+`benchmarks/primes.py` is unchanged, including its result assertions. On
+Windows x64, MinGW release/mimalloc/JIT without LTO or PGO, 21 alternating
+measured process launches after two warmups per binary give internal benchmark
+medians of **552.885 -> 457.557 ms**: **17.24% less time (1.21x)**. An earlier
+independent 21-run comparison gave 549.377 -> 454.262 ms. These are local
+before/after measurements with the same build configuration, not comparisons
+against older measurements on other machines or with PGO enabled.
+
+- List repetition reserves its final buffer once. A one-element source uses
+  a direct fill; other sources copy by doubling the initialized prefix, including
+  a partial final copy. This preserves shallow references and avoids millions
+  of extend calls and repeated reallocations. The sieve's initial boolean list
+  takes about 35 ms instead of 100 ms. Counts stay 64-bit until bounds checks;
+  nonempty repetitions exceeding vector/addressable limits raise `ValueError`
+  instead of truncating the count or overflowing the allocation size.
+- Empty dictionaries share an immutable index table and have no entries buffer
+  until the first insertion. Empty copies use the same representation. This
+  removes unused allocations from the many leaf nodes in the prime prefix tree.
+  Lookups retain the normal capacity and sentinels. Clear, destruction, copying
+  and empty iteration account for shared indices and a null entries buffer.
+- Native `FOR_STR` handles ASCII characters directly for exact string iterators,
+  including inline/heap strings and embedded NUL. It updates the byte index and
+  produces an inline character without a VM call. Multibyte UTF-8 and changed
+  iterator types retain the existing helper with an unchanged index.
+- The call inliner recognizes a list read followed by a profiled boolean `not`.
+  It guards the item type and reads the boolean directly instead of copying a
+  boxed value and dispatching truthiness. Guard failure preserves ordinary
+  truth methods and exceptions, including resumption after prior loop writes.
+  Eleven alternating measurements isolated a sieve-loop improvement from
+  206.18 to 199.23 ms with this specialization.
+
+All **181 Python tests** pass with release JIT, release without JIT and debug
+JIT; all **40 benchmarks** and the MIR/frontend tests pass. The three new
+regression tests cover allocation/reference semantics, string iteration and
+boolean-item guards, and pass with GC stress, verification and evacuation
+forced. The changed C sources cross-compile for Linux ARM64 and macOS ARM64;
+runtime validation was on Windows. Eleven-run controls found no material
+regressions in dict_0, dict_1, inline_builtins, loop_4, sequence_iteration or
+descriptors. A small simple process-time increase did not reproduce with its
+work timed internally (31 alternating runs: 8.037 -> 7.909 ms).
+
+Local evidence: `tmp/perf/primes-results.json`, `primes-simple-control.json`,
+`primes-bool-trace.txt`, `primes-mir-tests.txt`, and the saved before/after
+binaries and temporary phase-instrumented copies under `tmp/perf`.
+
 ## General descriptors and native forwarding accessors (2026-12-14)
 
 Attribute lookup/store now supports user-defined `__get__` and `__set__`, along

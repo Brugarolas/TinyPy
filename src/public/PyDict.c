@@ -18,6 +18,15 @@
  */
 #define Dict__step(x) (((x) + 1) & mask)
 #define Dict__INITIAL_CAPACITY 16
+/* Empty dictionaries share a read-only index table and allocate entries only
+ * on insertion. Keep the usual capacity/sentinels so all lookup paths work
+ * without an extra empty-dictionary branch. */
+static const uint16_t Dict__empty_indices[Dict__INITIAL_CAPACITY] = {
+    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
+    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
+    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
+    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
+};
 #define Dict__LARGE_CAPACITY (UINT32_C(1) << 18)
 #define Dict__MAX_RESERVE_CAPACITY (UINT32_C(1) << 21)
 
@@ -61,17 +70,19 @@ static void Dict__alloc_indices(Dict* self, uint32_t capacity) {
     if(!Dict__try_alloc_indices(self, capacity)) c11__abort("dict index allocation failed");
 }
 
-static void Dict__ctor(Dict* self, uint32_t capacity, int entries_capacity) {
+static void Dict__ctor(Dict* self) {
     self->length = 0;
-    Dict__alloc_indices(self, capacity);
+    self->capacity = Dict__INITIAL_CAPACITY;
+    self->index_is_short = true;
+    self->null_index_value = UINT16_MAX;
+    self->indices = (void*)Dict__empty_indices;
     c11_vector__ctor(&self->entries, sizeof(DictEntry));
-    c11_vector__reserve(&self->entries, entries_capacity);
 }
 
 static void Dict__dtor(Dict* self) {
     self->length = 0;
     self->capacity = 0;
-    py_free(self->indices);
+    if(self->indices != Dict__empty_indices) py_free(self->indices);
     c11_vector__dtor(&self->entries);
 }
 
@@ -214,7 +225,7 @@ bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
 static void Dict__clear(Dict* self) {
     size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
                                                : self->capacity * sizeof(uint32_t);
-    memset(self->indices, -1, indices_size);
+    if(self->indices != Dict__empty_indices) memset(self->indices, -1, indices_size);
     c11_vector__clear(&self->entries);
     self->length = 0;
 }
@@ -241,7 +252,7 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
         memset(self->indices, -1, (size_t)new_capacity *
                (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t)));
     } else {
-        py_free(self->indices);
+        if(self->indices != Dict__empty_indices) py_free(self->indices);
         if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
             new_capacity *= 2;
         } else {
@@ -269,6 +280,7 @@ static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* 
         return;
     }
     // insert new entry
+    if(self->indices == Dict__empty_indices) Dict__alloc_indices(self, Dict__INITIAL_CAPACITY);
     DictEntry* new_entry = c11_vector__emplace(&self->entries);
     new_entry->hash = hash;
     new_entry->key = *key;
@@ -372,7 +384,8 @@ static void DictIterator__ctor(DictIterator* self, Dict* dict, int mode) {
     self->dict = dict;
     self->dict_backup = *dict;  // backup the dict
     self->curr = dict->entries.data;
-    self->end = self->curr + dict->entries.length;
+    self->end = self->curr;
+    if(dict->entries.length != 0) self->end += dict->entries.length;
     self->mode = mode;
 }
 
@@ -394,13 +407,13 @@ static bool dict__new__(int argc, py_Ref argv) {
     py_Type cls = py_totype(argv);
     int slots = cls == tp_dict ? 0 : -1;
     Dict* ud = py_newobject(py_retval(), cls, slots, sizeof(Dict));
-    Dict__ctor(ud, Dict__INITIAL_CAPACITY, 4);
+    Dict__ctor(ud);
     return true;
 }
 
 void py_newdict(py_OutRef out) {
     Dict* ud = py_newobject(out, tp_dict, 0, sizeof(Dict));
-    Dict__ctor(ud, Dict__INITIAL_CAPACITY, 4);
+    Dict__ctor(ud);
 }
 
 static bool dict__init__(int argc, py_Ref argv) {
@@ -562,6 +575,10 @@ static bool dict_copy(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
     Dict* new_dict = py_newobject(py_retval(), tp_dict, 0, sizeof(Dict));
+    if(self->length == 0) {
+        Dict__ctor(new_dict);
+        return true;
+    }
     new_dict->length = self->length;
     new_dict->capacity = self->capacity;
     new_dict->null_index_value = self->null_index_value;

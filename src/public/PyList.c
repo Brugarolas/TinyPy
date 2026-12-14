@@ -5,6 +5,7 @@
 #include "tinypy/interpreter/types.h"
 #include "tinypy/objects/iterator.h"
 #include "tinypy/common/sstream.h"
+#include <limits.h>
 
 void py_newlist(py_OutRef out) {
     List* ud = py_newobject(out, tp_list, 0, sizeof(List));
@@ -222,13 +223,34 @@ static bool list__mul__(int argc, py_Ref argv) {
     py_Ref _0 = py_arg(0);
     py_Ref _1 = py_arg(1);
     if(py_istype(_1, tp_int)) {
-        int n = py_toint(_1);
+        py_i64 n = py_toint(_1);
         py_newlist(py_retval());
         List* list = py_touserdata(py_retval());
         List* list_0 = py_touserdata(_0);
-        for(int i = 0; i < n; i++) {
-            c11_vector__extend(list, list_0->data, list_0->length);
+        if(n <= 0 || list_0->length == 0) return true;
+        if(n > INT_MAX / list_0->length ||
+           (uint64_t)n > SIZE_MAX / sizeof(py_TValue) / (unsigned)list_0->length)
+            return ValueError("repeated list is too long");
+        const int length = (int)n * list_0->length;
+        c11_vector__reserve(list, length);
+        /* Reserve once and double the initialized prefix. This preserves
+         * shallow references without a call/growth check for every repeat.
+         * Raw buffer allocation/copying cannot execute Python or collect. */
+        py_TValue* data = list->data;
+        if(list_0->length == 1) {
+            const py_TValue value = *(py_TValue*)list_0->data;
+            for(int i = 0; i < length; i++) data[i] = value;
+            list->length = length;
+            return true;
         }
+        int copied = list_0->length;
+        memcpy(data, list_0->data, (size_t)copied * sizeof(py_TValue));
+        while(copied < length) {
+            const int chunk = copied < length - copied ? copied : length - copied;
+            memcpy(data + copied, data, (size_t)chunk * sizeof(py_TValue));
+            copied += chunk;
+        }
+        list->length = length;
     } else {
         py_newnotimplemented(py_retval());
     }

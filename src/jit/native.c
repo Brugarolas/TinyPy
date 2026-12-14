@@ -12612,7 +12612,33 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 }
                 if(forwarded) break;
                 TinyIv item;
-                if(!inline_list_item(x, env, &list, &index, false) || !iv_new(x, env, IV_TVAL, &item)) return false;
+                /* A profiled boolean toggle needs only one byte and a type
+                 * guard, rather than a boxed copy followed by truth dispatch. */
+                bool boolean = false;
+                if(pc + 1 < rc->code.length) {
+                    const RegBytecode next = c11__getitem(RegBytecode, &rc->code, pc + 1);
+                    const RegProfileSite* site = RegProfile__site(rc, pc + 1);
+                    uint32_t pair = 0;
+                    boolean = RBC_OP(next) == RBC_NOT && RBC_B(next) == a && site != NULL &&
+                              RegProfile__type_pair_confidence_16(&site->types, &pair) >= 0xC000u &&
+                              (py_Type)(pair & 0xFFFFu) == tp_bool;
+                }
+                if(!inline_list_item(x, env, &list, &index, false) ||
+                   !iv_new(x, env, boolean ? IV_BOOL : IV_TVAL, &item)) return false;
+                if(boolean) {
+                    struct sljit_jump* wrong_type = NULL;
+                    if(IEMIT(x)) {
+                        struct sljit_compiler* c = x->out->compiler;
+                        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(py_TValue, type));
+                        wrong_type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_bool);
+                    }
+                    if(!inline_guard(x, env, wrong_type)) return false;
+                    if(IEMIT(x))
+                        sljit_emit_op1(x->out->compiler, SLJIT_MOV_U8, item.loc, item.locw,
+                                       SLJIT_MEM1(SLJIT_R0), offsetof(py_TValue, _bool));
+                    env->regs[a] = item;
+                    break;
+                }
                 if(IEMIT(x)) {
                     struct sljit_compiler* c = x->out->compiler;
                     for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
@@ -13085,6 +13111,68 @@ static void emit_sequence_iteration(TinyJitEmitter* out, RegBytecode inst, int p
     }
     sljit_set_label(wrong_type, slow);
     sljit_set_label(wrong_slots, slow);
+    emit_iter_helper(out, inst, pc);
+    struct sljit_label* after = sljit_emit_label(c);
+    if(after == NULL) { out->failed = true; return; }
+    sljit_set_label(done, after);
+}
+
+/* ASCII characters fit in a TValue: advance an exact string iterator without
+ * a VM call or allocation. The UTF-8 helper handles multibyte characters and
+ * a changed iterator type, with the original index still intact. */
+static void emit_string_iteration(TinyJitEmitter* out, RegBytecode inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned a = RBC_A(inst);
+    const sljit_sw slot = offsetof(PyObject, flex);
+    const sljit_sw index = slot + sizeof(py_TValue);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(a, offsetof(py_TValue, type)));
+    struct sljit_jump* wrong_type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
+                                                   SLJIT_IMM, tp_str_iterator);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(a, offsetof(py_TValue, _obj)));
+    struct sljit_jump* wrong_slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32,
+                                                    SLJIT_MEM1(SLJIT_R0), offsetof(PyObject, slots),
+                                                    SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), index);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0,
+                   SLJIT_IMM, slot + offsetof(py_TValue, extra));
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R0),
+                   slot + offsetof(py_TValue, is_ptr));
+    struct sljit_jump* inline_string = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), slot + offsetof(py_TValue, _obj));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM, offsetof(PyObject, flex));
+    struct sljit_label* have_string = sljit_emit_label(c);
+    if(inline_string == NULL || have_string == NULL) { out->failed = true; return; }
+    sljit_set_label(inline_string, have_string);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), offsetof(c11_string, size));
+    emit_conditionally_branch(out, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R3, 0,
+                              pc, pc + RBC_SBX(inst));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), offsetof(c11_string, data));
+    struct sljit_jump* unicode = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 128);
+    sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), index, SLJIT_R1, 0, SLJIT_IMM, 1);
+    py_TValue character = {0};
+    character.type = tp_str;
+    character.extra = 1;
+    uint64_t header;
+    memcpy(&header, &character, sizeof(header));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, 0), SLJIT_IMM, (sljit_sw)header);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, _chars)), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, _chars)), SLJIT_R3, 0);
+#else
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, _chars)), SLJIT_R3, 0);
+#endif
+    struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* slow = sljit_emit_label(c);
+    if(wrong_type == NULL || wrong_slots == NULL || unicode == NULL || done == NULL || slow == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(wrong_type, slow);
+    sljit_set_label(wrong_slots, slow);
+    sljit_set_label(unicode, slow);
     emit_iter_helper(out, inst, pc);
     struct sljit_label* after = sljit_emit_label(c);
     if(after == NULL) { out->failed = true; return; }
@@ -14359,6 +14447,7 @@ static bool emit_instructions(TinyJitEmitter* out,
                 continue;
             }
             if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) emit_sequence_iteration(out, inst, pc);
+            else if(op == RBC_FOR_STR) emit_string_iteration(out, inst, pc);
             else if(op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK) emit_dict_iter_step(out, inst, pc, false);
             else if(is_iter_helper_op(op)) emit_iter_helper(out, inst, pc);
             else if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) emit_dict_lookup(out, inst, pc);
