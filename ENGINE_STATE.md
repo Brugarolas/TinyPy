@@ -1,5 +1,20 @@
 # TinyPy lightweight tracing-region JIT
 
+## Value-based match/case (2026-12-14)
+
+TinyPy's existing `match subject: case expression:` syntax compares the subject
+with each case value in order. The subject is evaluated once, the first match
+runs, and `case _:` is an optional final fallback. Case expressions are ordinary
+expressions, including names and containers; they do not bind capture variables
+or perform structural pattern matching.
+
+The register VM now invokes `__eq__` and truth-tests its result instead of using
+`py_equal`, whose identity shortcut could incorrectly match an object against
+itself without calling its equality method. Exceptions from equality or truth
+conversion propagate normally. `tests/153_match_case.py` covers builtin values,
+evaluation order, custom/reflected equality, identical non-reflexive objects,
+truth conversion, and exceptions, including repeated calls after warmup.
+
 ## Integer division and loop inlining follow-up (2026-12-14)
 
 Four reported regressions were checked against fixed copies of optimized

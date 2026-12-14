@@ -3657,7 +3657,11 @@ reg_loop:
             }
             REG_CASE(RBC_JUMP_IF_NOT_MATCH) {
                 REG_SYNC_IP();
-                int equal = py_equal(&R[A], &R[A + 1]);
+                /* A case is a value comparison, like `if subject == candidate`.
+                 * py_equal's identity shortcut is for container membership;
+                 * here even identical objects must get to run __eq__. */
+                if(!py_eq(&R[A], &R[A + 1])) REG_FAIL();
+                int equal = py_bool(py_retval());
                 if(equal < 0) REG_FAIL();
                 bool take = !equal;
                 if(profile_enabled) RegProfile__record_branch(rc, here, take);
