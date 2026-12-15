@@ -4,11 +4,9 @@
   "description": "A tiny custom builder make in TypeScript because I hate dealing with old CMake setups",
   "main": "build/tinypy.build.ts",
   "scripts": {
-    "build:node": "node build/tinypy.build.ts",
-    "build:bun": "bun build/tinypy.build.ts",
-    "build:tinypy": "bun run build/tinypy.build.ts --release --compiler mingw --jit on",
-    "build:tinypy:lto": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on",
-    "build:tinypy:pgo": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on --pgo-train",
+    "build:tinypy:pgo:clang": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto",
+    "build:tinypy:pgo:gcc": "bun run build/tinypy.build.ts --release --lto full --compiler gcc --jit on --pgo auto",
+    "build:tinypy:pgo:win": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on --pgo auto",
     "doctor": "bun run build/tinypy.build.ts --doctor",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test build/tests/*.test.js"

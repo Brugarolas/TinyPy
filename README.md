@@ -27,7 +27,7 @@ You need:
 + NPM
 
 ```bash
-npm run build:tinypy:pgo
+npm run build:tinypy:pgo:gcc/clang/win
 ```
 
 ## Features

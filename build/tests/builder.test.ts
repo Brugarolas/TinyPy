@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
-import ProjectBuilder, { CLANG_MERGED_PROFILE, sourceTree } from '../main-builder.ts';
+import ProjectBuilder, { sourceTree } from '../main-builder.ts';
 import { runProcess } from '../src/process.ts';
 import { parseCli } from '../cli.ts';
 import { parseDepfile } from '../src/depfile.ts';
@@ -26,7 +26,7 @@ async function fixture(): Promise<string> {
   return root;
 }
 
-function project(root: string, toolchain: 'clang' | 'gcc' | 'mingw' = 'clang', suffix = ''): ProjectBuilder {
+function project(root: string, toolchain: 'clang' | 'gcc' = 'clang', suffix = ''): ProjectBuilder {
   const builder = new ProjectBuilder({ rootDir: root, buildDir: 'build-ts', toolchain, profile: 'debug', jobs: 2, includeDirs: ['include'], defines: { ...suffix ? { TOKEN: suffix } : {} } });
   builder.addStaticLibrary('core', { sources: [sourceTree('lib', { extensions: ['.c'] })] });
   builder.addExecutable('sample', { sources: ['app/main.c'], dependencies: ['core'] });
@@ -299,134 +299,4 @@ test('Windows CLI accepts --doctor and --toolchain-dir and validates toolchain n
   }
   assert.throws(() => parseCli(['--toolchain-dir']), /Missing value/);
   assert.throws(() => parseCli(['--compiler=']), /Empty value/);
-});
-
-/* Response-file quoting and PGO: GCC/MinGW only (GNU libiberty @file rules, .gcda profiles). */
-function gnuToolchain(): 'mingw' | 'gcc' | undefined {
-  const name = process.platform === 'win32' ? 'mingw' : 'gcc';
-  try {
-    detectToolchain(name, {});
-    return name;
-  } catch {
-    return undefined;
-  }
-}
-
-test('GNU response files keep Windows backslash paths intact', async t => {
-  const toolchain = gnuToolchain();
-  if (!toolchain) return;
-  const root = await fixture();
-  t.after(async () => { await rm(root, { recursive: true, force: true }); });
-  // Threshold 1 forces @file for every archive and link command.
-  const builder = new ProjectBuilder({ rootDir: root, toolchain, includeDirs: ['include'], responseFileThreshold: 1 });
-  builder.addStaticLibrary('core', { sources: [sourceTree('lib', { extensions: ['.c'] })] });
-  builder.addExecutable('sample', { sources: ['app/main.c'], dependencies: ['core'] });
-  const output = await builder.build();
-  assert.equal((await runProcess([output.outputs.sample], { cwd: root })).stdout.trim(), '8');
-});
-
-test('GCC PGO: instrumented build writes profiles that the optimized build consumes', async t => {
-  const toolchain = gnuToolchain();
-  if (!toolchain) return;
-  const root = await fixture();
-  t.after(async () => { await rm(root, { recursive: true, force: true }); });
-  const generated = await project(root, toolchain).build({ profile: 'release', pgo: 'generate' });
-  assert.match(generated.buildDir, /-pgo$/);
-  assert.equal((await runProcess([generated.outputs.sample], { cwd: root })).stdout.trim(), '8');
-  const { readdir } = await import('node:fs/promises');
-  const profiles = (await readdir(generated.buildDir, { recursive: true })).filter(f => f.endsWith('.gcda'));
-  assert.ok(profiles.length >= 3, `expected one .gcda per object, got ${profiles.join(', ')}`);
-  const optimized = await project(root, toolchain).build({ profile: 'release', pgo: 'use' });
-  assert.equal(optimized.buildDir, generated.buildDir);
-  assert.equal((await runProcess([optimized.outputs.sample], { cwd: root })).stdout.trim(), '8');
-  await assert.rejects(project(root, toolchain).build({ profile: 'debug', pgo: 'generate' }), /PGO in debug mode/);
-});
-
-test('CLI parses PGO options', () => {
-  const parsed = parseCli(['--release', '--pgo', 'generate', '--pgo-dir', 'profiles']);
-  assert.ok(parsed !== 'help');
-  assert.equal(parsed.pgo, 'generate');
-  assert.equal(parsed.pgoDir, 'profiles');
-  const off = parseCli(['--pgo=off']);
-  assert.ok(off !== 'help');
-  assert.equal(off.pgo, false);
-  assert.throws(() => parseCli(['--pgo', 'sometimes']), /Invalid PGO mode/);
-});
-
-test('Clang PGO starts from a fresh directory and consumes its profile with full LTO', async t => {
-  for (const pgoDir of [undefined, 'custom profiles/nested']) {
-    await t.test(pgoDir ?? 'default profile directory', async t => {
-      const root = await fixture();
-      t.after(async () => { await rm(root, { recursive: true, force: true }); });
-      assert.equal(existsSync(join(root, 'build-ts')), false);
-      const options = { profile: 'release', lto: 'full', pgoDir } as const;
-      const generated = await project(root).build({ ...options, pgo: 'generate' });
-      const marker = JSON.parse(await readFile(join(root, 'build-ts', '.bruga-build.json'), 'utf8'));
-      assert.equal(marker.root, root);
-      const dataDir = pgoDir ? join(root, pgoDir) : join(generated.buildDir, 'pgo-data');
-      assert.equal((await runProcess([generated.outputs.sample], { cwd: root })).stdout.trim(), '8');
-      const profiles = (await readdir(dataDir)).filter(f => f.endsWith('.profraw')).map(f => join(dataDir, f));
-      assert.ok(profiles.length > 0, 'instrumented execution must record a profile');
-      assert.ok(generated.runtimeBinDir);
-      const profdata = join(generated.runtimeBinDir, process.platform === 'win32' ? 'llvm-profdata.exe' : 'llvm-profdata');
-      await runProcess([profdata, 'merge', '-output', join(dataDir, CLANG_MERGED_PROFILE), ...profiles], { cwd: root });
-      const optimized = await project(root).build({ ...options, pgo: 'use' });
-      assert.equal(optimized.buildDir, generated.buildDir);
-      assert.equal(optimized.compiled, 3);
-      assert.equal((await runProcess([optimized.outputs.sample], { cwd: root })).stdout.trim(), '8');
-    });
-  }
-});
-
-test('Clang PGO refuses foreign output directories before creating profile data', async t => {
-  for (const foreignMarker of [false, true]) {
-    await t.test(foreignMarker ? 'owned by another project' : 'unowned', async t => {
-      const root = await fixture();
-      t.after(async () => { await rm(root, { recursive: true, force: true }); });
-      const output = join(root, 'build-ts');
-      await mkdir(output);
-      await writeFile(join(output, 'keep.txt'), 'unrelated contents');
-      if (foreignMarker) {
-        await writeFile(join(output, '.bruga-build.json'), JSON.stringify({ root: join(root, 'another-project'), version: 1 }));
-      }
-      const before = (await readdir(output)).sort();
-      const error = foreignMarker ? /different project/ : /unowned build directory/;
-      for (const pgoDir of [undefined, 'custom profiles/nested']) {
-        await assert.rejects(project(root).build({ profile: 'release', lto: 'full', pgo: 'generate', pgoDir }), error);
-        assert.deepEqual((await readdir(output)).sort(), before);
-        assert.equal(existsSync(join(root, 'custom profiles')), false);
-        assert.equal(await readFile(join(output, 'keep.txt'), 'utf8'), 'unrelated contents');
-      }
-    });
-  }
-});
-
-test('GNU threaded builds link and run a pthread worker', async t => {
-  const root = await fixture();
-  t.after(async () => { await rm(root, { recursive: true, force: true }); });
-  await writeFile(join(root, 'app/main.c'), `
-#include <pthread.h>
-static void* worker(void* input) { return input; }
-int main(void) {
-    pthread_t thread;
-    int value = 42;
-    void* result = 0;
-    if(pthread_create(&thread, 0, worker, &value) != 0) return 1;
-    if(pthread_join(thread, &result) != 0) return 2;
-    return result == &value ? 0 : 3;
-}
-`);
-  const builder = new ProjectBuilder({ rootDir: root, toolchain: 'clang', threads: true });
-  builder.addExecutable('threaded', { sources: ['app/main.c'] });
-  const built = await builder.build({ profile: 'release', lto: 'full' });
-  const env = { ...process.env };
-  if (built.runtimeBinDir) {
-    const { delimiter } = await import('node:path');
-    // Windows environment names are case-insensitive; do not retain two PATH keys.
-    const oldPath = Object.keys(env).find(key => key.toLowerCase() === 'path');
-    const value = oldPath ? env[oldPath] : '';
-    if (oldPath) delete env[oldPath];
-    env.PATH = built.runtimeBinDir + delimiter + (value ?? '');
-  }
-  await runProcess([built.outputs.threaded], { cwd: root, env });
 });

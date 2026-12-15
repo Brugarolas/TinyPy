@@ -2,8 +2,27 @@ import type { Architecture } from '../arch.ts';
 
 export type Profile = 'debug' | 'release' | 'relwithdebinfo';
 export type LtoMode = false | 'thin' | 'full';
-/** Profile-guided optimization phase: instrument, or optimize with recorded profiles. */
-export type PgoMode = false | 'generate' | 'use';
+/** true runs instrumentation, training, merging and optimization automatically. */
+export type PgoMode = boolean | 'generate' | 'use';
+
+export interface PgoTrainingOptions {
+  /** Required when the selected build contains more than one executable. */
+  readonly target?: string;
+  /** Prefix arguments, or a callback returning the complete argv for one input. */
+  readonly args?: readonly string[] | ((file: string) => readonly string[]);
+  /** Training working directory, relative to the project root. */
+  readonly cwd?: string;
+  /** Optional file extension filter, e.g. ['.py']. Directories are recursive. */
+  readonly extensions?: readonly string[];
+  /** Optional timeout for each training invocation. */
+  readonly timeoutMs?: number;
+  /** Override llvm-profdata discovery (Clang only). */
+  readonly profdata?: string;
+}
+
+export interface PgoTraining extends PgoTrainingOptions {
+  readonly inputs: readonly string[];
+}
 export type ToolchainName = 'auto' | 'zig' | 'clang' | 'gcc' | 'clang-mingw' | 'mingw' | 'msvc' | 'clang-cl';
 export type TargetKind = 'executable' | 'static' | 'shared';
 export type Definition = string | number | boolean | null;
@@ -42,6 +61,10 @@ export interface Target {
   readonly pic?: boolean;
   readonly threads?: boolean;
   readonly tasks?: readonly string[];
+  /** Estimated memory reservation per compilation/link action, in MiB. */
+  readonly compileMemoryMiB?: number;
+  readonly linkMemoryMiB?: number;
+  readonly linkCpuWeight?: number;
 }
 
 export interface TaskContext {
@@ -65,9 +88,23 @@ export interface BuildTask {
   readonly inputs?: readonly string[];
   readonly outputs?: readonly string[];
   readonly version?: string;
+  readonly memoryMiB?: number;
+  readonly cpuWeight?: number;
   readonly action: (context: TaskContext) => void | Promise<void>;
   /** Called for cached tasks to validate external state before continuing. */
   readonly verify?: (context: TaskContext) => void | Promise<void>;
+}
+
+/** Global action scheduler settings. Memory estimates are soft reservations, not RSS limits. */
+export interface SchedulerOptions {
+  readonly pools?: Partial<Readonly<Record<'compile' | 'archive' | 'link' | 'task', number>>>;
+  readonly memoryMiB?: number;
+  readonly reserveMiB?: number;
+  readonly adaptive?: boolean;
+  /** Optional one-minute system load threshold (POSIX). */
+  readonly maxLoad?: number;
+  /** Honor GNU make's jobserver when available (default: true). */
+  readonly jobserver?: boolean;
 }
 
 export interface ProjectSettings {
@@ -79,7 +116,11 @@ export interface ProjectSettings {
   lto?: LtoMode;
   pgo?: PgoMode;
   pgoDir?: string;
+  /** Average static value-profile counters per site for Clang PGO generation (default: 32). */
+  pgoValueCountersPerSite?: number;
+  pgoTraining?: PgoTraining;
   jobs?: number;
+  scheduler?: SchedulerOptions;
   defines?: Definitions;
   includeDirs?: readonly string[];
   commonFlags?: readonly string[];
@@ -100,7 +141,11 @@ export interface BuildOverrides {
   readonly lto?: LtoMode;
   readonly pgo?: PgoMode;
   readonly pgoDir?: string;
+  /** Overrides the Clang PGO instrumentation counter reservation. */
+  readonly pgoValueCountersPerSite?: number;
+  readonly pgoTraining?: PgoTraining;
   readonly jobs?: number;
+  readonly scheduler?: SchedulerOptions;
   readonly rebuild?: boolean;
   readonly dryRun?: boolean;
   readonly verbose?: boolean;
@@ -128,6 +173,7 @@ export interface BuildResult {
   readonly arch: Architecture;
   readonly buildDir: string;
   readonly runtimeBinDir?: string;
+  readonly scheduler?: import('./scheduler/scheduler.ts').SchedulerReport;
   readonly targetTriple?: string;
   readonly targetPlatform?: NodeJS.Platform;
   /** Present when this result represents multiple programmatically declared platforms. */

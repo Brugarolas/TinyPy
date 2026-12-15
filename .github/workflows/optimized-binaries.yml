@@ -132,7 +132,7 @@ jobs:
       - name: Build, train PGO, and rebuild with the profile
         run: >-
           bun run build/tinypy.build.ts --release
-          --lto full --jit on --pgo-train --allocator mimalloc
+          --lto full --jit on --pgo auto --allocator mimalloc
           --compiler "${{ matrix.compiler }}" --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
 
       # Training tolerates failing workloads; this separate gate does not.
