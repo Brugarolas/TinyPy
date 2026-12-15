@@ -2,8 +2,10 @@
 
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/fastpath.h"
+#include "tinypy/interpreter/pattern.h"
 #include "tinypy/objects/error.h"
 #include "tinypy/objects/exception.h"
+#include "tinypy/objects/iterator.h"
 #include "tinypy/tinypy.h"
 
 #include <assert.h>
@@ -74,6 +76,23 @@ PK_CEVAL_COLD bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref begin, 
     return true;
 }
 
+/* Materialize an iterable in a rooted list. Fixed unpacking reads at most one
+ * extra item, so an infinite iterator still reports "too many values". */
+static bool unpack_iterable(py_Ref src, py_Ref out, int limit) {
+    if(!py_iter(src)) return false;
+    py_push(py_retval());
+    py_Ref iterator = py_peek(-1);
+    py_newlist(out);
+    int status = 0;
+    while(limit < 0 || py_list_len(out) < limit) {
+        status = py_next(iterator);
+        if(status <= 0) break;
+        py_list_append(out, py_retval());
+    }
+    py_pop();
+    return status >= 0;
+}
+
 PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t expected) {
     py_TValue* p;
     int length;
@@ -120,7 +139,17 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t e
             py_newfloat(dst + 2, val.z);
             return true;
         }
-        default: return TypeError("expected list or tuple to unpack, got %t", src->type);
+        default: {
+            py_Ref items = py_pushtmp();
+            bool ok = unpack_iterable(src, items, (int)expected + 1);
+            if(ok) {
+                length = py_list_len(items);
+                if(length != expected) ok = ValueError("expected %d values to unpack, got %d", expected, length);
+                else for(int i = 0; i < length; i++) dst[i] = py_list_data(items)[i];
+            }
+            py_pop();
+            return ok;
+        }
     }
 
     if(length != expected) return ValueError("expected %d values to unpack, got %d", expected, length);
@@ -128,17 +157,165 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t e
     return true;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix) {
-    py_TValue* p;
-    int length = pk_arrayview(src, &p);
-    if(length == -1) return TypeError("expected list or tuple to unpack, got %t", src->type);
-    int exceed = length - prefix;
-    if(exceed < 0) return ValueError("not enough values to unpack");
+PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix, uint8_t suffix) {
+    /* Keep the source alive when the destination overlaps it; iterator calls
+     * and GC may move it before the outputs are committed. */
+    py_push(src);
+    py_Ref source = py_peek(-1);
+    py_Ref items = py_pushtmp();
+    bool ok = true;
+    if(source->type == tp_tuple || source->type == tp_list) *items = *source;
+    else ok = unpack_iterable(source, items, -1);
+    py_Ref rest = py_pushtmp();
+    if(ok) {
+        py_TValue* p;
+        int length = pk_arrayview(items, &p);
+        int exceed = length - prefix - suffix;
+        if(exceed < 0) ok = ValueError("not enough values to unpack");
+        else {
+            py_newlistn(rest, exceed);
+            pk_arrayview(items, &p);
+            for(int i = 0; i < exceed; i++) py_list_setitem(rest, i, p + prefix + i);
+            for(int i = 0; i < prefix; i++) dst[i] = p[i];
+            dst[prefix] = *rest;
+            for(int i = 0; i < suffix; i++) dst[prefix + 1 + i] = p[length - suffix + i];
+        }
+    }
+    py_shrink(3);
+    return ok;
+}
 
-    for(int i = 0; i < prefix; i++) dst[i] = p[i];
-    py_newlistn(dst + prefix, exceed);
-    for(int i = 0; i < exceed; i++) py_list_setitem(dst + prefix, i, p + prefix + i);
+static int match_pattern(py_Ref subject, py_Ref pattern, py_Ref captures);
+
+/* Snapshot mapping entries before hashing user keys while building **rest. */
+static bool pattern_snapshot_entry(py_Ref key, py_Ref value, void* context) {
+    py_Ref items = context;
+    py_Ref pair = py_pushtmp();
+    py_newtuple(pair, 2);
+    py_tuple_setitem(pair, 0, key);
+    py_tuple_setitem(pair, 1, value);
+    py_list_append(items, pair);
+    py_pop();
     return true;
+}
+
+static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
+    const int kind = (int)py_toint(py_tuple_getitem(pattern, 0));
+    if(kind == PK_PATTERN_WILDCARD) return 1;
+    if(kind == PK_PATTERN_SINGLETON) return py_isidentical(subject, py_tuple_getitem(pattern, 1));
+    if(kind == PK_PATTERN_VALUE) {
+        if(!py_eq(subject, py_tuple_getitem(pattern, 1))) return -1;
+        return py_bool(py_retval());
+    }
+    const int index = (int)py_toint(py_tuple_getitem(pattern, 1));
+    if(kind == PK_PATTERN_CAPTURE) {
+        py_list_setitem(captures, index, subject);
+        return 1;
+    }
+    if(kind == PK_PATTERN_AS) {
+        int result = match_pattern(subject, py_tuple_getitem(pattern, 2), captures);
+        if(result == 1) py_list_setitem(captures, index, subject);
+        return result;
+    }
+    if(kind == PK_PATTERN_SEQUENCE) {
+        /* Iterators and text are not structural sequences. Assignment
+         * unpacking, unlike matching, accepts arbitrary iterables. */
+        if(!py_isinstance(subject, tp_list) && !py_isinstance(subject, tp_tuple) &&
+           !py_isinstance(subject, tp_range)) return 0;
+        uint64_t length;
+        if(subject->type == tp_range) {
+            const Range* range = py_touserdata(subject);
+            bool positive = range->step > 0;
+            bool empty = positive ? range->start >= range->stop : range->start <= range->stop;
+            uint64_t distance = positive ? (uint64_t)range->stop - (uint64_t)range->start
+                                         : (uint64_t)range->start - (uint64_t)range->stop;
+            uint64_t step = positive ? (uint64_t)range->step : 0u - (uint64_t)range->step;
+            length = empty ? 0 : (distance - 1) / step + 1;
+        } else {
+            if(!py_len(subject)) return -1;
+            length = (uint64_t)py_toint(py_retval());
+        }
+        const int count = py_tuple_len(pattern) - 2;
+        if(index < 0 ? length != (uint64_t)count : length < (uint64_t)(count - 1)) return 0;
+        /* Destinations must be stable stack slots: generic iteration can run
+         * Python and move heap objects while unpacking. */
+        py_Ref items = py_pushtmp();
+        for(int i = 1; i < count; i++) py_pushtmp();
+        bool ok = index < 0
+            ? RegVM__slow_unpack_sequence(subject, items, (uint8_t)count)
+            : RegVM__slow_unpack_ex(subject, items, (uint8_t)index, (uint8_t)(count - index - 1));
+        int result = ok ? 1 : -1;
+        for(int i = 0; result == 1 && i < count; i++)
+            result = match_pattern(items + i, py_tuple_getitem(pattern, i + 2), captures);
+        py_shrink(count > 0 ? count : 1);
+        return result;
+    }
+    assert(kind == PK_PATTERN_MAPPING);
+    if(!py_isinstance(subject, tp_dict)) return 0;
+    const int count = (py_tuple_len(pattern) - 2) / 2;
+    if(py_dict_len(subject) < count) return 0;
+    py_Ref keys = py_pushtmp();
+    py_newdict(keys);
+    py_Ref values = py_pushtmp();
+    py_newtuple(values, count);
+    int result = 1;
+    for(int i = 0; result == 1 && i < count; i++) {
+        py_Ref key = py_tuple_getitem(pattern, 2 + i * 2);
+        int found = py_dict_getitem(keys, key);
+        if(found != 0) {
+            if(found > 0) ValueError("duplicate key in mapping pattern");
+            result = -1;
+            break;
+        }
+        /* Reload after a user-defined equality/hash may have collected. */
+        key = py_tuple_getitem(pattern, 2 + i * 2);
+        if(!py_dict_setitem(keys, key, key)) { result = -1; break; }
+        result = py_dict_getitem(subject, py_tuple_getitem(pattern, 2 + i * 2));
+        if(result == 1) py_tuple_setitem(values, i, py_retval());
+    }
+    for(int i = 0; result == 1 && i < count; i++)
+        result = match_pattern(py_tuple_getitem(values, i), py_tuple_getitem(pattern, 3 + i * 2), captures);
+    if(result == 1 && index >= 0) {
+        py_Ref entries = py_pushtmp();
+        py_newlist(entries);
+        if(!py_dict_apply(subject, pattern_snapshot_entry, entries)) result = -1;
+        py_Ref rest = py_pushtmp();
+        py_newdict(rest);
+        for(int i = 0; result == 1 && i < py_list_len(entries); i++) {
+            py_Ref pair = py_list_getitem(entries, i);
+            int found = py_dict_getitem(keys, py_tuple_getitem(pair, 0));
+            if(found < 0) result = -1;
+            else if(found == 0) {
+                pair = py_list_getitem(entries, i);
+                if(!py_dict_setitem(rest, py_tuple_getitem(pair, 0), py_tuple_getitem(pair, 1))) result = -1;
+            }
+        }
+        if(result == 1) py_list_setitem(captures, index, rest);
+        py_shrink(2);
+    }
+    py_shrink(2);
+    return result;
+}
+
+static int match_pattern(py_Ref subject, py_Ref pattern, py_Ref captures) {
+    py_push(subject);
+    py_push(pattern);
+    int result = match_pattern_body(py_peek(-2), py_peek(-1), captures);
+    py_shrink(2);
+    return result;
+}
+
+PK_CEVAL_COLD bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_Ref out) {
+    py_push(subject);
+    py_push(recipe);
+    py_Ref captures = py_pushtmp();
+    const int count = (int)py_toint(py_tuple_getitem(py_peek(-2), 0));
+    py_newlistn(captures, count);
+    int result = match_pattern(py_peek(-3), py_tuple_getitem(py_peek(-2), 1), captures);
+    if(result == 1) *out = *captures;
+    else if(result == 0) py_newnone(out);
+    py_shrink(3);
+    return result >= 0;
 }
 
 PK_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {

@@ -167,6 +167,7 @@ static bool is_supported_opcode(Opcode op) {
         case OP_FOR_ITER:
         case OP_UNPACK_SEQUENCE:
         case OP_UNPACK_EX:
+        case OP_MATCH_PATTERN:
         case OP_RAISE:
         case OP_RAISE_ASSERT:
         case OP_YIELD_VALUE:
@@ -301,6 +302,7 @@ static bool stack_effect(const CodeObject* co, const Bytecode* bc, int32_t ip, S
         case OP_LOAD_SELF_ATTR: out->fall_effect = 1; break;
         case OP_LOAD_METHOD: out->fall_effect = 1; break;
         case OP_LOAD_SUBSCR: out->fall_effect = -1; break;
+        case OP_MATCH_PATTERN: out->fall_effect = -1; break;
         case OP_STORE_ATTR: out->fall_effect = -2; break;
         case OP_STORE_SELF_ATTR: out->fall_effect = -1; break;
         case OP_STORE_SUBSCR: out->fall_effect = -3; break;
@@ -316,7 +318,7 @@ static bool stack_effect(const CodeObject* co, const Bytecode* bc, int32_t ip, S
         case OP_DICT_ADD: out->fall_effect = -2; break;
 
         case OP_UNPACK_SEQUENCE: out->fall_effect = (int32_t)bc->arg - 1; break;
-        case OP_UNPACK_EX: out->fall_effect = (int32_t)bc->arg; break;
+        case OP_UNPACK_EX: out->fall_effect = (bc->arg & 255u) + (bc->arg >> 8); break;
 
         case OP_JUMP_FORWARD:
         case OP_LOOP_CONTINUE:
@@ -1210,6 +1212,12 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             return emit_raw(b, RBC_ABC(RBC_DELETE_SUBSCR, object, key, 0));
         }
 
+        case OP_MATCH_PATTERN: {
+            uint16_t recipe, subject, dst;
+            if(!vpop(b, &recipe) || !vpop(b, &subject) || !alloc_temp(b, &dst)) return false;
+            if(!emit_def(b, RBC_ABC(RBC_MATCH_PATTERN, dst, subject, recipe), dst, true)) return false;
+            return vpush(b, dst);
+        }
         case OP_BUILD_IMAG: {
             uint16_t value, dst;
             if(!vpop(b, &value) || !inplace_dest(b, value, 1, &dst)) return false;
@@ -1339,21 +1347,23 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             if(!vpop(b, &src) || !alloc_range(b, bc->arg, &base)) return false;
             if(!emit_def(b, RBC_ABC(RBC_UNPACK_SEQUENCE, base, src, (uint8_t)bc->arg), base, false))
                 return false;
-            for(uint16_t i = 0; i < bc->arg; i++) {
-                if(!vpush(b, (uint16_t)(base + i))) return false;
+            for(uint16_t i = bc->arg; i > 0; i--) {
+                if(!vpush(b, (uint16_t)(base + i - 1))) return false;
             }
             return true;
         }
 
         case OP_UNPACK_EX: {
-            uint32_t outputs = (uint32_t)bc->arg + 1u;
+            const uint8_t prefix = bc->arg & 255u, suffix = bc->arg >> 8;
+            uint32_t outputs = (uint32_t)prefix + suffix + 1u;
             if(outputs > 255u) return false;
             uint16_t src, base;
             if(!vpop(b, &src) || !alloc_range(b, (uint16_t)outputs, &base)) return false;
-            if(!emit_def(b, RBC_ABC(RBC_UNPACK_EX, base, src, (uint8_t)bc->arg), base, false))
+            if(!emit_def(b, RBC_ABC(RBC_MOVE, base, src, 0), base, false) ||
+               !emit_raw(b, RBC_ABC(RBC_UNPACK_EX, base, suffix, prefix)))
                 return false;
-            for(uint16_t i = 0; i < outputs; i++) {
-                if(!vpush(b, (uint16_t)(base + i))) return false;
+            for(uint16_t i = outputs; i > 0; i--) {
+                if(!vpush(b, (uint16_t)(base + i - 1))) return false;
             }
             return true;
         }
@@ -2473,6 +2483,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_CONTAINS:
             case RBC_NOT_CONTAINS:
             case RBC_DICT_ADD:
+            case RBC_MATCH_PATTERN:
                 ok = verify_reg(code, a) && verify_reg(code, b) && verify_reg(code, c);
                 break;
             case RBC_DELETE_FAST: ok = a < (uint32_t)co->nlocals; break;
@@ -2581,7 +2592,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
                 ok = verify_reg(code, b) && verify_range(code, a, c);
                 break;
             case RBC_UNPACK_EX:
-                ok = verify_reg(code, b) && verify_range(code, a, c + 1u);
+                ok = verify_range(code, a, b + c + 1u);
                 break;
             case RBC_END_TRY:
             case RBC_HANDLE_EXCEPTION:
@@ -2799,6 +2810,7 @@ const char* RegOpcode__name(RegOpcode op) {
         [RBC_DICT_ADD] = "DICT_ADD",
         [RBC_UNPACK_SEQUENCE] = "UNPACK_SEQUENCE",
         [RBC_UNPACK_EX] = "UNPACK_EX",
+        [RBC_MATCH_PATTERN] = "MATCH_PATTERN",
         [RBC_FORMAT_STRING] = "FORMAT_STRING",
         [RBC_RETURN] = "RETURN",
         [RBC_RETURN_NONE] = "RETURN_NONE",

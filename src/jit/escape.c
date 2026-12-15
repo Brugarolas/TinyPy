@@ -138,6 +138,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
         case RBC_CMP_LT: case RBC_CMP_LE: case RBC_CMP_EQ: case RBC_CMP_NE:
         case RBC_CMP_GT: case RBC_CMP_GE:
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
+        case RBC_MATCH_PATTERN:
         case RBC_ADD_INT: case RBC_SUB_INT: case RBC_MUL_INT:
         case RBC_ADD_NUM: case RBC_SUB_NUM: case RBC_MUL_NUM:
         case RBC_CMP_LT_INT: case RBC_CMP_LE_INT: case RBC_CMP_EQ_INT:
@@ -169,7 +170,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
             regs_add(&e->reads, b);
             regs_add_range(&e->writes, a, c);
             break;
-        case RBC_UNPACK_EX: regs_add(&e->reads, b); break;
+        case RBC_UNPACK_EX: regs_add(&e->reads, a); break;
         default: e->reads_all = true; break;
     }
     e->may_writes = e->writes;
@@ -179,7 +180,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
             regs_add(&e->may_writes, a + 1);
             break;
         case RBC_SHORTCUT_IF_FALSE_OR_POP: regs_add(&e->may_writes, a); break;
-        case RBC_UNPACK_EX: regs_add_range(&e->may_writes, a, c + 1u); break;
+        case RBC_UNPACK_EX: regs_add_range(&e->may_writes, a, b + c + 1u); break;
         default:
             if(e->reads_all) regs_add_range(&e->may_writes, 0, 256);
             break;

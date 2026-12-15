@@ -2563,7 +2563,8 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
             return true;
         case RBC_DICT_ADD: return py_dict_setitem(&R[A], &R[B], &R[C]);
         case RBC_LIST_APPEND: py_list_append(&R[A], &R[B]); return true;
-        case RBC_UNPACK_EX: return RegVM__slow_unpack_ex(&R[B], &R[A], C);
+        case RBC_UNPACK_EX: return RegVM__slow_unpack_ex(&R[A], &R[A], C, B);
+        case RBC_MATCH_PATTERN: return RegVM__slow_match_pattern(&R[B], &R[C], &R[A]);
         case RBC_INVERT:
             if(R[B].type == tp_int) { py_newint(&R[A], ~R[B]._i64); return true; }
             if(!pk_callmagic(__invert__, 1, &R[B])) return false;
@@ -2716,6 +2717,7 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
         case RBC_GET_ITER: case RBC_BUILD_DICT: case RBC_DICT_ADD: case RBC_LIST_APPEND:
         case RBC_NEG: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_MATCH_PATTERN:
         case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
             return reg_jit_simple;
         default: return NULL;
@@ -3052,6 +3054,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
         [RBC_DICT_ADD] = &&reg_op_RBC_DICT_ADD,
         [RBC_UNPACK_SEQUENCE] = &&reg_op_RBC_UNPACK_SEQUENCE,
         [RBC_UNPACK_EX] = &&reg_op_RBC_UNPACK_EX,
+        [RBC_MATCH_PATTERN] = &&reg_op_RBC_MATCH_PATTERN,
         [RBC_FORMAT_STRING] = &&reg_op_RBC_FORMAT_STRING,
         [RBC_RETURN] = &&reg_op_RBC_RETURN,
         [RBC_RETURN_NONE] = &&reg_op_RBC_RETURN_NONE,
@@ -3731,10 +3734,16 @@ reg_loop:
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_UNPACK_SEQUENCE)
+                REG_SYNC_IP();
                 if(!RegVM__slow_unpack_sequence(&R[B], &R[A], C)) REG_FAIL();
                 REG_DISPATCH_NEXT();
+            REG_CASE(RBC_MATCH_PATTERN)
+                REG_SYNC_IP();
+                if(!RegVM__slow_match_pattern(&R[B], &R[C], &R[A])) REG_FAIL();
+                REG_DISPATCH_NEXT();
             REG_CASE(RBC_UNPACK_EX)
-                if(!RegVM__slow_unpack_ex(&R[B], &R[A], C)) REG_FAIL();
+                REG_SYNC_IP();
+                if(!RegVM__slow_unpack_ex(&R[A], &R[A], C, B)) REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_FORMAT_STRING) {
                 REG_SYNC_IP();

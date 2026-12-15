@@ -7,6 +7,7 @@
 #include "tinypy/objects/codeobject.h"
 #include "tinypy/objects/sourcedata.h"
 #include "tinypy/common/sstream.h"
+#include "tinypy/interpreter/pattern.h"
 #include <assert.h>
 #include <stdbool.h>
 
@@ -500,16 +501,12 @@ bool TupleExpr__emit_store(Expr* self_, Ctx* ctx) {
     if(starred_i == -1) {
         Ctx__emit_(ctx, OP_UNPACK_SEQUENCE, self->itemCount, self->line);
     } else {
-        // starred assignment target must be in a tuple
-        if(self->itemCount == 1) return false;
-        // starred assignment target must be the last one (differ from cpython)
-        if(starred_i != self->itemCount - 1) return false;
-        // a,*b = [1,2,3]
-        // stack is [1,2,3] -> [1,[2,3]]
-        Ctx__emit_(ctx, OP_UNPACK_EX, self->itemCount - 1, self->line);
+        const int suffix = self->itemCount - starred_i - 1;
+        if(starred_i > 255 || suffix > 255) return false;
+        Ctx__emit_(ctx, OP_UNPACK_EX, starred_i | (suffix << 8), self->line);
     }
-    // do reverse emit
-    for(int i = self->itemCount - 1; i >= 0; i--) {
+    // Unpacking puts the first item on top: stores have Python's left-to-right order.
+    for(int i = 0; i < self->itemCount; i++) {
         Expr* e = self->items[i];
         bool ok = vtemit_store(e, ctx);
         if(!ok) return false;
@@ -543,7 +540,9 @@ SequenceExpr* FStringExpr__new(FrontendArena* arena, int line, int count) {
 }
 
 SequenceExpr* ListExpr__new(FrontendArena* arena, int line, int count) {
-    const static ExprVt ListExprVt = {.emit_ = SequenceExpr__emit_};
+    const static ExprVt ListExprVt = {.emit_ = SequenceExpr__emit_,
+                                    .emit_store = TupleExpr__emit_store,
+                                    .emit_del = TupleExpr__emit_del};
     return SequenceExpr__new(arena, line, &ListExprVt, count, OP_BUILD_LIST);
 }
 
@@ -1464,23 +1463,45 @@ static Error* EXPR(Compiler* self) { return parse_expression(self, PREC_LOWEST +
 /// Parse a simple expression or a tuple of expressions.
 static Error* EXPR_TUPLE(Compiler* self) { return EXPR_TUPLE_ALLOW_SLICE(self, false); }
 
+static bool valid_assignment_target(Expr* target, bool allow_star) {
+    if(target->vt->emit_store == GroupedExpr__emit_store)
+        return valid_assignment_target(((GroupedExpr*)target)->child, allow_star);
+    if(target->vt->is_starred)
+        return allow_star && ((StarredExpr*)target)->level == 1 &&
+               valid_assignment_target(((StarredExpr*)target)->child, false);
+    if(target->vt->emit_store == TupleExpr__emit_store) {
+        SequenceExpr* seq = (SequenceExpr*)target;
+        int stars = 0;
+        for(int i = 0; i < seq->itemCount; i++) {
+            if(seq->items[i]->vt->is_starred && ++stars > 1) return false;
+            if(!valid_assignment_target(seq->items[i], true)) return false;
+        }
+        return true;
+    }
+    return target->vt->emit_store != NULL;
+}
+
 // special case for `for loop` and `comp`
 static Error* EXPR_VARS(Compiler* self) {
+    Error* err;
     int count = 0;
+    bool tuple = false;
     do {
-        consume(TK_ID);
-        py_Name name = py_namev(Token__sv(prev()));
-        NameExpr* e = NameExpr__new(self->arena, prev()->line, name, name_scope(self));
-        Ctx__s_push(ctx(), (Expr*)e);
+        if(curr()->type == TK_IN && count > 0) break;
+        check(parse_expression(self, PREC_COMPARISION + 1, false));
         count += 1;
-    } while(match(TK_COMMA));
-    if(count > 1) {
+        if(!match(TK_COMMA)) break;
+        tuple = true;
+    } while(true);
+    if(tuple) {
         SequenceExpr* e = TupleExpr__new(self->arena, prev()->line, count);
         for(int i = count - 1; i >= 0; i--) {
             e->items[i] = Ctx__s_popx(ctx());
         }
         Ctx__s_push(ctx(), (Expr*)e);
     }
+    if(!valid_assignment_target(Ctx__s_top(ctx()), false))
+        return SyntaxError(self, "invalid assignment target");
     return NULL;
 }
 
@@ -2087,6 +2108,203 @@ static Error* compile_if_stmt(Compiler* self) {
     return NULL;
 }
 
+typedef struct MatchPattern {
+    PkPatternKind kind;
+    int line, index;
+    Expr* value;
+    c11_vector children; /* MatchPattern* */
+    c11_vector keys;     /* Expr* */
+} MatchPattern;
+
+static bool pattern_literal(const Expr* expr, py_OutRef out);
+
+static MatchPattern* pattern_new(Compiler* self, PkPatternKind kind) {
+    MatchPattern* p = FrontendArena__alloc_or_abort(self->arena, sizeof(*p));
+    *p = (MatchPattern){.kind = kind, .line = curr()->line, .index = -1};
+    c11_vector__ctor(&p->children, sizeof(MatchPattern*));
+    c11_vector__ctor(&p->keys, sizeof(Expr*));
+    return p;
+}
+
+static Error* pattern_capture(Compiler* self, c11_vector* captures, NameExpr* name, int* index) {
+    if(c11__streq(py_name2str(name->name), "_")) return SyntaxError(self, "cannot capture '_' here");
+    for(int i = 0; i < captures->length; i++)
+        if(c11__getitem(NameExpr*, captures, i)->name == name->name)
+            return SyntaxError(self, "multiple captures of the same name in a pattern");
+    *index = captures->length;
+    FrontendArena__push(NameExpr*, self->arena, captures, name);
+    return NULL;
+}
+
+static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out) {
+    Error* err;
+    if(depth > 64) return SyntaxError(self, "pattern nesting is too deep");
+    MatchPattern* p;
+    if(curr()->type == TK_LBRACKET || curr()->type == TK_LPAREN) {
+        bool paren = curr()->type == TK_LPAREN;
+        TokenIndex close = paren ? TK_RPAREN : TK_RBRACKET;
+        advance();
+        p = pattern_new(self, PK_PATTERN_SEQUENCE);
+        bool comma = false;
+        while(curr()->type != close) {
+            bool star = match(TK_MUL);
+            if(star && p->index >= 0) return SyntaxError(self, "multiple starred names in sequence pattern");
+            if(star) p->index = p->children.length;
+            MatchPattern* child;
+            check(parse_pattern(self, captures, true, depth + 1, &child));
+            if(star && child->kind != PK_PATTERN_CAPTURE && child->kind != PK_PATTERN_WILDCARD)
+                return SyntaxError(self, "starred pattern must be a name or '_'");
+            FrontendArena__push(MatchPattern*, self->arena, &p->children, child);
+            if(!match(TK_COMMA)) break;
+            comma = true;
+        }
+        consume(close);
+        if(paren && !comma && p->children.length == 1) {
+            if(p->index >= 0) return SyntaxError(self, "starred pattern must be in a sequence");
+            p = c11__getitem(MatchPattern*, &p->children, 0);
+        }
+    } else if(match(TK_LBRACE)) {
+        p = pattern_new(self, PK_PATTERN_MAPPING);
+        while(curr()->type != TK_RBRACE) {
+            if(match(TK_POW)) {
+                consume(TK_ID);
+                check(exprName(self));
+                check(pattern_capture(self, captures, (NameExpr*)Ctx__s_popx(ctx()), &p->index));
+                match(TK_COMMA);
+                if(curr()->type != TK_RBRACE) return SyntaxError(self, "mapping rest must be last");
+                break;
+            }
+            check(parse_expression(self, PREC_TERNARY + 1, false));
+            Expr* key = Ctx__s_popx(ctx());
+            if(pattern_literal(key, NULL)) {
+                py_Ref first = py_pushtmp();
+                py_Ref second = py_pushtmp();
+                pattern_literal(key, first);
+                bool duplicate = false;
+                for(int i = 0; i < p->keys.length && !duplicate; i++) {
+                    Expr* previous = c11__getitem(Expr*, &p->keys, i);
+                    if(pattern_literal(previous, second)) duplicate = py_equal(first, second) == 1;
+                }
+                py_shrink(2);
+                if(duplicate) return SyntaxError(self, "duplicate key in mapping pattern");
+            }
+            consume(TK_COLON);
+            MatchPattern* child;
+            check(parse_pattern(self, captures, true, depth + 1, &child));
+            FrontendArena__push(Expr*, self->arena, &p->keys, key);
+            FrontendArena__push(MatchPattern*, self->arena, &p->children, child);
+            if(!match(TK_COMMA)) break;
+        }
+        consume(TK_RBRACE);
+    } else if(match_id_by_str(self, "_")) {
+        p = pattern_new(self, PK_PATTERN_WILDCARD);
+    } else {
+        check(parse_expression(self, PREC_TERNARY + 1, false));
+        Expr* value = Ctx__s_popx(ctx());
+        p = pattern_new(self, nested && value->vt->is_name ? PK_PATTERN_CAPTURE : PK_PATTERN_VALUE);
+        p->value = value;
+        if(nested && value->vt->emit_ == Literal0Expr__emit_ &&
+           ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = PK_PATTERN_SINGLETON;
+        if(p->kind == PK_PATTERN_CAPTURE)
+            check(pattern_capture(self, captures, (NameExpr*)value, &p->index));
+    }
+    if(match(TK_AS)) {
+        MatchPattern* alias = pattern_new(self, PK_PATTERN_AS);
+        consume(TK_ID);
+        check(exprName(self));
+        check(pattern_capture(self, captures, (NameExpr*)Ctx__s_popx(ctx()), &alias->index));
+        FrontendArena__push(MatchPattern*, self->arena, &alias->children, p);
+        p = alias;
+    }
+    if(p->children.length > 100 || captures->length > 100)
+        return SyntaxError(self, "too many pattern elements");
+    *out = p;
+    return NULL;
+}
+
+/* Most patterns contain only literals and capture indices. Keep their recipe
+ * in the code constants so interpreter and JIT do no per-match tuple building. */
+static bool pattern_literal(const Expr* expr, py_OutRef out) {
+    if(expr->vt->is_literal) {
+        const LiteralExpr* lit = (const LiteralExpr*)expr;
+        if(out == NULL) return true;
+        switch(lit->value->index) {
+            case TokenValue_I64:
+                py_newint(out, lit->negated ? (py_i64)(0u - (uint64_t)lit->value->_i64) : lit->value->_i64);
+                return true;
+            case TokenValue_F64: py_newfloat(out, lit->negated ? -lit->value->_f64 : lit->value->_f64); return true;
+            case TokenValue_STR: py_newstrv(out, c11_string__sv(lit->value->_str)); return true;
+            default: return false;
+        }
+    }
+    if(expr->vt->emit_ == Literal0Expr__emit_) {
+        const TokenIndex token = ((const Literal0Expr*)expr)->token;
+        if(token != TK_NONE && token != TK_TRUE && token != TK_FALSE) return false;
+        if(out != NULL) {
+            if(token == TK_NONE) py_newnone(out);
+            else py_newbool(out, token == TK_TRUE);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool constant_pattern(const MatchPattern* p, py_OutRef out) {
+    if(out == NULL) {
+        if((p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) && !pattern_literal(p->value, NULL)) return false;
+        for(int i = 0; i < p->children.length; i++) {
+            if(p->kind == PK_PATTERN_MAPPING && !pattern_literal(c11__getitem(Expr*, &p->keys, i), NULL)) return false;
+            if(!constant_pattern(c11__getitem(MatchPattern*, &p->children, i), NULL)) return false;
+        }
+        return true;
+    }
+    int count = p->kind == PK_PATTERN_WILDCARD ? 1 : 2;
+    count += p->children.length * (p->kind == PK_PATTERN_MAPPING ? 2 : 1);
+    py_newtuple(out, count);
+    py_Ref item = py_pushtmp();
+    py_newint(item, p->kind);
+    py_tuple_setitem(out, 0, item);
+    if(p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) {
+        pattern_literal(p->value, item);
+        py_tuple_setitem(out, 1, item);
+    } else if(p->kind != PK_PATTERN_WILDCARD) {
+        py_newint(item, p->index);
+        py_tuple_setitem(out, 1, item);
+        int at = 2;
+        for(int i = 0; i < p->children.length; i++) {
+            if(p->kind == PK_PATTERN_MAPPING) {
+                pattern_literal(c11__getitem(Expr*, &p->keys, i), item);
+                py_tuple_setitem(out, at++, item);
+            }
+            constant_pattern(c11__getitem(MatchPattern*, &p->children, i), item);
+            py_tuple_setitem(out, at++, item);
+        }
+    }
+    py_pop();
+    return true;
+}
+
+static void emit_pattern(Ctx* context, const MatchPattern* p) {
+    Ctx__emit_int(context, p->kind, p->line);
+    int count = 1;
+    if(p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) {
+        vtemit_(p->value, context);
+        count++;
+    } else if(p->kind != PK_PATTERN_WILDCARD) {
+        Ctx__emit_int(context, p->index, p->line);
+        count++;
+        for(int i = 0; i < p->children.length; i++) {
+            if(p->kind == PK_PATTERN_MAPPING) {
+                vtemit_(c11__getitem(Expr*, &p->keys, i), context);
+                count++;
+            }
+            emit_pattern(context, c11__getitem(MatchPattern*, &p->children, i));
+            count++;
+        }
+    }
+    Ctx__emit_(context, OP_BUILD_TUPLE, count, p->line);
+}
+
 static Error* compile_match_case(Compiler* self, c11_vector* patches) {
     Error* err;
     bool is_case_default = false;
@@ -2105,20 +2323,58 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
 
         if(match_id_by_str(self, "case")) {
             if(is_case_default) return SyntaxError(self, "case _: must be the last one");
-            is_case_default = match_id_by_str(self, "_");
-
-            if(!is_case_default) {
+            c11_vector captures;
+            c11_vector__ctor(&captures, sizeof(NameExpr*));
+            MatchPattern* pattern;
+            check(parse_pattern(self, &captures, false, 0, &pattern));
+            bool guard = match(TK_IF);
+            is_case_default = pattern->kind == PK_PATTERN_WILDCARD && !guard;
+            int failed = -1, guard_failed = -1;
+            if(pattern->kind == PK_PATTERN_VALUE) {
+                /* Preserve TinyPy's existing expression-valued cases. */
                 Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
-                check(EXPR(self));  // expr
-                Ctx__s_emit_top(ctx());
-                int patch = Ctx__emit_(ctx(), OP_POP_JUMP_IF_NOT_MATCH, BC_NOARG, prev()->line);
-                check(compile_block_body(self));
-                int break_patch = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, prev()->line);
-                FrontendArena__push(int, self->arena, patches, break_patch);
-                Ctx__patch_jump(ctx(), patch);
-            } else {
-                check(compile_block_body(self));
+                vtemit_(pattern->value, ctx());
+                failed = Ctx__emit_(ctx(), OP_POP_JUMP_IF_NOT_MATCH, BC_NOARG, prev()->line);
+            } else if(pattern->kind != PK_PATTERN_WILDCARD) {
+                Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
+                if(constant_pattern(pattern, NULL)) {
+                    py_Ref recipe = py_pushtmp();
+                    py_newtuple(recipe, 2);
+                    py_Ref item = py_pushtmp();
+                    py_newint(item, captures.length);
+                    py_tuple_setitem(recipe, 0, item);
+                    constant_pattern(pattern, item);
+                    py_tuple_setitem(recipe, 1, item);
+                    Ctx__emit_(ctx(), OP_LOAD_CONST, Ctx__add_const(ctx(), recipe), pattern->line);
+                    py_shrink(2);
+                } else {
+                    Ctx__emit_int(ctx(), captures.length, pattern->line);
+                    emit_pattern(ctx(), pattern);
+                    Ctx__emit_(ctx(), OP_BUILD_TUPLE, 2, pattern->line);
+                }
+                Ctx__emit_(ctx(), OP_MATCH_PATTERN, 0, pattern->line);
+                Ctx__emit_(ctx(), OP_DUP_TOP, 0, pattern->line);
+                Ctx__emit_(ctx(), OP_LOAD_NONE, 0, pattern->line);
+                Ctx__emit_(ctx(), OP_IS_OP, 0, pattern->line);
+                failed = Ctx__emit_(ctx(), OP_POP_JUMP_IF_TRUE, 0, pattern->line);
+                Ctx__emit_(ctx(), OP_UNPACK_SEQUENCE, captures.length, pattern->line);
+                for(int i = 0; i < captures.length; i++)
+                    vtemit_store((Expr*)c11__getitem(NameExpr*, &captures, i), ctx());
             }
+            if(guard) {
+                check(EXPR(self));
+                Ctx__s_emit_top(ctx());
+                guard_failed = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, 0, prev()->line);
+            }
+            check(compile_block_body(self));
+            int done = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, prev()->line);
+            FrontendArena__push(int, self->arena, patches, done);
+            if(failed >= 0) {
+                Ctx__patch_jump(ctx(), failed);
+                if(pattern->kind != PK_PATTERN_VALUE)
+                    Ctx__emit_(ctx(), OP_POP_TOP, 0, pattern->line); /* unmatched None */
+            }
+            if(guard_failed >= 0) Ctx__patch_jump(ctx(), guard_failed);
         } else {
             return SyntaxError(self, "expected 'case', got '%s'", TokenSymbols[curr()->type]);
         }
@@ -2358,13 +2614,13 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
             }
 
             for(int j = 0; j < n; j++) {
-                if(Ctx__s_top(ctx())->vt->is_starred)
+                Expr* e = c11__getitem(Expr*, &ctx()->s_expr, Ctx__s_size(ctx()) - n + j);
+                if(e->vt->is_starred)
                     return SyntaxError(self, "can't use starred expression here");
-                Expr* e = Ctx__s_top(ctx());
                 bool ok = vtemit_store(e, ctx());
-                Ctx__s_pop(ctx());
                 if(!ok) return SyntaxError(self, "invalid syntax");
             }
+            for(int j = 0; j < n; j++) Ctx__s_pop(ctx());
             *is_assign = true;
             return NULL;
         }

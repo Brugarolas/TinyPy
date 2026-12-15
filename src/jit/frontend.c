@@ -120,6 +120,7 @@ const char* jit_helper_name(JitHelperId helper) {
         CASE(DELETE_ATTR);
         CASE(DELETE_SUBSCR);
         CASE(BUILD_IMAG);
+        CASE(MATCH_PATTERN);
         CASE(BUILD_BYTES);
         CASE(BUILD_SLICE);
         CASE(BUILD_STRING);
@@ -309,6 +310,7 @@ static int32_t opcode_stack_required(Opcode op, uint16_t arg) {
         case OP_POP_IMPORT_STAR:
         case OP_UNPACK_SEQUENCE:
         case OP_UNPACK_EX:
+        case OP_MATCH_PATTERN:
         case OP_BEGIN_CLASS:
         case OP_END_CLASS:
         case OP_STORE_CLASS_ATTR:
@@ -429,6 +431,7 @@ static int32_t opcode_fallthrough_delta(Opcode op, uint16_t arg) {
 
         case OP_LOAD_METHOD: return 1;
         case OP_LOAD_SUBSCR: return -1;
+        case OP_MATCH_PATTERN: return -1;
 
         case OP_STORE_FAST:
         case OP_STORE_NAME:
@@ -499,7 +502,7 @@ static int32_t opcode_fallthrough_delta(Opcode op, uint16_t arg) {
         case OP_DICT_ADD: return -2;
 
         case OP_UNPACK_SEQUENCE: return (int32_t)arg - 1;
-        case OP_UNPACK_EX: return (int32_t)arg;
+        case OP_UNPACK_EX: return (arg & 255u) + (arg >> 8);
         case OP_WITH_ENTER: return 1;
 
         case OP_BEGIN_TRY:
@@ -1432,6 +1435,14 @@ static bool lower_normal_opcode(LowerContext* ctx,
             emit_helper_void(ctx, builder, JIT_HELPER_DELETE_SUBSCR, ops, 2, byte.arg);
             return true;
 
+        case OP_MATCH_PATTERN: {
+            b = stack_pop(ctx, state, ip);
+            a = stack_pop(ctx, state, ip);
+            if(ctx->failed) return false;
+            JitValueId args[2] = {a, b};
+            result = emit_helper(ctx, builder, JIT_HELPER_MATCH_PATTERN, jit_type_value(), args, 2, 0);
+            return stack_push(ctx, state, result, ip);
+        }
         case OP_BUILD_IMAG:
             a = stack_pop(ctx, state, ip);
             if(ctx->failed) return false;
@@ -1749,9 +1760,10 @@ static bool lower_normal_opcode(LowerContext* ctx,
                                  &a,
                                  1,
                                  byte.arg);
-            uint32_t count = op == OP_UNPACK_SEQUENCE ? byte.arg : (uint32_t)byte.arg + 1u;
-            for(uint32_t i = 0; i < count; i++) {
-                JitTypeInfo type = op == OP_UNPACK_EX && i == count - 1
+            uint32_t count = op == OP_UNPACK_SEQUENCE ? byte.arg : (byte.arg & 255u) + (byte.arg >> 8) + 1u;
+            for(uint32_t remaining = count; remaining > 0; remaining--) {
+                const uint32_t i = remaining - 1;
+                JitTypeInfo type = op == OP_UNPACK_EX && i == (byte.arg & 255u)
                                        ? jit_type_exact(JIT_TYPE_VALUE, JIT_KNOWN_LIST)
                                        : jit_type_value();
                 JitValueId item = emit_extract(builder, result, i, type);

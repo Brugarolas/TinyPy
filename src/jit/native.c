@@ -566,6 +566,7 @@ static bool is_helper_op(RegOpcode op) {
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC:
         case RBC_POW: case RBC_MATMUL: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_MATCH_PATTERN:
         case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:
         case RBC_STORE_SUBSCR: case RBC_UNPACK_SEQUENCE:
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST:

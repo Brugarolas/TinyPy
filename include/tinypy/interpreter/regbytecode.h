@@ -107,7 +107,8 @@ typedef enum RegOpcode {
     RBC_DICT_ADD,
 
     RBC_UNPACK_SEQUENCE,
-    RBC_UNPACK_EX,
+    RBC_UNPACK_EX, /* R[A] -> R[A..A+C+B]: C prefix, list remainder, B suffix */
+    RBC_MATCH_PATTERN, /* R[A] = match(R[B], recipe R[C]); captures or None */
     RBC_FORMAT_STRING,
 
     RBC_RETURN,

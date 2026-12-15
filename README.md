@@ -19,6 +19,17 @@ These platforms are officially tested.
 + Linux x86_64
 + macOS x86_64 / ARM64
 
+## Installation
+
+You need:
+
++ Bun
++ NPM
+
+```bash
+npm run build:tinypy:pgo
+```
+
 ## Features
 
 | Name            | Example                         | Supported |
@@ -45,6 +56,7 @@ These platforms are officially tested.
 | Decorator       | `@cache`                        | ✅       |
 | Match Case      | `match code: case 200:`         | ✅       |
 | Async/Await     | `async def... await`            | ✅       |
+| Destructuring   | `x, y = my_dict.values()`       | ✅       |
 
 ## Performance
 
@@ -86,7 +98,7 @@ These platforms are officially tested.
 | sum.py               |  20.2 ms        |   7.7 ms      | -62.1% (  2.6x faster)  |
 | tuple_index.py       |  57.7 ms        |   9.8 ms      | -83.1% (  5.9x faster)  |
 | vec.py               | 1.401  s        | 0.019  s      | -98.6% ( 72.6x faster)  |
-| __TOTAL__            | 9.852  s        | 1.300  s      | -86.8% (  7.6x faster)  |
+| __TOTAL__            |                 |               | 9.74x faster            |
 
 ### PyPy
 
@@ -126,6 +138,6 @@ These platforms are officially tested.
 | sum.py               |  37.6 ms        |   7.8 ms      | -79.2% (  4.8x faster)  |
 | tuple_index.py       |  40.3 ms        |  10.0 ms      | -75.1% (  4.0x faster)  |
 | vec.py               |  81.4 ms        |  19.0 ms      | -76.6% (  4.3x faster)  |
-| __TOTAL__            | 2.631  s        | 1.307  s      | -50.3% (  2.0x faster)  |
+| __TOTAL__            |                 |               | 3.36x faster            |
 
 (All benchmarks are measured with `hyperfine --warmup 2`)
