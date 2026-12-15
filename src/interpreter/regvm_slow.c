@@ -141,6 +141,7 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t e
         }
         default: {
             py_Ref items = py_pushtmp();
+            py_newnone(items);
             bool ok = unpack_iterable(src, items, (int)expected + 1);
             if(ok) {
                 length = py_list_len(items);
@@ -163,6 +164,7 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix,
     py_push(src);
     py_Ref source = py_peek(-1);
     py_Ref items = py_pushtmp();
+    py_newnone(items);
     bool ok = true;
     if(source->type == tp_tuple || source->type == tp_list) *items = *source;
     else ok = unpack_iterable(source, items, -1);
@@ -240,7 +242,8 @@ static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
         /* Destinations must be stable stack slots: generic iteration can run
          * Python and move heap objects while unpacking. */
         py_Ref items = py_pushtmp();
-        for(int i = 1; i < count; i++) py_pushtmp();
+        py_newnone(items);
+        for(int i = 1; i < count; i++) py_newnone(py_pushtmp());
         bool ok = index < 0
             ? RegVM__slow_unpack_sequence(subject, items, (uint8_t)count)
             : RegVM__slow_unpack_ex(subject, items, (uint8_t)index, (uint8_t)(count - index - 1));
@@ -311,6 +314,10 @@ PK_CEVAL_COLD bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_R
     py_Ref captures = py_pushtmp();
     const int count = (int)py_toint(py_tuple_getitem(py_peek(-2), 0));
     py_newlistn(captures, count);
+    /* py_newlistn leaves elements uninitialized. Matching can execute Python
+     * and collect before some or all captures have been assigned. Every slot
+     * must contain a valid value before exposing the list to a safepoint. */
+    for(int i = 0; i < count; i++) py_newnone(py_list_getitem(captures, i));
     int result = match_pattern(py_peek(-3), py_tuple_getitem(py_peek(-2), 1), captures);
     if(result == 1) *out = *captures;
     else if(result == 0) py_newnone(out);
