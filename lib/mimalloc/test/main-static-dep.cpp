@@ -1,6 +1,6 @@
 // test allocation in a DLL that is statically linked to mimalloc
-#include <stdio.h>
-#include <string.h>
+#include <string>
+#include <iostream>
 #include "main-static-dep.h"
 #include <mimalloc.h>
 
@@ -22,10 +22,7 @@ public:
 
 static Static s = Static();
 
-#ifdef __cplusplus
-extern "C"
-#endif
-void __cdecl Test(void) {
+void Test(void) {
   char* s = mi_mallocn_tp(char, 128);
   #ifdef _WIN32
   strcpy_s(s, 128, "hello world!");
@@ -36,7 +33,7 @@ void __cdecl Test(void) {
   mi_free(s);
 }
 
-#ifdef _WIN32
+#ifdef WIN32
 #include <windows.h>
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {

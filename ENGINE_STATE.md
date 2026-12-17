@@ -23,9 +23,9 @@ bound. PyPy is the Homebrew PyPy 2.7 (scripts using Python 3 syntax fail on it).
 Over the 40 benchmarks the production build is also 4% faster (geometric mean of
 time ratios 0.960; `loop_4` 0.62, `comprehension_build` 0.78, `primes` 0.84).
 
-- **Large blocks (`build/large_blocks.c`).** With mimalloc's purging disabled
-  (it saves page faults on small blocks), every growth step of a big container
-  copied it into a fresh region and the old ones stayed resident: a 48 MB list
+- **Large blocks (`build/large_blocks.c`).** Through mimalloc every growth step
+  of a big container copied it into a fresh region, and the old ones stayed
+  committed until a purge (a second later at the earliest): a 48 MB list
   peaked at 115 MB. Requests of 512 KB or more now get their own reservation
   inside one 64 GB address range, reserved on the first such request (a
   256 GB reservation cost 0.35 ms of process teardown) and aligned to its size,
@@ -75,6 +75,27 @@ stack as before). GC tests pass with `TINYPY_GC_STRESS=256 TINYPY_GC_VERIFY=1`,
 `719_gc_young_copy.py` under stress, which fails identically before. The
 conservative stack scan (`ImmixSpace__pin_words`) is excluded from ASan.
 `TINYPY_EXTRA_LDFLAGS` pairs with `TINYPY_EXTRA_CFLAGS` for such builds.
+
+### Allocator: mimalloc-pprof and the purge delay
+
+`lib/mimalloc` is now mimalloc-pprof (a mimalloc 3 fork with Bun's
+memory-returning features; profiling is compiled out unless `MI_PPROF`).
+Against the previous mimalloc 3.6.1, both production builds of the same engine:
+time is unchanged (40 benchmarks, 11 runs each: geometric mean 1.000; startup
+2.3 vs 2.4 ms), and peak footprint is lower everywhere: 0.15 MB less at
+startup, `sort` -19%, `dict_iteration` -11%, `sequence_iteration` -10%,
+`dumps_loads_json` -8%, the large workloads -0.2% to -2.5% (`primes` 227.2 ->
+226.8 MB, `loop_4` 103.9 -> 102.4 MB).
+
+The bootstrap's `mi_option_set_default(mi_option_purge_delay, -1)` never took
+effect: mimalloc reads its options when the process loads, before `main()`, so
+the previous build purged after its default 1000 ms. The bootstrap now calls
+`mi_option_set` (unless `MIMALLOC_PURGE_DELAY` is in the environment) with
+100 ms. The fork's scavenger thread purges while the program is idle: a script
+that freed 300k small dicts dropped from 102 MB to 14 MB within the second
+(the previous mimalloc kept 89 MB until the program allocated again; a 10 s
+delay keeps them for 40 s, since arenas purge after four times the delay).
+No benchmark changed speed between 100 ms and 10 s.
 
 Tests changed with the sizes they measure: `041_str.py` checks the new inline
 string limit (7 bytes); `716_gc_immix.py` grows its heap with 160-byte objects
@@ -2758,9 +2779,9 @@ Changes, grouped by layer:
   compare without dispatch. Covered by `tests/083_dict_stress.py`.
 - **Memory.** GC pacing scales with the tracing work of the last collection (minor collections trace all
   old objects, so a fixed nursery made big live heaps quadratic). Shaped objects carry their first 4-slot
-  `ShapeStorage` inline (one allocation per instance). The mimalloc bootstrap keeps freed memory committed
-  (`purge_delay = -1`, overridable with `MIMALLOC_PURGE_DELAY`): growing containers otherwise page-fault on
-  every fresh region.
+  `ShapeStorage` inline (one allocation per instance). The mimalloc bootstrap meant to keep freed memory
+  committed (`purge_delay = -1`), but set the option too late to take effect (see "Memory footprint",
+  2026-12-17).
 - **Library.** `json.loads` parses JSON directly in C (falling back to the old evaluation path for anything
   it does not handle identically); `pickle` fills lists in bulk; integer formatting no longer uses `snprintf`.
 - **Fixes found on the way.** `FuncDecl__deserialize` left `regcode`/`regcode_state` uninitialized (a

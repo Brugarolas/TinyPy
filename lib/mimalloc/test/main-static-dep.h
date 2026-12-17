@@ -4,7 +4,7 @@
 extern "C" {
 #endif
 
-#ifdef _WIN32
+#ifdef WIN32
 typedef void (__cdecl *TestFun)(void);
 __declspec(dllexport) void __cdecl Test(void);
 #else

@@ -1,1173 +1,1430 @@
-<img align="left" width="100" height="100" src="doc/mimalloc-logo.png"/>
-<div align="right">
-<sup> v3:</sup><a href="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml"><img src="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml/badge.svg?branch=dev3"/></a>
-<sup> v2:</sup><a href="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml"><img src="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml/badge.svg?branch=dev2"/></a>
-<sup> v1:</sup><a href="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml"><img src="https://github.com/microsoft/mimalloc/actions/workflows/test.yaml/badge.svg?branch=dev"/></a>
-&nbsp;&nbsp;&nbsp;<sup>v3:</sup><a href="https://dev.azure.com/Daan0324/mimalloc/_build?definitionId=1&_a=summary"><img src="https://dev.azure.com/Daan0324/mimalloc/_apis/build/status/microsoft.mimalloc?branchName=dev3"/></a>
-</div>
+# mimalloc-pprof
 
-# mimalloc
+[![Deploy GitHub Pages](https://github.com/zackees/mimalloc-pprof/actions/workflows/benchmark-stats.yml/badge.svg)](https://github.com/zackees/mimalloc-pprof/actions/workflows/benchmark-stats.yml)
 
-&nbsp;
+> ## mimalloc with native pprof-compatible heap profiling — on Windows, Linux, and macOS alike — and all of Bun's memory-returning features (aka "hole punch") imported and re-verified.
 
-mimalloc (pronounced "me-malloc")
-is a general purpose allocator with excellent [performance](#performance) characteristics.
-Initially developed by Daan Leijen for the runtime systems of the
-[Koka](https://koka-lang.github.io) and [Lean](https://github.com/leanprover/lean) languages.
+> **The one mimalloc heap profiler that produces usable Windows profiles.** Upstream
+> mimalloc has no profiler at all, and the only other known implementation
+> ([Bun's](https://github.com/oven-sh/mimalloc), surveyed in
+> [`MIMALLOC_FORKS.md`](MIMALLOC_FORKS.md)) captures Win32 stacks but emits **no module
+> mappings** there — its `mi_prof_collect_mappings` has a Linux/FreeBSD branch, an Apple
+> branch, and an empty `#else` — so a Windows profile carries raw addresses with no
+> module table and nothing symbolizes. This fork enumerates the loaded modules
+> explicitly (`src/profile-maps.c`).
 
-Latest release   : `v3.6.1`  (2026-10-30) recommended.\
-Latest v2 release: `v2.5.2`  (2026-09-12) stable, legacy.\
-Latest v1 release: `v1.15.2` (2026-09-12) legacy.
-
-mimalloc is a drop-in replacement for `malloc` and can be used in other programs
-without code changes, for example, on dynamically linked ELF-based systems (Linux, BSD, etc.) you can use it as:
-```
-> LD_PRELOAD=/usr/lib/libmimalloc.so  myprogram
-```
-It also includes a way to dynamically override the default allocator in [Windows](#override_on_windows).
-Notable aspects of the design include:
-
-- __small and consistent__: the library is about 12k LOC using simple and
-  consistent data structures. This makes it very suitable
-  to integrate and adapt in other projects. For runtime systems it
-  provides hooks for a monotonic _heartbeat_ and deferred freeing (for
-  bounded worst-case times with reference counting).
-  Partly due to its simplicity, mimalloc has been ported to many systems (Windows, macOS,
-  Linux, WASM, various BSD's, Haiku, MUSL, etc) and has excellent support for dynamic overriding.
-  At the same time, it is an industrial strength allocator that runs (very) large scale
-  distributed services on thousands of machines with excellent worst case latencies.
-- __free list sharding__: instead of one big free list (per size class) we have
-  many smaller lists per "mimalloc page" which reduces fragmentation and
-  increases locality --
-  things that are allocated close in time get allocated close in memory.
-  (A mimalloc page contains blocks of one size class and is usually 64KiB on a 64-bit system).
-- __free list multi-sharding__: the big idea! Not only do we shard the free list
-  per mimalloc page, but for each page we have multiple free lists. In particular, there
-  is one list for thread-local `free` operations, and another one for concurrent `free`
-  operations. Free-ing from another thread can now be a single CAS without needing
-  sophisticated coordination between threads. Since there will be
-  thousands of separate free lists, contention is naturally distributed over the heap,
-  and the chance of contending on a single location will be low -- this is quite
-  similar to randomized algorithms like skip lists where adding
-  a random oracle removes the need for a more complex algorithm.
-- __eager page purging__: when a "page" becomes empty (with increased chance
-  due to free list sharding) the memory is marked to the OS as unused (reset or decommitted)
-  reducing (real) memory pressure and fragmentation, especially in long running
-  programs.
-- __secure__: _mimalloc_ can be built in secure mode, adding guard pages,
-  randomized allocation, encrypted free lists, etc. to protect against various
-  heap vulnerabilities. The performance penalty is usually around 10% on average
-  over our benchmarks.
-- __first-class heaps__: efficiently create and use multiple heaps to allocate across different regions.
-  A heap can be destroyed at once instead of deallocating each object separately.
-  New: v3 has true first-class heaps where one can allocate in a heap from any thread.
-- __bounded__: it does not suffer from _blowup_ \[1\], has bounded worst-case allocation
-  times (_wcat_) (upto OS primitives), bounded space overhead (~0.2% meta-data, with low
-  internal fragmentation), and has no internal points of contention using only atomic operations.
-- __fast__: In our benchmarks (see [below](#performance)),
-  _mimalloc_ outperforms other leading allocators (_jemalloc_, _tcmalloc_, _Hoard_, etc),
-  and often uses less memory. A nice property is that it does consistently well over a wide range
-  of benchmarks. There is also good huge OS page support for larger server programs.
-
-The [documentation](https://microsoft.github.io/mimalloc) gives a full overview of the API.
-You can read more on the design of mimalloc in the [technical report](https://www.microsoft.com/en-us/research/publication/mimalloc-free-list-sharding-in-action) which also has detailed benchmark results.
-
-Enjoy!
-
-### Versions
-
-There are three maintained versions of mimalloc. These are mostly equal except for how the OS memory is handled.
-New development is mostly on v3, while v1 and v2 are maintained with security and bug fixes.
-
-- __v3__: recommended: simplifies the lock-free design of previous versions and improves sharing of
-        memory between threads. On certain large workloads this version may use
-        (much) less memory. Also supports true first-class heaps (that can allocate from any thread)
-        and has more efficient heap-walking (for the CPython GC for example).
-        (release tags: `v3.x`, development branch `dev3`).
-- __v2__: stable legacy mimalloc version. Uses thread-local segments to reduce fragmentation. (release tags: `v2.x`, development branch `dev2` and `main`)
-- __v1__: legacy version: initial design of mimalloc (release tags: `v1.x`, development branch `dev`).
-        __Send PR's against this version if possible (and otherwise `dev3`).__
-
-### Releases
-
-* 2026-10-30, `v3.6.1`: (v3) Many small fixes for CPython integration (thank you @DinoV),
-  Emscripten fixes (#1455, thank you @kleisauke) and reduced memory usage on WASI and Emscripten,
-  C23 free_sized(_aligned) overrides (#1470), improved fork support (#1456),
-  fix armv5tej compilation (#1464), fix MSVC overrides for strdup family (#1460),
-  faster STL allocator trait (#1468),
-  always use a 2-level pagemap for security and simplicity.
-  Experimental support for CHERI platforms. Improved Rust bindings (thank you @OscarTHZhang and @Techcable).
-  Add `-DMI_SECURE=MINIMAL` as improved [security](#secure-mode) with minimal (~1%) performance impact which
-  puts guard pages around all mimalloc meta-data (but does not encode free lists).
-  Move all static variables into a [`mi_process_t`](include/mimalloc/heap/process.h) struct (that is guarded).
-* 2026-10-23, `v3.6.0`: (v3) add initial [profiling](#profiling) hooks and default profiler, "always on"
-  detailed statistics per size-bin, and always-on profiling. Initial rust bindings. Better support
-  for large OS page sizes, support a quiescent state based reclamation interfacec (for CPython),
-  better cache line aware allocation, fix heap visitor where some pages might be skipped, improve
-  fork support, avoid over-allocation for naturally aligned allocations, fix stderr console output
-  for XBox, fix huge allocation rollback, refactor the source and include files, immediately purge
-  very large allocations, fix bcrypt dependency on windows, fix heap-destroy bug when a fresh heap
-  was allocated at the same address (giving a segfault), page_reclaim_on_free is now on by default.
-* 2026-09-16, `v3.5.3`: (v3) critical bug fix (where the first new on a thread could
-  fail on some platforms #1398). Fix bug with `mi_free_size` on overaligned small allocations (#1400).
-* 2026-09-12, `v3.5.2`, `v2.5.2`, `v1.15.2`: (v3) Reduced cache contention, improved `mi_malloc_csize`,
-  improved zero'ing of small blocks, `mi_wmalloc` variants for runtime systems, always enable detailed
-  statistics. Experimental support for profiling hooks (`mimalloc-profile.h`).
-* 2026-09-01: Added a readme section on [getting the best performance](#getting-the-best-performance).
-* 2026-09-01, `v3.5.1`, `v2.5.1`, `v1.15.1`: (v3) Yet better performance for `free` calls.
-  (v3) Added `mi_free_small(_nonnull)` for fast small allocations, and `mi_free_csize(_nonnull)` for inlined constant size free-ing.
-  (v3) Improved MI_OPT_ARCH options; on arm64, defaults to armv8.3 on Apple and armv8.1 otherwise.
-  (v3) Default to `-DMI_ALLOW_THP=FULL` on Linux, where we never split transparent huge pages (THP) during purging (#1282). This
-  may increase rss but can also improve performance. Use `-DMI_ALLOW_THP=OFF` to disable the use of THP.
-  (v3) Improved cache behavior for small allocations. Improved riscV support. Various small build fixes.
-* 2026-08-18, `v1.15.0`, `v2.5.0`, `v3.5.0`: (v3) slightly better performance for `free`
-  using aligned chunks, cleanup cmake options, require armv8.3 (with MI_OPT_ARCH) for
-  faster load-acquire, increase retired page count from 1 to 3, faster double free
-  detection in secure mode, use faster atomics for the arena bitmaps (thank you Alan
-  Andrade, #1346), faster pagemap lookup.
-  Other: fix numa sparse node count detection (#1365), add theap stats retrieval,
-  use __builtin_thread_pointer on riscV (#1363), fix C mode compilation on x86 with
-  msvc (#1361), improved mingw-ucrt64 support.
-* 2026-08-05, `v1.9.15`, `v2.4.5`, `v3.4.5`: Fix compilation with xmalloc (#1353), make the build deterministic (#1355),
-  mi_zalloc_aligned fix (#763), improve support for mingw (ucrt64), fix fputs fallback on windows (#1354), (v3): use proper
-  lock backoff for first-class heap deletion, improved riscv64 codegen.
-* 2026-08-01, `v1.9.14`, `v2.4.4`, `v3.4.4`: various bug and security fixes through Opus 5 LLM audit (issue #1271, by @Zoxc).
-  (v3): use pthreads by default on macOS (issue #1333, issue #1327), fix glibc 2.44 crash (issue #1341), fix alignment check for realloc_aligned. (v1,v2,v3): Add initial mingw support,
-  set `errno` on allocation errors, improved double-free checks and size checks in secure mode, enable
-  build for universal windows platform and xbox (pr #1340), fix numa node detection when numa nodes are sparse.
-* 2026-07-20, `v3.4.3`: revert TLS slots on macOS to 108/109 (issue #1333).
-* 2026-07-14, `v1.9.11`, `v2.4.1`, `v3.4.1`: various bug and security fixes through LLM audit (by @Zoxc).
-  Fix issue with using OS memory instead of arenas for > 4GiB memory usage (v3), fix concurrency bug in concurrent
-  heap destroy (v3), detect riscV virtual address bits at runtime, add riscV TLS support, reduce spinlock waits (v2),
-  use TLS slots 126/127 on macOS (v3), and other small fixes. All metadata is now separated from heap objects in v3.
-* 2026-04-29, `v1.9.10`, `v2.3.2`, `v3.3.2`: various bug and security fixes through LLM audit (by @Zoxc).
-  Only increase minimal purge size automatically if allow_thp is set to 2. Enable large OS alignment
-  on all platforms (fixing OS large pages on Windows). Fix accounting of committed memory on Linux/macOS.
-  Update MSVC atomics implementation when using C mode. Upstream Emscripten fixes. Proper atomic do-once
-  implementation.
-* 2026-04-20, `v1.9.9`, `v2.3.1`, `v3.3.1`: various bug and security fixes. Special thanks to
-  @jinpzhanAMD, @res2k, and @GoldJohnKing for their help in improving Windows finalization, and
-  @Zoxc for his help in finding various issues.
-
-* [Older release notes](#older-release-notes)
-
-Special thanks to:
-
-* Sergiy Kuryata for his contributions on reducing memory commit -- especially on Windows with the Windows thread pool (now implemented in v3).
-* [David Carlier](https://devnexen.blogspot.com/) (@devnexen) for his many contributions, and making
-  mimalloc work better on many less common operating systems, like Haiku, Dragonfly, etc.
-* Mary Feofanova (@mary3000), Evgeniy Moiseenko, and Manuel Pöter (@mpoeter) for making mimalloc TSAN checkable, and finding
-  memory model bugs using the [genMC] model checker.
-* Weipeng Liu (@pongba), Zhuowei Li, Junhua Wang, and Jakub Szymanski, for their early support of mimalloc and deployment
-  at large scale services, leading to many improvements in the mimalloc algorithms for large workloads.
-* Jason Gibson (@jasongibson) for exhaustive testing on large scale workloads and server environments, and finding complex bugs
-  in (early versions of) `mimalloc`.
-* Manuel Pöter (@mpoeter) and Sam Gross(@colesbury) for finding an ABA concurrency issue in abandoned segment reclamation. Sam also created the [no GIL](https://github.com/colesbury/nogil) Python fork which
-  uses mimalloc internally.
-
-
-[genMC]: https://plv.mpi-sws.org/genmc/
-
-### Usage
-
-mimalloc is used in various large scale low-latency services and programs, for example:
-
-<a href="https://www.bing.com"><img height="50" align="left" src="https://upload.wikimedia.org/wikipedia/commons/e/e9/Bing_logo.svg"></a>
-<a href="https://azure.microsoft.com/"><img height="50" align="left" src="https://upload.wikimedia.org/wikipedia/commons/a/a8/Microsoft_Azure_Logo.svg"></a>
-<a href="https://deathstrandingpc.505games.com"><img height="100" src="doc/ds-logo.png"></a>
-<a href="https://docs.unrealengine.com/4.26/en-US/WhatsNew/Builds/ReleaseNotes/4_25/"><img height="100" src="doc/unreal-logo.svg"></a>
-<a href="https://ablab.github.io/software/spades/"><img height="100" src="doc/spades-logo.png"></a>
-
-
-# Building
-
-## Windows
-
-Open `ide/vs2022/mimalloc.sln` in Visual Studio 2022 and build.
-The `mimalloc-lib` project builds a static library (in `out/msvc-x64`), while the
-`mimalloc-override-dll` project builds a DLL for overriding malloc
-in the entire program.
-
-## Linux, macOS, BSD, etc.
-
-We use [`cmake`](https://cmake.org) as the build system:
+A fork of [microsoft/mimalloc](https://github.com/microsoft/mimalloc) that adds
+**pprof-compatible sampled heap profiling**, with native Windows as a first-class
+target alongside Linux and macOS.
 
 ```
-> mkdir -p out/release
-> cd out/release
-> cmake ../..
-> make
-```
-This builds the library as a shared (dynamic)
-library (`.so` or `.dylib`), a static library (`.a`), and
-as a single object file (`.o`).
+   __  __ ___ __  __    _    _     _     ___   ____
+  |  \/  |_ _|  \/  |  / \  | |   | |   / _ \ / ___|
+  | |\/| || || |\/| | / _ \ | |   | |  | | | | |
+  | |  | || || |  | |/ ___ \| |___| |__| |_| | |___
+  |_|  |_|___|_|  |_/_/   \_\_____|_____\___/ \____|
 
-`> sudo make install` (install the library and header files in `/usr/local/lib`  and `/usr/local/include`)
+   ____  ____  ____   ___  _____
+  |  _ \|  _ \|  _ \ / _ \|  ___|
+  | |_) | |_) | |_) | | | | |_
+  |  __/|  __/|  _ <| |_| |  _|
+  |_|   |_|   |_| \_\\___/|_|
 
-You can build the debug version which does many internal checks and
-maintains detailed statistics as:
+      PPROF-COMPATIBLE SAMPLED HEAP PROFILING
+      WINDOWS FIRST-CLASS | LINUX | MACOS
 
-```
-> mkdir -p out/debug
-> cd out/debug
-> cmake -DCMAKE_BUILD_TYPE=Debug ../..
-> make
-```
 
-This will name the shared library as `libmimalloc-debug.so`.
-
-Finally, you can build a _secure_ version that uses guard pages, encrypted free lists, etc., as:
-
-```
-> mkdir -p out/secure
-> cd out/secure
-> cmake -DMI_SECURE=ON ../..
-> make
-```
-
-This will name the shared library as `libmimalloc-secure.so`.
-Use `cmake ../.. -LH` to see all the available build options.
-
-The examples use the default compiler. If you like to use another, use:
-
-```
-> CC=clang CXX=clang++ cmake ../..
+    malloc / free
+          |
+          v
+          +------------------+
+          |     mimalloc     |
+          |   [ live heap ]  |
+          +---------+--------+
+                    |
+                    | sampled allocations
+                    v
++------------------+      +--------------------------+
+|    heap.prof     | ---> |      google/pprof        |
+| heap_v2 / proto  |      | flamegraphs | top | diff |
++------------------+      +--------------------------+
 ```
 
-## Cmake with Visual Studio
-
-You can also use cmake on Windows. Open a Visual Studio 2022 development prompt
-and invoke `cmake` with the right [generator](https://cmake.org/cmake/help/latest/generator/Visual%20Studio%2017%202022.html)
-and architecture, like:
-
-```
-> cmake ..\.. -G "Visual Studio 17 2022" -A x64 -DMI_OVERRIDE=ON
-```
-
-The cmake build type is specified when actually building, for example:
-
-```
-> cmake --build . --config=Release
-```
-
-You can also install the [LLVM toolset](https://learn.microsoft.com/en-us/cpp/build/clang-support-msbuild?view=msvc-170#install-1)
-on Windows to build with the `clang-cl` compiler directly:
-
-```
-> cmake ../.. -G "Visual Studio 17 2022" -T ClangCl
-```
-
-## Emscripten
-
-You can build for WebAssembly with [Emscripten](https://emscripten.org) using `emcmake`.
-Add `-pthread` to the compiler flags for a multi-threaded build. The tests run under `node`:
-
-```
-> emcmake cmake ../.. -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-pthread
-> cmake --build .
-> ctest
-```
-
-When linking with mimalloc, use `-sALLOW_MEMORY_GROWTH` (as mimalloc reserves its arena memory up front; this is
-added automatically when linking with the CMake target or `pkg-config`), and `-pthread` if mimalloc was built with it.
-Mimalloc reads `MIMALLOC_` options from the program environment;
-under `node` you can pass the host environment with `-sNODE_HOST_ENV`, or otherwise set `ENV` in the JavaScript module.
-
-
-## Single Source
-
-You can also directly build the single `src/static.c` file as part of your project without
-needing `cmake` at all. Make sure to also add the mimalloc `include` directory to the include path.
-
-
-# Using the Library
-
-The preferred usage is including `<mimalloc.h>`, linking with
-the shared- or static library, and using the `mi_malloc` API exclusively for allocation. For example,
-```
-> gcc -o myprogram -lmimalloc myfile.c
-```
-
-mimalloc uses only safe OS calls (`mmap` and `VirtualAlloc`) and can co-exist
-with other allocators linked to the same program.
-If you use `cmake`, you can simply use:
-```
-find_package(mimalloc 1.8 REQUIRED)
-```
-in your `CMakeLists.txt` to find a locally installed mimalloc. Then use either:
-```
-target_link_libraries(myapp PUBLIC mimalloc)
-```
-to link with the shared (dynamic) library, or:
-```
-target_link_libraries(myapp PUBLIC mimalloc-static)
-```
-to link with the static library. See `test\CMakeLists.txt` for an example.
-
-For best performance in C++ programs, it is also recommended to override the
-global `new` and `delete` operators. For convenience, mimalloc provides
-[`mimalloc-new-delete.h`](include/mimalloc-new-delete.h) which does this for you -- just include it in a single(!) source file in your project.
-In C++, mimalloc also provides the `mi_stl_allocator` struct which implements the `std::allocator`
-interface.
-
-You can pass environment variables to print verbose messages (`MIMALLOC_VERBOSE=1`)
-and statistics (`MIMALLOC_SHOW_STATS=1`) (in the debug version):
-```
-> env MIMALLOC_SHOW_STATS=1 ./cfrac 175451865205073170563711388363
-
-175451865205073170563711388363 = 374456281610909315237213 * 468551
-
-subproc 0
- blocks          peak       total     current       block      total#
-  bin S    4:    75.3 KiB    55.2 MiB     0          32   B       1.8 M    ok
-  bin S    6:    31.0 KiB   180.4 KiB     0          48   B       3.8 K    ok
-  bin S    8:    64   B      64   B       0          64   B       1        ok
-  bin S    9:   160   B     160   B       0          80   B       2        ok
-  bin S   17:     1.2 KiB     1.2 KiB     0         320   B       4        ok
-  bin S   21:   640   B       3.1 KiB     0         640   B       5        ok
-  bin S   33:     5.0 KiB     5.0 KiB     0           5.0 KiB     1        ok
-
-  binned    :    84.2 Ki     41.5 Mi      0                                ok
-  huge      :     0           0           0                                ok
-  total     :    84.2 KiB    41.5 MiB     0
-  malloc req:                29.7 MiB
-
- pages           peak       total     current       block      total#
-  touched   :   152.8 KiB   152.8 KiB   152.8 KiB
-  pages     :     8          14           0                                ok
-  abandoned :     1         249           0                                ok
-  reclaima  :     0
-  reclaimf  :   249
-  reabandon :     0
-  waits     :     0
-  extended  :    38
-  retire    :    35
-  searches  :     0.7 avg
-
- arenas          peak       total     current       block      total#
-  reserved  :     1.0 GiB     1.0 GiB     1.0 GiB
-  committed :     4.8 MiB     4.8 MiB     4.4 MiB
-  reset     :     0
-  purged    :   385.5 Ki
-  arenas    :     1
-  rollback  :     0
-  mmaps     :     3
-  commits   :     0
-  resets    :     1
-  purges    :     2
-  guarded   :     0
-  heaps     :     1           1           1
-
- process         peak       total     current       block      total#
-  threads   :     1           1           1
-  numa nodes:     1
-  elapsed   :     0.553 s
-  process   : user: 0.557 s, system: 0.013 s, faults: 29, peak rss: 2.1 MiB, peak commit: 4.8 MiB
-```
-
-The above model of using the `mi_` prefixed API is not always possible
-though in existing programs that already use the standard malloc interface,
-and another option is to override the standard malloc interface
-completely and redirect all calls to the _mimalloc_ library instead .
-
-## Environment Options
-
-You can set further options either programmatically (using [`mi_option_set`](https://microsoft.github.io/mimalloc/group__options.html)), or via environment variables:
-
-- `MIMALLOC_SHOW_STATS=1`: show statistics when the program terminates.
-- `MIMALLOC_VERBOSE=1`: show verbose messages (including statistics).
-- `MIMALLOC_SHOW_ERRORS=1`: show error and warning messages.
-
-Advanced options:
-
-- `MIMALLOC_ARENA_EAGER_COMMIT=2`: turns on eager commit for the large arenas (usually 1GiB) from which mimalloc
-   allocates segments and pages. Set this to 2 (default) to
-   only enable this on overcommit systems (e.g. Linux). Set this to 1 to enable explicitly on other systems
-   as well (like Windows or macOS) which may improve performance (as the whole arena is committed at once).
-   Note that eager commit only increases the commit but not the actual the peak resident set
-   (rss) so it is generally ok to enable this.
-- `MIMALLOC_PURGE_DELAY=N`: the delay in `N` milli-seconds (by default `1000` in v3) after which mimalloc will purge
-   OS pages that are not in use. This signals to the OS that the underlying physical memory can be reused which
-   can reduce memory fragmentation especially in long running (server) programs. Setting `N` to `0` purges immediately when
-   a page becomes unused which can improve memory usage but also decreases performance.
-   Setting it to `-1` disables purging completely.
-- `MIMALLOC_PURGE_DECOMMITS=1`: By default "purging" memory means unused memory is decommitted (`MEM_DECOMMIT` on Windows,
-   `MADV_DONTNEED` (which decresease rss immediately) on `mmap` systems). Set this to 0 to instead "reset" unused
-   memory on a purge (`MEM_RESET` on Windows, generally `MADV_FREE` (which does not decrease rss immediately) on `mmap` systems).
-   Mimalloc generally does not "free" OS memory but only "purges" OS memory, in other words, it will keep virtual
-   address ranges, but decommits within those ranges (to make the underlying physical memory available to other processes).
-
-Further options for large workloads and services:
-
-- `MIMALLOC_ALLOW_THP=[0,1,2]`: When set to `0`, the use of transparent huge pages (THP) is disabled for the process that mimalloc
-   runs in, and otherwise it is enabled whenever THP is [enabled in the OS][linux-thp] (`[always]` or `[madvise]`). If set to 2 (default on Linux),
-   mimalloc also sets the `MIMALLOC_MINIMAL_PURGE_SIZE` in v3 to 2MiB to avoid potentially breaking up transparent huge pages when
-   purging memory which is better for performance (but may increase the rss!). On Android the default setting is 0 to reduce rss.
-- `MIMALLOC_USE_NUMA_NODES=N`: pretend there are at most `N` NUMA nodes. If not set, the actual NUMA nodes are detected
-   at runtime. Setting `N` to 1 may avoid problems in some virtual environments. Also, setting it to a lower number than
-   the actual NUMA nodes is fine and will only cause threads to potentially allocate more memory across actual NUMA
-   nodes (but this can happen in any case as NUMA local allocation is always a best effort but not guaranteed).
-- `MIMALLOC_ALLOW_LARGE_OS_PAGES=0`: Set to 1 to use large OS pages (2 or 4MiB) when available; for some workloads this can
-   significantly improve performance. However, large OS pages cannot be purged or shared with other processes so may lead
-   to increased memory usage in some cases.
-   Use `MIMALLOC_VERBOSE` to check if the large OS pages are enabled -- usually one needs
-   to explicitly give permissions for large OS pages (as on [Windows][windows-huge] and [Linux][linux-huge]). However, sometimes
-   the OS is very slow to reserve contiguous physical memory for large OS pages so use with care on systems that
-   can have fragmented memory (for that reason, we generally recommend to use `MIMALLOC_RESERVE_HUGE_OS_PAGES` instead whenever possible).
-- `MIMALLOC_RESERVE_HUGE_OS_PAGES=N`: where `N` is the number of 1GiB _huge_ OS pages. This reserves the huge pages at
-   startup and sometimes this can give a large (latency) performance improvement on big workloads.
-   Usually it is better to not use `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` in combination with this setting. Just like large
-   OS pages, use with care as reserving
-   contiguous physical memory can take a long time when memory is fragmented (but reserving the huge pages is done at
-   startup only once).
-   Note that we usually need to explicitly give permission for huge OS pages (as on [Windows][windows-huge] and [Linux][linux-huge])).
-   The huge pages are usually allocated evenly among NUMA nodes.
-   We can use `MIMALLOC_RESERVE_HUGE_OS_PAGES_AT=N` where `N` is the numa node (starting at 0) to allocate all
-   the huge pages at a specific numa node instead.
-
-Use caution when using `fork` in combination with either large or huge OS pages: on a fork, the OS uses copy-on-write
-for all pages in the original process including the huge OS pages. When any memory is now written in that area, the
-OS will copy the entire 1GiB huge page (or 2MiB large page) which can cause the memory usage to grow in large increments.
-
-[linux-thp]: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/performance_tuning_guide/sect-red_hat_enterprise_linux-performance_tuning_guide-configuring_transparent_huge_pages
-[linux-huge]: https://access.redhat.com/documentation/en-us/red_hat_enterprise_linux/5/html/tuning_and_optimizing_red_hat_enterprise_linux_for_oracle_9i_and_10g_databases/sect-oracle_9i_and_10g_tuning_guide-large_memory_optimization_big_pages_and_huge_pages-configuring_huge_pages_in_red_hat_enterprise_linux_4_or_5
-[windows-huge]: https://docs.microsoft.com/en-us/sql/database-engine/configure-windows/enable-the-lock-pages-in-memory-option-windows?view=sql-server-2017
-
-## Secure Mode
-
-_mimalloc_ can be build in secure mode by using the `-DMI_SECURE=OFF|MINIMAL|ON|FULL` flags in `cmake`. This build mode
-enables various mitigations to make mimalloc more robust against exploits.
-With `MINIMAL` (v3) only security mitigations are added that have minimal impact on performance (usually about 1 or 2%):
-
-- All internal mimalloc meta data (including the page map and static data) is surrounded by guard pages
-  (so a buffer overflow/underflow exploit cannot reach into the allocator's meta data).
-  However, free lists are not encoded at this level, and a heap block overflow can still corrupt a free list.
-- The start address of OS allocated memory is randomized
-  (if possible), and mimalloc aborts on corrupted meta data detection.
-
-With `ON`, performance is impacted a bit more (usually less than 25%), but adds:
-
-- All free list pointers are
-  [encoded](include/mimalloc/alloc/page.h#L555)
-  with per-page keys which is used both to prevent overwrites with a known pointer, as well as to detect heap corruption.
-- Double free's are detected (and ignored).
-- Padding is added at the end of each heap block to detect heap block overflows (once the block is freed).
-- Some use-after-free accesses are detected (if these modify the first word in the block).
-- The free lists are initialized in a random order and allocation randomly chooses between extension and reuse within a page to
-  mitigate against attacks that rely on a predicable allocation order. Similarly, the larger heap blocks allocated by mimalloc
-  from the OS are also address randomized.
-- (v3) All pointers passed to `mi_free` (and others) are validated, and pointers not originating from a mimalloc allocation
-  are ignored.
-
-The `FULL` mode also adds:
-
-- If using `-DMI_SECURE=FULL` there will also be guard pages at the end of each (64KiB) mimalloc page (thus interleaving
-  valid block data with inaccessible gaps). This setting is not recommended in general as it is more expensive (and uses
-  more memory), and can also lead to reaching the maximum VMA limit on Linux systems if the heap gets too large.
-- Byte-precise heap block overflow check (once the block is freed).
-
-As always, evaluate with care as part of an overall security strategy as all of the above are mitigations but not guarantees.
-
-## Debug Mode
-
-When _mimalloc_ is built using debug mode, (`-DCMAKE_BUILD_TYPE=Debug`) (or when using `-DMI_DEBUG=ON` explicitly),
-various checks are done at runtime to catch development errors.
-
-- All objects have padding at the end to detect (byte precise) heap block overflows.
-- Double free's, and freeing invalid heap pointers are detected.
-- Corrupted free-lists and some forms of use-after-free are detected.
-
-## Guarded Mode
-
-<span id="guarded">_mimalloc_ can be build in guarded mode using the `-DMI_GUARDED=ON` flags in `cmake`.</span>
-This is `ON` by default when building a debug version of mimalloc.
-Guarded mode enables placing OS guard pages behind certain object allocations to catch buffer overflows as they occur.
-This can be invaluable to catch buffer-overflow bugs in large programs. However, it also means that any object
-allocated with a guard page takes at least 8 KiB memory for the guard page and its alignment. As such, allocating
-a guard page for every allocation may be too expensive both in terms of memory, and in terms of performance with
-many system calls. Therefore, there are various environment variables (and options) to tune this:
-
-- `MIMALLOC_GUARDED_SAMPLE_RATE=N`: Set the sample rate to `N` (by default 0). This mode places a guard page
-  behind a suitable object about every `N` requested bytes (per thread). Since the performance in guarded mode without placing
-  guard pages is close to release mode, this can be used to enable guard pages even in production to catch latent
-  buffer overflow bugs (for example, by setting it to `16KiB` or higher where the performance impact will be minimal).
-  Set the sample rate to `1` to guard every object, and to `0` to place no guard pages at all.
-
-- `MIMALLOC_GUARDED_SAMPLE_SEED=N`: Start sampling at `N` (by default random). Can be used to reproduce a buffer
-  overflow if needed.
-
-- `MIMALLOC_GUARDED_MIN=N`, `MIMALLOC_GUARDED_MAX=N`: Minimal and maximal _rounded_ object sizes for which a guard
-  page is considered (`0` and `1GiB` respectively). If you suspect a buffer overflow occurs with an object of size
-  141, set the minimum and maximum to `148` and the sample rate to `1` to have all of those guarded.
-
-<!--
-- `MIMALLOC_UNSAFE_GUARDED_PRECISE=1`: If we have an object of size 13, we would usually place it an aligned 16 bytes in
-  front of the guard page. Using `MIMALLOC_UNSAFE_GUARDED_PRECISE` places it exactly 13 bytes before a page so that even
-  a 1 byte overflow is detected. This violates the C/C++ minimal alignment guarantees, and can cause
-  aligned allocations to be un-aligned so use with care.
--->
-
-# Overriding Standard Malloc
-
-Overriding the standard `malloc` (and `new`) can be done either _dynamically_ or _statically_.
-
-
-## Static override
-
-On Unix like systems, you can statically link with _mimalloc_ to override the standard
-malloc interface. The recommended way is to link the final program with the
-_mimalloc_ single object file (`mimalloc.o`). We use
-an object file instead of a library file as linkers give preference to
-that over archives to resolve symbols. To ensure that the standard
-malloc interface resolves to the _mimalloc_ library, link it as the first
-object file. For example:
-
-```
-> gcc -o myprogram mimalloc.o  myfile1.c ...
-```
-
-Another way to override statically that works on all platforms, is to
-link statically to mimalloc (as shown in the introduction) and include a
-header file in each source file that re-defines `malloc` etc. to `mi_malloc`.
-This is provided by [`mimalloc-override.h`](include/mimalloc-override.h). This only works
-reliably though if all sources are
-under your control or otherwise mixing of pointers from different heaps may occur!
-
-Note: recently we also enabled static overloading on Windows. In that case you need
-to link with the static CRT _release_ runtime (`/MT`) and link with the static
-`mimalloc(-debug).obj` (to take precendence over the definitions in the CRT library).
-The debug CRT (`/MTd`) is not supported. The static override covers the `malloc` family,
-`_aligned_*`, `_expand`, `_msize`, `_strdup`, and `_wcsdup`.
-Unfortunately, some other CRT functions that return
-allocated memory, namely `_dupenv_s`, `_getcwd(NULL,..)`, `_fullpath(NULL,..)`, and `_tempnam`,
-still allocate from the CRT heap and cannot be freed with `free`. Use the dynamic override
-in that case (or the `mi_` equivalents like `mi_dupenv_s` where available).
-
-
-## Dynamic override
-
-This is the recommended way to override the standard malloc interface.
-
-### Dynamic Override on Linux, BSD
-
-On these ELF-based systems we preload the mimalloc shared
-library so all calls to the standard `malloc` interface are
-resolved to the _mimalloc_ library.
-```
-> env LD_PRELOAD=/usr/lib/libmimalloc.so myprogram
-```
-
-You can set extra environment variables to check that mimalloc is running,
-like:
-```
-> env MIMALLOC_VERBOSE=1 LD_PRELOAD=/usr/lib/libmimalloc.so myprogram
-```
-or run with the debug version to get detailed statistics:
-```
-> env MIMALLOC_SHOW_STATS=1 LD_PRELOAD=/usr/lib/libmimalloc-debug.so myprogram
-```
-
-### Dynamic Override on MacOS
-
-On macOS we can also preload the mimalloc shared
-library so all calls to the standard `malloc` interface are
-resolved to the _mimalloc_ library.
-```
-> env DYLD_INSERT_LIBRARIES=/usr/lib/libmimalloc.dylib myprogram
-```
-
-Note that certain security restrictions may apply when doing this from
-the [shell](https://stackoverflow.com/questions/43941322/dyld-insert-libraries-ignored-when-calling-application-through-bash).
-
-
-### Dynamic Override on Windows
-
-<span id="override_on_windows">We use a separate redirection DLL to override mimalloc on Windows</span>
-such that we redirect all malloc/free calls that go through the (dynamic) C runtime allocator,
-including those from other DLL's or libraries. As it intercepts all allocation calls on a low level,
-it can be used on large programs that include other 3rd party components.
-There are four requirements to make the overriding work well:
-
-1. Use the C-runtime library as a DLL (using the `/MD` or `/MDd` switch).
-
-2. Link your program explicitly with the `mimalloc.dll.lib` export library for the `mimalloc.dll`.
-   (which must be compiled with `-DMI_OVERRIDE=ON`, which is the default though).
-   To ensure the `mimalloc.dll` is actually loaded at run-time it is easiest
-   to insert some call to the mimalloc API in the `main` function, like `mi_version()`
-   (or use the `/include:mi_version` switch on the linker command, or
-   similarly, `#pragma comment(linker, "/include:mi_version")` in some source file).
-   See the `mimalloc-test-override` project for an example on how to use this.
-
-3. The `mimalloc-redirect.dll` must be put in the same directory as the main
-   `mimalloc.dll` at runtime (as it is a dependency of that DLL).
-   The redirection DLL ensures that all calls to the C runtime malloc API get
-   redirected to mimalloc functions (which reside in `mimalloc.dll`).
-
-4. Ensure the `mimalloc.dll` comes as early as possible in the import
-   list of the final executable (so it can intercept all potential allocations).
-   You can use `minject -l <exe>` to check this if needed.
-
-For best performance on Windows with C++, it is also recommended to also override
-the `new`/`delete` operations (by including [`mimalloc-new-delete.h`](include/mimalloc-new-delete.h)
-a single(!) source file in your project).
-
-The environment variable `MIMALLOC_DISABLE_REDIRECT=1` can be used to disable dynamic
-overriding at run-time. Use `MIMALLOC_VERBOSE=1` to check if mimalloc was successfully
-redirected.
-
-For different platforms than x64, you may need a specific [redirection dll](bin).
-Furthermore, we cannot always re-link an executable or ensure `mimalloc.dll` comes
-first in the import table. In such cases the [`minject`](bin) tool can be used
-to patch the executable's import tables.
-
-
-# Getting the best performance
-
-Consider the following build options (v3):
-
-- `-DMI_OPT_ARCH=ON` (by default ON on arm64): enables architecture specific optimizations.
-  This uses `-march=haswell;-march=avx2` on x64 (available since 2013), `-march=armv8.1` on arm64 (2016),
-  and `-march=rv64gcb_zacas` on riscV (2023).
-  Each benefits mimalloc with better bit operations and/or native atomic operations (but also, if your
-  emulator or hardware does not support these extensions the program will fail with an illegal instruction).
-  On Apple arm64 the default is `-march=armv8.3` (which is supported on the M1 and better) which includes
-  efficient load-acquire instructions which mimalloc uses. For riscV the corresponding `zalasr` extension
-  can be enabled as `-DMI_OPT_ARCH=rv64gcb_zacas_zalasr` when your hardware supports it.
-
-- `-DMI_ALLOW_THP=OFF`: disabling THP can reduce the rss of certain programs significantly.
-
-- `-DMI_ALLOW_THP=FULL`: enabling THP can increase performance of certain programs significantly. This setting
-  still disables THP if the OS THP setting is configured as `[never]`.
-
-- `-DMI_FREE_IS_CHECKED=ON` (by default ON in secure mode): slightly slower performance but checks validity
-  of every pointer passed to `mi_free`. Sometimes needed when overriding malloc/free process wide.
-  Note also that `mi_cfree` (checked free) always checks the validity of pointers passed to it which can
-  also be used if appropiate without needing to check all pointers process wide.
-
-In the source code:
-
-- Use `mi_zalloc` for zero initialized allocations.
-
-- Use the typed macros `mi_malloc_tp` etc. as these are both more safe and also use `mi_malloc_csize` internally.
-
-- Use `mi_malloc_csize`/`mi_free_csize` etc. when the allocated or free'd size is a constant as these are inlined
-  and statically redirect to `mi_malloc_small`/`mi_free_small` when possible.
-  These are also used by the C++ `mimalloc-new-delete.h` sized overrides.
-  You can use `mi_free_csize_nonnull` when the pointer is guaranteed to be not `NULL` as well.
-
-- Use `mi_malloc_small` when the allocation size is guaranteed to be less than `MI_SMALL_SIZE_MAX` (1KiB) for faster allocations.
-
-- Use `mi_free_small` when the pointer was returned from `mi_malloc_small` (and guaranteed to have a
-  size of less than `MI_SMALL_SIZE_MAX`). Use `mi_free_small_nonnull` when the pointer is guaranteed to be not `NULL` as well.
-
-For run-time systems and compilers (like Koka, Lean, Rust (?) etc.), we can do slightly better still.
-
-- If the allocation size is statically known, use `mi_malloc_csize` and `mi_free_csize` etc. when possible.
-  (or directly `mi_malloc_small`/`mi_free_small`).
-
-- If the runtime already carries thread local state, it may be faster to get the default `theap` for each thread
-  up-front (`mi_theap_get_default()`) and use the bestest `mi_theap_malloc(_small)` etc. passing the theap pointer directly.
-  This avoids having mimalloc look up the thread local pointer all the time and
-  skips a theap `NULL` check. Whether this is
-  faster depends a bit on the OS implementation of thread local variables.
-
-
-# Profiling
-
-Profiling support is only recently added and may still change.
-The profiling support is "always on", even in release builds and only adds overhead once profiling
-is actually activated. There is a profiling API that allows the use of custom profiling tools
-to hook into mimalloc at runtime, see [`mimalloc-profile.h`](include/mimalloc-profile.h).
-
-However, mimalloc also has a default built-in profiler that can be used with Google's
-[`pprof`](https://github.com/google/pprof) tools. It can be activated using environment variables:
-
-- `MIMALLOC_PROFILE=<basename>`: set a profile basename, this activates the profiler for the process.
-  This will write _pprof_ compatible `<basename>.<seq>.pb` files.
-  (If you add the extension `.text` it writes old-style heap profiles as readable text).
-  You can later analyze the information information using _pprof_ tools, for example,
-  with a basename of `profile`, we can invoke _pprof_ in the browers as `pprof -http=:8080 ./myprogram  profile.*`
-- `MIMALLOC_PROFILE_ALLOC_INTERVAL=N`: set the (approximate) number of allocated bytes between saving profile snapshots
-   of the heap profiler. By default `N` is specified as `1GiB`.
-- `MIMALLOC_PROFILE_INUSE_INTERVAL=N`: when the in-use bytes grow by this amount, take a snapshot. By default disabled (`0`).
-- `MIMALLOC_PROFILE_TIME_INTERVAL=N`: number of seconds between automatic profile snapshots. By default disabled (`0`).
-- `MIMALLOC_PROFILE_SAMPLE_RATE=N`: the sample rate (in bytes) for the heap profiler. Every `N` bytes (approximately,
-  the profiler uses a Poisson distribution to spread samples) a sample is taken at an allocation call site. By default `512KiB`.
-
-# Tools
-
-Generally, we recommend using the standard allocator with memory tracking tools, but mimalloc
-can also be build to support the [address sanitizer][asan] or the excellent [Valgrind] tool.
-Moreover, it can be build to support Windows event tracing ([ETW]).
-This has a small performance overhead but does allow detecting memory leaks and byte-precise
-buffer overflows directly on final executables. See also the `test/test-wrong.c` file to test with various tools.
-
-## Valgrind
-
-To build with [valgrind] support, use the `MI_TRACK_VALGRIND=ON` cmake option:
-
-```
-> cmake ../.. -DMI_TRACK_VALGRIND=ON
+The allocator tracks sampled live allocations and writes either the gperftools
+`heap_v2` text format or an uncompressed pprof `profile.proto`. Both open directly
+in [google/pprof](https://github.com/google/pprof) for flame graphs, call graphs,
+top reports, and profile diffs.
+
+Profiling in **1.0** is opt-in twice over: first at **compile time** with cargo
+`features = ["pprof"]` or CMake `-DMI_PPROF=ON`, and then at **runtime** by calling a
+start API or setting `MIMALLOC_PROF=1`. The default build is a plain fast allocator;
+see [Enable instrumentation](#enable-instrumentation) for every supported setup.
+
+**v3 only.** This fork tracks upstream mimalloc's `dev3` line (crate
+[`mimalloc-pprof` 1.x](https://crates.io/crates/mimalloc-pprof)). The legacy v2
+line (0.8.x, upstream `main`) is preserved on the
+[`v2`](https://github.com/zackees/mimalloc-pprof/tree/v2) branch but is not
+maintained going forward. Upstream mimalloc v3 (`dev3`) is itself still a
+pre-release branch with less field exposure than v2 — see
+[how v3 was validated](docs/fork-divergence.md#how-v3-was-validated) for exactly
+what that risk means and what was measured.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zackees/mimalloc-pprof/star-history/star-history-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/zackees/mimalloc-pprof/star-history/star-history-light.svg" />
+  <img alt="Star history for zackees/mimalloc-pprof" src="https://raw.githubusercontent.com/zackees/mimalloc-pprof/star-history/star-history-light.svg" width="100%" />
+</picture>
+
+## Feature comparison
+
+Everything the four allocators in the
+[memory-return chart](#memory-returned-after-idle) do, side by side: this fork, Microsoft MiMalloc-V3 (upstream `dev3`), [Bun's fork](https://github.com/oven-sh/mimalloc),
+and [jemalloc](https://jemalloc.net/). Every cell is sourced — a `path:line` in this
+tree, a path in the pinned upstream commit, or an official doc anchor — in
+[`docs/allocator-features.json`](docs/allocator-features.json), which is what both the
+image and the table below are rendered from.
+
+<!-- feature-table:start -->
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/allocator-features-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/allocator-features-light.svg" />
+  <img alt="Feature comparison of mimalloc-pprof, Microsoft MiMalloc-V3, Bun's mimalloc and jemalloc across memory return, profiling, robustness, platform support and allocator design" src=".github/assets/allocator-features-light.svg" width="100%" />
+</picture>
+
+<details>
+<summary><b>The same matrix as text</b> — searchable, screen-readable, and what an LLM reading this file will use</summary>
+
+| Feature | **mimalloc-pprof** | Microsoft MiMalloc-V3 | Bun mimalloc | jemalloc |
+|---|:--|:--|:--|:--|
+|  | this fork, 1.0.x | v3 dev3 @ 6def7be9 | oven-sh @ b20b60d9 | 5.3.1 @ 81034ce1 |
+| **Memory return** | | | | |
+| Process-wide eager purge, from any thread | ✅ gated 72 %, default parked | ❌ mi_collect is caller-only | ❌ mi_collect is caller-only | ✅ MALLCTL_ARENAS_ALL, 74 % |
+| Purge the calling thread's own memory | ✅ mi_collect, idle hook | ✅ mi_collect | ✅ mi_collect, idle hook | ✅ tcache.flush + arena.i.purge |
+| Sweep another thread's heap for it | ✅ all gated; parked default | ❌ no scavenger at all | ⚠️ parked threads only | ⚠️ arena purge, not their tcache |
+| Sub-page return inside a still-used page | ✅ hole purging, on by default | ❌ whole pages only | ✅ hole purging, on by default | ❌ extent-granular purge |
+| Background purge thread | ✅ on by default | ❌ purge waits for a malloc | ✅ on by default | ⚠️ off by default |
+| Time-delayed / decaying purge | ✅ purge_delay 100 ms | ✅ purge_delay 1000 ms | ✅ purge_delay 100 ms | ✅ dirty_decay_ms 10 s |
+| RSS returned after 10 s idle (churn) | 74 % | 0 % (18 % w/ mi_collect) | 74 % | 0 % (74 % if asked) |
+| Explicit empty-arena reclaim (opt-in) | ✅ MI_PURGE_RECLAIM | ❌ no runtime reclaim API | ❌ no runtime reclaim API | ⚠️ manual per-arena destroy |
+| **Profiling and observability** | | | | |
+| pprof-compatible sampled heap profiler | ✅ compile + runtime opt-in | ❌ none at all | ✅ runtime opt-in | ✅ build-time --enable-prof |
+| Heap profiler on Windows | ✅ MSVC and MinGW | ❌ no profiler | ⚠️ frames, no module map | ⚠️ not MSVC; MinGW untested |
+| profile.proto (protobuf) output | ✅ and gperftools text | ❌ no profiler | ✅ | ❌ text format; jeprof reads |
+| Exact allocator statistics | ✅ mi_stats_get | ✅ mi_stats_get | ✅ mi_stats_get | ✅ mallctl / malloc_stats_print |
+| Statistics as JSON | ✅ mi_stats_get_json | ✅ mi_stats_get_json | ✅ mi_stats_get_json | ✅ the "J" opts flag |
+| Per-heap JSON dump | ✅ mi_heap_dump_json | ❌ process-wide stats only | ✅ mi_heap_dump_json | ❌ per-arena, not per-heap |
+| DHAT exact profiling (Valgrind format) | ✅ mi_dhat_start | ❌ | ❌ | ❌ |
+| Allocation-event callbacks | ✅ mi_memory_set_callbacks | ❌ | ❌ | ⚠️ experimental.hooks.install |
+| Walk every live block in a heap | ✅ mi_heap_visit_blocks | ✅ mi_heap_visit_blocks | ✅ mi_heap_visit_blocks | ❌ no iteration mallctl |
+| Live heap snapshot with a viewer | ✅ mi_heap_snapshot — [#338](https://github.com/zackees/mimalloc-pprof/issues/338) | ❌ | ✅ + tools/mi-heapview | ❌ |
+| No fast-path cost while profiling is off | ✅ malloc path byte-identical | ✅ nothing to cost | ✅ sample rate 0 by default | ⚠️ build-time opt-in |
+| **Robustness** | | | | |
+| fork() handlers (pthread_atfork) | ✅ documented lock order | ❌ none registered | ✅ | ✅ jemalloc_prefork |
+| Runtime lock-order checker | ✅ MI_DEBUG>2 | ❌ no fork handlers either | ❌ order kept by hand | ✅ witness ranks, --enable-debug |
+| Heap-teardown ABA claim protocol | ✅ + fault-injection tests | ❌ | ✅ | ❌ caller must flush first |
+| Guard-page (guarded) allocations | ✅ MI_GUARDED | ✅ MI_GUARDED | ✅ MI_GUARDED | ⚠️ opt.san_guard_small/large |
+| Hardened / secure build mode | ✅ MI_SECURE 1-4 | ✅ MI_SECURE 1-4 | ✅ MI_SECURE 1-4 | ❌ no equivalent mode |
+| ASan / Valgrind / ETW tracking | ✅ all three | ✅ all three | ✅ all three | ❌ no ASan, no ETW; Valgrind gone |
+| **Platform and integration** | | | | |
+| Windows MSVC as a first-class target | ✅ native cl gate per PR | ✅ in the test matrix | ✅ in the test matrix | ⚠️ no prof, no bg thread |
+| Windows malloc override via a redirect DLL | ✅ mimalloc-redirect.dll | ✅ mimalloc-redirect.dll | ✅ mimalloc-redirect.dll | ❌ link-time replacement only |
+| MinGW / win-gnu covered in CI | ✅ cross-built, then run | ✅ mingw-ucrt64 | ✅ mingw-ucrt64 | ✅ MSYS2 mingw32-make |
+| macOS malloc-zone interpose | ✅ | ✅ | ✅ | ✅ |
+| macOS zone introspection (leaks, vmmap) | ✅ in- and out-of-process — #349 | ❌ stub enumerator | ✅ in- and out-of-process | ❌ stub enumerator |
+| First-party Rust crate, full C API | ✅ mimalloc-pprof on crates.io | ❌ third-party crates only | ❌ no crate | ❌ third-party crates only |
+| Release targets cross-built on Linux | ✅ 5 targets through soldr | ❌ native runner per OS | ❌ native runner per OS | ❌ native runner per OS |
+| macOS covered with no Apple hardware | ✅ cross-built; guest run manual | ❌ hosted macOS runners | ❌ hosted macOS runners | ❌ hosted macOS runners |
+| **Allocator design** | | | | |
+| Per-thread heaps and caches | ✅ mi_theap_t per thread | ✅ mi_theap_t per thread | ✅ mi_theap_t per thread | ✅ tcache + per-thread arena |
+| Create and destroy your own heaps | ✅ mi_heap_new | ✅ mi_heap_new | ✅ mi_heap_new | ✅ arenas.create |
+| Shared arenas under the per-thread layer | ✅ arena-of-slices (v3) | ✅ arena-of-slices (v3) | ✅ arena-of-slices (v3) | ✅ per-CPU mode available |
+| Large / huge OS pages | ✅ allow_large_os_pages | ✅ allow_large_os_pages | ✅ allow_large_os_pages | ✅ opt.thp, opt.metadata_thp |
+| NUMA-aware reservation | ✅ use_numa_nodes | ✅ use_numa_nodes | ✅ use_numa_nodes | ❌ no NUMA option |
+| Bring your own memory region | ✅ mi_manage_os_memory | ✅ mi_manage_os_memory | ✅ mi_manage_os_memory | ✅ extent hooks |
+| Lazy abandoned-page bitmaps | ✅ ~110 KB saved per heap | ❌ allocated eagerly | ✅ ~110 KB saved per heap | ❌ no such structure |
+| Fixed TLS slots on macOS | ✅ slots 96/97 | ⚠️ slots 108/109 — collide | ✅ slots 96/97 | ❌ pthread_getspecific |
+| Purged memory tracked as still-zero | ✅ _mi_os_purge_zero, opt-in — [#337](https://github.com/zackees/mimalloc-pprof/issues/337) | ❌ _mi_os_purge has no is_zero | ✅ _mi_os_purge_zero | ✅ edata_zeroed after forced purge |
+| Opt out of the exit-time destructor | ✅ MI_NO_PROCESS_DETACH | ❌ | ✅ MI_NO_PROCESS_DETACH | ❌ |
+
+✅ has it &nbsp;·&nbsp; ⚠️ partly — see the note &nbsp;·&nbsp; ❌ does not. `mimalloc-pprof` is [this fork](https://github.com/zackees/mimalloc-pprof); *upstream* is [microsoft/mimalloc](https://github.com/microsoft/mimalloc) at the pinned `dev3` commit `6def7be9`; *Bun* is [oven-sh/mimalloc](https://github.com/oven-sh/mimalloc) at `b20b60d9`; *jemalloc* is 5.3.1 (`81034ce1`), the build in [`allocator-lock.json`](rust/benchmark-suite/allocators/allocator-lock.json). Every ❌ and ⚠️ in the `mimalloc-pprof` column links the issue tracking it. The per-cell sources — a `path:line` in this tree, a path in the pinned upstream or Bun commit, or a jemalloc doc anchor — are in [`docs/allocator-features.json`](docs/allocator-features.json), which this table and the image above are both rendered from by [`ci/render_feature_table.py`](ci/render_feature_table.py).
+
+</details>
+
+<!-- feature-table:end -->
+
+---
+
+## Thread scaling by allocation pattern
+
+Aggregate throughput at 1, 2, 3, 4, 6, and 8 workers, for four allocation
+patterns plus two named cross-project workloads, Larson and xmalloc-test
+(clean-room reimplementations of their published shapes, for comparison with
+mimalloc-bench). Each pattern is a seeded random operation stream, so all five
+allocators replay one identical stream inside each paired block.
+
+> **Coverage mode: reduced statistical rigor (3 blocks per cell).** These panels
+> trade statistical rigor for thread coverage — no confidence intervals, no noise
+> gating; read them for shape. The runner allows 4 logical CPUs, so the 6- and
+> 8-thread points are oversubscribed and describe contention, not core scaling;
+> they are shaded on every chart.
+
+[![Tiny hot path: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-tiny-hot.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+[![General mix including realloc: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-mixed-general.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+[![Large page-touched buffers: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-large-buffers.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+[![Cross-thread producer/consumer handoff: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-cross-thread.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+[![Larson server workload: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-larson.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+[![xmalloc-test producer/consumer workload: aggregate throughput by worker count for all five allocators](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-xmalloc-test.svg)](https://zackees.github.io/mimalloc-pprof/#scaling)
+
+### Deterministic requested-size distributions
+
+These four scaling graphics use deterministic per-worker playback at 1, 2, 3, 4, 6,
+and 8 workers. They request either exact powers of two from 64 KiB through 4 MiB or an
+unbiased uniformly random byte size over the same inclusive range. Both use the normal
+allocation API; “power-of-two” describes the requested size, not extra pointer alignment.
+Each chart overlays, on one panel, the median of 40 paired runs for all five allocators:
+TCMalloc, jemalloc, Microsoft mimalloc, Bun mimalloc, and mimalloc-pprof (drawn last and
+thicker). Within each metric both workloads share one zero-based Y axis, rounded upward
+from the largest raw observation so outliers are not clipped. The per-cell spread across
+runs is on the dashboard table and in `latest.json`, not on the chart. Every peak-RSS chart
+also draws a grey dashed **live data (theoretical minimum)** line: the process's own RSS
+before any worker starts, plus the requested bytes the workload holds at once. No allocator
+can go below it, so the gap between a line and the floor is that allocator's overhead.
+Throughput charts have no floor.
+
+[![Power-of-two requested sizes: median throughput of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-power-of-two-large-throughput.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Power-of-two requested sizes: median peak RSS of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-power-of-two-large-rss.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Uniformly random requested sizes: median throughput of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-random-large-throughput.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Uniformly random requested sizes: median peak RSS of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-random-large-rss.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+### Short-lived threads
+
+Every chart above keeps its worker threads alive for the whole run. These two workloads
+replay one identical 96–512 KiB request stream (the size classes a mimalloc large page
+serves); only thread lifetime differs. In the short-lived variant each worker runs its
+stream as 8 successive threads, and each thread exits while still owning live blocks
+that the next one frees. Both share one Y axis per metric, so the gap between them is
+the cost of short-lived threads.
+
+[![Long-lived threads, 96-512 KiB: median throughput of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-large-class-persistent-throughput.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Long-lived threads, 96-512 KiB: median peak RSS of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-large-class-persistent-rss.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Short-lived threads, 96-512 KiB: median throughput of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-large-class-ephemeral-throughput.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+[![Short-lived threads, 96-512 KiB: median peak RSS of all five allocators by worker count](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-large-class-ephemeral-rss.svg)](https://zackees.github.io/mimalloc-pprof/#requested-size-distributions)
+
+### RSS after the work stops
+
+Peak RSS is only half of it. This chart runs the short-lived-thread stream again at 8
+workers, then joins every worker thread and keeps the process alive and idle, like a
+server between requests. Each process reads its own RSS 0.1, 0.5, 1, 1.5, 2 and 3 s
+after the last thread was joined. Each line is one allocator's median of 40 paired runs.
+The vertical dashed line is the release bound perf-ab enforces, and the grey horizontal
+one is the floor: nothing is live after the drain, so an allocator that returned
+everything would sit at the process's pre-worker RSS. The table under the chart gives
+each allocator's peak and its time to release: the first sample within 1 MiB of the 3 s
+one, the same definition perf-ab uses.
+
+[![RSS after the work stops: median resident memory of all five allocators at fixed times after every worker thread was joined, with a time-to-release table](https://raw.githubusercontent.com/zackees/mimalloc-pprof/benchmark-stats/benchmark-scaling-thread-churn-rss.svg)](https://zackees.github.io/mimalloc-pprof/#thread-churn)
+
+Full methodology, per-cell tables and the other benchmark families are in
+[Performance](#performance) below and on the
+[dashboard](https://zackees.github.io/mimalloc-pprof/#scaling).
+
+---
+
+## Memory returned after idle
+
+Throughput is half the question; the other half is whether the memory comes back when a
+burst of work drains. One churn workload — 150k × 512 B + 100k × 1 KiB + 50k × 2 KiB
+blocks, a scattered 1-in-20 kept alive, the rest freed — under four of the five pinned
+allocators, then 10 s of idle. The grey dashed line is the theoretical minimum: the
+process's RSS before it allocated anything plus the bytes it still holds, which no
+allocator can go below.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/allocator-idle-rss-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/allocator-idle-rss-light.svg" />
+  <img alt="At the first idle tick mimalloc-pprof returns 74% of peak RSS, Bun's mimalloc 74%, jemalloc 0% by default" src=".github/assets/allocator-idle-rss-light.svg" width="100%" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/allocator-idle-table-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/allocator-idle-table-light.svg" />
+  <img alt="Peak RSS, RSS after idle and percent returned, per allocator: mimalloc-pprof, jemalloc, Bun mimalloc and Microsoft mimalloc" src=".github/assets/allocator-idle-table-light.svg" width="100%" />
+</picture>
+
+**Hole purging's own contribution, isolated.** One binary, the scavenger on in both runs,
+`MIMALLOC_PURGE_HOLES` the only changed variable. Returning whole pages is worth 18 %;
+discarding the free runs *inside* still-used pages is worth 74 %. The grey dashed line is
+the same theoretical minimum as above, measured in this binary.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hole-purging-rss-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/hole-purging-rss-light.svg" />
+  <img alt="Hole purging returns 74% of peak RSS after idle; the scavenger alone returns 18%" src=".github/assets/hole-purging-rss-light.svg" width="100%" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hole-purging-table-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/hole-purging-table-light.svg" />
+  <img alt="Hole purging characteristics of the churn workload" src=".github/assets/hole-purging-table-light.svg" width="100%" />
+</picture>
+
+**Purging from another thread while every worker stays busy.** The one memory-return
+primitive jemalloc has that this fork's *default* build does not — and what a build with
+`MI_OWNER_GATE=ON` buys.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/allocator-purge-any-thread-table-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/allocator-purge-any-thread-table-light.svg" />
+  <img alt="Memory returned with 4 busy threads, purge from another thread: mimalloc-pprof default build 12-14%, MI_OWNER_GATE=ON 72%, jemalloc 74%, glibc 72%" src=".github/assets/allocator-purge-any-thread-table-light.svg" width="100%" />
+</picture>
+
+The caveats behind these numbers (the 74 % is cooperative, not automatic; jemalloc returns
+the same memory if you ask it explicitly), the per-run methodology, and the pinned
+allocator provenance are in
+[Performance → reading the memory-return charts](#reading-the-memory-return-charts). The
+full jemalloc trade-off is in
+[the Q&A](#how-does-memory-return-compare-to-jemalloc).
+
+---
+
+**Contents**
+
+- [Feature comparison](#feature-comparison) — every feature of this fork, Microsoft mimalloc, Bun's mimalloc and jemalloc, side by side *(above)*
+- [Thread scaling](#thread-scaling-by-allocation-pattern) — how the five allocators scale from 1 to 16 threads *(above)*
+- [Memory returned after idle](#memory-returned-after-idle) — what each allocator hands back when a burst of work drains, and what hole purging is worth *(above)*
+- [At a glance](#at-a-glance--why-use-this-version) — what you get over upstream mimalloc, in one screen
+- [Integration](#integration) — pprof, exact stats and DHAT in Rust and C, plus the full API table
+- [Performance](#performance) — how every chart above was measured: continuous benchmarks vs. upstream mimalloc, Bun's fork, TCMalloc, and jemalloc, and the memory-return methodology
+- [Why use this fork](#why-use-this-fork) — the most tested mimalloc fork in existence
+- [Bun features](#bun-features) — every feature ported from oven-sh/mimalloc, and what was deliberately left out
+- [Profiling and observability](#profiling-and-observability) — sampled pprof, exact stats, DHAT, memory events
+- [Upstream bugs found and fixed](#upstream-bugs-found-and-fixed) — including two unbounded memory leaks
+- [Q&A](#qa) — why fork from Microsoft and not from Bun, and other questions people ask
+- [Documentation](#documentation) — the full docs index
+- [Release history](#release-history)
+- [Prior art and credits](#prior-art-and-credits)
+
+---
+
+## At a glance — why use this version?
+
+Upstream mimalloc v3, plus everything below. Every item is on `main`, tested on every
+commit, and reachable from both C and Rust ([full API table](#api-surface)).
+
+### Malloc Stats
+
+- **pprof output.** A sampled heap profiler built into the allocator: `MIMALLOC_PROF=1`
+  or `mi_prof_start()` / `prof::start()`, dump `heap_v2` text or `profile.proto`, open in
+  `pprof` or any flame-graph tool. Sampling costs nothing on the fast path when it is
+  off — the `malloc` hot path disassembles byte-identical to an `MI_PPROF=OFF` build —
+  and ~512 KiB sampling intervals keep it cheap when it is on. Windows-native
+  (MSVC and MinGW), Linux, macOS. → [pprof](#pprof-sampled-heap-profiling)
+- **malloc stats.** Exact allocator statistics (`mi_stats_get`, `mi_stats_get_json`,
+  `stats::get()`), per sub-process and per heap, embedded as `#` comment lines in every
+  profile dump so a sampled profile can be checked against ground truth. Upstream v3's
+  API, bound completely in Rust here. → [Exact allocator stats](#exact-allocator-stats)
+- **DHAT total accounting.** Exact, every-allocation profiling with lifetimes and
+  access counts (`mi_dhat_start`, `dhat::start()`), dumped in Valgrind's DHAT format for
+  `dh_view.html`. Independent of `MI_PPROF`; **opt-in at build time** (`features = ["dhat"]`
+  / `-DMI_DHAT=ON`). → [DHAT](#dhat-exact-heap-profiling)
+- **Memory-events API.** Opt-in allocation-change callbacks and live-allocation
+  snapshots (`mi_memory_set_callbacks`, `memory_events::snapshot()`) for your own
+  counters — one relaxed flag check per operation while off, available even with the
+  profiler compiled out. → [memory events](docs/dhat-and-memory-events.md#memory-events-api)
+
+### Bun's mimalloc improvements
+
+**All of Bun's mimalloc enhancements**, ported from
+[oven-sh/mimalloc](https://github.com/oven-sh/mimalloc) through `b20b60d9` and
+re-verified under this tree's stress suite. → [Bun features](#bun-features)
+
+- **"Hole punch" memory return.** Free blocks *inside* a still-used page are
+  discarded to the OS one page at a time, so a single long-lived object no longer
+  pins a 64 KiB–512 KiB page resident. On the churn benchmark it returns **74 % of
+  peak RSS** at the next `mi_on_thread_idle()`, versus 18 % for whole-page return
+  alone — and 0 % for both upstream mimalloc, which has no such call (18 % if you call
+  `mi_collect` yourself), and jemalloc in its default configuration
+  (`MIMALLOC_PURGE_HOLES`). → [measured](#memory-returned-after-idle)
+- **Background scavenger.** A demand-driven thread purges scheduled arena memory on a
+  100 ms timer instead of waiting for the next allocation; threads with an event loop
+  can hand the work off with `mi_on_thread_idle_start()` / `park_while_idle()`.
+- **`fork()` safety.** `pthread_atfork` handlers with a documented lock order and an
+  `MI_DEBUG>2` runtime lock-order checker, so a forked child never inherits a lock
+  another thread held.
+- **Heap teardown protocol.** A four-step claim protocol closes an ABA race between
+  `mi_heap_destroy` and a concurrent allocation, plus Bun's heap-teardown test corpus
+  and fault-injection hook; two further use-after-free classes were found and fixed
+  here.
+- **Lazy abandoned-page bitmaps and unmapped abandon on release.** Per-bin abandoned
+  bitmaps are allocated on first use instead of eagerly (~110 KB and ~50 page faults
+  saved per heap), and a heap being released abandons its pages without mapping them.
+- **Collect on sub-process-safe free.** `mi_heap_destroy` no longer strands ~170 KB
+  per destroyed heap in burst patterns.
+- **`mi_heap_dump_json` / `mi_heap_get_seq`**, `MI_NO_PROCESS_DETACH` for embedders
+  that own teardown, zero-cost-when-off profiler fast path, TLS-slot zeroing, the
+  glibc 2.44 `free(NULL)`-before-init fix, Windows PRNG/RAM-sizing/NUMA fixes, and
+  macOS TLS slots 96/97.
+
+### Testing / Cross Compilation
+
+- **The most tested mimalloc fork.** Ubuntu, Windows MSVC, Windows MinGW and macOS
+  (cross-built on Linux, executed in a macOS guest — no Apple hardware) in Debug and
+  Release, profiler in and out, ASan, fuzzing, a memory-regression gate, and a positive
+  control for every gate that can carry one. → [Why use this fork](#why-use-this-fork)
+- **Upstream bugs found and fixed here first**, including two unbounded memory leaks
+  and an ARM64 atomics incompatibility, several since upstreamed by Microsoft.
+  → [Upstream bugs](#upstream-bugs-found-and-fixed)
+- **A Rust crate with full parity.** `mimalloc-pprof` on crates.io binds every fork C
+  export and every `mi_option_t` enumerator, with layout and enum-value checks against
+  the C compiler on every build. → [API surface](#api-surface)
+
+## Integration
+
+### Enable instrumentation
+
+Version 1.0 builds a plain fast allocator by default. Every observability subsystem is
+absent from the default binary and must first be included at **compile time**. Profilers
+and observers that were compiled in still start **disabled at runtime** until explicitly
+activated. A runtime environment variable cannot add a subsystem that was compiled out.
+
+| Instrumentation | Compile-time default | Include at compile time (Cargo / CMake or direct C) | Runtime default after inclusion | Activate at runtime |
+|---|---|---|---|---|
+| sampled pprof profiling | not compiled | `pprof` / `MI_PPROF=1` | stopped | `prof::start()` / `mi_prof_start()`, or `MIMALLOC_PROF=1` |
+| allocation events | not compiled | `memory-events` / `MI_MEMEVT=1` | disabled | `memory_events::set_enabled(true)` / `mi_memory_tracking_set_enabled(true)`, or `MIMALLOC_MEMORY_EVENTS=1` |
+| heap snapshots and JSON dumps | not compiled | `diagnostics` / `MI_DIAGNOSTICS=1` | available on demand | call the snapshot or dump API |
+| exact DHAT profiling | not compiled | `dhat` (implies `memory-events`) / `MI_DHAT=1` | stopped | `dhat::start()` / `mi_dhat_start()`, or `MIMALLOC_DHAT=1` |
+| process-wide owner gate | not compiled | `owner-gate` / `MI_OWNER_GATE=1` | active | no separate runtime switch |
+
+Cargo's `full` feature includes all five compile-time options; each profiler or observer
+still follows the runtime-default column above.
+
+**Rust:** name one feature or use `full`:
+
+```toml
+[dependencies]
+mimalloc-pprof = { version = "1", features = ["pprof"] }
+# mimalloc-pprof = { version = "1", features = ["full"] }
 ```
 
-This can also be combined with secure mode or debug mode.
-You can then run your programs directly under valgrind:
+**CMake:** CMake options use `ON`/`OFF`:
 
-```
-> valgrind <myprogram>
-```
-
-If you rely on overriding `malloc`/`free` by mimalloc (instead of using the `mi_malloc`/`mi_free` API directly),
-you also need to tell `valgrind` to not intercept those calls itself, and use:
-
-```
-> MIMALLOC_SHOW_STATS=1 valgrind  --soname-synonyms=somalloc=*mimalloc* -- <myprogram>
+```sh
+cmake -S . -B build -DMI_PPROF=ON
+cmake --build build --config Release
 ```
 
-By setting the `MIMALLOC_SHOW_STATS` environment variable you can check that mimalloc is indeed
-used and not the standard allocator. Even though the [Valgrind option][valgrind-soname]
-is called `--soname-synonyms`, this also works when overriding with a static library or object file.
-To dynamically override mimalloc using `LD_PRELOAD` together with `valgrind`, use:
+**Direct C build:** when compiling `src/static.c` without CMake, pass numeric defines:
 
-```
-> valgrind --trace-children=yes --soname-synonyms=somalloc=*mimalloc* /usr/bin/env LD_PRELOAD=/usr/lib/libmimalloc.so -- <myprogram>
+```sh
+cc -O2 -DMI_PPROF=1 -fno-omit-frame-pointer -Iinclude src/static.c app.c -o app -pthread
 ```
 
-See also the `test/test-wrong.c` file to test with `valgrind`.
+Compile-time enablement only includes the implementation. Observers such as pprof, memory
+events, and DHAT remain idle until activated at runtime. The full API still compiles and
+links when a subsystem is absent; its functions report that it is unavailable, so callers
+need no `#[cfg]` or `#ifdef`. Cargo features are additive and unified across the dependency
+graph; use `cargo tree -e features` to see which dependency enabled one.
 
-Valgrind support is in its initial development -- please report any issues.
+Three instruments, each shown in Rust and C: **pprof** sampled profiling for
+production, **exact allocator stats** to check a sampled profile against, and
+**DHAT** exact profiling for focused investigations.
 
-[Valgrind]: https://valgrind.org/
-[valgrind-soname]: https://valgrind.org/docs/manual/manual-core.html#opt.soname-synonyms
+In a hurry, or looking for one specific call? [**API surface**](#api-surface) below
+is the whole thing in one table — every C entry point, its raw Rust FFI declaration,
+and its safe Rust wrapper.
 
-## ASAN
+### pprof: sampled heap profiling
 
-To build with the address sanitizer, use the `-DMI_TRACK_ASAN=ON` cmake option:
+#### Rust
 
-```
-> cmake ../.. -DMI_TRACK_ASAN=ON
-```
+```toml
+[dependencies]
+mimalloc-pprof = { version = "1", features = ["pprof"] }
 
-This can also be combined with secure mode or debug mode.
-You can then run your programs as:'
-
-```
-> ASAN_OPTIONS=verbosity=1 <myprogram>
-```
-
-When you link a program with an address sanitizer build of mimalloc, you should
-generally compile that program too with the address sanitizer enabled.
-For example, assuming you build mimalloc in `out/debug`:
-
-```
-clang -g -o test-wrong -Iinclude test/test-wrong.c out/debug/libmimalloc-asan-debug.a -lpthread -fsanitize=address -fsanitize-recover=address
+[profile.release]
+debug = "line-tables-only"
+strip = false
 ```
 
-Since the address sanitizer redirects the standard allocation functions, on some platforms (macOSX for example)
-it is required to compile mimalloc with `-DMI_OVERRIDE=OFF`.
-Address sanitizer support is in its initial development -- please report any issues.
+```rust
+use mimalloc_pprof::{prof, MiMalloc};
+use std::path::Path;
 
-[asan]: https://github.com/google/sanitizers/wiki/AddressSanitizer
+#[global_allocator]
+static ALLOCATOR: MiMalloc = MiMalloc;
 
-## ETW
+fn main() -> std::io::Result<()> {
+    assert!(prof::start(0), "profiler already running"); // 0 = default, ~512 KiB
 
-Event tracing for Windows ([ETW]) provides a high performance way to capture all allocations though
-mimalloc and analyze them later. To build with ETW support, use the `-DMI_TRACK_ETW=ON` cmake option.
+    let retained = vec![0_u8; 1024 * 1024];
+    prof::dump_file(Path::new("heap.prof"))?;            // dump while still live
+    std::hint::black_box(&retained);
 
-You can then capture an allocation trace using the Windows performance recorder (WPR), using the
-`src/prim/windows/etw-mimalloc.wprp` profile. In an admin prompt, you can use:
+    prof::stop();
+    Ok(())
+}
 ```
-> wpr -start src\prim\windows\etw-mimalloc.wprp -filemode
-> <my_mimalloc_program>
-> wpr -stop <my_mimalloc_program>.etl
+
+#### C
+
+```sh
+cmake -S . -B build -DMI_PPROF=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build --config RelWithDebInfo
 ```
-and then open `<my_mimalloc_program>.etl` in the Windows Performance Analyzer (WPA), or
-use a tool like [TraceControl] that is specialized for analyzing mimalloc traces.
-
-[ETW]: https://learn.microsoft.com/en-us/windows-hardware/test/wpt/event-tracing-for-windows
-[TraceControl]: https://github.com/xinglonghe/TraceControl
-
-
-
-# Performance
-
-Last update: 2021-01-30.\
-(Note 2026-09-01: this is a while ago now, many of these allocators have improved over time as well. YMMV.)
-
-We tested _mimalloc_ against many other top allocators over a wide
-range of benchmarks, ranging from various real world programs to
-synthetic benchmarks that see how the allocator behaves under more
-extreme circumstances. In our benchmark suite, _mimalloc_ outperforms other leading
-allocators (_jemalloc_, _tcmalloc_, _Hoard_, etc), and has a similar memory footprint. A nice property is that it
-does consistently well over the wide range of benchmarks.
-
-General memory allocators are interesting as there exists no algorithm that is
-optimal -- for a given allocator one can usually construct a workload
-where it does not do so well. The goal is thus to find an allocation
-strategy that performs well over a wide range of benchmarks without
-suffering from (too much) underperformance in less common situations.
-
-As always, interpret these results with care since some benchmarks test synthetic
-or uncommon situations that may never apply to your workloads. For example, most
-allocators do not do well on `xmalloc-testN` but that includes even the best
-industrial allocators like _jemalloc_ and _tcmalloc_ that are used in some of
-the world's largest systems (like Chrome or FreeBSD).
-
-Also, the benchmarks here do not measure the behaviour on very large and long-running server workloads,
-or worst-case latencies of allocation. Much work has gone into `mimalloc` to work well on such
-workloads (for example, to reduce virtual memory fragmentation on long-running services)
-but such optimizations are not always reflected in the current benchmark suite.
-
-We show here only an overview -- for
-more specific details and further benchmarks we refer to the
-[technical report](https://www.microsoft.com/en-us/research/publication/mimalloc-free-list-sharding-in-action).
-The benchmark suite is automated and available separately
-as [mimalloc-bench](https://github.com/daanx/mimalloc-bench).
-
-
-## Benchmark Results on a 16-core AMD 5950x (Zen3)
-
-Testing on the 16-core AMD 5950x processor at 3.4Ghz (4.9Ghz boost), with
-32GiB memory at 3600Mhz, running	Ubuntu 20.04 with glibc 2.31 and GCC 9.3.0.
-
-We measure three versions of _mimalloc_: the main version `mi` (tag:v1.7.0),
-the new v2.0 beta version as `xmi` (tag:v2.0.0), and the main version in secure mode as `smi` (tag:v1.7.0).
-
-The other allocators are
-Google's [_tcmalloc_](https://github.com/gperftools/gperftools) (`tc`, tag:gperftools-2.8.1) used in Chrome,
-Facebook's [_jemalloc_](https://github.com/jemalloc/jemalloc) (`je`, tag:5.2.1) by Jason Evans used in Firefox and FreeBSD,
-the Intel thread building blocks [allocator](https://github.com/intel/tbb) (`tbb`, tag:v2020.3),
-[rpmalloc](https://github.com/mjansson/rpmalloc) (`rp`,tag:1.4.1) by Mattias Jansson,
-the original scalable [_Hoard_](https://github.com/emeryberger/Hoard) (git:d880f72) allocator by Emery Berger \[1],
-the memory compacting [_Mesh_](https://github.com/plasma-umass/Mesh) (git:67ff31a) allocator by
-Bobby Powers _et al_ \[8],
-and finally the default system allocator (`glibc`, 2.31) (based on _PtMalloc2_).
-
-<img width="90%" src="doc/bench-2021/bench-amd5950x-2021-01-30-a.svg"/>
-<img width="90%" src="doc/bench-2021/bench-amd5950x-2021-01-30-b.svg"/>
-
-Any benchmarks ending in `N` run on all 32 logical cores in parallel.
-Results are averaged over 10 runs and reported relative
-to mimalloc (where 1.2 means it took 1.2&times; longer to run).
-The legend also contains the _overall relative score_ between the
-allocators where 100 points is the maximum if an allocator is fastest on
-all benchmarks.
-
-The single threaded _cfrac_ benchmark by Dave Barrett is an implementation of
-continued fraction factorization which uses many small short-lived allocations.
-All allocators do well on such common usage, where _mimalloc_ is just a tad
-faster than _tcmalloc_ and
-_jemalloc_.
-
-The _leanN_ program is interesting as a large realistic and
-concurrent workload of the [Lean](https://github.com/leanprover/lean)
-theorem prover compiling its own standard library, and there is a 13%
-speedup over _tcmalloc_. This is
-quite significant: if Lean spends 20% of its time in the
-allocator that means that _mimalloc_ is 1.6&times; faster than _tcmalloc_
-here. (This is surprising as that is not measured in a pure
-allocation benchmark like _alloc-test_. We conjecture that we see this
-outsized improvement here because _mimalloc_ has better locality in
-the allocation which improves performance for the *other* computations
-in a program as well).
-
-The single threaded _redis_ benchmark again show that most allocators do well on such workloads.
-
-The _larsonN_ server benchmark by Larson and Krishnan \[2] allocates and frees between threads. They observed this
-behavior (which they call _bleeding_) in actual server applications, and the benchmark simulates this.
-Here, _mimalloc_ is quite a bit faster than _tcmalloc_ and _jemalloc_ probably due to the object migration between different threads.
-
-The _mstressN_ workload performs many allocations and re-allocations,
-and migrates objects between threads (as in _larsonN_). However, it also
-creates  and destroys the _N_ worker threads a few times keeping some objects
-alive beyond the life time of the allocating thread. We observed this
-behavior in many larger server applications.
-
-The [_rptestN_](https://github.com/mjansson/rpmalloc-benchmark) benchmark
-by Mattias Jansson is a allocator test originally designed
-for _rpmalloc_, and tries to simulate realistic allocation patterns over
-multiple threads. Here the differences between allocators become more apparent.
-
-The second benchmark set tests specific aspects of the allocators and
-shows even more extreme differences between them.
-
-The _alloc-test_, by
-[OLogN Technologies AG](http://ithare.com/testing-memory-allocators-ptmalloc2-tcmalloc-hoard-jemalloc-while-trying-to-simulate-real-world-loads/), is a very allocation intensive benchmark doing millions of
-allocations in various size classes. The test is scaled such that when an
-allocator performs almost identically on _alloc-test1_ as _alloc-testN_ it
-means that it scales linearly.
-
-The _sh6bench_ and _sh8bench_ benchmarks are
-developed by [MicroQuill](http://www.microquill.com/) as part of SmartHeap.
-In _sh6bench_ _mimalloc_ does much
-better than the others (more than 2.5&times; faster than _jemalloc_).
-We cannot explain this well but believe it is
-caused in part by the "reverse" free-ing pattern in _sh6bench_.
-The _sh8bench_ is a variation with object migration
-between threads; whereas _tcmalloc_ did well on _sh6bench_, the addition of object migration causes it to be 10&times; slower than before.
-
-The _xmalloc-testN_ benchmark by Lever and Boreham \[5] and Christian Eder, simulates an asymmetric workload where
-some threads only allocate, and others only free -- they observed this pattern in
-larger server applications. Here we see that
-the _mimalloc_ technique of having non-contended sharded thread free
-lists pays off as it outperforms others by a very large margin. Only _rpmalloc_, _tbb_, and _glibc_ also scale well on this benchmark.
-
-The _cache-scratch_ benchmark by Emery Berger \[1], and introduced with
-the Hoard allocator to test for _passive-false_ sharing of cache lines.
-With a single thread they all
-perform the same, but when running with multiple threads the potential allocator
-induced false sharing of the cache lines can cause large run-time differences.
-Crundal \[6] describes in detail why the false cache line sharing occurs in the _tcmalloc_ design, and also discusses how this
-can be avoided with some small implementation changes.
-Only the _tbb_, _rpmalloc_ and _mesh_ allocators also avoid the
-cache line sharing completely, while _Hoard_ and _glibc_ seem to mitigate
-the effects. Kukanov and Voss \[7] describe in detail
-how the design of _tbb_ avoids the false cache line sharing.
 
+A direct `src/static.c` build must define `MI_PPROF=1`; the header default is `0`,
+matching CMake and the Rust crate. On non-Windows also pass
+`-fno-omit-frame-pointer` — without it the profiler's stack capture is unreliable.
 
-## On a 36-core Intel Xeon
+```c
+#include <mimalloc.h>
+#include <mimalloc/profile.h>
 
-For completeness, here are the results on a big Amazon
-[c5.18xlarge](https://aws.amazon.com/ec2/instance-types/#Compute_Optimized) instance
-consisting of a 2&times;18-core Intel Xeon (Cascade Lake) at 3.4GHz (boost 3.5GHz)
-with 144GiB ECC memory, running	Ubuntu 20.04 with glibc 2.31, GCC 9.3.0, and
-Clang 10.0.0. This time, the mimalloc allocators (mi, xmi, and smi) were
-compiled with the Clang compiler instead of GCC.
-The results are similar to the AMD results but it is interesting to
-see the differences in the _larsonN_, _mstressN_, and _xmalloc-testN_ benchmarks.
-
-<img width="90%" src="doc/bench-2021/bench-c5-18xlarge-2021-01-30-a.svg"/>
-<img width="90%" src="doc/bench-2021/bench-c5-18xlarge-2021-01-30-b.svg"/>
-
+int main(void) {
+  if (!mi_prof_start(0)) return 1;          /* 0 = default interval, ~512 KiB */
 
-## Peak Working Set
+  void* p = mi_malloc(1024 * 1024);
+  if (!mi_prof_dump("heap.prof")) return 2; /* dump while it is still live */
 
-The following figure shows the peak working set (rss) of the allocators
-on the benchmarks (on the c5.18xlarge instance).
+  mi_free(p);
+  mi_prof_stop();
+  return 0;
+}
+```
 
-<img width="90%" src="doc/bench-2021/bench-c5-18xlarge-2021-01-30-rss-a.svg"/>
-<img width="90%" src="doc/bench-2021/bench-c5-18xlarge-2021-01-30-rss-b.svg"/>
+`mi_prof_start` and `mi_prof_dump` are `nodiscard` — check their results or the
+compiler will warn.
 
-Note that the _xmalloc-testN_ memory usage should be disregarded as it
-allocates more the faster the program runs. Similarly, memory usage of
-_larsonN_, _mstressN_, _rptestN_ and _sh8bench_ can vary depending on scheduling and
-speed. Nevertheless, we hope to improve the memory usage on _mstressN_
-and _rptestN_ (just as _cfrac_, _larsonN_ and _sh8bench_ have a small working set which skews the results).
+#### Or without touching the code at all
 
-<!--
-# Previous Benchmarks
+```sh
+MIMALLOC_PROF=1 MIMALLOC_PROF_DUMP_AT_EXIT=heap.prof ./my_app
+```
 
-Todo: should we create a separate page for this?
-
-## Benchmark Results on 36-core Intel: 2020-01-20
-
-Testing on a big Amazon EC2 compute instance
-([c5.18xlarge](https://aws.amazon.com/ec2/instance-types/#Compute_Optimized))
-consisting of a 72 processor Intel Xeon at 3GHz
-with 144GiB ECC memory, running	Ubuntu 18.04.1 with glibc 2.27 and GCC 7.4.0.
-The measured allocators are _mimalloc_ (xmi, tag:v1.4.0, page reset enabled)
-and its secure build as _smi_,
-Google's [_tcmalloc_](https://github.com/gperftools/gperftools) (tc, tag:gperftools-2.7) used in Chrome,
-Facebook's [_jemalloc_](https://github.com/jemalloc/jemalloc) (je, tag:5.2.1) by Jason Evans used in Firefox and FreeBSD,
-the Intel thread building blocks [allocator](https://github.com/intel/tbb) (tbb, tag:2020),
-[rpmalloc](https://github.com/mjansson/rpmalloc) (rp,tag:1.4.0) by Mattias Jansson,
-the original scalable [_Hoard_](https://github.com/emeryberger/Hoard) (tag:3.13) allocator by Emery Berger \[1],
-the memory compacting [_Mesh_](https://github.com/plasma-umass/Mesh) (git:51222e7) allocator by
-Bobby Powers _et al_ \[8],
-and finally the default system allocator (glibc, 2.27) (based on _PtMalloc2_).
-
-<img width="90%" src="doc/bench-2020/bench-c5-18xlarge-2020-01-20-a.svg"/>
-<img width="90%" src="doc/bench-2020/bench-c5-18xlarge-2020-01-20-b.svg"/>
-
-The following figure shows the peak working set (rss) of the allocators
-on the benchmarks (on the c5.18xlarge instance).
-
-<img width="90%" src="doc/bench-2020/bench-c5-18xlarge-2020-01-20-rss-a.svg"/>
-<img width="90%" src="doc/bench-2020/bench-c5-18xlarge-2020-01-20-rss-b.svg"/>
-
-
-## On 24-core AMD Epyc, 2020-01-16
-
-For completeness, here are the results on a
-[r5a.12xlarge](https://aws.amazon.com/ec2/instance-types/#Memory_Optimized) instance
-having a 48 processor AMD Epyc 7000 at 2.5GHz with 384GiB of memory.
-The results are similar to the Intel results but it is interesting to
-see the differences in the _larsonN_, _mstressN_, and _xmalloc-testN_ benchmarks.
-
-<img width="90%" src="doc/bench-2020/bench-r5a-12xlarge-2020-01-16-a.svg"/>
-<img width="90%" src="doc/bench-2020/bench-r5a-12xlarge-2020-01-16-b.svg"/>
-
--->
-
-
-# References
-
-- \[1] Emery D. Berger, Kathryn S. McKinley, Robert D. Blumofe, and Paul R. Wilson.
-   _Hoard: A Scalable Memory Allocator for Multithreaded Applications_
-   the Ninth International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS-IX). Cambridge, MA, November 2000.
-   [pdf](http://www.cs.utexas.edu/users/mckinley/papers/asplos-2000.pdf)
-
-- \[2] P. Larson and M. Krishnan. _Memory allocation for long-running server applications_.
-  In ISMM, Vancouver, B.C., Canada, 1998. [pdf](http://citeseer.ist.psu.edu/viewdoc/download?doi=10.1.1.45.1947&rep=rep1&type=pdf)
-
-- \[3] D. Grunwald, B. Zorn, and R. Henderson.
-  _Improving the cache locality of memory allocation_. In R. Cartwright, editor,
-  Proceedings of the Conference on Programming Language Design and Implementation, pages 177–186, New York, NY, USA, June 1993. [pdf](http://citeseer.ist.psu.edu/viewdoc/download?doi=10.1.1.43.6621&rep=rep1&type=pdf)
-
-- \[4] J. Barnes and P. Hut. _A hierarchical O(n*log(n)) force-calculation algorithm_. Nature, 324:446-449, 1986.
-
-- \[5] C. Lever, and D. Boreham. _Malloc() Performance in a Multithreaded Linux Environment._
-  In USENIX Annual Technical Conference, Freenix Session. San Diego, CA. Jun. 2000.
-  Available at <https://github.com/kuszmaul/SuperMalloc/tree/master/tests>
-
-- \[6] Timothy Crundal. _Reducing Active-False Sharing in TCMalloc_. 2016. CS16S1 project at the Australian National University. [pdf](http://courses.cecs.anu.edu.au/courses/CSPROJECTS/16S1/Reports/Timothy_Crundal_Report.pdf)
-
-- \[7] Alexey Kukanov, and Michael J Voss.
-   _The Foundations for Scalable Multi-Core Software in Intel Threading Building Blocks._
-   Intel Technology Journal 11 (4). 2007
-
-- \[8] Bobby Powers, David Tench, Emery D. Berger, and Andrew McGregor.
- _Mesh: Compacting Memory Management for C/C++_
- In Proceedings of the 40th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI'19), June 2019, pages 333-–346.
-
-<!--
-- \[9] Paul Liétar, Theodore Butler, Sylvan Clebsch, Sophia Drossopoulou, Juliana Franco, Matthew J Parkinson,
-  Alex Shamis, Christoph M Wintersteiger, and David Chisnall.
-  _Snmalloc: A Message Passing Allocator._
-  In Proceedings of the 2019 ACM SIGPLAN International Symposium on Memory Management, 122–135. ACM. 2019.
--->
-
-# Contributing
-
-This project welcomes contributions and suggestions.  Most contributions require you to agree to a
-Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us
-the rights to use your contribution. For details, visit https://cla.microsoft.com.
-
-When you submit a pull request, a CLA-bot will automatically determine whether you need to provide
-a CLA and decorate the PR appropriately (e.g., label, comment). Simply follow the instructions
-provided by the bot. You will only need to do this once across all repos using our CLA.
-
-
-# Older Release Notes
-
-* 2026-04-15, `v1.9.8`, `v2.3.0`, `v3.3.0`: initial support for github (binary) releases,
-  fix visiting of full pages during collection (performance),
-  fix THP alignment (performance), fix arm64 cross-compilation on Windows, enable guard pages in debug mode,
-  always use uncommitted areas between arenas (security), enable static overloading of `malloc` etc. on Windows with the
-  static CRT (by @Noxybot), fix TLS slot leak on Windows (v3), enable clean DLL load/unload with statically linked
-  mimalloc (v3), fix race in `mi_heap_destroy` (v3), by default put page meta info separate from allocated
-  objects (v3,security), fix C++ overrides for emscripten. Various bugs found by DeepTest include:
-  fix offset for `mi_heap_realloc_aligned`, fix `mi_(w)dupenv_s` buffer size, fix potential overflow in size options,
-  and error codes for `mi_reallocarr(ay)`.
-* 2026-02-03, `v3.2.8` (rc3): Fix thread reinitialize issue on macOS. Fix SIMD codegen bug on older
-  GCC versions. Extend Windows TLS slot limit from 64 to 1088. Report commit statistics more precise.
-  Fixes issue in free-page search in arenas.
-* 2026-01-15, `v1.9.7`, `v2.2.7`, `v3.2.7` (rc2): Fix zero initializing blocks that were OS allocated.\
-  For v3 various bug and performance fixes. Fix Debian 32-bit compilation.
-* 2026-01-08, `v1.9.6`, `v2.2.6`, `v3.2.6` (rc1): Important bug fixes. Many improvements to v3 including
-  true first-class heaps where one can allocate in heap from any thread, and track statistics per heap as well.
-  Added `MIMALLOC_ALLOW_THP` option. This is by default enabled except on Android. When THP is detected on v3,
-  mimalloc will set the `MIMALLOC_MINIMAL_PURGE_SIZE` to 2MiB to avoid breaking up potential THP huge pages.
-  v3 uses faster TLS access on Windows, and has improved performance for `mi_calloc` and aligned allocations.
-  Fixed rare race condition on older v3, fixed potential buffer overflow in debug statistics, add API for returning
-  allocated sizes on allocation and free.
-* 2025-06-09, `v1.9.4`, `v2.2.4`, `v3.1.4` (beta) : Some important bug fixes, including a case where OS memory
-  was not always fully released. Improved v3 performance, build on XBox, fix build on Android, support interpose
-  for older macOS versions, use MADV_FREE_REUSABLE on macOS, always check commit success, better support for Windows
-  fixed TLS offset, etc.
-* 2025-03-28, `v1.9.3`, `v2.2.3`, `v3.0.3` (beta) : Various small bug and build fixes, including:
-  fix arm32 pre v7 builds, fix mingw build, get runtime statistics, improve statistic commit counts,
-  fix execution on non BMI1 x64 systems.
-* 2025-03-06, `v1.9.2`, `v2.2.2`, `v3.0.2-beta`: Various small bug and build fixes.
-  Add `mi_options_print`, `mi_arenas_print`, and the experimental `mi_stat_get` and `mi_stat_get_json`.
-  Add `mi_thread_set_in_threadpool` and `mi_heap_set_numa_affinity` (v3 only). Add vcpkg portfile.
-  Upgrade mimalloc-redirect to v1.3.2. `MI_OPT_ARCH` is off by default now but still assumes armv8.1-a on arm64
-  for fast atomic operations. Add QNX support.
-* 2025-01-03, `v1.8.9`, `v2.1.9`, `v3.0.1-alpha`: Interim release. Support Windows arm64. New [guarded](#guarded) build that can place OS
-  guard pages behind objects to catch buffer overflows as they occur.
-  Many small fixes: build on Windows arm64, cygwin, riscV, and dragonfly; fix Windows static library initialization to account for
-  thread local destructors (in Rust/C++); macOS tag change; macOS TLS slot fix; improve stats;
-  consistent `mimalloc.dll` on Windows (instead of `mimalloc-override.dll`); fix mimalloc-redirect on Win11 H2;
-  add 0-byte to canary; upstream CPython fixes; reduce .bss size; allow fixed TLS slot on Windows for improved performance.
-
-* 2024-05-21, `v1.8.7`, `v2.1.7`: Fix build issues on less common platforms. Started upstreaming patches
-  from the CPython [integration](https://github.com/python/cpython/issues/113141#issuecomment-2119255217). Upstream `vcpkg` patches.
-* 2024-05-13, `v1.8.6`, `v2.1.6`: Fix build errors on various (older) platforms. Refactored aligned allocation.
-* 2024-04-22, `v1.8.4`, `v2.1.4`: Fixes various bugs and build issues. Add `MI_LIBC_MUSL` cmake flag for musl builds.
-  Free-ing code is refactored into a separate module (`free.c`). Mimalloc page info is simplified with the block size
-  directly available (and new `block_size_shift` to improve aligned block free-ing).
-  New approach to collection of abandoned segments: When
-  a thread terminates the segments it owns are abandoned (containing still live objects) and these can be
-  reclaimed by other threads. We no longer use a list of abandoned segments but this is now done using bitmaps in arena's
-  which is more concurrent (and more aggressive). Abandoned memory can now also be reclaimed if a thread frees an object in
-  an abandoned page (which can be disabled using `mi_option_abandoned_reclaim_on_free`). The option `mi_option_max_segment_reclaim`
-  gives a maximum percentage of abandoned segments that can be reclaimed per try (=10%).
-
-* 2023-04-24, `v1.8.2`, `v2.1.2`: Fixes build issues on freeBSD, musl, and C17 (UE 5.1.1). Reduce code size/complexity
-  by removing regions and segment-cache's and only use arenas with improved memory purging -- this may improve memory
-  usage as well for larger services. Renamed options for consistency. Improved Valgrind and ASAN checking.
-
-* 2023-04-03, `v1.8.1`, `v2.1.1`: Fixes build issues on some platforms.
-
-* 2023-03-29, `v1.8.0`, `v2.1.0`: Improved support dynamic overriding on Windows 11. Improved tracing precision
-  with [asan](#asan) and [Valgrind](#valgrind), and added Windows event tracing [ETW](#ETW) (contributed by Xinglong He). Created an OS
-  abstraction layer to make it easier to port and separate platform dependent code (in `src/prim`). Fixed C++ STL compilation on older Microsoft C++ compilers, and various small bug fixes.
-
-* 2022-12-23, `v1.7.9`, `v2.0.9`: Supports building with [asan](#asan) and improved [Valgrind](#valgrind) support.
-  Support arbitrary large alignments (in particular for `std::pmr` pools).
-  Added C++ STL allocators attached to a specific heap (thanks @vmarkovtsev).
-  Heap walks now visit all object (including huge objects). Support Windows nano server containers (by Johannes Schindelin,@dscho).
-  Various small bug fixes.
-
-* 2022-11-03, `v1.7.7`, `v2.0.7`: Initial support for [Valgrind](#valgrind) for leak testing and heap block overflow
-  detection. Initial
-  support for attaching heaps to a specific memory area (only in v2). Fix `realloc` behavior for zero size blocks, remove restriction to integral multiple of the alignment in `alloc_align`, improved aligned allocation performance, reduced contention with many threads on few processors (thank you @dposluns!), vs2022 support, support `pkg-config`, .
-
-* 2022-04-14, `v1.7.6`, `v2.0.6`: fix fallback path for aligned OS allocation on Windows, improve Windows aligned allocation
-  even when compiling with older SDK's, fix dynamic overriding on macOS Monterey, fix MSVC C++ dynamic overriding, fix
-  warnings under Clang 14, improve performance if many OS threads are created and destroyed, fix statistics for large object
-  allocations, using MIMALLOC_VERBOSE=1 has no maximum on the number of error messages, various small fixes.
-
-* 2022-02-14, `v1.7.5`, `v2.0.5` (alpha): fix malloc override on
-  Windows 11, fix compilation with musl, potentially reduced
-  committed memory, add `bin/minject` for Windows,
-  improved wasm support, faster aligned allocation,
-  various small fixes.
-
-* 2021-11-14, `v1.7.3`, `v2.0.3` (beta): improved WASM support, improved macOS support and performance (including
-  M1), improved performance for v2 for large objects, Python integration improvements, more standard
-  installation directories, various small fixes.
-* 2021-06-17, `v1.7.2`, `v2.0.2` (beta): support M1, better installation layout on Linux, fix
-  thread_id on Android, prefer 2-6TiB area for aligned allocation to work better on pre-windows 8, various small fixes.
-* 2021-04-06, `v1.7.1`, `v2.0.1` (beta): fix bug in arena allocation for huge pages, improved aslr on large allocations, initial M1 support (still experimental).
-* 2021-01-31, `v2.0.0`: beta release 2.0: new slice algorithm for managing internal mimalloc pages.
-* 2021-01-31, `v1.7.0`: stable release 1.7: support explicit user provided memory regions, more precise statistics,
-  improve macOS overriding, initial support for Apple M1, improved DragonFly support, faster memcpy on Windows, various small fixes.
-
-* 2020-09-24, `v1.6.7`: stable release 1.6: using standard C atomics, passing tsan testing, improved
-  handling of failing to commit on Windows, add [`mi_process_info`](https://github.com/microsoft/mimalloc/blob/master/include/mimalloc.h#L156) api call.
-* 2020-08-06, `v1.6.4`: stable release 1.6: improved error recovery in low-memory situations,
-  support for IllumOS and Haiku, NUMA support for Vista/XP, improved NUMA detection for AMD Ryzen, ubsan support.
-* 2020-05-05, `v1.6.3`: stable release 1.6: improved behavior in out-of-memory situations, improved malloc zones on macOS,
-  build PIC static libraries by default, add option to abort on out-of-memory, line buffered statistics.
-* 2020-04-20, `v1.6.2`: stable release 1.6: fix compilation on Android, MingW, Raspberry, and Conda,
-  stability fix for Windows 7, fix multiple mimalloc instances in one executable, fix `strnlen` overload,
-  fix aligned debug padding.
-* 2020-02-17, `v1.6.1`: stable release 1.6: minor updates (build with clang-cl, fix alignment issue for small objects).
-* 2020-02-09, `v1.6.0`: stable release 1.6: fixed potential memory leak, improved overriding
-  and thread local support on FreeBSD, NetBSD, DragonFly, and macOSX. New byte-precise
-  heap block overflow detection in debug mode (besides the double-free detection and free-list
-  corruption detection). Add `nodiscard` attribute to most allocation functions.
-  Enable `MIMALLOC_PAGE_RESET` by default. New reclamation strategy for abandoned heap pages
-  for better memory footprint.
-* 2020-02-09, `v1.5.0`: stable release 1.5: improved free performance, small bug fixes.
-* 2020-01-22, `v1.4.0`: stable release 1.4: improved performance for delayed OS page reset,
-more eager concurrent free, addition of STL allocator, fixed potential memory leak.
-* 2020-01-15, `v1.3.0`: stable release 1.3: bug fixes, improved randomness and [stronger
-free list encoding](https://github.com/microsoft/mimalloc/blob/783e3377f79ee82af43a0793910a9f2d01ac7863/include/mimalloc-internal.h#L396) in secure mode.
-
-* 2019-12-22, `v1.2.2`: stable release 1.2: minor updates.
-* 2019-11-22, `v1.2.0`: stable release 1.2: bug fixes, improved secure mode (free list corruption checks, double free mitigation). Improved dynamic overriding on Windows.
-* 2019-10-07, `v1.1.0`: stable release 1.1.
-* 2019-09-01, `v1.0.8`: pre-release 8: more robust windows dynamic overriding, initial huge page support.
-* 2019-08-10, `v1.0.6`: pre-release 6: various performance improvements.
+Built with `MI_NO_PROCESS_DETACH` (issue #268)? The automatic exit path that
+`*_DUMP_AT_EXIT` relies on is skipped by design — call `mi_prof_dump` / `mi_dhat_dump`
+yourself before the process exits.
+
+#### Then read the profile
+
+```sh
+pprof -http=:0 ./my_app heap.prof     # interactive
+pprof -top ./my_app heap.prof         # text summary
+```
+
+#### ⚠️ The flags your stacks depend on
+
+On Linux/macOS the profiler walks frame pointers, and **your** code must keep
+them — the failure mode is silently truncated stacks, not an error:
+
+| Toolchain | Required flag |
+|---|---|
+| C / C++ | `-fno-omit-frame-pointer` |
+| Rust | `-Cforce-frame-pointers=yes` (in `.cargo/config.toml` rustflags) |
+
+Apply it to every library you want to see in a profile, and build with debug
+info so addresses resolve to names. Windows x64 needs no flag — it uses unwind
+tables — but keep the matching **PDB** next to the binary.
+
+### Exact allocator stats
+
+Alongside the sampled profile, v3 exposes the allocator's own **exact** counters
+— useful for checking how much the sampled numbers under-count.
+
+#### Rust
+
+```rust
+let s = mimalloc_pprof::prof::stats();
+println!(
+    "sampled live: {} bytes; exact committed: {}, requested: {}",
+    s.live_bytes, s.heap.committed, s.heap.malloc_requested,
+);
+```
+
+#### C
+
+```c
+#include <stdio.h>
+#include <mimalloc.h>
+#include <mimalloc/profile.h>
+
+mi_prof_stats_t_decl(stats);   /* zeroed, with size + version filled in */
+if (mi_prof_stats_get(&stats)) {
+  printf("sampled live: %zu bytes; exact committed: %zu, requested: %zu\n",
+         stats.live_bytes, stats.heap_committed, stats.heap_malloc_requested);
+}
+```
+
+Every text dump also embeds the same counters as pprof-ignored `#` comment lines,
+so a saved profile carries them without any code at all.
+
+One caveat: `malloc_requested` is only maintained when the library was built with
+`-DMI_STAT=2` — a default release build reports 0. Since 0 is also a legitimate
+value, check `heap.detailed` (Rust) / `stats.heap_stats_detailed` (C) to tell the
+two apart. Full field list and the rest of the caveats:
+**[docs/profiler.md → allocator statistics](docs/profiler.md#allocator-statistics-in-the-profile-v3-only)**.
+
+### DHAT: exact heap profiling
+
+When sampling isn't enough — you want **every** allocation's size and lifetime —
+run a short, focused session under the exact DHAT observer and open the result
+in Valgrind's [`dh_view.html`](https://valgrind.org/docs/manual/dh-manual.html).
+
+DHAT is **off by default** and must be built in explicitly: the Rust crate's `dhat`
+feature (`mimalloc-pprof = { version = "1", features = ["dhat"] }`) or CMake's
+`-DMI_DHAT=ON`. Without it the observer is compiled out of the allocator entirely and
+`mi_dhat_start` / `dhat::start()` return `false`. Once built in, no code is needed at all:
+
+```sh
+MIMALLOC_DHAT=1 MIMALLOC_DHAT_DUMP_AT_EXIT=heap.dhat.json ./my_app
+```
+
+Builds without the [#549](https://github.com/zackees/mimalloc-pprof/issues/549) fix,
+which includes every release up to 1.0.0, ignore `MIMALLOC_DHAT`; call `mi_dhat_start()` /
+`dhat::start()` instead. `MIMALLOC_DHAT_DUMP_AT_EXIT` was never affected.
+
+Built with `MI_NO_PROCESS_DETACH` (issue #268)? The automatic exit path that
+`*_DUMP_AT_EXIT` relies on is skipped by design — call `mi_prof_dump` / `mi_dhat_dump`
+yourself before the process exits.
+
+#### Rust
+
+```rust
+use mimalloc_pprof::dhat;
+use std::path::Path;
+
+assert!(dhat::start(), "DHAT already running");
+
+let retained = vec![0_u8; 1024 * 1024];
+std::hint::black_box(&retained);
+
+dhat::stop();  // stop observing; the retained records still dump
+dhat::dump_file(Path::new("heap.dhat.json")).expect("write DHAT report");
+```
+
+#### C
+
+```c
+#include <mimalloc.h>
+#include <mimalloc/dhat.h>
+
+if (!mi_dhat_start()) return 1;
+
+void* p = mi_malloc(4096);
+mi_free(p);
+
+mi_dhat_stop();                             /* stop observing; report still dumps */
+if (!mi_dhat_dump("heap.dhat.json")) return 2;
+```
+
+Unlike the sampled profiler this keeps a record for **every** live allocation, so
+it is exact but high-overhead — use it for tests and focused investigations, not a
+continuously running production workload. Memory budgeting
+(`MIMALLOC_DHAT_MAX_BYTES`), partial-report semantics, and the stats API:
+**[docs/dhat-and-memory-events.md](docs/dhat-and-memory-events.md)**.
+
+### Returning memory when a thread goes idle
+
+A background **scavenger** thread returns freed arena memory to the OS on a timer
+instead of waiting for the next allocation to run a purge — so an idle process
+stops sitting on memory it no longer uses. It starts on demand (the first time a
+second thread appears, or the first park) and is controlled by
+`MIMALLOC_SCAVENGER` (`mi_option_scavenger`, default `1`) together with
+`MIMALLOC_PURGE_DELAY`; `mi_scavenger_stop()` stops it for good.
+
+An event loop that knows it is about to block can say so and get the work done for
+free, on the scavenger, while it sits in the kernel:
+
+```c
+#include <mimalloc.h>
+
+mi_on_thread_idle();               /* do the idle work here, on this thread */
+
+if (mi_on_thread_idle_start()) {   /* ... or hand it to the scavenger instead */
+  /* block in the kernel here (epoll_wait, WaitForMultipleObjects, ...);
+     this thread must not allocate or free until `_end` */
+  mi_on_thread_idle_end();
+}
+```
+
+`mi_on_thread_idle_start` returns `false` when there was nothing to hand off, and
+then `mi_on_thread_idle_end` is not required. Between the two calls the thread must
+not allocate or free — that is the whole precondition the sweep relies on.
+
+The scavenger is stopped and joined at process exit. On Windows that happens from an
+`atexit` handler, so it holds even in an `MI_NO_PROCESS_DETACH` build; on POSIX such a
+build leaves it running through `exit()` unless you call `mi_scavenger_stop()` yourself.
+
+That idle sweep also punches **holes**: upstream mimalloc gives a page back only once
+*every* block in it is free, so a single long-lived object keeps a whole 64 KiB/512 KiB
+page resident. Hole purging discards the memory of the free blocks inside such a page,
+one OS page at a time, without changing its commit state — on a churn workload with
+scattered survivors that halves peak RSS. It is on by default
+(`MIMALLOC_PURGE_HOLES`, `mi_option_purge_holes`), costs the alloc/free fast path
+nothing, and reports what it got back:
+
+```c
+#include <mimalloc.h>
+
+mi_purge_holes_stats_t h;
+mi_purge_holes_stats_get(&h);   /* discarded bytes/blocks now, totals, syscalls, ... */
+mi_purge_holes_report();        /* per size class: what could NOT be discarded, and why */
+```
+
+For a measured chart of what this buys on a churn workload, see
+[Memory returned after idle](#memory-returned-after-idle).
+
+### API surface
+
+Every API this fork adds, in all three places it can be reached from: the C header,
+the crate's raw FFI module (`mimalloc_pprof::sys`, `unsafe`), and the crate's safe
+wrapper. There are no gaps — `ci/check_rust_surface.py` fails the build if a **fork** C export
+or an `mi_option_t` enumerator appears without a binding (upstream's own exports are
+bound opportunistically, not by requirement), and
+`rust/mimalloc-pprof/tests/t19_layout.rs` checks every mirrored struct layout and
+option value against what the C compiler actually laid out.
+
+Where the third column says **sys only**, that is deliberate and the reason is
+recorded in `ci/check_rust_surface.py`'s allowlist.
+
+#### Sampled pprof profiler — `include/mimalloc/profile.h`
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_prof_start` | ✅ | `prof::start` |
+| `mi_prof_start_seeded` | ✅ | `prof::start_seeded` |
+| `mi_prof_start_ex`, `mi_prof_config_t` | ✅ | `enable_heap_profiling_with(&ProfConfig)` |
+| `mi_prof_stop` | ✅ | `prof::stop` |
+| `mi_prof_is_enabled` | ✅ | `prof::is_enabled` |
+| `mi_prof_reset` | ✅ | `prof::reset` |
+| `mi_prof_dump` | ✅ | `prof::dump_file` |
+| `mi_prof_dump_writer` | ✅ | `prof::dump_to_vec` |
+| `mi_prof_dump_proto` | ✅ | `prof::dump_proto_file` |
+| `mi_prof_dump_proto_writer` | ✅ | `prof::dump_proto_to_vec` |
+| `mi_prof_stats_get`, `mi_prof_stats_t` | ✅ | `prof::stats() -> ProfStats` |
+| `mi_prof_snapshot_new` / `_visit` / `_free` | ✅ | `prof::samples() -> Vec<Sample>` |
+| `mi_prof_modules_visit` | ✅ | `prof::modules() -> Vec<ModuleInfo>` |
+| `mi_prof_visit` | ✅ | **sys only** — its visitor runs under the profiler lock, where an allocating Rust closure can deadlock; `prof::samples` takes a snapshot first |
+| `mi_prof_debug_stats` | ✅ | **sys only** — deprecated in favour of `mi_prof_stats_get` |
+| _no-code_: `MIMALLOC_PROF`, `MIMALLOC_PROF_DUMP_AT_EXIT`, … | — | see [options](#options--mi_option_t) below |
+
+Compiled out with the crate's `default-features = false` (mirrors `#if MI_PPROF`); the
+Rust API stays present and `prof::start` returns `false`.
+
+#### DHAT exact profiling — `include/mimalloc/dhat.h`
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_dhat_start` | ✅ | `dhat::start` |
+| `mi_dhat_stop` | ✅ | `dhat::stop` |
+| `mi_dhat_is_enabled` | ✅ | `dhat::is_enabled` |
+| `mi_dhat_stats_get`, `mi_dhat_stats_t` | ✅ | `dhat::stats() -> dhat::Stats` |
+| `mi_dhat_dump` | ✅ | `dhat::dump_file` |
+
+Independent of `MI_PPROF`. **Opt-in:** compiled in only with the crate's `dhat` feature
+(off by default) or `-DMI_DHAT=ON` in CMake (default `OFF`; #371, mirrors `#if MI_DHAT`).
+Without it the Rust API stays present and `dhat::start` returns `false`.
+
+#### Memory events — `include/mimalloc/memory-events.h`
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_memory_tracking_set_enabled` | ✅ | `memory_events::set_enabled` |
+| `mi_memory_tracking_is_enabled` | ✅ | `memory_events::is_enabled` |
+| `mi_memory_snapshot`, `mi_memory_snapshot_t` | ✅ | `memory_events::snapshot() -> Snapshot` |
+| `mi_memory_set_callbacks`, `mi_memory_callbacks_t`, `mi_memory_change_t` | ✅ | `memory_events::set_callbacks(&'static Callbacks)` / `clear_callbacks` |
+| `mi_memory_visit_live_allocations` | ✅ | `unsafe memory_events::visit_live_allocations` |
+| `mi_unwrapped_malloc` / `_free` / `_realloc` | ✅ | `unwrapped_malloc` / `unwrapped_free` / `unwrapped_realloc` |
+
+Opt-in at compile time (CMake `-DMI_MEMEVT=ON`, cargo feature `memory-events`; both
+default OFF since [#414](https://github.com/zackees/mimalloc-pprof/issues/414)) *and* at
+runtime. Compiled out, it costs nothing and every function above is a stub that reports
+the subsystem off. Compiled in but disabled, each allocate/free/realloc pays a relaxed
+flag load, the branch on it, and the call frame that forces — **9 to 13 instructions per
+malloc/free pair, 18–26% of the pair**, which is why it is no longer on by default.
+[#415](https://github.com/zackees/mimalloc-pprof/issues/415) tracks making that free
+again, which would let it default back on.
+
+#### Exact allocator statistics — `include/mimalloc-stats.h`
+
+Upstream's API, not the fork's, but it is what a sampled profile is checked against —
+so the crate binds all of it.
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_stats_get`, `mi_stats_t` | ✅ | `stats::get() -> Stats` (derefs to the full struct) |
+| `mi_stats_get_json` | ✅ | `stats::json` |
+| `mi_stats_as_json` | ✅ | `Stats::to_json` |
+| `mi_stats_print_out` | ✅ | `stats::print` |
+| `mi_stats_get_bin_size` | ✅ | `stats::bin_size` |
+| `mi_subproc_stats_get` | ✅ | `stats::subproc_get` |
+| `mi_subproc_stats_get_exclusive` | ✅ | `stats::subproc_get_exclusive` |
+| `mi_subproc_stats_get_json` | ✅ | `stats::subproc_json` |
+| `mi_subproc_stats_print_out` | ✅ | `stats::subproc_print` |
+| `mi_subproc_heap_stats_print_out` | ✅ | `stats::subproc_heap_print` |
+| `mi_heap_stats_get` / `_get_json` / `_print_out`, `mi_heap_stats_merge_to_subproc` | ✅ | **sys only** — they take a `mi_heap_t*`, and v3 removed `mi_heap_get_default`, so Rust has no safe way to name a heap |
+
+Note what is **not** in `mi_stats_t`: the idle-sweep and hole-purging gauges. They live
+in `mi_purge_holes_stats_t` instead, because the sweep also covers pages no heap owns
+and `mi_stats_t` cannot grow (it is embedded in a theap, at the meta-allocator's 8 KB
+block limit).
+
+#### Heap dump
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_heap_dump_json` | ✅ | `heap_dump_json(include_blocks, hash_addresses)` |
+| `mi_heap_get_seq` | ✅ | **sys only** — needs a `mi_heap_t*` (see above); the seq numbers are already in `heap_dump_json`'s output |
+| `mi_heap_snapshot_to_file` | ✅ | `heap_snapshot_to_file(path, blocks) -> io::Result<()>` |
+| `mi_heap_snapshot` | ✅ | **sys only** — takes a CRT file descriptor (not a `HANDLE` on Windows); the safe API takes a path |
+
+#### Thread idle, scavenger and hole purging
+
+A [Bun feature](#bun-features), ported from `oven-sh/mimalloc` — see that section for
+what hole purging buys on a churn workload. There is no single "hole punch" entry point:
+the feature is reached through the idle-sweep calls below, the `purge_holes*` options,
+and the `mi_purge_holes_stats_t` gauges.
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_on_thread_idle` | ✅ | `on_thread_idle()` |
+| `mi_on_thread_idle_start` / `_end` | ✅ | `park_while_idle() -> Option<IdlePark>` (ends on drop) |
+| `mi_scavenger_stop` | ✅ | `scavenger_stop()` |
+| `mi_purge_all` | ✅ | `purge_all(force) -> PurgeAllReport` (keeps the report the C convenience discards) |
+| `mi_purge_all_ex`, `mi_purge_all_report_t`, `mi_purge_flags_t` | ✅ | `purge_all_ex(flags, wait_ms) -> (PurgeStatus, PurgeAllReport)`, `PurgeFlags`, `PurgeStatus` |
+| `mi_purge_holes_stats_get`, `mi_purge_holes_stats_t` | ✅ | `purge_holes_stats() -> MiPurgeHolesStats` |
+| `mi_purge_holes_report` | ✅ | `purge_holes_report()` |
+
+#### Options — `mi_option_t`
+
+| C | Rust FFI (`sys::`) | Rust safe wrapper |
+|---|---|---|
+| `mi_option_t` (62 enumerators; 14 added by this fork at indices 47–60) | `sys::mi_option_*`, `sys::MI_OPTIONS_IN_ORDER` | `options::Opt` (named constants + range-checked `Opt::from_raw`) |
+| `mi_option_get` / `_get_clamp` / `_get_size` | ✅ | `options::get` / `get_clamp` / `get_size` |
+| `mi_option_set` / `_set_default` | ✅ | `options::set` / `set_default` |
+| `mi_option_is_enabled` / `_enable` / `_disable` / `_set_enabled` / `_set_enabled_default` | ✅ | `options::is_enabled` / `enable` / `disable` / `set_enabled` / `set_enabled_default` |
+| `mi_options_print_out` | ✅ | `options::print` |
+
+The fifteen this fork adds, each also settable as `MIMALLOC_<NAME>` in the environment:
+
+| Option | Default | What it does |
+|---|---|---|
+| `prof` | `0` | start the sampled profiler at process start |
+| `prof_sample_rate` | `524288` | average bytes between samples |
+| `prof_bt_max` | `32` | max captured stack depth |
+| `prof_accum` | `0` | keep cumulative counters until `mi_prof_reset` |
+| `prof_seed` | `0` | sampling PRNG seed; 0 = nondeterministic |
+| `prof_max_bytes` | `0` | budget for profiler-internal arena memory; 0 = unbudgeted |
+| `memory_events` | `0` | enable allocation-change accounting/callbacks |
+| `purge_zeroes` | `0` | zero-tracking: after a purge the OS documents as zero-filling, let `mi_zalloc` skip its `memset` (lost in #80, restored by [#337](https://github.com/zackees/mimalloc-pprof/issues/337)) |
+| `scavenger` | `1` | run the background arena-purging thread |
+| `purge_holes` | `1` | discard free blocks inside still-used pages on idle |
+| `purge_holes_eager_zero` | `0` | zero before discarding, so a mis-scoped discard corrupts visibly |
+| `purge_holes_min_interval` | `100` | ms floor between sweeps of one thread's heaps |
+| `purge_holes_full_every` | `64` | every N-th sweep walks every page; 0 disables |
+| `snapshot_on_exit` | `0` | write a heap snapshot at process exit; `1` = on, `2` = with per-block freemaps (needs `MI_DIAGNOSTICS`) |
+| `page_reserve` | `1` | at thread exit, keep an empty large page for the next thread instead of freeing it; released after `MI_PAGE_RESERVE_RELEASE_MULT` (10) purge delays; 0 frees it (#493) |
+| `resident_first` | `1` | claim arena slices that are free but still resident (queued for purge) before any other free slices, so a new page reuses memory the retention window kept instead of faulting in fresh pages; 0 = the plain search only (#493) |
+| `large_span` | `1` | size a new large page (blocks of ~84-512 KiB) from its size class's demand on the thread: a compact 1 MiB span first, doubling up to 4 MiB while the thread keeps filling that class's pages, stepping back down when it stops; 0 = every large page is 4 MiB (upstream) (#532) |
+| `large_span_max` | `1024` | the largest span in KiB a demand-grown large page reaches: 1 MiB holds two blocks of every large bin, so a thread holds small fungible pages instead of one 4 MiB page per bin (peak RSS of `large-class/8`: 154 to 59 MiB, untimed); 0 = 4 MiB, the #532 policy (#575) |
+
+Because they are positional, a stale Rust mirror of this enum would silently set the
+*wrong* option — which is why `tests/t19_layout.rs` checks every value against the C
+compiler and `ci/check_rust_surface.py` checks the whole sequence against the header.
+
+#### Allocation
+
+`MiMalloc` implements `GlobalAlloc`. Beyond that the crate binds `mi_malloc`,
+`mi_zalloc`, `mi_calloc`, `mi_realloc`, `mi_free`, their `_aligned` forms,
+`mi_usable_size`, `mi_expand`, and the zeroing-realloc family (`mi_rezalloc`,
+`mi_recalloc`, and their aligned forms) as `rezalloc` / `recalloc` / `expand` /
+`usable_size` — `GlobalAlloc` has no `grow_zeroed`, so without them a Rust caller would
+grow and `memset` by hand, redoing work mimalloc has already done.
+
+### Going deeper
+
+Everything deeper — CMake install and linking, the zeroing-realloc family,
+stack-flag guidance, cross-compilation — is in
+**[docs/c-integration.md](docs/c-integration.md)** and
+**[docs/rust-integration.md](docs/rust-integration.md)**. The full instrument
+lineup, including the memory-events API, is in
+[Profiling and observability](#profiling-and-observability).
+
+---
+
+## Performance
+
+mimalloc-pprof is continuously benchmarked against **Microsoft mimalloc**,
+**Bun's mimalloc fork** ([`oven-sh/mimalloc`](https://github.com/oven-sh/mimalloc)),
+**TCMalloc**, and **jemalloc** on a dedicated Linux x86-64 runner. Every *throughput*
+result is **GitHub-hosted and informational** — no self-hosted hardware, no
+hand-picked runs, no unpublished baselines. The
+[memory-returned-after-idle](#memory-returned-after-idle) charts at the top of this
+file are the exception, and are labelled as one: a separate, committed measurement
+that names its own machine, kernel and commit on the chart itself.
+
+| Resource | Description |
+|---|---|
+| [**Benchmark dashboard**](https://zackees.github.io/mimalloc-pprof/) | Live per-scenario throughput, paired statistical effects, and full allocator provenance |
+| [`benchmark-stats` branch](https://github.com/zackees/mimalloc-pprof/tree/benchmark-stats) | Raw sealed site artifacts (history, manifests, digests) |
+| [`latest.json`](https://zackees.github.io/mimalloc-pprof/latest.json) | Machine-readable publication envelope for the most recent headline run |
+
+In brief: all five allocators are pinned to immutable, SHA-256-verified sources;
+every block runs them in randomized order under one workload seed; paired effects
+are bootstrap confidence intervals at 95%, expressed relative to upstream
+mimalloc; and profiling is disabled during measurement so the allocator runs in
+its natural configuration.
+
+The Bun row is `oven-sh/mimalloc` at `b20b60d9` — the exact tree this fork's
+Bun-parity work has ported from — so the three mimalloc lines are built by one
+recipe over one base: since [#332](https://github.com/zackees/mimalloc-pprof/issues/332) the upstream row is pinned at `6def7be9`, the
+commit this fork's overlay is based on, so all three rows are v3.5.0 and
+upstream-vs-fork is fork-versus-its-own-base
+([methodology](docs/benchmarks.md)). The Bun pin moves in the same PR as each
+future Bun-parity ingest. The [throughput charts at the top of this
+file](#thread-scaling-by-allocation-pattern) are regenerated by the scheduled
+dashboard run, and a freshly added row appears there first; the
+[memory charts](#memory-returned-after-idle) beside them are regenerated by hand, by
+the script they name.
+
+### What the four scaling patterns stress
+
+The charts themselves are [at the top of this file](#thread-scaling-by-allocation-pattern);
+this is what each pattern is made of. Each is a seeded random operation stream, so all five
+allocators replay one identical stream inside each paired block.
+
+| Pattern | Sizes | What it stresses |
+|---|---|---|
+| Tiny hot path | 16–64 B | small-object fast path, high alloc/free rate, small live set |
+| General mix | 8 B–4 KiB log-uniform | everyday mix including realloc, medium live set |
+| Large buffers | 64 KiB–4 MiB | large allocations with one-byte-per-page touching |
+| Cross-thread handoff | 16–512 B | remote-free pressure; blocks are freed by another worker |
+
+Full methodology, per-cell tables, and the pending metric roadmap:
+**[docs/benchmarks.md](docs/benchmarks.md)**.
+
+### Reading the memory-return charts
+
+Throughput is not the only thing a long-running process wants from its allocator.
+When a burst of work drains, does the memory come back? The
+[charts at the top of this file](#memory-returned-after-idle) run **one churn workload
+under four of the five pinned allocators** — 150k × 512 B + 100k × 1 KiB + 50k × 2 KiB
+blocks, a scattered 1-in-20 kept alive, the rest freed — then idle for 10 s and sample
+resident set size.
+
+Read them precisely — the first two points are caveats on the headline, and the
+third is what survives them:
+
+- **The 74 % is cooperative, not automatic.** With a survivor every 20 blocks,
+  essentially every 64 KiB mimalloc page still holds something alive, so there is no
+  fully-free arena memory for the background scavenger to hand back on its own: the
+  `mimalloc-pprof, no idle hook` diagnostic row returns **0 %**. All 74 % of it is
+  hole purging, and it happens on the `mi_on_thread_idle()` call an embedder makes
+  before it blocks. Bun's fork behaves identically, because this is Bun's mechanism.
+- **jemalloc can return this memory if you ask; it does not after idle — by
+  default.** Its decay is advanced by allocation activity, not by time spent idle, so
+  the default-config line is flat for the whole window. The orange dashed line is the *same*
+  jemalloc given an explicit `mallctl("arena.<all>.purge")` on the same 100 ms tick:
+  **74 %**. Its opt-in `background_thread:true` is measured too, and it lands on
+  jemalloc's own boundary — the default `dirty_decay_ms` is 10 s, exactly this
+  window — so in the committed run it returned **73 %** inside 10 s in only 1 of its 3
+  repetitions (0 % in the other two), and **74 %** over 30 s in all three.
+  Both are in the diagnostics; the 30 s row is the one that settles what that thread
+  can do. The claim is therefore a narrow one, and worth stating as such: jemalloc's
+  *default* configuration keeps sitting on this memory for as long as the process
+  stays idle — not that jemalloc is unable to give it back.
+- **Upstream mimalloc is what hole purging is actually worth.** It has no
+  `mi_on_thread_idle` at all, so its default line is flat; given the nearest thing it
+  does have — `mi_collect(false)` on the same tick — it returns **18 %**. Both
+  diagnostic rows are there, because the obvious objection is that upstream merely
+  lost to its own 1000 ms `purge_delay`: `mi_collect(true)`, which forces the purge
+  rather than honouring the delay, returns the same **18 %** on all three runs. Page
+  granularity is the ceiling here, not the delay. That
+  independently reproduces the 18 % the off-vs-on chart above measures for this
+  fork's scavenger with hole purging switched off. Whole-page return gets you 18 %;
+  punching holes in still-used pages gets you 74 %. The Bun row lands on the same
+  74 %.
+
+Measured with
+[`ci/bench_hole_purging_allocators.py`](ci/bench_hole_purging_allocators.py) on the
+machine, kernel and commit each SVG names. Every allocator is the pinned,
+SHA-256-verified build from
+[`rust/benchmark-suite/allocators/allocator-lock.json`](rust/benchmark-suite/allocators/allocator-lock.json)
+— the same sources, flags and cmake recipe as the throughput charts above — and one
+identical driver source is compiled once per allocator, differing only in which
+static library it links and which idle entry point it calls. Peak is the kernel's
+`VmHWM`; after-idle is `VmRSS` at the end of the window; best of 3 runs by after-idle
+RSS, the same rule for every allocator; `taskset -c 0-3`. The driver `mmap`s its own
+bookkeeping and reads `/proc/self/status` through raw syscalls so that nothing in the
+harness allocates — `libmimalloc.a` overrides libc `malloc` and the prefixed jemalloc
+build does not, so a `printf` per tick would be allocator traffic in one arm and not
+the other. **tcmalloc is absent from this chart**: its locked build needs bazel, which
+the measuring machine did not have. Every run's numbers, every pin, and the exact
+idle mechanism per series are in
+[`.github/assets/allocator-idle-report.json`](.github/assets/allocator-idle-report.json).
+Regenerate with:
+
+```sh
+uv run ci/bench_hole_purging_allocators.py --build-root /tmp/allocator-idle --jobs 8
+uv run ci/bench_hole_purging_allocators.py --from-data --table
+```
+
+#### Isolating this fork's own contribution
+
+The cross-allocator chart cannot separate hole purging from the rest of what this fork
+does at an idle point, because no competitor has a `MIMALLOC_PURGE_HOLES` to turn off.
+The [off-vs-on pair](#memory-returned-after-idle) does: one binary, the scavenger on in
+both runs, hole purging the only changed variable. Note the two pairs do not share a
+selection rule — the off-vs-on pair is the **median** of 3 runs, the cross-allocator
+pair is the **best** of 3 (the rule that is most generous to every allocator, including
+the ones this fork is measured against). Each SVG names its own, and neither pair was
+rendered from the other's data.
+
+Both were measured at commit `da59442f` with
+[`ci/bench_hole_purging.py`](ci/bench_hole_purging.py): 150k 512 B + 100k 1 KiB +
+50k 2 KiB blocks, a scattered 1-in-20 kept alive, then idled for 10 s calling
+`mi_on_thread_idle()` every 100 ms — median of 3 runs, pinned to 4 CPUs. The table's
+size-class breakdown, `discardable-vs-OS-page-size` curve and per-run text report are
+in [`.github/assets/hole-purging-report.json`](.github/assets/hole-purging-report.json);
+some counters `mi_purge_holes_stats_t` does not expose (a sweep count split by
+owner vs. scavenger thread, why-ineligible buckets, `min_interval` pacing skips) are
+not in the table because there is nothing to read them from. Regenerate both with:
+
+```sh
+uv run ci/bench_hole_purging.py --build-dir <build> --include-dir include --out-dir .github/assets
+uv run ci/bench_hole_purging.py --build-dir <build> --include-dir include --out-dir .github/assets --table
+```
+
+---
+
+## Why use this fork
+
+Beyond being the one mimalloc with a native-Windows heap profiler, this is — as of
+September 2026 — **the most tested mimalloc fork in existence**, and that testing
+regime has caught real allocator bugs that **Microsoft has since upstreamed fixes
+for** ([`60c4f031`](https://github.com/microsoft/mimalloc/commit/60c4f031c9d878da05ffa6066777accd51458b98),
+crediting [#56](https://github.com/zackees/mimalloc-pprof/issues/56)).
+
+**Every platform, every commit.** Ubuntu, Windows **MSVC**, Windows **MinGW**, and
+macOS are all required CI gates, in Debug and Release, with the profiler compiled
+in and out, plus shared-library builds. Upstream has no MinGW job at all — running
+one here is exactly how two unbounded memory leaks were found
+([docs/upstream-bugs.md](docs/upstream-bugs.md)).
+
+**Cross-compilation is tested, not assumed.** The Rust crate builds wherever
+`cc-rs` reaches a C compiler, and CI exercises cross builds including
+`cargo-xwin` for `aarch64-pc-windows-msvc` — which is how a real upstream
+ARM64-atomics incompatibility was caught and fixed
+([#223](https://github.com/zackees/mimalloc-pprof/issues/223)).
+
+**Tests that must prove they can fail.** Beyond correctness suites there is a
+memory-regression gate, an instruction-set baseline scanner, AddressSanitizer,
+and structured fuzzing — and every gate that can carry a *positive control* has
+one: a deliberately injected bug it must catch, verified on every run. A
+regression test that has never been observed to fail proves nothing
+([docs/ci-gates.md](docs/ci-gates.md)).
+
+**The entire fork constellation was scoured for improvements.** All 1,146 GitHub
+forks of mimalloc were enumerated and the living ones byte-diffed — every fork
+pushed since mid-2024 plus every older starred one — and each real change rated
+for adoption ([`MIMALLOC_FORKS.md`](MIMALLOC_FORKS.md)). The good ideas came in:
+[Bun's](https://github.com/oven-sh/mimalloc) zero-tracking optimization and its
+TLS-slot zeroing fix are on `main` — in the latter case each fork had found half
+the bug, and this one now carries both halves. Just as deliberately, changes that
+failed review stayed out, each with its reasoning recorded
+([docs/fork-divergence.md](docs/fork-divergence.md)).
+
+**Measured against its peers, continuously.** Throughput is benchmarked against
+upstream mimalloc, Bun's fork, TCMalloc, and jemalloc on every publication cycle,
+with sealed artifacts and reproduction commands — the charts above.
+
+**Committed to for the long term.** [Zach Vorhies](https://github.com/zackees),
+the author, commits to maintaining this fork long-term.
+[Pull requests](https://github.com/zackees/mimalloc-pprof/pulls) are welcome and
+will be reviewed — and held to the same bar as everything else here: every
+contribution passes the full four-platform CI matrix and its gates before it
+lands, so quality is maintained by machinery, not just intent.
+
+---
+
+## Bun features
+
+The largest source of features in this fork is not original work: **[oven-sh/mimalloc](https://github.com/oven-sh/mimalloc)**,
+Bun's mimalloc fork (MIT), ingested through [`b20b60d9`](https://github.com/oven-sh/mimalloc/commit/b20b60d9), has independently
+solved several of the same problems — a background scavenger, hole purging, fork safety, heap-teardown races, profiler
+test coverage. Where its solution held up under this tree's own stress suite, it was ported rather than reinvented. The
+full survey, including what was *not* imported and why, is in [`MIMALLOC_FORKS.md`](MIMALLOC_FORKS.md).
+
+| Feature | What it does | Bun source | Landed in | Notes / deviations |
+|---|---|---|---|---|
+| TLS-slot zeroing after slot-array growth | Zeroes newly-grown thread-local slot-array entries so a stale, uninitialized slot can never be returned as a `mi_theap_t*`. | [`afb41757`](https://github.com/oven-sh/mimalloc/commit/afb41757) | [#148](https://github.com/zackees/mimalloc-pprof/pull/148) | Symmetry fix: this tree had separately fixed the same function's pointer-*provenance* bug; each fork carried only half the fix until this import. |
+| Adversarial profiler test cases | Two adversarial profiler tests: aligned allocations (interior-pointer resolution) and empty-profile dumps. | `test/test-prof-adversarial.c` (`942b8342`) | [#51](https://github.com/zackees/mimalloc-pprof/pull/51) | Found via a survey of other mimalloc v3 profiler forks (issue #50). Two of Bun's cases imported so far; more remain (rated 5 in `MIMALLOC_FORKS.md`). |
+| Zero-tracking idea (`zalloc` skips `memset` after a zero-purge) | Tracks when a purge left a range reading back zero so `mi_zalloc` can skip its `memset`. | Bun's fork (idea; rated 4/5 in `MIMALLOC_FORKS.md`) | [#79](https://github.com/zackees/mimalloc-pprof/pull/79) | Reimplemented earlier, behind `mi_option_purge_zeroes`. Lost in the v3 pin bump and never restored (issue #80); `mi_option_purge_zeroes` / `MIMALLOC_PURGE_ZEROES` is now a dead, no-op option slot — kept, never renumbered, so existing configs don't break. Lost in the #80 pin bump; restored with a regression guard by [#337](https://github.com/zackees/mimalloc-pprof/issues/337). |
+| glibc 2.44 `free(NULL)`-before-init page-map fix | The 2-level page map's initial submap-0 entry is `NULL`; the release/unchecked lookup indexed it without a NULL check, so glibc 2.44's loader-time `free(NULL)` (before any constructor runs) faulted at address 0. | [`7ac561ab`](https://github.com/oven-sh/mimalloc/commit/7ac561ab) | [#276](https://github.com/zackees/mimalloc-pprof/pull/276) | Landed together with the overlay pin bump to `6def7be9` that introduced upstream's 2-level page-map rewrite (this bug did not exist at the previous pin). |
+| Zero-cost-when-off profiler fast path (`prof_force_slow`) | Poisons `pages_free_direct` while profiling runs so `mi_malloc`'s fast path disassembles byte-identical whether `MI_PPROF` is on or off with the profiler stopped. | `942b8342` (strategy import) | [#281](https://github.com/zackees/mimalloc-pprof/pull/281) | Own functions adapted to this tree's `mi_theap_t`/`mi_subproc_t` layout rather than Bun's page-flag-bit mechanism. Fixed a +70% ns/alloc regression. |
+| `MI_NO_PROCESS_DETACH` | Opt out of the exit-time destructor entirely, for embedders that own their own teardown. | Bun (unconditional) | [#284](https://github.com/zackees/mimalloc-pprof/pull/284) | ~5-line port: a CMake option, an early return in `_mi_auto_process_done`, a guarded destructor registration. `MIMALLOC_PROF_DUMP_AT_EXIT` / DHAT dump-at-exit are consequently also skipped under the define. |
+| `mi_heap_dump_json` / `mi_heap_get_seq` + stats snapshot printing | JSON heap dump API, and printing `_mi_stats_print` from a snapshot (`mi_stats_add`) instead of the live, concurrently-updated struct. | `942b8342` | [#286](https://github.com/zackees/mimalloc-pprof/pull/286) | `mi_heap_t::heap_seq` already existed at this tree's pin; only the accessor and the dump walk (`src/heap-dump.c`) were new. |
+| `pthread_atfork` fork-safety handlers | Prepare/parent/child handlers so a `fork()`ing process doesn't inherit a lock held by another thread. | Bun (`_mi_process_fork_prepare/parent/child`) | [#289](https://github.com/zackees/mimalloc-pprof/pull/289) | The lock **skeleton** is Bun's; the lock **order** is not — re-derived from this tree's actual lock-nesting graph and documented edge-by-edge in `src/fork.c`, with an owner-tid + mutex-depth `MI_DEBUG>2` runtime detector that asserts every acquire agrees with the documented order. |
+| Heap delete/destroy teardown protocol | Four-step claim protocol closing an ABA race between `mi_heap_destroy` and a concurrent allocation on the same heap. | Bun (`src/theap.c`, `src/heap.c`, `src/arena.c`) | [#291](https://github.com/zackees/mimalloc-pprof/pull/291) | Adapted for the absence of `pthread_atfork`/scavenger state at the time. Also imported Bun's heap-teardown test corpus (`test-heap-teardown.c`, `test-heap-churn.c`, `test-heap-aba.c`) and its `mi_debug_fail_os_commit_after` fault-injection hook. Found and fixed two use-after-free classes the working protocol made reachable, beyond what Bun's own tree has. |
+| Background scavenger thread + `mi_on_thread_idle*` | A demand-driven background thread that purges scheduled arena memory on a timer instead of only on allocation; `purge_delay` 1000 → 100 ms. | `src/scavenger.c` | [#299](https://github.com/zackees/mimalloc-pprof/pull/299) | Deviations from Bun: stopped from an `atexit` handler on Windows; lazy start fires only from a main-subprocess thread (a sub-subprocess-started scavenger has its TLS torn down first); the new `mi_subproc_t` fields are appended at the struct tail rather than mid-struct — Bun's placement shifts `stats`, which the free path touches, ~2 ns/alloc+free. (The park protocol itself is Bun's, imported as part of this PR.) |
+| Page hole purging (`purge_holes*`) | Discards the memory of free blocks *inside* a still-used page (OS-page units), so one long-lived object no longer pins a whole page resident. | `src/page.c` (+1038), `942b8342` | [#302](https://github.com/zackees/mimalloc-pprof/pull/302) | The whole engine, including the sweep drivers, was moved into a new `src/page-holes.c`; upstream files carry only five hook calls. Measured in [Memory returned after idle](#memory-returned-after-idle). |
+| Windows PRNG / RAM-sizing / NUMA fixes; macOS TLS slots 96/97 | `ProcessPrng` instead of always loading `bcrypt.dll`; `GlobalMemoryStatusEx` instead of an SMBIOS parse; NUMA node count off-by-one; fixed TLS slots moved into libpthread's never-assigned gap (95 is the last assigned key). | Bun (`6ccccec2`, `c3c36aa8`, `75a1edf8`, `d676cced`, `include/mimalloc/prim-tls.h:356-361`); NUMA fix from upstream `66383f06`, cherry-picked by Bun as `16cd3684` | [#297](https://github.com/zackees/mimalloc-pprof/pull/297) | CI fetches `apple-oss-distributions/libpthread`'s `tsd_private.h` from `main` (not pinned) and fails if slot 96 or 97 is ever assigned upstream. |
+| Collect on sub-process-safe free | `_mi_free_subproc_safe` collects the page inside its own sub-process, so `mi_heap_destroy` no longer strands ~170 KB per destroyed heap in burst patterns. | [`04ced98d`](https://github.com/oven-sh/mimalloc/commit/04ced98d) | [#318](https://github.com/zackees/mimalloc-pprof/pull/318) | Hand-ported (trees diverged); converged on Bun's `MI_THREADID_DETACHED` test in `mi_stat_free` after review found a teardown-order NULL deref in the first draft. New `test-heap-burst-destroy` proves RED/GREEN. |
+| Lazy per-bin abandoned bitmaps, `heap->releasing`, unmapped abandon on release | Per-bin abandoned-page bitmaps are allocated on first abandon instead of eagerly (~110 KB and ~50 page faults per heap); a heap being released abandons its pages unmapped; the delete walk is ordered against concurrent frees. | [`787be2a8`](https://github.com/oven-sh/mimalloc/commit/787be2a8), [`91218f30`](https://github.com/oven-sh/mimalloc/commit/91218f30), [`a26c5de7`](https://github.com/oven-sh/mimalloc/commit/a26c5de7) | [#319](https://github.com/zackees/mimalloc-pprof/pull/319) | Review found the lazy allocation could re-enter `subproc->theap_meta_lock` from the abandon path; sub-process meta theaps now have `allow_page_abandon=false` like the process one, and meta pages skip the bitmap allocation. New tests `test-abandoned-lazy`, `test-heap-release-mt`. |
+
+### Hole purging, measured
+
+A background **scavenger** thread returns freed arena memory to the OS on a timer
+instead of waiting for the next allocation to trigger a purge, so an idle process
+stops sitting on memory it no longer needs (`MIMALLOC_SCAVENGER`, default on;
+`MIMALLOC_PURGE_DELAY` is 100 ms in this fork, upstream is 1000). Embedders with an
+event loop can call `mi_on_thread_idle()` right before blocking in the kernel to get
+that work done for free on the calling thread. That call is not a nicety on a workload
+whose survivors are scattered: when every page still holds something alive there is no
+fully-free arena memory for the scavenger to return by itself, and the measurement in
+[Memory returned after idle](#memory-returned-after-idle) puts the whole win on the
+idle call.
+
+The same idle point also punches **holes**: upstream mimalloc returns a page to the
+OS only once *every* block in it is free, so one long-lived object keeps a whole
+64 KiB/512 KiB page resident. Hole purging discards the free blocks *inside* a
+still-used page instead, one OS page at a time, via `MADV_DONTNEED` /
+`MADV_FREE_REUSABLE` / `MEM_RESET` — commit state is never touched, and the free
+list is rebuilt before anything is discarded. It costs the malloc/free fast path
+nothing (default on, `MIMALLOC_PURGE_HOLES`; pacing via
+`MIMALLOC_PURGE_HOLES_MIN_INTERVAL`, default 100 ms; `MIMALLOC_PURGE_HOLES_EAGER_ZERO`
+is a test knob, always on when `MI_DEBUG>1`, that zeroes a range before discarding it
+so a mis-scoped discard corrupts visibly rather than silently). Query it live with
+`mi_purge_holes_stats_get` / `mi_purge_holes_report`. **The scavenger is on in both
+runs of the off-vs-on chart; that pair isolates hole purging's own contribution.**
+
+**The chart and table this used to carry now live in
+[Memory returned after idle](#memory-returned-after-idle) at the top of this file**,
+alongside a second chart that puts the same churn workload through jemalloc, upstream
+mimalloc and Bun's mimalloc, and the methodology for both is in
+[Performance](#reading-the-memory-return-charts).
+
+For comparison, the PR #302 description measured Bun's own workload shape
+(400k blocks, min of 5 runs): peak RSS went **210.0 MB → 105.0 MB**, and
+single-threaded alloc/free latency was unchanged within noise across three
+independent rounds (the free path gains no new code in a release build — the only
+addition sits inside the `MI_CHECK_DOUBLE_FREE` path, debug/secure builds only). The
+one real cost is `sizeof(mi_page_t)` growing 144 → 192 bytes, all of it appended at
+the tail.
+
+The engine, including the sweep drivers, is `src/page-holes.c`, invoked from
+the idle sweep in `src/scavenger.c` (`src/page.c` and `src/theap.c` carry only a
+handful of hook calls). More detail, including the options reference, is in
+[docs/c-integration.md](docs/c-integration.md#scavenger-and-hole-purging).
+
+### Not imported (yet)
+
+- **Bun's `<linux/futex.h>` include** — deliberately not carried over: it is a kernel uapi header that breaks the musl/Alpine build. `src/scavenger.c` documents the deviation and uses a portable alternative instead ([fix](https://github.com/zackees/mimalloc-pprof/commit/bc228369)).
+
+---
+
+## Profiling and observability
+
+Four complementary instruments. Pick by the question you're asking:
+
+| Instrument | Use it when you want… | Overhead | Deep dive |
+|---|---|---|---|
+| **Sampled pprof profiler** | flame graphs of live heap in production | low (sampled, ~512 KiB interval) | **[docs/profiler.md](docs/profiler.md)** |
+| **Exact allocator statistics** (v3) | ground truth to check the profile against | none — counters the allocator already keeps | **[docs/profiler.md → allocator statistics](docs/profiler.md#allocator-statistics-in-the-profile-v3-only)** |
+| **Exact DHAT profiling** | every allocation's lifetime, in a short focused run | high (exact; not for production) | **[docs/dhat-and-memory-events.md](docs/dhat-and-memory-events.md)** |
+| **Memory-events API** | your own counters/callbacks on allocation events | opt-in, works even with `MI_PPROF=OFF` | **[docs/dhat-and-memory-events.md → memory events](docs/dhat-and-memory-events.md#memory-events-api)** |
+
+Two details worth knowing before you go deeper:
+
+- **The pprof profiler** must be compiled in (`pprof` / `MI_PPROF=1`) and then
+  activated at runtime (`mi_prof_start` / `prof::start` / `MIMALLOC_PROF=1`). It dumps
+  `heap_v2` text or `profile.proto`; env vars, deterministic seeding, the config-override
+  API, and the measured cost of shipping `MI_PPROF=ON` are all in its doc.
+- **The exact stats are what make a sampled profile trustworthy**: comparing the
+  allocator's exact `malloc_requested` against the profiler's sampled
+  `live_bytes` measures the sampling error directly. They ride along inside
+  every dump as pprof-ignored `#` comment lines.
+
+---
+
+## Upstream bugs found and fixed
+
+Working on this fork surfaced **defects in upstream microsoft/mimalloc** that
+affect anyone using mimalloc on Windows/MinGW, fork or not — each reproduced on
+stock upstream before being claimed:
+
+1. **Thread-exit cleanup never runs on MinGW** — an unbounded leak (~0.24 GB per
+   `test-stress` iteration) because upstream registers TLS callbacks with
+   MSVC-only pragmas that GCC silently ignores. Fixed here on both lines; the fix
+   was adopted upstream (with a follow-up we still carry).
+2. **`mi_heap_new` / `mi_subproc_new` don't bootstrap the library** — a crash
+   when either is the first mimalloc call in a process. Fixed in 0.9.0.
+3. **`test-stress.c` dereferences unchecked allocations**, turning allocation
+   failure into an opaque segfault.
+
+Root causes, measurements, and the regression tests that keep them fixed:
+**[docs/upstream-bugs.md](docs/upstream-bugs.md)**. The CI gates that guard every
+PR — including the seven gates that were found to be verifying nothing —
+are in **[docs/ci-gates.md](docs/ci-gates.md)**.
+
+---
+
+## Q&A
+
+### Why do we fork from microsoft/mimalloc and not from oven-sh/mimalloc?
+
+Because [oven-sh/mimalloc](https://github.com/oven-sh/mimalloc) is itself a fork of
+upstream, and forking the fork would cost more than it saves:
+
+- **Bun's changes come in anyway.** Every functional commit on Bun's `bun-dev3-v2`
+  branch is ported here by hand, reviewed, and gated by this tree's own tests
+  ([Bun features](#bun-features)). Sitting on upstream loses none of Bun's work; it only
+  changes *how* it arrives — as a reviewed port instead of a merge. Two of those reviews
+  found real bugs in the ported change, one of which Bun's tree still carries.
+- **Some of Bun's placements were rejected on purpose.** Bun adds scavenger fields
+  mid-struct in `mi_subproc_t`, which shifts the stats block the free path touches
+  (~2 ns per alloc/free here); its fork-handler lock order does not match this tree's
+  lock graph; it keeps `__thread` state on a path that deadlocks inside a macOS dylib; and
+  it has no exit-time scavenger stop on Windows. Each was re-derived for this tree rather
+  than inherited.
+- **Upstream is the audience for fixes.** This fork has found allocator bugs that
+  Microsoft then fixed upstream ([upstream bugs](#upstream-bugs-found-and-fixed)). Clean
+  patches against `dev3` are only possible when `dev3` is the base; a base of Bun's tree
+  would carry Bun's diff into every patch.
+- **Bun's tree is Bun's.** Its default branch has already been renamed once
+  (`bun` → `bun-dev3-v2`), it tracks whatever upstream commit Bun needs, and it is tested
+  through Bun rather than on its own. Pinning the overlay to an upstream commit
+  (`6def7be9`, which is also Bun's merge-base) keeps one moving target instead of two.
+
+The trade-off is porting lag — days, not hours — which is why Bun's tip is checked
+against what has been ingested and why Bun's fork is a row in the
+[benchmark charts](#performance). The full reasoning, including when re-basing onto
+Bun would start to make sense, is recorded in
+[#326](https://github.com/zackees/mimalloc-pprof/issues/326).
+
+### How does memory return compare to jemalloc?
+
+The two allocators return memory along **opposite axes**, and neither one contains the
+other. The [feature table](#feature-comparison) puts it in two rows; this is what those
+two rows mean.
+
+**jemalloc's purge is process-wide, but it cannot reach inside a page.**
+`mallctl("arena.<i>.purge")` with `MALLCTL_ARENAS_ALL` lets *any* thread purge *every*
+arena's dirty pages, immediately, no matter which thread freed them and without that
+thread's cooperation. What it cannot do is hand back the free space *inside* an extent
+that still holds one live block — the unit of return is the page, so a single surviving
+1 KiB object keeps its whole slab resident. Left alone, `dirty_decay_ms` (10 s by
+default) purges the same pages on a decay curve — but that curve is advanced by
+allocator calls, not by wall-clock idleness, so a process that has gone quiet is
+exactly the case where it does not fire. The explicit `mallctl` is how you stop
+waiting for it; `background_thread:true` is the other way.
+
+**mimalloc's model is the mirror image.** Hole purging discards the free runs *inside*
+a still-used page, one OS page at a time, so a scattered survivor no longer pins a
+64 KiB–512 KiB page — the thing jemalloc's page-granular purge structurally cannot do.
+The price is that the sweep runs on the *owning* thread, at its `mi_on_thread_idle()`
+point. The background scavenger covers arena-level memory process-wide, and the heaps
+of threads that parked via `mi_on_thread_idle_start()`; in the default build a thread
+that is busy and never reaches an idle point keeps its pages until it does.
+`mi_purge_all()` ([docs/purge-all.md](docs/purge-all.md)) closes that gap on request:
+in the default build it reaches arenas, abandoned pages, the caller and parked threads
+and reports the busy ones as pending; built with `MI_OWNER_GATE=ON` it reaches every
+thread, busy or not, for a measured cost on the allocation fast path. **Upstream
+mimalloc has neither half**: no sub-page return, and no cross-thread purge at all —
+`mi_collect()` reaches only the calling thread's heaps.
+
+The [measured chart](#memory-returned-after-idle) is exactly that trade-off: **74 %** of
+peak RSS returned for this fork and for Bun at the first idle tick, **74 %** for
+jemalloc *if you ask it explicitly* (**0 %** in its default configuration inside the
+10 s window, because its decay is advanced by allocation activity rather than by idle
+time), and **0 %** for upstream — 18 % if you call `mi_collect` yourself, which is what
+whole-page return alone is worth.
+
+The one memory-return primitive jemalloc has that this fork's *default* build does
+not is the process-wide, any-thread, right-now purge. That case was measured too —
+the same workload split across **4 worker threads that stay busy** in a `malloc`/`free`
+loop and never idle, with the purge issued every 100 ms by a fifth thread that
+allocates nothing. That table is the third one
+[at the top of this file](#memory-returned-after-idle):
+
+jemalloc's `arena.<all>.purge` returns **74 %** and glibc's `malloc_trim(0)` **72 %**
+from the other thread; every mimalloc's `mi_collect(true)` returns **14 %** (the
+caller's own heaps and the arenas). This fork's `mi_purge_all(true)` returns **12 %**
+in the default build — it reports `PARTIAL` with all 4 workers pending, because
+nothing will ever park a thread that never idles — and **72 %** in a build with
+`MI_OWNER_GATE=ON`, where every allocator call takes a per-thread owner gate so a
+purging thread can claim a busy thread between two of its calls. That is the
+⚠️ in the [feature table](#feature-comparison): the reach is there, behind a build
+option with a measured fast-path cost. Contract and numbers:
+[docs/purge-all.md](docs/purge-all.md); implementation:
+[#366](https://github.com/zackees/mimalloc-pprof/issues/366).
+
+One more piece of memory return is available through an **explicit opt-in** call:
+`mi_purge_all_ex(MI_PURGE_FORCE | MI_PURGE_RECLAIM, ...)`
+(see [docs/arena-reclaim.md](docs/arena-reclaim.md)) gives back allocator-owned arenas that are **completely
+free**, their metadata included. That is the part a service keeps after a spike: an arena's
+`pages_meta` is one `mi_page_t` per slice — 2.8 MiB per GiB of arena — committed when the
+arena is created, and nothing else in the library returns it before the process exits; the
+peak's arenas stay committed until a restart. Releasing one requires proof that
+every thread of the sub-process is out of the allocator at the same instant — the same park
+protocol the purge uses, claimed all at once — so a busy sub-process is reported in
+`subprocs_pending` and simply not reclaimed. The call may spend its `wait_ms` budget
+trying to claim owners, but never waits while holding the arena lock. Ungated builds
+reclaim from parked threads; `MI_OWNER_GATE=ON` reclaims as soon as
+no allocator call is in flight.
+
+### Empty-arena reclaim: measured benefit and cost
+
+The dedicated [peak → free → ordinary purge → explicit reclaim → re-growth
+experiment](docs/benchmarks.md#explicit-empty-arena-reclamation-experiment-438)
+measures what this flag adds *after* ordinary purge has already done its work. Its
+Linux figure shows process RSS, not virtual reservation; the second figure shows
+paired incremental memory reductions beside call and re-growth time. The orange
+line is the same build and workload with no reclaim request. No-op and pending
+conditions are labelled in the figures and retained in the raw data.
+
+![Process RSS through two peak, free, purge, and reclaim waves; purge-only control beside explicit reclaim](.github/assets/arena-reclaim-timeline.svg)
+
+![Incremental physical and committed memory savings, virtual reservation separately, and reclaim and re-growth costs](.github/assets/arena-reclaim-tradeoff.svg)
+
+Both figures render deterministically from the [raw Linux paired
+results](.github/assets/arena-reclaim-linux-pr.json). The
+[full methodology and Linux/MSVC/MinGW results](docs/benchmarks.md#explicit-empty-arena-reclamation-experiment-438)
+give build/source pins, host details, all repetitions, reset and decommit
+settings, and active-versus-idle-thread controls. A large decrease in
+`arena_reclaim_bytes` is **virtual address space**, not an equal RSS saving.
+In the plotted decommit-on cell (three paired repetitions), ordinary purge
+had already reduced peak RSS by **256.22 MiB** on Linux. Explicit reclaim
+then saved an additional **15.93 MiB RSS** and **2.00 MiB allocator metadata**,
+while releasing **768 MiB of virtual reservation**; its median call took
+**0.224 ms** and the next allocation wave took **1.591 ms longer** than its
+paired purge-only control. On these Windows runners the additional RSS effect
+was only **0.05 MiB** (native MSVC) and **0.02 MiB** (MinGW-w64), though
+private committed memory fell by about **2 MiB**. Those are synthetic
+measurements, not an application-wide savings guarantee. With reset instead
+of decommit, reclaim returned much more physical memory, but the native
+Windows median call rose to **7.242 ms**. An active worker in an ungated build
+made all three requests per platform wait roughly **100 ms** and release
+nothing; cooperative idle or an owner-gated build let the pass run.
+
+Call reclaim only at a chosen quiescent point, such as after a burst has freed
+whole arenas and workers have handed off with `mi_on_thread_idle_start()`.
+With `MI_OWNER_GATE=ON`, threads can be claimed while they are outside
+allocator calls, but that build option has a separate fast-path cost.
+Reclamation is **never implicit** in `mi_purge_all()`, ordinary forced purge,
+the background scavenger, or idle hooks.
+
+For C callers, request the flag and inspect the report rather than assuming a
+request released memory:
+
+```c
+#include <mimalloc.h>
+#include <stdio.h>
+
+mi_purge_all_report_t report = {0};
+int status = mi_purge_all_ex((mi_purge_flags_t)(MI_PURGE_FORCE | MI_PURGE_RECLAIM),
+                             100, &report);
+if (status != MI_PURGE_BUSY) {  // busy means another purge was in flight; nothing ran
+  printf("pass ran=%d arenas released=%zu kept=%zu subprocs pending=%zu\n",
+         (int)report.reclaimed, report.arenas_reclaimed,
+         report.arenas_kept, report.subprocs_pending);
+}
+```
+
+For Rust callers, the same opt-in is always present in the API (no cargo
+feature is needed):
+
+```rust
+use mimalloc_pprof::{purge_all_ex, PurgeFlags, PurgeStatus};
+
+let (status, report) = purge_all_ex(PurgeFlags::FORCE_RECLAIM, 100);
+if status != PurgeStatus::Busy {
+    // `reclaimed` says the pass ran; `arenas_reclaimed` says what it released.
+    println!("ran={} released={} kept={} pending={}", report.reclaimed,
+             report.arenas_reclaimed, report.arenas_kept, report.subprocs_pending);
+}
+```
+
+`subprocs_pending > 0` means at least one sub-process could not be claimed, so
+its arenas were not released in that call; `arenas_kept` includes free public
+reserve/manage arenas, even non-exclusive ones. A public arena ID remains valid
+after reclaim because the entire public reservation is retained for the
+process lifetime—there is no public unpin operation. A successful pass can
+still release zero arenas when none are eligible. `wait_ms` bounds attempts to
+claim owners, **not** the work or OS calls after a claim succeeds.
+
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/c-integration.md](docs/c-integration.md) | CMake build/install, linking, zeroing-realloc variants, frame-pointer flags, scavenger and hole-purging options |
+| [docs/rust-integration.md](docs/rust-integration.md) | Crate setup, stats API, cargo config, cross-compilation |
+| [docs/profiler.md](docs/profiler.md) | Profiler reference: cost, env vars, seeding, embedded-mimalloc concerns, exact stats |
+| [docs/dhat-and-memory-events.md](docs/dhat-and-memory-events.md) | Exact DHAT profiling and the memory-events API |
+| [docs/purge-all.md](docs/purge-all.md) | `mi_purge_all` / `MI_OWNER_GATE`: process-wide purge from any thread — contract, return codes, measured reach and cost |
+| [docs/arena-reclaim.md](docs/arena-reclaim.md) | `MI_PURGE_RECLAIM`: giving back the arenas that are completely free, metadata included — mechanism, quiescence proof, limits, tests |
+| [docs/benchmarks.md](docs/benchmarks.md) | Benchmark methodology, thread-scaling panels, metric roadmap |
+| [docs/upstream-bugs.md](docs/upstream-bugs.md) | The upstream bugs in depth, and how they are kept fixed |
+| [docs/ci-gates.md](docs/ci-gates.md) | Every CI gate, what it catches, and its positive control |
+| [docs/fork-divergence.md](docs/fork-divergence.md) | Every divergence from upstream, with origin and status; how v3 was validated |
+| [docs/maintainers.md](docs/maintainers.md) | Integration contract, vendored-source regeneration, repo layout |
+| [docs/dev-loop.md](docs/dev-loop.md) | Fast local development loop |
+| [docs/upstreaming.md](docs/upstreaming.md) | Fixes prepared for submission back to microsoft/mimalloc |
+| [readme-upstream.md](readme-upstream.md) | Upstream mimalloc documentation (build modes, overrides, options) |
+| [MIMALLOC_FORKS.md](MIMALLOC_FORKS.md) | Survey of other mimalloc forks and what was (not) adopted |
+
+**Internals.** How each fork-owned subsystem works, written for contributors: data
+structures, hook sites, locks and memory orders, known defects and accepted limits, and the
+tests and CI gates that cover it.
+
+| Document | Contents |
+|---|---|
+| [docs/profiler-internals.md](docs/profiler-internals.md) | Sampled pprof profiler: per-thread sampling, sample records and the stack intern table, stack capture and module mappings per platform, the `profile.proto` encoder |
+| [docs/memory-events-internals.md](docs/memory-events-internals.md) | Memory events: the one-line hook sites, the observer word tested first, the `_slow` bodies, dispatch, counters and the callback contract |
+| [docs/dhat-internals.md](docs/dhat-internals.md) | Exact DHAT profiler: raw-OS bump arena, program-point and live-record tables, per-platform stacks, the DHAT v2 JSON field by field |
+| [docs/page-holes.md](docs/page-holes.md) | Page hole purging: the OS-page purged bitmap, the sweep, unformed-tail and slack discards, who drives it |
+| [docs/scavenger-and-idle-handoff.md](docs/scavenger-and-idle-handoff.md) | The background scavenger thread and the idle-handoff (park) protocol: states, claims, the two doors, memory orders |
+| [docs/fork-safety.md](docs/fork-safety.md) | `fork()` safety: the `pthread_atfork` handlers, the 15-level lock order, what the child resets, orphans and the fork generation |
+| [docs/heap-snapshot.md](docs/heap-snapshot.md) | Binary heap snapshots: format version 1 record by record, the writer, `mi-heapview` and the Python reference reader |
+| [docs/heap-dump-and-diagnostics.md](docs/heap-dump-and-diagnostics.md) | Live heap JSON dump (`MI_DIAGNOSTICS`), the diagnostic walk, and the `MI_DEBUG_FULL` lock diagnostics |
+
+Design history and milestone decisions are in
+[issue #2](https://github.com/zackees/mimalloc-pprof/issues/2).
+
+---
+
+## Release history
+
+The authoritative release record, with the reasoning behind each fix, is
+[`rust/mimalloc-pprof/CHANGELOG.md`](rust/mimalloc-pprof/CHANGELOG.md). The v3
+line ships as [`mimalloc-pprof` 1.x](https://crates.io/crates/mimalloc-pprof);
+the v2 line (0.8.x) is maintained on the
+[`v2`](https://github.com/zackees/mimalloc-pprof/tree/v2) branch.
+
+---
+
+## Prior art and credits
+
+- [microsoft/mimalloc](https://github.com/microsoft/mimalloc), by Daan Leijen (MIT).
+- [microsoft/mimalloc#1266](https://github.com/microsoft/mimalloc/pull/1266), the
+  sampled-allocation-hook design this fork builds on.
+- [gperftools](https://github.com/gperftools/gperftools), whose `heap_v2` format is
+  accepted by google/pprof.
+
+## License
+
+MIT, the same as upstream. See [LICENSE](LICENSE).

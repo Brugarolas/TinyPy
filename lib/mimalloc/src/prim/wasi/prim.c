@@ -8,14 +8,12 @@ terms of the MIT license. A copy of the license can be found in the file
 // This file is included in `src/prim/prim.c`
 
 #include "mimalloc.h"
+#include "mimalloc/internal.h"
 #include "mimalloc/prim.h"
-#include "mimalloc/prim/os.h"
-#include "mimalloc/util/libc.h"
-#include "mimalloc/heap/process.h"
 
 #include <stdio.h>   // fputs
 #include <stdlib.h>  // getenv
-#include <unistd.h>  // sbrk, sleep, getentropy
+#include <unistd.h>  // sbrk, sleep
 
 //---------------------------------------------
 // Initialize
@@ -55,7 +53,7 @@ int _mi_prim_free(void* addr, size_t size ) {
   }
 #elif defined(__wasi__)
   static void* mi_memory_grow( size_t size ) {
-    size_t base = (size > 0 ? __builtin_wasm_memory_grow(0,mi_divide_up(size, _mi_os_page_size()))
+    size_t base = (size > 0 ? __builtin_wasm_memory_grow(0,_mi_divide_up(size, _mi_os_page_size()))
                             : __builtin_wasm_memory_size(0));
     if (base == SIZE_MAX) return NULL;
     return (void*)(base * _mi_os_page_size());
@@ -90,8 +88,8 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
     {
       void* current = mi_memory_grow(0);  // get current size
       if (current != NULL) {
-        void* aligned_current = mi_align_up_ptr(current, try_alignment);  // and align from there to minimize wasted space
-        alloc_size = mi_align_up( ((uint8_t*)aligned_current - (uint8_t*)current) + size, _mi_os_page_size());
+        void* aligned_current = _mi_align_up_ptr(current, try_alignment);  // and align from there to minimize wasted space
+        alloc_size = _mi_align_up( ((uint8_t*)aligned_current - (uint8_t*)current) + size, _mi_os_page_size());
         base = mi_memory_grow(alloc_size);
       }
     }
@@ -99,7 +97,7 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
     pthread_mutex_unlock(&mi_theap_grow_mutex);
     #endif
     if (base != NULL) {
-      p = mi_align_up_ptr(base, try_alignment);
+      p = _mi_align_up_ptr(base, try_alignment);
       if ((uint8_t*)p + size > (uint8_t*)base + alloc_size) {
         // another thread used wasm_memory_grow/sbrk in-between and we do not have enough
         // space after alignment. Give up (and waste the space as we cannot shrink :-( )
@@ -115,7 +113,7 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
     return NULL;
   }
   */
-  mi_assert_internal( p == NULL || try_alignment == 0 || mi_addr(p) % try_alignment == 0 );
+  mi_assert_internal( p == NULL || try_alignment == 0 || (uintptr_t)p % try_alignment == 0 );
   return p;
 }
 
@@ -145,6 +143,13 @@ int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit) {
   return 0;
 }
 
+// Zero-tracking (#337): this platform never claims zero on purge; zero-on-reuse, if any,
+// is delivered by the recommit path. See prim.h.
+int _mi_prim_decommit_zero(void* addr, size_t size, bool* needs_recommit, bool* is_zero) {
+  *is_zero = false;
+  return _mi_prim_decommit(addr, size, needs_recommit);
+}
+
 int _mi_prim_reset(void* addr, size_t size) {
   MI_UNUSED(addr); MI_UNUSED(size);
   return 0;
@@ -155,8 +160,15 @@ int _mi_prim_reuse(void* addr, size_t size) {
   return 0;
 }
 
-int _mi_prim_guard(void* addr, size_t size, bool set, bool is_committed) {
-  MI_UNUSED(addr); MI_UNUSED(size); MI_UNUSED(set); MI_UNUSED(is_committed);
+// #272: nothing to release here; MI_PRIM_HAS_DISCARD is 0 on this platform, so
+// `_mi_os_discard` never calls this and never counts a purge.
+int _mi_prim_discard(void* addr, size_t size) {
+  MI_UNUSED(addr); MI_UNUSED(size);
+  return 0;
+}
+
+int _mi_prim_protect(void* addr, size_t size, bool protect) {
+  MI_UNUSED(addr); MI_UNUSED(size); MI_UNUSED(protect);
   return 0;
 }
 
@@ -190,7 +202,7 @@ size_t _mi_prim_numa_node_count(void) {
 // low resolution timer
 static mi_msecs_t mi_prim_clock_now_lowres(void) {
   const int64_t ticks = (int64_t)clock();
-  #if !defined(CLOCKS_PER_SEC)
+  #if !defined(CLOCKS_PER_SEC) 
     return ticks;
   #else
     if (CLOCKS_PER_SEC <= 0 || CLOCKS_PER_SEC == 1000) {
@@ -212,12 +224,12 @@ mi_msecs_t _mi_prim_clock_now(void) {
     #else
     const clockid_t clockid = CLOCK_REALTIME;
     #endif
-    struct timespec t;
+    struct timespec t;  
     if (clock_gettime(clockid,&t) == 0) {
       return ((mi_msecs_t)t.tv_sec * 1000) + ((mi_msecs_t)t.tv_nsec / 1000000L);
     }
-  #endif
-  return mi_prim_clock_now_lowres();
+  #endif  
+  return mi_prim_clock_now_lowres();  
 }
 
 
@@ -270,7 +282,7 @@ int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
 //----------------------------------------------------------------
 
 bool _mi_prim_random_buf(void* buf, size_t buf_len) {
-  return (getentropy(buf, buf_len) == 0);  // uses `random_get` (and buf_len <= 256)
+  return false;
 }
 
 
@@ -296,8 +308,4 @@ bool _mi_prim_thread_is_in_threadpool(void) {
 
 void _mi_prim_thread_yield(void) {
   sleep(0);
-}
-
-bool _mi_prim_process_is_killed(void) {
-  return false;
 }

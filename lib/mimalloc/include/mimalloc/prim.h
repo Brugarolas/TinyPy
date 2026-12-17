@@ -24,7 +24,7 @@ terms of the MIT license. A copy of the license can be found in the file
 // OS memory configuration
 typedef struct mi_os_mem_config_s {
   size_t  page_size;              // default to 4KiB
-  size_t  large_page_size;        // 0 if not supported, usually 2MiB
+  size_t  large_page_size;        // 0 if not supported, usually 2MiB 
   size_t  alloc_granularity;      // smallest allocation size (usually 4KiB, on Windows 64KiB)
   size_t  physical_memory_in_kib; // physical memory size in KiB
   size_t  virtual_address_bits;   // usually 48 or 56 bits on 64-bit systems. (used to determine secure randomization)
@@ -61,23 +61,39 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero);
 // pre: needs_recommit != NULL
 int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
 
+// Zero-tracking (#337, restored from #79/#67; mechanism as in oven-sh/mimalloc @ b20b60d9, MIT).
+// Like `_mi_prim_decommit`, but also reports whether the range is GUARANTEED to read back
+// zero on its next use (`is_zero`): true only when the primitive used an operation the OS
+// documents as zero-filling (Linux MADV_DONTNEED on private anonymous memory, Darwin
+// MADV_ZERO). Windows/wasi/emscripten never claim it -- their zero-on-reuse, if any, is
+// delivered by the recommit path instead. pre: needs_recommit != NULL, is_zero != NULL
+int _mi_prim_decommit_zero(void* addr, size_t size, bool* needs_recommit, bool* is_zero);
+
 // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
 // Returns error code or 0 on success.
 int _mi_prim_reset(void* addr, size_t size);
+
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b).
+// Discard memory: like `_mi_prim_reset`, but release the physical pages *now*
+// (so `rss` drops immediately) while keeping the range committed and accessible.
+// Never changes the commit state of the range (in particular, never MEM_DECOMMIT).
+// Returns error code or 0 on success.
+// `MI_PRIM_HAS_DISCARD` is 0 where the primitive cannot release anything (and is a
+// no-op that must not be counted as a purge).
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+#define MI_PRIM_HAS_DISCARD  (0)
+#else
+#define MI_PRIM_HAS_DISCARD  (1)
+#endif
+int _mi_prim_discard(void* addr, size_t size);
 
 // Reuse memory. This is called for memory that is already committed but
 // may have been reset (`_mi_prim_reset`) or decommitted (`_mi_prim_decommit`) where `needs_recommit` was false.
 // Returns error code or 0 on success. On most platforms this is a no-op.
 int _mi_prim_reuse(void* addr, size_t size);
 
-// Set (or reset) a guard range. Returns error code or 0 on success.
-// `is_committed` is the accounted commit state of the range which is never changed by the guard:
-// - if `is_committed`, the range stays committed but becomes inaccessible (and its physical memory may be released);
-//   a reset makes the range accessible again.
-// - otherwise, the range may be reserved, decommitted, or still partly committed. After a set the range is
-//   inaccessible until it is explicitly committed (`_mi_prim_commit`), and a reset is a no-op.
-// The caller must ensure the accounted commit state does not change between a set and reset.
-int _mi_prim_guard(void* addr, size_t size, bool set, bool is_committed);
+// Protect memory. Returns error code or 0 on success.
+int _mi_prim_protect(void* addr, size_t size, bool protect);
 
 // Allocate huge (1GiB) pages possibly associated with a NUMA node.
 // `is_zero` is set to true if the memory was zero initialized (as on most OS's)
@@ -139,22 +155,32 @@ bool _mi_prim_thread_is_in_threadpool(void);
 // Is called only in rare situations and does not have to be lightning fast.
 void _mi_prim_thread_yield(void);
 
-// Return `true` if the process is forcefully shutdown (with potentially killed threads that might still hold a lock)
-// If this returns true, mimalloc skips graceful shutdown (as locks might still be held by threads that are killed).
-// See also issue #1377
-bool _mi_prim_process_is_killed(void);
 
+#if MI_WIN_TLS_SLOTS
+/* ----------------------------------------------------------------------------------
+  Dynamic Win32 TLS keys (mimalloc-pprof #277).
 
-// The following are predefined by default
+  A `mi_prim_tls_key_t` holds a `TlsAlloc` index biased by one, so that a zeroed
+  (statically initialised) key means "not allocated yet" without needing a constructor.
+  `_mi_prim_tls_key_alloc` allocates on first use under a CAS and is safe to call
+  concurrently; it returns 0 -- and the caller must then *fail closed* -- only when the
+  process has exhausted its TLS indices.
 
-// Is the mimalloc-redirect running (Windows only)
-bool _mi_is_redirected(void);
+  None of these allocate, which is the whole point: they replace `mi_decl_thread` on
+  paths reachable from `mi_malloc`, where a toolchain that lowers `__thread` to GCC's
+  emulated TLS would otherwise call `malloc` to materialise the variable.
+---------------------------------------------------------------------------------- */
+typedef _Atomic(size_t) mi_prim_tls_key_t;   // 0 == unallocated, otherwise a TLS index + 1
 
-// Called to initialize the allocator
-bool _mi_allocator_init(const char** message);
+// Return the (biased) key, allocating it on first use. Returns 0 if none is available.
+size_t _mi_prim_tls_key_alloc(mi_prim_tls_key_t* key);
 
-// Called to clean up the allocator
-void _mi_allocator_done(void);
+// Read/write this thread's value for a biased key. The caller's last error is preserved.
+void*  _mi_prim_tls_key_get(size_t key);
+bool   _mi_prim_tls_key_set(size_t key, void* value);
 
+// Release a key (process teardown). Safe on an unallocated key.
+void   _mi_prim_tls_key_free(mi_prim_tls_key_t* key);
+#endif
 
 #endif  // MI_PRIM_H

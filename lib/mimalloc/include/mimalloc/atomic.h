@@ -9,7 +9,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_ATOMIC_H
 
 // include windows.h or pthreads.h
-#if defined(_WIN32) || defined(__CYGWIN__)  // we use windows locks on cygwin, but otherwise treat it as unix
+#if defined(_WIN32) || defined(__CYGWIN__)  // we use windows locks on cygwin, but otherwise treat it at unix
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -29,7 +29,37 @@ terms of the MIT license. A copy of the license can be found in the file
 // instead of passing the memory order as a parameter.
 // -----------------------------------------------------------------------------------------------
 
-#if defined(__cplusplus)
+// Does this compiler provide C11 `<stdatomic.h>`?
+// `_MSC_VER` means "claims MSVC source compatibility", not "lacks C11 atomics".
+// clang-cl defines it for compatibility but is clang and has full C11 atomics,
+// so selecting the MSVC wrapper on `_MSC_VER` alone reaches for Interlocked
+// intrinsics (`__ldar64`/`__stlr64`) that clang-cl does not declare on ARM64.
+// `__STDC_NO_ATOMICS__` is the standard capability test: real MSVC defines it
+// unless built with `/std:c11 /experimental:c11atomics`, and omits
+// `__STDC_VERSION__` entirely without `/std:c11`, so the wrapper keeps exactly
+// the compilers that still need it. Define to 0/1 to override the detection.
+#if !defined(MI_HAS_C11_ATOMICS)
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && !defined(__STDC_NO_ATOMICS__)
+#define MI_HAS_C11_ATOMICS 1
+#else
+#define MI_HAS_C11_ATOMICS 0
+#endif
+#endif
+
+#if defined(MI_USE_C11_ATOMICS)
+// Some MSVC-compatible C compilers provide C11 atomics but not every
+// architecture-specific intrinsic used by the plain MSVC wrapper below.
+#include <stdatomic.h>
+#define  mi_atomic(name)          atomic_##name
+#define  mi_memory_order(name)    memory_order_##name
+#if (__STDC_VERSION__ >= 201710L) // c17, see issue #735
+ #define MI_ATOMIC_VAR_INIT(x)    x
+#elif !defined(ATOMIC_VAR_INIT)
+ #define MI_ATOMIC_VAR_INIT(x)    x
+#else
+ #define MI_ATOMIC_VAR_INIT(x)    ATOMIC_VAR_INIT(x)
+#endif
+#elif defined(__cplusplus)
 // Use C++ atomics
 #include <atomic>
 #define  _Atomic(tp)              std::atomic<tp>
@@ -42,7 +72,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #else
  #define MI_ATOMIC_VAR_INIT(x)    ATOMIC_VAR_INIT(x)
 #endif
-#elif defined(_MSC_VER) && !defined(__clang__)
+#elif defined(_MSC_VER) && !MI_HAS_C11_ATOMICS
 // Use MSVC C wrapper for C11 atomics
 #define  _Atomic(tp)              tp
 #define  MI_ATOMIC_VAR_INIT(x)    x
@@ -93,20 +123,16 @@ terms of the MIT license. A copy of the license can be found in the file
 #define mi_atomic_or_relaxed(p,x)                mi_atomic(fetch_or_explicit)(p,x,mi_memory_order(relaxed))
 #define mi_atomic_or_acq_rel(p,x)                mi_atomic(fetch_or_explicit)(p,x,mi_memory_order(acq_rel))
 
-#define mi_atomic_increment_relaxed(p)           mi_atomic_add_relaxed(p,(size_t)1)
-#define mi_atomic_decrement_relaxed(p)           mi_atomic_sub_relaxed(p,(size_t)1)
-#define mi_atomic_increment_acq_rel(p)           mi_atomic_add_acq_rel(p,(size_t)1)
-#define mi_atomic_decrement_acq_rel(p)           mi_atomic_sub_acq_rel(p,(size_t)1)
+#define mi_atomic_increment_relaxed(p)           mi_atomic_add_relaxed(p,(uintptr_t)1)
+#define mi_atomic_decrement_relaxed(p)           mi_atomic_sub_relaxed(p,(uintptr_t)1)
+#define mi_atomic_increment_acq_rel(p)           mi_atomic_add_acq_rel(p,(uintptr_t)1)
+#define mi_atomic_decrement_acq_rel(p)           mi_atomic_sub_acq_rel(p,(uintptr_t)1)
 
-static inline mi_ssize_t mi_atomic_addi_acq_rel(_Atomic(mi_ssize_t)*p, mi_ssize_t add);
-static inline mi_ssize_t mi_atomic_subi_acq_rel(_Atomic(mi_ssize_t)*p, mi_ssize_t sub);
-static inline mi_ssize_t mi_atomic_addi_relaxed(_Atomic(mi_ssize_t)*p, mi_ssize_t add);
-static inline mi_ssize_t mi_atomic_subi_relaxed(_Atomic(mi_ssize_t)*p, mi_ssize_t sub);
-static inline void       mi_atomic_storess_relaxed(_Atomic(mi_ssize_t)* p, mi_ssize_t x);
-static inline mi_ssize_t mi_atomic_loads_relaxed(_Atomic(mi_ssize_t)* p);
+static inline intptr_t mi_atomic_addi(_Atomic(intptr_t)*p, intptr_t add);
+MI_DECL_MAYBE_UNUSED static inline intptr_t mi_atomic_subi(_Atomic(intptr_t)*p, intptr_t sub);  // see its definition
 
 
-#if defined(__cplusplus) || !defined(_MSC_VER) || defined(__clang__)
+#if defined(MI_USE_C11_ATOMICS) || defined(__cplusplus) || !defined(_MSC_VER) || MI_HAS_C11_ATOMICS
 
 // In C++/C11 atomics we have polymorphic atomics so can use the typed `ptr` variants (where `tp` is the type of atomic value)
 // We use these macros so we can provide a typed wrapper in MSVC in C compilation mode as well
@@ -137,16 +163,16 @@ static inline mi_ssize_t mi_atomic_loads_relaxed(_Atomic(mi_ssize_t)* p);
 #endif
 
 // These are used by the statistics
-static inline int64_t mi_atomic_volatile_addi64_relaxed(volatile int64_t* p, int64_t add) {
+static inline int64_t mi_atomic_addi64_relaxed(volatile int64_t* p, int64_t add) {
   return mi_atomic(fetch_add_explicit)((_Atomic(int64_t)*)p, add, mi_memory_order(relaxed));
 }
-static inline void mi_atomic_volatile_void_addi64_relaxed(volatile int64_t* p, const volatile int64_t* padd) {
+static inline void mi_atomic_void_addi64_relaxed(volatile int64_t* p, const volatile int64_t* padd) {
   const int64_t add = mi_atomic_load_relaxed((_Atomic(int64_t)*)padd);
   if (add != 0) {
     mi_atomic(fetch_add_explicit)((_Atomic(int64_t)*)p, add, mi_memory_order(relaxed));
   }
 }
-static inline void mi_atomic_volatile_maxi64_relaxed(volatile int64_t* p, int64_t x) {
+static inline void mi_atomic_maxi64_relaxed(volatile int64_t* p, int64_t x) {
   int64_t current = mi_atomic_load_relaxed((_Atomic(int64_t)*)p);
   while (current < x && !mi_atomic_cas_weak_release((_Atomic(int64_t)*)p, &current, x)) { /* nothing */ };
 }
@@ -159,10 +185,9 @@ static inline void mi_atomic_volatile_maxi64_relaxed(volatile int64_t* p, int64_
 
 #define mi_atomic_casi64_strong_acq_rel(p,e,d)  mi_atomic_cas_strong_acq_rel(p,e,d)
 #define mi_atomic_addi64_acq_rel(p,i)           mi_atomic_add_acq_rel(p,i)
-#define mi_atomic_addi64_relaxed(p,i)           mi_atomic_add_relaxed(p,i)
 
 
-#elif defined(_MSC_VER) && !defined(__clang__)
+#elif defined(_MSC_VER)
 
 // Deprecated: MSVC plain C compilation wrapper that uses Interlocked operations to model C11 atomics.
 // It is recommended to always compile as C++ when using MSVC.
@@ -232,11 +257,9 @@ static inline uintptr_t mi_atomic_load_explicit(_Atomic(uintptr_t) const* p, mi_
     if (mo == mi_memory_order_relaxed) {
       return (uintptr_t)MI_MSC_XX(__iso_volatile_load)((volatile const intptr_t*)p);
     }
-    #if !defined(__clang__) // work around __ldar missing in clang-cl, see https://github.com/llvm/llvm-project/issues/121689
     else if (mo <= mi_memory_order_acquire) {
       return MI_MSC_XX(__ldar)((volatile const uintptr_t*)p);
     }
-    #endif
     else {
       const uintptr_t u = (uintptr_t)MI_MSC_XX(__iso_volatile_load)((volatile const intptr_t*)p);
       __dmb(15);  // _ARM(64)_BARRIER_SY
@@ -256,11 +279,9 @@ static inline void mi_atomic_store_explicit(_Atomic(uintptr_t)*p, uintptr_t x, m
     if (mo == mi_memory_order_relaxed) {
       MI_MSC_XX(__iso_volatile_store)((volatile intptr_t*)p, x);
     }
-    #if !defined(__clang__) // work around __stlr missing in clang-cl, see https://github.com/llvm/llvm-project/issues/121689
     else if (mo <= mi_memory_order_release) {
       MI_MSC_XX(__stlr)((volatile uintptr_t*)p,x);
     }
-    #endif
     else {
       mi_atomic_exchange_explicit(p, x, mo);
     }
@@ -278,7 +299,7 @@ static inline int64_t mi_atomic_loadi64_explicit(_Atomic(int64_t)*p, mi_memory_o
     if (mo == mi_memory_order_relaxed) {
       return __iso_volatile_load64((volatile const int64_t*)p);
     }
-    #if defined(_M_ARM64) && !defined(__clang__) // work around __ldar64 missing in clang-cl, see https://github.com/llvm/llvm-project/issues/121689
+    #if defined(_M_ARM64)
     else if (mo <= mi_memory_order_acquire) {
       return __ldar64((volatile const uintptr_t*)p);
     }
@@ -303,7 +324,7 @@ static inline void mi_atomic_storei64_explicit(_Atomic(int64_t)*p, int64_t x, mi
     if (mo == mi_memory_order_relaxed) {
       __iso_volatile_store64((volatile int64_t*)p,x);
     }
-    #if defined(_M_ARM64) && !defined(__clang__) // work around __stlr64 missing in clang-cl, see https://github.com/llvm/llvm-project/issues/121689
+    #if defined(_M_ARM64)
     else if (mo == mi_memory_order_release) {
       __stlr64((volatile uint64_t*)p, (uint64_t)x);
     }
@@ -317,9 +338,9 @@ static inline void mi_atomic_storei64_explicit(_Atomic(int64_t)*p, int64_t x, mi
 }
 
 // These are used by the statistics
-static inline int64_t mi_atomic_volatile_addi64_relaxed(volatile _Atomic(int64_t)*p, int64_t add) {
+static inline int64_t mi_atomic_addi64_relaxed(volatile _Atomic(int64_t)*p, int64_t add) {
   #ifdef _WIN64
-    return (int64_t)mi_atomic_addi_relaxed((_Atomic(int64_t)*)p, add);
+    return (int64_t)mi_atomic_addi((int64_t*)p, add);
   #elif defined(_M_ARM)
     return _InterlockedExchangeAdd64(p, add);
   #else
@@ -334,14 +355,14 @@ static inline int64_t mi_atomic_volatile_addi64_relaxed(volatile _Atomic(int64_t
   #endif
 }
 
-static inline void mi_atomic_volatile_void_addi64_relaxed(volatile int64_t* p, const volatile int64_t* padd) {
+static inline void mi_atomic_void_addi64_relaxed(volatile int64_t* p, const volatile int64_t* padd) {
   const int64_t add = *padd;
   if (add != 0) {
-    mi_atomic_volatile_addi64_relaxed((volatile _Atomic(int64_t)*)p, add);
+    mi_atomic_addi64_relaxed((volatile _Atomic(int64_t)*)p, add);
   }
 }
 
-static inline void mi_atomic_volatile_maxi64_relaxed(volatile _Atomic(int64_t)* p, int64_t x) {
+static inline void mi_atomic_maxi64_relaxed(volatile _Atomic(int64_t)* p, int64_t x) {
   int64_t current;
   do {
     current = *p;
@@ -349,11 +370,7 @@ static inline void mi_atomic_volatile_maxi64_relaxed(volatile _Atomic(int64_t)* 
 }
 
 static inline void mi_atomic_addi64_acq_rel(volatile _Atomic(int64_t)* p, int64_t i) {
-  mi_atomic_volatile_addi64_relaxed(p, i);
-}
-
-static inline int64_t mi_atomic_addi64_relaxed(volatile _Atomic(int64_t)* p, int64_t i) {
-  return mi_atomic_volatile_addi64_relaxed(p, i);
+  mi_atomic_addi64_relaxed(p, i);
 }
 
 static inline bool mi_atomic_casi64_strong_acq_rel(volatile _Atomic(int64_t)* p, int64_t* exp, int64_t des) {
@@ -388,37 +405,61 @@ static inline bool mi_atomic_casi64_strong_acq_rel(volatile _Atomic(int64_t)* p,
 
 #endif
 
-static inline mi_ssize_t mi_atomic_addi_acq_rel(_Atomic(mi_ssize_t)*p, mi_ssize_t add) {
-  return (mi_ssize_t)mi_atomic_add_acq_rel((_Atomic(size_t)*)p, (size_t)add);
+
+// Atomically add a signed value; returns the previous value.
+static inline intptr_t mi_atomic_addi(_Atomic(intptr_t)*p, intptr_t add) {
+  return (intptr_t)mi_atomic_add_acq_rel((_Atomic(uintptr_t)*)p, (uintptr_t)add);
 }
-static inline mi_ssize_t mi_atomic_subi_acq_rel(_Atomic(mi_ssize_t)*p, mi_ssize_t sub) {
-  return (mi_ssize_t)mi_atomic_addi_acq_rel(p, -sub);
+
+// Atomically subtract a signed value; returns the previous value.
+// Maybe unused: kept from upstream to complete the addi/subi pair; nothing in this tree calls it.
+MI_DECL_MAYBE_UNUSED static inline intptr_t mi_atomic_subi(_Atomic(intptr_t)*p, intptr_t sub) {
+  return (intptr_t)mi_atomic_addi(p, -sub);
 }
-static inline mi_ssize_t mi_atomic_addi_relaxed(_Atomic(mi_ssize_t)*p, mi_ssize_t add) {
-  return (mi_ssize_t)mi_atomic_add_relaxed((_Atomic(size_t)*)p, (size_t)add);
+
+
+// ----------------------------------------------------------------------
+// CPU relax hint for a short spin (no syscall, no scheduler involvement).
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a):
+// used by `_mi_park_leave` (src/scavenger.c) to wait out an in-flight sweep, which is
+// bounded by one page's walk and so should not reach `_mi_prim_thread_yield`.
+// ----------------------------------------------------------------------
+
+#if defined(_WIN32)
+static inline void mi_atomic_pause(void) {
+  YieldProcessor();
 }
-static inline mi_ssize_t mi_atomic_subi_relaxed(_Atomic(mi_ssize_t)*p, mi_ssize_t sub) {
-  return (mi_ssize_t)mi_atomic_addi_relaxed(p, -sub);
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+static inline void mi_atomic_pause(void) {
+  __asm__ volatile ("pause" ::: "memory");
 }
-static inline void mi_atomic_storess_relaxed(_Atomic(mi_ssize_t)* p, mi_ssize_t x) {
-  mi_atomic_store_relaxed((_Atomic(size_t)*)p, (size_t)x);
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+static inline void mi_atomic_pause(void) {
+  __asm__ volatile ("isb" ::: "memory");
 }
-static inline mi_ssize_t mi_atomic_loads_relaxed(_Atomic(mi_ssize_t)* p) {
-  return (mi_ssize_t)mi_atomic_load_relaxed((_Atomic(size_t)*)p);
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__arm__) && (__ARM_ARCH >= 7)
+static inline void mi_atomic_pause(void) {
+  __asm__ volatile ("yield" ::: "memory");
 }
+#else
+static inline void mi_atomic_pause(void) {
+  mi_atomic_thread_fence(mi_memory_order_seq_cst);
+}
+#endif
+
 
 // ----------------------------------------------------------------------
 // Guard
 // ----------------------------------------------------------------------
 
-typedef _Atomic(size_t) mi_atomic_guard_t;
+typedef _Atomic(uintptr_t) mi_atomic_guard_t;
 
 // Allows only one thread to execute at a time (without blocking anyone)
 #define mi_atomic_guard(guard) \
-  size_t _mi_guard_expected = 0; \
+  uintptr_t _mi_guard_expected = 0; \
   for(bool _mi_guard_once = true; \
-      _mi_guard_once && mi_atomic_cas_strong_acq_rel(guard,&_mi_guard_expected,(size_t)1); \
-      (mi_atomic_store_release(guard,(size_t)0), _mi_guard_once = false) )
+      _mi_guard_once && mi_atomic_cas_strong_acq_rel(guard,&_mi_guard_expected,(uintptr_t)1); \
+      (mi_atomic_store_release(guard,(uintptr_t)0), _mi_guard_once = false) )
 
 
 // ----------------------------------------------------------------------
@@ -430,35 +471,71 @@ typedef _Atomic(size_t) mi_atomic_guard_t;
 #pragma warning(disable:26110)  // unlock with holding lock
 #endif
 
-// use a unique loop variable per line to avoid shadowing warnings for nested locks
-#define mi_concat_(a,b)                a##b
-#define mi_concat(a,b)                 mi_concat_(a,b)
-#define mi_unique(name)                mi_concat(name,__LINE__)
-#define mi_lock(lock)                  for(bool mi_unique(_mi_go) = (mi_lock_acquire(lock),true); mi_unique(_mi_go); (mi_lock_release(lock), mi_unique(_mi_go)=false) )
-#define mi_lock_maybe(lock,acquire)    for(bool mi_unique(_mi_go) = ((acquire) ? (mi_lock_acquire(lock),true) : true); mi_unique(_mi_go); mi_unique(_mi_go) = ((acquire) ? (mi_lock_release(lock),false) : false) )
+#define mi_lock(lock)                  for(bool _mi_go = (mi_lock_acquire(lock),true); _mi_go; (mi_lock_release(lock), _mi_go=false) )
+#define mi_lock_maybe(lock,acquire)    for(bool _mi_go = (acquire ? (mi_lock_acquire(lock),true) : true); _mi_go; _mi_go = (acquire ? (mi_lock_release(lock),false) : false) )
+
+#if MI_DEBUG > 2
+#define MI_LOCK_DEBUG_FIELD         _Atomic(uintptr_t) debug_owner;
+#define MI_LOCK_DEBUG_INITIALIZER   , MI_ATOMIC_VAR_INIT(0)
+void _mi_lock_debug_before_acquire(const void* lock, const _Atomic(uintptr_t)* owner,
+                                   const char* file, unsigned line, const char* func);
+void _mi_lock_debug_after_acquire(const void* lock, _Atomic(uintptr_t)* owner,
+                                  const char* file, unsigned line, const char* func);
+void _mi_lock_debug_before_release(const void* lock, _Atomic(uintptr_t)* owner,
+                                   const char* file, unsigned line, const char* func);
+void _mi_lock_debug_init(_Atomic(uintptr_t)* owner);
+void _mi_lock_debug_done(const void* lock, const _Atomic(uintptr_t)* owner,
+                         const char* file, unsigned line, const char* func);
+#else
+#define MI_LOCK_DEBUG_FIELD
+#define MI_LOCK_DEBUG_INITIALIZER
+#endif
 
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 
 typedef struct mi_lock_s {
   SRWLOCK mutex;    // slim reader-writer lock
+  MI_LOCK_DEBUG_FIELD
 } mi_lock_t;
 
-#define MI_LOCK_INITIALIZER   { SRWLOCK_INIT }
+#define MI_LOCK_INITIALIZER   { SRWLOCK_INIT MI_LOCK_DEBUG_INITIALIZER }
 
 static inline bool mi_lock_try_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  const bool acquired = TryAcquireSRWLockExclusive(&lock->mutex);
+  if (acquired) { _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__); }
+  return acquired;
+  #else
   return TryAcquireSRWLockExclusive(&lock->mutex);
+  #endif
 }
 static inline void mi_lock_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   AcquireSRWLockExclusive(&lock->mutex);
+  #if MI_DEBUG > 2
+  _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
 }
 static inline void mi_lock_release(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_release(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   ReleaseSRWLockExclusive(&lock->mutex);
 }
 static inline void mi_lock_init(mi_lock_t* lock) {
   InitializeSRWLock(&lock->mutex);
+  #if MI_DEBUG > 2
+  _mi_lock_debug_init(&lock->debug_owner);
+  #endif
 }
 static inline void mi_lock_done(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_done(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   (void)(lock);
 }
 
@@ -469,20 +546,37 @@ void _mi_error_message(int err, const char* fmt, ...);
 
 typedef struct mi_lock_s {
   pthread_mutex_t mutex;
+  MI_LOCK_DEBUG_FIELD
 } mi_lock_t;
 
-#define MI_LOCK_INITIALIZER { PTHREAD_MUTEX_INITIALIZER }
+#define MI_LOCK_INITIALIZER { PTHREAD_MUTEX_INITIALIZER MI_LOCK_DEBUG_INITIALIZER }
 
 static inline bool mi_lock_try_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  const bool acquired = (pthread_mutex_trylock(&lock->mutex) == 0);
+  if (acquired) { _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__); }
+  return acquired;
+  #else
   return (pthread_mutex_trylock(&lock->mutex) == 0);
+  #endif
 }
 static inline void mi_lock_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   const int err = pthread_mutex_lock(&lock->mutex);
   if (err != 0) {
     _mi_error_message(err, "internal error: lock cannot be acquired (err %i)\n", err);
   }
+  #if MI_DEBUG > 2
+  _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
 }
 static inline void mi_lock_release(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_release(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   pthread_mutex_unlock(&lock->mutex);
 }
 static inline void mi_lock_init(mi_lock_t* lock) {
@@ -490,8 +584,14 @@ static inline void mi_lock_init(mi_lock_t* lock) {
   // use this instead of pthread_mutex_init since that can cause allocation on some platforms (and recursively initialize)
   const pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   memcpy(&lock->mutex,&mutex,sizeof(mutex));
+  #if MI_DEBUG > 2
+  _mi_lock_debug_init(&lock->debug_owner);
+  #endif
 }
 static inline void mi_lock_done(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_done(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   pthread_mutex_destroy(&lock->mutex);
 }
 
@@ -503,23 +603,50 @@ static inline void mi_lock_done(mi_lock_t* lock) {
 
 typedef struct mi_lock_s {
   std::mutex mutex;
+  MI_LOCK_DEBUG_FIELD
 } mi_lock_t;
 
+#if MI_DEBUG > 2
+#define MI_LOCK_INITIALIZER   { {}, MI_ATOMIC_VAR_INIT(0) }
+#else
 #define MI_LOCK_INITIALIZER   { }
+#endif
 
 static inline bool mi_lock_try_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  const bool acquired = lock->mutex.try_lock();
+  if (acquired) { _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__); }
+  return acquired;
+  #else
   return lock->mutex.try_lock();
+  #endif
 }
 static inline void mi_lock_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   lock->mutex.lock();
+  #if MI_DEBUG > 2
+  _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
 }
 static inline void mi_lock_release(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_release(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   lock->mutex.unlock();
 }
 static inline void mi_lock_init(mi_lock_t* lock) {
   new(&lock->mutex) std::mutex();  // in-place constructor
+  #if MI_DEBUG > 2
+  _mi_lock_debug_init(&lock->debug_owner);
+  #endif
 }
 static inline void mi_lock_done(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_done(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   lock->mutex.~mutex(); // in-place destructor
 }
 
@@ -535,29 +662,61 @@ void _mi_error_message(int err, const char* fmt, ...);
 void _mi_prim_thread_yield(void);
 
 typedef struct mi_lock_s {
-  _Atomic(size_t) mutex;
+  _Atomic(uintptr_t) mutex;
+  MI_LOCK_DEBUG_FIELD
 } mi_lock_t;
 
-#define MI_LOCK_INITIALIZER  { MI_ATOMIC_VAR_INIT(0) }
+#define MI_LOCK_INITIALIZER  { MI_ATOMIC_VAR_INIT(0) MI_LOCK_DEBUG_INITIALIZER }
 
 static inline bool mi_lock_try_acquire(mi_lock_t* lock) {
-  size_t expected = 0;
-  return mi_atomic_cas_strong_acq_rel(&lock->mutex, &expected, (size_t)1);
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  uintptr_t expected = 0;
+  const bool acquired = mi_atomic_cas_strong_acq_rel(&lock->mutex, &expected, (uintptr_t)1);
+  if (acquired) { _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__); }
+  return acquired;
+  #else
+  uintptr_t expected = 0;
+  return mi_atomic_cas_strong_acq_rel(&lock->mutex, &expected, (uintptr_t)1);
+  #endif
 }
 static inline void mi_lock_acquire(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
+  size_t ticks = 0;
   for (int i = 0; i < 10000; i++) {  // for at most 10000 tries?
+    #if MI_DEBUG > 2
+    uintptr_t expected = 0;
+    if (mi_atomic_cas_strong_acq_rel(&lock->mutex, &expected, (uintptr_t)1)) {
+      _mi_lock_debug_after_acquire(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+      return;
+    }
+    #else
     if (mi_lock_try_acquire(lock)) return;
+    #endif
     _mi_prim_thread_yield();
   }
   _mi_error_message(EFAULT, "internal error: lock cannot be acquired (due to lack of native lock primitives)\n");
 }
 static inline void mi_lock_release(mi_lock_t* lock) {
-  mi_atomic_store_release(&lock->mutex, (size_t)0);
+  #if MI_DEBUG > 2
+  _mi_lock_debug_before_release(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
+  mi_atomic_store_release(&lock->mutex, (uintptr_t)0);
 }
 static inline void mi_lock_init(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  mi_atomic_store_release(&lock->mutex, (uintptr_t)0);
+  _mi_lock_debug_init(&lock->debug_owner);
+  #else
   mi_lock_release(lock);
+  #endif
 }
 static inline void mi_lock_done(mi_lock_t* lock) {
+  #if MI_DEBUG > 2
+  _mi_lock_debug_done(lock, &lock->debug_owner, __FILE__, __LINE__, __func__);
+  #endif
   (void)(lock);
 }
 
@@ -565,63 +724,32 @@ static inline void mi_lock_done(mi_lock_t* lock) {
 
 
 typedef struct mi_atomic_once_s {
-  _Atomic(size_t)    tid;
+  _Atomic(uintptr_t) tid;
   mi_lock_t          lock;
 } mi_atomic_once_t;
 
 // Returns `true` only on the first invocation, signifying we can execute an action once.
 // If it returns `true`, the caller should call `_mi_atomic_once_release` after performing the action.
 // Other threads (than the initial thread that entered) will block until `_mi_atomic_once_release` has been called.
-bool _mi_atomic_once_enter(mi_atomic_once_t* once);        // defined in `util/libc.c`
-void _mi_atomic_once_release(mi_atomic_once_t* once);      // defined in `util/libc.c`
+bool _mi_atomic_once_enter(mi_atomic_once_t* once);        // defined in `libc.c`
+void _mi_atomic_once_release(mi_atomic_once_t* once);      // defined in `libc.c`
+// #270: fork-safety. If some thread was mid-`_mi_atomic_once_enter`..
+// `_mi_atomic_once_release` (holding `once->lock`, `once->tid` set to that thread's
+// id) at the moment of fork(), and that thread does not survive the fork, the child
+// would inherit `once->lock` permanently held and `once->tid` pointing at a vanished
+// thread -- wedging every future `_mi_atomic_once_enter` on this `once` (the CAS
+// against `tid==0` never succeeds, and the lock never releases). Never touch an
+// ALREADY-RESOLVED once (`tid==1`): that state is valid, ordinary process memory
+// that should carry over unchanged, matching this codebase's profiler/DHAT/memevt
+// "continue across fork" policy -- resetting a resolved once would make the child
+// redo (and potentially re-diverge on) an env-var resolution the parent already
+// committed to. Call from a `_mi_*_fork_child` handler for any named (non-anonymous)
+// `mi_atomic_once_t`; defined in `libc.c`.
+void _mi_atomic_once_fork_child_reset(mi_atomic_once_t* once);
 
 #define mi_atomic_do_once  \
   static mi_atomic_once_t _mi_once = { MI_ATOMIC_VAR_INIT(0), MI_LOCK_INITIALIZER }; \
   for(bool _mi_exec = _mi_atomic_once_enter(&_mi_once); _mi_exec; (_mi_atomic_once_release(&_mi_once),_mi_exec=false))
-
-
-
-/* -----------------------------------------------------------
-  pthread thread locals
------------------------------------------------------------ */
-
-#if MI_USE_PTHREADS
-
-#if defined(__APPLE__) && defined(__aarch64__)
-#define MI_PTHREAD_KEY_INVALID ((pthread_key_t)(0))   // nicer codegen
-#else
-#define MI_PTHREAD_KEY_INVALID ((pthread_key_t)(-1))
-#endif
-
-#if defined(__linux__) && defined(__GLIBC__)
-// pthread_getspecific returns NULL for invalid keys. <https://man7.org/linux/man-pages/man3/pthread_getspecific.3p.html>
-// see also: <https://github.com/lattera/glibc/blob/master/nptl/pthread_getspecific.c>
-#define MI_PTHREADS_GET_INVALID_KEY_IS_NULL  1
-#endif
-
-mi_decl_noinline bool _mi_pthread_key_create(pthread_key_t* pkey, void (*destruct)(void*), void* init);
-
-static inline void* mi_pthread_key_get(pthread_key_t key) {
-  #if !MI_PTHREADS_GET_INVALID_KEY_IS_NULL
-  if mi_unlikely(key==MI_PTHREAD_KEY_INVALID) return NULL;
-  #endif
-  return pthread_getspecific(key);
-}
-
-static inline bool mi_pthread_key_set(pthread_key_t* pkey, void* val) {
-  if mi_likely(*pkey!=MI_PTHREAD_KEY_INVALID) { pthread_setspecific(*pkey,val); return true; }
-  else if (val!=NULL) { return _mi_pthread_key_create(pkey,NULL,val); }
-  else return true;
-}
-
-static inline void mi_pthread_key_delete(pthread_key_t* pkey) {
-  const pthread_key_t key = *pkey;
-  if (key!=MI_PTHREAD_KEY_INVALID) {
-    *pkey = MI_PTHREAD_KEY_INVALID;
-    pthread_key_delete(key);
-  }
-}
-#endif
 
 
 #endif // __MIMALLOC_ATOMIC_H

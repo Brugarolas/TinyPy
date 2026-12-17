@@ -1,5 +1,5 @@
 /* ----------------------------------------------------------------------------
-Copyright (c) 2018-2026, Microsoft Research, Daan Leijen
+Copyright (c) 2018-2023, Microsoft Research, Daan Leijen
 This is free software; you can redistribute it and/or modify it under the
 terms of the MIT license. A copy of the license can be found in the file
 "LICENSE" at the root of this distribution.
@@ -8,15 +8,12 @@ terms of the MIT license. A copy of the license can be found in the file
 // This file is included in `src/prim/prim.c`
 
 #include "mimalloc.h"
+#include "mimalloc/internal.h"
 #include "mimalloc/prim.h"
-#include "mimalloc/prim/os.h"
-#include "mimalloc/util/libc.h"
-#include "mimalloc/util/options.h"
-#include "mimalloc/heap/process.h"
 #include <stdio.h>   // fputs, stderr
 #include <stdlib.h>  // atexit
 
-// xbox has no console IO (and might not be able to use GetModuleHandle)
+// xbox has no console IO and cannot use LoadLibrary or GetModuleHandle
 #if !defined(WINAPI_FAMILY_PARTITION) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_SYSTEM)
 #define MI_WIN_DESKTOP  1
 #endif
@@ -74,28 +71,31 @@ typedef BOOL (__stdcall* PGetNumaNodeProcessorMaskEx)(USHORT Node, PGROUP_AFFINI
 typedef BOOL (__stdcall *PGetNumaProcessorNode)(UCHAR Processor, PUCHAR NodeNumber);
 typedef BOOL (__stdcall* PGetNumaNodeProcessorMask)(UCHAR Node, PULONGLONG ProcessorMask);
 typedef BOOL (__stdcall* PGetNumaHighestNodeNumber)(PULONG Node);
-typedef BOOL (__stdcall* PRtlDllShutdownInProgress)(VOID);
 static PGetCurrentProcessorNumberEx pGetCurrentProcessorNumberEx = NULL;
 static PGetNumaProcessorNodeEx      pGetNumaProcessorNodeEx = NULL;
 static PGetNumaNodeProcessorMaskEx  pGetNumaNodeProcessorMaskEx = NULL;
 static PGetNumaProcessorNode        pGetNumaProcessorNode = NULL;
 static PGetNumaNodeProcessorMask    pGetNumaNodeProcessorMask = NULL;
 static PGetNumaHighestNodeNumber    pGetNumaHighestNodeNumber = NULL;
-static PRtlDllShutdownInProgress    pRtlDllShutdownInProgress = NULL;
 
 // Not available on xbox
 typedef SIZE_T(__stdcall* PGetLargePageMinimum)(VOID);
 static PGetLargePageMinimum pGetLargePageMinimum = NULL;
 
 // Available after Windows XP
-typedef BOOL (__stdcall *PGetPhysicallyInstalledSystemMemory)( PULONGLONG TotalMemoryInKilobytes );
 typedef BOOL (__stdcall* PGetVersionExW)(LPOSVERSIONINFOW lpVersionInformation);
 
 
-// Load a library
+// imported from oven-sh/mimalloc @ 942b8342 (commit 75a1edf8), MIT -- see #273.
+//
+// Load a system library. Wide names so no ANSI conversion happens (this runs at process
+// initialization: mimalloc is not built with UNICODE defined here, so a TEXT()/TCHAR* call would
+// have resolved to the ANSI entry point, which converts its argument to UTF-16 before calling the
+// wide one anyway), and LOAD_LIBRARY_SEARCH_SYSTEM32 so the loader goes straight to system32
+// instead of probing the application directory first.
 static HMODULE mi_win_loadlibrary(const wchar_t* library) {
-  #if 1 // used to be `MI_WIN_DESKTOP`, see #1340 and #1467
-    return LoadLibraryW(library);
+  #if MI_WIN_DESKTOP
+    return LoadLibraryExW(library, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   #else
     return LoadPackagedLibrary(library, 0);
   #endif
@@ -211,7 +211,6 @@ void _mi_prim_mem_init( mi_os_mem_config_t* config )
   hDll = mi_win_getlibrary(L"ntdll.dll", &hDllFree);
   if (hDll != NULL) {
     pNtAllocateVirtualMemoryEx = (PNtAllocateVirtualMemoryEx)(void (*)(void))GetProcAddress(hDll, "NtAllocateVirtualMemoryEx");
-    pRtlDllShutdownInProgress = (PRtlDllShutdownInProgress)(void (*)(void))GetProcAddress(hDll, "RtlDllShutdownInProgress");
     mi_win_freelibrary(hDll, hDllFree);
   }
   // Try to use Win7+ numa API
@@ -224,11 +223,14 @@ void _mi_prim_mem_init( mi_os_mem_config_t* config )
     pGetNumaNodeProcessorMask = (PGetNumaNodeProcessorMask)(void (*)(void))GetProcAddress(hDll, "GetNumaNodeProcessorMask");
     pGetNumaHighestNodeNumber = (PGetNumaHighestNodeNumber)(void (*)(void))GetProcAddress(hDll, "GetNumaHighestNodeNumber");
     pGetLargePageMinimum = (PGetLargePageMinimum)(void (*)(void))GetProcAddress(hDll, "GetLargePageMinimum");
-    // Get physical memory (not available on XP, so check dynamically)
-    PGetPhysicallyInstalledSystemMemory pGetPhysicallyInstalledSystemMemory = (PGetPhysicallyInstalledSystemMemory)(void (*)(void))GetProcAddress(hDll,"GetPhysicallyInstalledSystemMemory");
-    if (pGetPhysicallyInstalledSystemMemory != NULL) {
-      ULONGLONG memInKiB = 0;
-      if ((*pGetPhysicallyInstalledSystemMemory)(&memInKiB)) {
+    // imported from oven-sh/mimalloc @ 942b8342 (commit 6ccccec2), MIT -- see #273.
+    // Get physical memory. GlobalMemoryStatusEx is a plain system-information query;
+    // GetPhysicallyInstalledSystemMemory parses the SMBIOS firmware table to produce it.
+    {
+      MEMORYSTATUSEX mem; _mi_memzero_var(mem);
+      mem.dwLength = sizeof(mem);
+      if (GlobalMemoryStatusEx(&mem)) {
+        ULONGLONG memInKiB = mem.ullTotalPhys / MI_KiB;
         if (memInKiB > 0 && memInKiB <= SIZE_MAX) {
           config->physical_memory_in_kib = (size_t)memInKiB;
         }
@@ -284,7 +286,7 @@ int _mi_prim_free(void* addr, size_t size ) {
 //---------------------------------------------
 
 static void* win_virtual_alloc_prim_once(void* addr, size_t size, size_t try_alignment, DWORD flags) {
-  #if (MI_SIZE_SIZE >= 8)
+  #if (MI_INTPTR_SIZE >= 8)
   // on 64-bit systems, try to use the virtual address area after 2TiB for 4MiB aligned allocations
   if (addr == NULL) {
     void* hint = _mi_os_get_aligned_hint(try_alignment,size);
@@ -428,6 +430,13 @@ int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit) {
   return (ok ? 0 : (int)GetLastError());
 }
 
+// Zero-tracking (#337): this platform never claims zero on purge; zero-on-reuse, if any,
+// is delivered by the recommit path. See prim.h.
+int _mi_prim_decommit_zero(void* addr, size_t size, bool* needs_recommit, bool* is_zero) {
+  *is_zero = false;
+  return _mi_prim_decommit(addr, size, needs_recommit);
+}
+
 int _mi_prim_reset(void* addr, size_t size) {
   void* p = VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE);
   mi_assert_internal(p == addr);
@@ -439,38 +448,33 @@ int _mi_prim_reset(void* addr, size_t size) {
   return (p != NULL ? 0 : (int)GetLastError());
 }
 
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b)
+int _mi_prim_discard(void* addr, size_t size) {
+  // MEM_RESET keeps the range committed and accessible (contents become undefined).
+  // It must NOT be VirtualFree(MEM_DECOMMIT): the arena tracks commit per slice and
+  // cannot represent a sub-slice hole (see the hole purging section in `src/page-holes.c`).
+  const int err = _mi_prim_reset(addr, size);
+  if (err != 0) return err;
+  // VirtualUnlock on a reset range removes it from the working set right away, so
+  // the rss drop is immediate (it fails with ERROR_NOT_LOCKED, which we ignore).
+  VirtualUnlock(addr, size);
+  return 0;
+}
+
 int _mi_prim_reuse(void* addr, size_t size) {
   MI_UNUSED(addr); MI_UNUSED(size);
   return 0;
 }
 
-static int win_protect(void* addr, size_t size, bool protect) {
-  #if !MI_WIN_DESKTOP && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP)
-  ULONG oldprotect = 0;
-  BOOL ok = VirtualProtectFromApp(addr, size, protect ? PAGE_NOACCESS : PAGE_READWRITE, &oldprotect);
-  #else
+int _mi_prim_protect(void* addr, size_t size, bool protect) {
   DWORD oldprotect = 0;
   BOOL ok = VirtualProtect(addr, size, protect ? PAGE_NOACCESS : PAGE_READWRITE, &oldprotect);
-  #endif
   return (ok ? 0 : (int)GetLastError());
 }
 
-int _mi_prim_guard(void* addr, size_t size, bool set, bool is_committed) {
-  if (is_committed) {
-    // protecting requires committed memory; on a set we first release the physical memory
-    // (best effort, as `MEM_RESET` fails on image memory, like the guard pages in our static data)
-    if (set) { VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE); }
-    return win_protect(addr, size, set);
-  }
-  else if (set) {
-    // decommitting also works for (partly) reserved memory
-    bool needs_recommit;
-    return _mi_prim_decommit(addr, size, &needs_recommit);
-  }
-  else {
-    return 0;  // stays inaccessible until committed
-  }
-}
+
+//---------------------------------------------
+// Huge page allocation
 //---------------------------------------------
 
 static void* _mi_prim_alloc_huge_os_pagesx(void* hint_addr, size_t size, int numa_node)
@@ -580,16 +584,15 @@ size_t _mi_prim_numa_node_count(void) {
 //----------------------------------------------------------------
 
 static mi_msecs_t mi_to_msecs(LARGE_INTEGER t) {
-  int64_t ticks_per_msec = _mi_process.clock_ticks_per_msec;
-  if (ticks_per_msec == 0) {
+  static LARGE_INTEGER mfreq; // = 0
+  if (mfreq.QuadPart == 0LL) {
     LARGE_INTEGER f;
     if (QueryPerformanceFrequency(&f)) {
-      ticks_per_msec = f.QuadPart/1000LL;
+      mfreq.QuadPart = f.QuadPart/1000LL;
     }
-    if (ticks_per_msec == 0) { ticks_per_msec = 1; }
-    _mi_process.clock_ticks_per_msec = ticks_per_msec;
+    if (mfreq.QuadPart == 0) mfreq.QuadPart = 1;
   }
-  return (mi_msecs_t)(t.QuadPart / ticks_per_msec);
+  return (mi_msecs_t)(t.QuadPart / mfreq.QuadPart);
 }
 
 mi_msecs_t _mi_prim_clock_now(void) {
@@ -669,6 +672,10 @@ void _mi_prim_out_stderr( const char* msg )
     if (hcon == INVALID_HANDLE_VALUE) {
       hcon = GetStdHandle(STD_ERROR_HANDLE);   // returns NULL if no stderr is available
       #if MI_WIN_DESKTOP
+      if (hcon==NULL) {
+        AttachConsole(ATTACH_PARENT_PROCESS);  // if started from a parent console, try to attach to that
+        hcon = GetStdHandle(STD_ERROR_HANDLE);
+      }
       CONSOLE_SCREEN_BUFFER_INFO sbi;
       hconIsConsole = ((hcon != NULL && hcon != INVALID_HANDLE_VALUE) && GetConsoleScreenBufferInfo(hcon, &sbi));
       #endif
@@ -688,13 +695,6 @@ void _mi_prim_out_stderr( const char* msg )
           WriteFile(hcon, msg, (DWORD)len, &written, NULL);
         }
       }
-      #if MI_WIN_DESKTOP
-      else if (hcon == NULL) {
-        // no stderr handle: this is usually a GUI or detached process. Send the
-        // output to the debugger instead (see issue #1354 and #1429)
-        OutputDebugStringA(msg);
-      }
-      #endif
       // don't fall back to fputs or _cputs as the crt can have it locked
     }
   }
@@ -720,63 +720,72 @@ int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
 // Random
 //----------------------------------------------------------------
 
-#if defined(MI_USE_RTLGENRANDOM) || MI_WIN_DESKTOP
-#if defined(_MSC_VER)
+#if defined(MI_USE_RTLGENRANDOM) // || defined(__cplusplus)
+// RtlGenRandom is kept as an opt-in compatibility path for older Windows systems.
 #pragma comment (lib,"advapi32.lib")
-#endif
 #define RtlGenRandom  SystemFunction036
 mi_decl_externc BOOLEAN NTAPI RtlGenRandom(PVOID RandomBuffer, ULONG RandomBufferLength);
 
-static bool mi_win_rtl_gen_random(void* buf, size_t buf_len) {
-  mi_assert(buf_len <= ULONG_MAX);
-  if (buf_len > ULONG_MAX) return false;
+bool _mi_prim_random_buf(void* buf, size_t buf_len) {
   return (RtlGenRandom(buf, (ULONG)buf_len) != 0);
 }
-#endif
 
-#if defined(MI_USE_RTLGENRANDOM)
-bool _mi_prim_random_buf(void* buf, size_t buf_len) {
-  return mi_win_rtl_gen_random(buf, buf_len);
-}
+#else
 
-#elif !MI_WIN_DESKTOP
-// UWP/Xbox cannot dynamically load system libraries, so we link to BCryptGenRandom directly.
-#include <bcrypt.h>
-#if defined(_MSC_VER)
-#pragma comment (lib,"bcrypt.lib")
-#endif
 #ifndef BCRYPT_USE_SYSTEM_PREFERRED_RNG
 #define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
 #endif
 
+// Windows 7's CNG provider initialization can wait under the loader lock when
+// BCryptGenRandom is called from mimalloc's process-attach callback. Keep the
+// pre-Windows 8 path on the older, loader-safe generator instead.
+#pragma comment (lib,"advapi32.lib")
+#define RtlGenRandom  SystemFunction036
+mi_decl_externc BOOLEAN NTAPI RtlGenRandom(PVOID RandomBuffer, ULONG RandomBufferLength);
+
+typedef LONG (NTAPI *PBCryptGenRandom)(HANDLE, PUCHAR, ULONG, ULONG);
+typedef BOOL (WINAPI *PProcessPrng)(PBYTE, SIZE_T);
+static  PBCryptGenRandom pBCryptGenRandom = NULL;
+static  PProcessPrng pProcessPrng = NULL;
+
+// imported from oven-sh/mimalloc @ 942b8342 (commits 6ccccec2, c3c36aa8, d676cced), MIT -- see #273.
+//
+// Prefer ProcessPrng (bcryptprimitives.dll, Windows 8+): it is the primitive
+// BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG) ends up calling, without loading bcrypt.dll
+// and resolving the CNG provider (about a millisecond at process start). Fall back to
+// BCryptGenRandom on older systems.
+// This runs from the TLS process-attach callback, i.e. under the loader lock, so use an already
+// loaded bcryptprimitives.dll when there is one (anything that seeds from ProcessPrng imports it)
+// and only LoadLibrary it otherwise.
 bool _mi_prim_random_buf(void* buf, size_t buf_len) {
   mi_assert(buf_len <= ULONG_MAX);
   if (buf_len > ULONG_MAX) return false;
-  return (BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buf_len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0);
-}
-
-#else
-// We use the documented ProcessPrng (Windows 8+) which always succeeds, and fall back to RtlGenRandom
-// if it is not available. We avoid BCryptGenRandom as on Windows 7 / Server 2008 R2 it seems it can deadlock
-// when called while the loader lock is held (as during process attach) (issues #1395 and #1426).
-typedef BOOL (WINAPI *PProcessPrng)(PBYTE pbData, SIZE_T cbData);
-static  PProcessPrng pProcessPrng = NULL;
-
-bool _mi_prim_random_buf(void* buf, size_t buf_len) {
+  if (win_major_version < 6 || (win_major_version == 6 && win_minor_version < 2)) {
+    return (RtlGenRandom(buf, (ULONG)buf_len) != 0);
+  }
   mi_atomic_do_once {
-    if (win_major_version > 6 || (win_major_version == 6 && win_minor_version >= 2)) {
-      bool should_free = false;
-      HMODULE hDll = mi_win_getlibrary(L"bcryptprimitives.dll", &should_free);
+    bool hDllFree;
+    // mi_win_getlibrary's GetModuleHandleW path (mirrors Bun) returns the module handle
+    // without incrementing its refcount, unlike LoadLibrary. We never FreeLibrary it either
+    // way (see below), so that is fine here -- but it does mean the handle stays valid only
+    // because *we* never release it; if some other, unrelated FreeLibrary call in the host
+    // process were to unload bcryptprimitives.dll from under us, pProcessPrng would dangle.
+    HINSTANCE hDll = mi_win_getlibrary(L"bcryptprimitives.dll", &hDllFree);
+    if (hDll != NULL) {
+      pProcessPrng = (PProcessPrng)(void (*)(void))GetProcAddress(hDll, "ProcessPrng");
+      // never freed: pProcessPrng points into it
+    }
+    if (pProcessPrng == NULL) {
+      hDll = mi_win_loadlibrary(L"bcrypt.dll");
       if (hDll != NULL) {
-        pProcessPrng = (PProcessPrng)(void (*)(void))GetProcAddress(hDll, "ProcessPrng");
-        if (pProcessPrng == NULL) { mi_win_freelibrary(hDll, should_free); }  // otherwise don't free
+        pBCryptGenRandom = (PBCryptGenRandom)(void (*)(void))GetProcAddress(hDll, "BCryptGenRandom");
+        // mi_win_freelibrary(hDll);  // don't free
       }
     }
   }
-  if (pProcessPrng != NULL) {
-    return (pProcessPrng((PBYTE)buf, buf_len) != FALSE);
-  }
-  return mi_win_rtl_gen_random(buf, buf_len);
+  if (pProcessPrng != NULL) return (pProcessPrng((PBYTE)buf, (SIZE_T)buf_len) != FALSE);
+  if (pBCryptGenRandom == NULL) return false;
+  return (pBCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buf_len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0);
 }
 
 #endif  // MI_USE_RTLGENRANDOM
@@ -785,6 +794,56 @@ bool _mi_prim_random_buf(void* buf, size_t buf_len) {
 //----------------------------------------------------------------
 // Thread pool?
 //----------------------------------------------------------------
+
+/* ----------------------------------------------------------------------------------
+  Dynamic Win32 TLS keys -- see `include/mimalloc/prim.h` (mimalloc-pprof #277).
+  `TlsAlloc` takes an index from a bitmap in the PEB; none of this touches the C heap,
+  which is exactly why these exist. `TlsGetValue`/`TlsSetValue` reset the calling
+  thread's last error on success, and an allocator must not do that to its caller, so it
+  is saved and restored around them.
+---------------------------------------------------------------------------------- */
+#if MI_WIN_TLS_SLOTS
+size_t _mi_prim_tls_key_alloc(mi_prim_tls_key_t* key) {
+  size_t biased = mi_atomic_load_acquire(key);
+  if mi_unlikely(biased == 0) {
+    const DWORD index = TlsAlloc();
+    if (index == TLS_OUT_OF_INDEXES) {
+      return mi_atomic_load_acquire(key);   // another thread may have installed one meanwhile
+    }
+    size_t expected = 0;
+    if (mi_atomic_cas_strong_acq_rel(key, &expected, (size_t)index + 1)) {
+      biased = (size_t)index + 1;
+    }
+    else {
+      TlsFree(index);                       // lost the race; keep the winner's key
+      biased = expected;
+    }
+  }
+  return biased;
+}
+
+void* _mi_prim_tls_key_get(size_t key) {
+  if (key == 0) return NULL;
+  const DWORD err = GetLastError();
+  void* const value = TlsGetValue((DWORD)(key - 1));
+  SetLastError(err);
+  return value;
+}
+
+bool _mi_prim_tls_key_set(size_t key, void* value) {
+  if (key == 0) return false;
+  const DWORD err = GetLastError();
+  const BOOL ok = TlsSetValue((DWORD)(key - 1), value);
+  SetLastError(err);
+  return (ok != 0);
+}
+
+void _mi_prim_tls_key_free(mi_prim_tls_key_t* key) {
+  const size_t biased = mi_atomic_exchange_acq_rel(key, (size_t)0);
+  if (biased != 0) { TlsFree((DWORD)(biased - 1)); }
+}
+#endif
+
 
 bool _mi_prim_thread_is_in_threadpool(void) {
 #if (MI_ARCH_X64 || MI_ARCH_X86 || MI_ARCH_ARM64)
@@ -801,15 +860,6 @@ bool _mi_prim_thread_is_in_threadpool(void) {
 
 void _mi_prim_thread_yield(void) {
   SwitchToThread();
-}
-
-bool _mi_prim_process_is_killed(void) {
-  if (pRtlDllShutdownInProgress != NULL) {
-    return (*pRtlDllShutdownInProgress)();
-  }
-  else {
-    return false;
-  }
 }
 
 //----------------------------------------------------------------
@@ -851,7 +901,7 @@ static void NTAPI mi_win_main(PVOID module, DWORD reason, LPVOID reserved) {
 
 #if defined(MI_WIN_INIT_USE_CRT_TLS)
   #if !defined(__MINGW32__) || defined(MI_MINGW_UCRT64)  // on mingw without UCRT use the constructor attribute (in `src/prim/prim.c`)
-  #define MI_PRIM_HAS_PROCESS_ATTACH  1
+  #define MI_PRIM_HAS_PROCESS_ATTACH  1   
   #endif
 
   // nothing to do since `_mi_thread_done` is handled through the DLL_THREAD_DETACH event.
@@ -868,20 +918,10 @@ static void NTAPI mi_win_main(PVOID module, DWORD reason, LPVOID reserved) {
     return ((imageNtHeaders->FileHeader.Characteristics & IMAGE_FILE_DLL) == IMAGE_FILE_DLL);
   }
 
-#if defined(__cplusplus)
-extern "C" {
-#endif
-  extern IMAGE_DOS_HEADER __ImageBase;   // supplied by the linker
-#if defined(__cplusplus)
-}
-#endif
-
   static bool mi_current_module_is_dll(void) {
-    // HMODULE mod = NULL;
-    // const BOOL ok = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)mi_current_module_is_dll, &mod);
-    // return (ok && mi_module_is_dll(mod));
-    const HMODULE mod = (HMODULE)(&__ImageBase);
-    return mi_module_is_dll(mod);
+    HMODULE mod = NULL;
+    const BOOL ok = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)mi_current_module_is_dll, &mod);
+    return (ok && mi_module_is_dll(mod));
   }
 
   // Hook into CRT initialization and finalization.
@@ -890,8 +930,20 @@ extern "C" {
     mi_win_main(NULL, DLL_PROCESS_DETACH, 0);
   }
 
+  // #272: stop the background scavenger from `exit()`, while it is still alive and can be
+  // joined. The only teardown hook a statically linked exe otherwise has is the
+  // DLL_PROCESS_DETACH TLS callback below, and that runs from INSIDE `ExitProcess` -- after the
+  // loader has already terminated every other thread, possibly where it stood inside the arena
+  // purge guard or an SRWLOCK, which teardown then waits on forever.
+  static void mi_cdecl mi_scavenger_crt_stop(void) {
+    _mi_scavenger_stop();
+  }
+
   static int mi_cdecl mi_crt_init(void) {
     // mi_debug_out(mi_current_module_is_dll() ? "crt dll init\n" : "crt exe init\n");
+    // registered FIRST, so `atexit` (which runs in reverse order) calls it LAST: every user
+    // handler and static destructor still runs with a scavenger behind it.
+    atexit(&mi_scavenger_crt_stop);
     if (mi_current_module_is_dll()) {
       // in a dll, atexit (crt_done) is called after tls process detach
       atexit(&mi_crt_done);
@@ -937,7 +989,7 @@ extern "C" {
 
   typedef int (mi_cdecl* mi_crt_callback_t)(void);
 
-  #if (defined(_WIN64) || defined(_M_ARM)) && defined(_MSC_VER) // no underscore
+  #if defined(_WIN64) && defined(_MSC_VER) // 64-bit
     #pragma comment(linker, "/INCLUDE:_tls_used")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_post")
@@ -954,7 +1006,7 @@ extern "C" {
       extern const mi_crt_callback_t _mi_crt_callback_init[];
       const mi_crt_callback_t _mi_crt_callback_init[] = { &mi_crt_init };
     #pragma const_seg()
-  #elif defined(_MSC_VER) // x86 32-bit, add underscore
+  #elif defined(_MSC_VER) // 32-bit
     #pragma comment(linker, "/INCLUDE:__tls_used")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_post")
@@ -1043,7 +1095,7 @@ extern "C" {
   extern "C" {
   #endif
 
-  #if (defined(_WIN64) || defined(_M_ARM)) && defined(_MSC_VER) // no underscore
+  #if defined(_WIN64) && defined(_MSC_VER) // 64-bit
     #pragma comment(linker, "/INCLUDE:_tls_used")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_post")
@@ -1055,7 +1107,7 @@ extern "C" {
       extern const PIMAGE_TLS_CALLBACK _mi_tls_callback_post[];
       const PIMAGE_TLS_CALLBACK _mi_tls_callback_post[] = { &mi_tls_detach };
     #pragma const_seg()
-  #elif defined(_MSC_VER) // x86 32-bit
+  #elif defined(_MSC_VER) // 32-bit
     #pragma comment(linker, "/INCLUDE:__tls_used")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_post")
@@ -1117,7 +1169,7 @@ extern "C" {
   extern "C" {
   #endif
 
-  #if (defined(_WIN64) || defined(_M_ARM)) && defined(_MSC_VER) // no underscore
+  #if defined(_WIN64) && defined(_MSC_VER) // 64-bit
     #pragma comment(linker, "/INCLUDE:_tls_used")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:_mi_tls_callback_post")
@@ -1129,7 +1181,7 @@ extern "C" {
     extern const PIMAGE_TLS_CALLBACK _mi_tls_callback_post[];
     const PIMAGE_TLS_CALLBACK _mi_tls_callback_post[] = { &mi_win_main_detach };
     #pragma const_seg()
-  #elif defined(_MSC_VER) // x86 32-bit
+  #elif defined(_MSC_VER) // 32-bit
     #pragma comment(linker, "/INCLUDE:__tls_used")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_pre")
     #pragma comment(linker, "/INCLUDE:__mi_tls_callback_post")
@@ -1142,8 +1194,8 @@ extern "C" {
   #elif defined(__MINGW32__)
     extern const IMAGE_TLS_DIRECTORY _tls_used;
     __attribute__((used)) static const void* const mi_tls_used_ref = &_tls_used; // pull in the CRT tls
-    __attribute__((used, section(".CRT$XLB"))) PIMAGE_TLS_CALLBACK _mi_tls_callback_pre  = &mi_win_main_attach;
-    __attribute__((used, section(".CRT$XLY"))) PIMAGE_TLS_CALLBACK _mi_tls_callback_post = &mi_win_main_detach;
+    __attribute__((used, section(".CRT$XLB"))) PIMAGE_TLS_CALLBACK _mi_tls_callback_pre  = &mi_tls_attach;
+    __attribute__((used, section(".CRT$XLY"))) PIMAGE_TLS_CALLBACK _mi_tls_callback_post = &mi_tls_detach;
   #endif
 
   #if defined(__cplusplus)
@@ -1234,8 +1286,10 @@ extern "C" {
 #if defined(MI_SHARED_LIB) && !defined(MI_WIN_NOREDIRECT)
   #define MI_PRIM_HAS_ALLOCATOR_INIT 1
 
+  static bool mi_redirected = false;   // true if malloc redirects to mi_malloc
+
   bool _mi_is_redirected(void) {
-    return _mi_process.malloc_is_redirected;
+    return mi_redirected;
   }
 
   #ifdef __cplusplus
@@ -1244,10 +1298,10 @@ extern "C" {
   mi_decl_export void _mi_redirect_entry(DWORD reason) {
     // called on redirection; careful as this may be called before DllMain
     if (reason == DLL_PROCESS_ATTACH) {
-      _mi_process.malloc_is_redirected = true;
+      mi_redirected = true;
     }
     else if (reason == DLL_PROCESS_DETACH) {
-      _mi_process.malloc_is_redirected = false;
+      mi_redirected = false;
     }
     else if (reason == DLL_THREAD_DETACH) {
       // mi_debug_out("redirect thread detach\n");

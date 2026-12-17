@@ -8,7 +8,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #ifndef MIMALLOC_H
 #define MIMALLOC_H
 
-#define MI_MALLOC_VERSION 30601   // major + 2 digits minor + 2 digits patch
+#define MI_MALLOC_VERSION 30500   // major + 2 digits minor + 2 digits patch
 
 // ------------------------------------------------------
 // Compiler specific attributes
@@ -34,6 +34,17 @@ terms of the MIT license. A copy of the license can be found in the file
   #define mi_decl_nodiscard    _Check_return_
 #else
   #define mi_decl_nodiscard
+#endif
+
+// Marks a `static` function that a translation unit may legitimately not call (for
+// example, one used only on some platforms or configurations); every use carries a
+// comment saying why. Defined here, not in internal.h, so every header can use it.
+#if (defined(__GNUC__) && (__GNUC__ >= 7)) || defined(__clang__)  // includes clang and icc
+  #define MI_DECL_MAYBE_UNUSED    __attribute__((unused))
+#elif defined(__cplusplus) && (__cplusplus >= 201703L)            // c++17
+  #define MI_DECL_MAYBE_UNUSED    [[maybe_unused]]
+#else
+  #define MI_DECL_MAYBE_UNUSED
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -97,7 +108,6 @@ terms of the MIT license. A copy of the license can be found in the file
 
 #include <stddef.h>     // size_t, wchar_t
 #include <stdbool.h>    // bool
-#include <assert.h>     // inline assertions
 
 #ifdef __cplusplus
 extern "C" {
@@ -120,8 +130,8 @@ mi_decl_nodiscard mi_decl_export mi_decl_restrict char* mi_realpath(const char* 
 // ------------------------------------------------------
 // Extended allocation functions
 // ------------------------------------------------------
-#define MI_SMALL_WSIZE_MAX  128
-#define MI_SMALL_SIZE_MAX   (MI_SMALL_WSIZE_MAX*sizeof(size_t))  // mimalloc considers `sizeof(size_t)` as the machine word size
+#define MI_SMALL_WSIZE_MAX  (128)
+#define MI_SMALL_SIZE_MAX   (MI_SMALL_WSIZE_MAX*sizeof(void*))
 
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_malloc_small(size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(1);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_zalloc_small(size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(1);
@@ -134,22 +144,12 @@ mi_decl_nodiscard mi_decl_export void* mi_reallocf(void* p, size_t newsize)     
 mi_decl_nodiscard mi_decl_export size_t mi_usable_size(const void* p) mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export size_t mi_good_size(size_t size)     mi_attr_noexcept;
 
-// `mi_free_size` can be more efficient (as it calls mi_free_small internally).
+// `mi_free_size` can be more efficient (as at calls mi_free_small internally).
 mi_decl_export void mi_free_size(void* p, size_t size) mi_attr_noexcept;
 
 // `mi_free_small` is for special applications like language runtimes.
-// it should only be used to free objects from `mi_*alloc_small` and is potentially a tiny bit faster than `mi_free`
-mi_decl_export void mi_free_small(void* p) mi_attr_noexcept;
-
-// As `mi_free_small` but `p` should not be a NULL pointer.
-mi_decl_export void mi_free_small_nonnull(void* p) mi_attr_noexcept;
-
-mi_decl_export void mi_free_size_aligned(void* p, size_t size, size_t alignment) mi_attr_noexcept;
-mi_decl_export void mi_free_aligned(void* p, size_t alignment)                   mi_attr_noexcept;
-
-// Checked free: always checks the pointer is valid before free-ing (and otherwise ignores the pointer)
-mi_decl_export bool mi_cfree(void* p) mi_attr_noexcept;
-
+// it should only be used to free objects from `mi_(heap_)(m|z)alloc_small` and is potentially a tiny bit faster than `mi_free`
+mi_decl_export void mi_free_small(void* p) mi_attr_noexcept;  
 
 // -------------------------------------------------------------------------------------
 // Aligned allocation
@@ -202,6 +202,107 @@ typedef void (mi_cdecl mi_error_fun)(int err, void* arg);
 mi_decl_export void mi_register_error(mi_error_fun* fun, void* arg);
 
 mi_decl_export void mi_collect(bool force)      mi_attr_noexcept;
+
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a).
+// Tell mimalloc this thread is idle: it collects this thread's pending frees, discards the
+// free blocks inside its still-used pages (`purge_holes`), and hands the arena purge to the
+// background scavenger. Safe on any thread; a no-op on a thread that never allocated.
+mi_decl_export void mi_on_thread_idle(void)     mi_attr_noexcept;
+// Declare that this thread will not allocate or free until `mi_on_thread_idle_end`, so the
+// scavenger can do the idle work above while this thread blocks. Returns `false` when nothing
+// was handed off, and then `mi_on_thread_idle_end` must NOT be called.
+mi_decl_export bool mi_on_thread_idle_start(void) mi_attr_noexcept;
+// The other half of `mi_on_thread_idle_start`: take the theaps back before allocating again.
+mi_decl_export void mi_on_thread_idle_end(void) mi_attr_noexcept;
+
+// #366: process-wide eager purge from any thread (docs/purge-all-implementation.md §4).
+// Returns as much memory as the allocator's invariants allow across ALL threads' heaps --
+// arenas, abandoned pages, the caller's own pages and holes, and (in a build with
+// `MI_OWNER_GATE=1`, or for threads parked in `mi_on_thread_idle_start`) every other
+// registered thread's pages and holes -- and reports exactly what it could not reach.
+typedef enum mi_purge_flags_e {
+  MI_PURGE_FORCE = 1,   // ignore purge_delay / hole-purge pacing; a claimed sweep runs to completion (ignores park_reclaim)
+  // After the walk (phase F, docs/arena-reclaim.md): give back allocator-owned arenas
+  // of every sub-process that are COMPLETELY free. Arenas created through the public
+  // reserve/manage APIs are retained, including non-exclusive arenas and those whose
+  // caller requested an arena ID; there is no public unpin operation. The release includes
+  // an allocator-owned arena's metadata. It needs every thread of the
+  // sub-process OUT of the allocator at the same instant: a parked thread is claimable (a
+  // MI_OWNER_GATE build parks every thread outside the allocator; otherwise
+  // `mi_on_thread_idle_start` is the park), a thread inside a call is not, and its sub-process
+  // is then reported in `subprocs_pending` with nothing released. `wait_ms` also bounds this
+  // phase's own retry for that, in the sense above.
+  MI_PURGE_RECLAIM = 2,
+} mi_purge_flags_t;
+
+typedef struct mi_purge_all_report_s {
+  size_t arena_bytes;        // returned to the OS by the arena passes
+  size_t hole_bytes;         // returned by hole purging (every swept theap + abandoned pages)
+  size_t theaps_swept;       // tlds claimed and swept by this call (the caller included)
+  size_t theaps_pending;     // registered tlds not reached within `wait_ms`
+  size_t theaps_orphaned;    // pre-fork tlds of vanished threads, never touched
+  bool   gated;              // built with MI_OWNER_GATE (configuration, not completion)
+  bool   complete;           // theaps_pending == 0 && theaps_orphaned == 0
+  size_t arenas_reclaimed;   // phase F: arenas released to the OS (their metadata included)
+  size_t arena_reclaim_bytes;// phase F: the reservation bytes those arenas held
+  size_t arenas_kept;        // phase F: completely free arenas retained (e.g. public reserve/manage APIs; see docs/arena-reclaim.md)
+  size_t subprocs_pending;   // phase F: sub-processes whose threads could not all be claimed (nothing released there)
+  bool   reclaimed;          // phase F: the flag was set and nothing blocked a pass (no pending sub-process, arena layer free)
+} mi_purge_all_report_t;
+
+#define MI_PURGE_OK       0   // every registered thread was reached
+#define MI_PURGE_PARTIAL  1   // some owners pending (see the report); everything reachable was purged
+#define MI_PURGE_BUSY     2   // another purge is in flight, or this is a re-entrant call: nothing was done
+
+// `wait_ms` bounds owner-acquisition waiting ONLY -- not a claimed thread's sweep and not its
+// purge syscalls. `report` may be NULL; the status is the return value either way.
+mi_decl_export int  mi_purge_all_ex(mi_purge_flags_t flags, size_t wait_ms, mi_purge_all_report_t* report) mi_attr_noexcept;
+// == mi_purge_all_ex(force ? MI_PURGE_FORCE : 0, 100, NULL)
+mi_decl_export void mi_purge_all(bool force) mi_attr_noexcept;
+// Stop the background scavenger thread (it restarts on demand; see `mi_option_scavenger`).
+mi_decl_export void mi_scavenger_stop(void)     mi_attr_noexcept;
+
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b).
+// How much hole punching actually reclaims (process wide, monotonic except for the
+// gauges marked below). These are not part of `mi_stats_t`: hole purging also covers
+// pages that no heap owns, and `mi_stats_t` cannot grow (it is embedded in a theap,
+// which is at the meta-allocator's 8KB block limit).
+typedef struct mi_purge_holes_stats_s {
+  size_t purged_bytes;        // bytes of free blocks that are discarded right now
+  size_t purged_blocks;       // free blocks held off the free lists right now
+  size_t purged_bytes_total;  // bytes ever discarded
+  size_t discard_calls;       // discard syscalls (madvise/MEM_RESET)
+  size_t reuse_calls;         // reuse syscalls made when handing a hole back
+  size_t pages_freed;         // pages the sweep found completely free and gave back to the arena
+  // What hole punching cannot reach: the pages the sweep found ineligible (a huge page, a
+  // large page whose OS pages do not fit the bitmap, pinned memory, a custom-commit arena).
+  // Gauges over the last idle sweep (`mi_on_thread_idle`), which resets them.
+  size_t ineligible_pages;
+  size_t ineligible_bytes;      // total size of those pages
+  size_t ineligible_free_bytes; // the free (but not discardable) blocks inside them
+  // The unformed tail: the blocks of a page that were never handed out (`capacity < reserved`).
+  // Carved from a recycled arena slice, that memory is already resident, so the sweep discards
+  // it as well; `mi_page_extend_free` hands it back before it formats a block in it.
+  size_t unformed_bytes;        // bytes of unformed tail discarded right now
+  size_t unformed_bytes_total;  // bytes of unformed tail ever discarded
+  size_t unformed_discard_calls;
+  size_t unformed_reuse_calls;  // reuse syscalls made when a page extends back into its tail
+  // What the sweep costs. A page in which nothing was allocated or freed since the last sweep is
+  // skipped without its free list being walked at all (see `_mi_page_purge_holes`).
+  size_t pages_skipped;         // pages skipped that way (monotonic)
+  size_t blocks_visited;        // free-list blocks the sweep did walk (monotonic): what the skip avoids
+  size_t full_sweeps;           // sweeps that walked every page anyway (`purge_holes_full_every`)
+} mi_purge_holes_stats_t;
+
+mi_decl_export void mi_purge_holes_stats_get(mi_purge_holes_stats_t* stats) mi_attr_noexcept;
+
+// Print, per size class, what hole punching leaves behind: the free bytes that share an OS
+// page with a live block and therefore cannot be discarded, and how few live blocks pin each
+// such OS page. Read-only (it purges nothing, and mutates no free list). Like the idle sweep
+// it only covers what the calling thread may safely read: its own theaps, plus the abandoned
+// pages of the heaps behind them. Call it right after a sweep.
+mi_decl_export void mi_purge_holes_report(void) mi_attr_noexcept;
+
 mi_decl_export int  mi_version(void);
 mi_decl_export void mi_options_print(void)      mi_attr_noexcept;
 mi_decl_export void mi_process_info_print(void) mi_attr_noexcept;
@@ -246,11 +347,9 @@ struct mi_heap_s;
 typedef struct mi_heap_s mi_heap_t;
 
 mi_decl_nodiscard mi_decl_export mi_heap_t* mi_heap_new(void);
-
 mi_decl_export void mi_heap_delete(mi_heap_t* heap);            // move live blocks to the main heap
 mi_decl_export void mi_heap_destroy(mi_heap_t* heap);           // free all live blocks
 mi_decl_export void mi_heap_set_numa_affinity(mi_heap_t* heap, int numa_node);
-mi_decl_export void mi_heap_set_debug_fill_preserve(mi_heap_t* heap, size_t preserve); // in debug mode, do not fill the first `preserve` bytes of blocks on allocation or free
 mi_decl_export void mi_heap_collect(mi_heap_t* heap, bool force);
 
 mi_decl_nodiscard mi_decl_export mi_heap_t* mi_heap_main(void);
@@ -323,9 +422,42 @@ typedef struct mi_heap_area_s {
   void*  reserved1;   // internal
 } mi_heap_area_t;
 
+// Do not extend this signature to carry per-block debug metadata.
+//
+// #128 D4 evaluated upstream's `dev-debug` branch (`120af372a`, `aa47541ee`), whose
+// block record is `block, size, usable_size, allocated_size, valid, source` and which
+// widens exactly this typedef to deliver it. DECLINED: this is a public exported type,
+// so changing it is an ABI break for every existing caller of mi_heap_visit_blocks --
+// including our own Rust crate. Its source info is also padding-resident, so it needs
+// MI_PADDING, is only accurate in debug builds, and inflates every block in the heap.
+//
+// The schema itself was worth reading and is retained where it belongs: our pprof output
+// already carries size and allocation site per sample without touching this API, because
+// the profiler samples at the allocation hook rather than reconstructing state by walking
+// the heap afterwards. `mi_heap_print_json` from that branch remains a reasonable
+// reference for output shape only. Background reading; no code to take.
 typedef bool (mi_cdecl mi_block_visit_fun)(const mi_heap_t* heap, const mi_heap_area_t* area, void* block, size_t block_size, void* arg);
 
-// Heap visitors assume no concurrent heap access (except thread exit).
+// THREAD SAFETY (#78): these are NOT safe to call while other threads are freeing into
+// `heap`. The implementation says so only in an internal comment -- `_mi_heap_visit_blocks`
+// in src/arena.c reads `heap->os_abandoned_pages` under `os_abandoned_pages_lock`, then
+// walks the `page->next` chain with the lock RELEASED, above the comment "technically we
+// don't need the initial lock as we assume we are the only thread running in this
+// subproc".
+//
+// Under that assumption the unlocked walk is correct. But nothing in this header said so,
+// and nothing enforces it: a caller who visits a heap while another thread performs the
+// last `mi_free` into one of its OS-allocated abandoned pages can have that page unlinked
+// and unmapped between the `next` read and its use.
+//
+// The #78 inventory listed this as an outright use-after-free "in code we ship". That
+// overstates it -- it is reachable only by violating a precondition the implementation
+// does hold, which upstream simply never wrote down here. Documented rather than locked:
+// taking the lock across the whole walk would serialise visiting against every free on
+// the heap, and the callers that matter (heap teardown, our profiler's snapshot) do
+// satisfy the precondition.
+//
+// If you need to visit a live heap concurrently, that is not supported today.
 mi_decl_export bool   mi_heap_visit_blocks(mi_heap_t* heap, bool visit_blocks, mi_block_visit_fun* visitor, void* arg);
 mi_decl_export bool   mi_heap_visit_abandoned_blocks(mi_heap_t* heap, bool visit_blocks, mi_block_visit_fun* visitor, void* arg);
 
@@ -345,12 +477,28 @@ mi_decl_export bool   mi_manage_os_memory(void* start, size_t size, bool is_comm
 
 mi_decl_export void   mi_debug_show_arenas(void) mi_attr_noexcept;
 mi_decl_export void   mi_arenas_print(void) mi_attr_noexcept;
-mi_decl_export void   mi_arenas_purge(void) mi_attr_noexcept;
+
+// Write a binary heap snapshot to `fd` for offline analysis (see tools/mi-heapview.c and
+// examples/heap-snapshot/). Returns 0 on success, -1 on write error. Covers the arenas and
+// heaps of every sub-process, holding the sub-process registry lock for the whole write: a
+// call from inside a gated allocator operation (a callback) holds up a concurrent
+// mi_purge_all_ex until that purge's deadline. Bun parity (#338): format version 1 is
+// byte-identical to oven-sh/mimalloc's.
+// #414: compiled in only with MI_DIAGNOSTICS=1 (CMake -DMI_DIAGNOSTICS=ON, cargo feature
+// `diagnostics`; default OFF). Without it both entry points link and return -1, and
+// `mi_option_snapshot_on_exit` below still exists but has nothing to run.
+#define MI_SNAPSHOT_BLOCKS  0x01    // include per-block free bitmaps for pages owned by the calling thread
+mi_decl_export int    mi_heap_snapshot(int fd, unsigned flags) mi_attr_noexcept;
+mi_decl_export int    mi_heap_snapshot_to_file(const char* path, unsigned flags) mi_attr_noexcept;
 mi_decl_export size_t mi_arena_min_alignment(void);
 mi_decl_export size_t mi_arena_min_size(void);
-mi_decl_export size_t mi_arena_max_object_size(void);
 
 typedef void* mi_arena_id_t;
+// A public reserve/manage call pins its arena against MI_PURGE_RECLAIM for the process
+// lifetime, whether or not arena_id is requested and whether or not it is exclusive.
+// In particular, a returned mi_arena_id_t remains valid after reclaim; there is no
+// public API to release the ID or unpin the arena. Reclaim only releases arenas
+// reserved internally by the allocator.
 mi_decl_export void*  mi_arena_area(mi_arena_id_t arena_id, size_t* size);
 mi_decl_export int    mi_reserve_huge_os_pages_at_ex(size_t pages, int numa_node, size_t timeout_msecs, bool exclusive, mi_arena_id_t* arena_id) mi_attr_noexcept;
 mi_decl_export int    mi_reserve_os_memory_ex(size_t size, bool commit, bool allow_large, bool exclusive, mi_arena_id_t* arena_id) mi_attr_noexcept;
@@ -407,6 +555,27 @@ mi_decl_nodiscard mi_decl_export                  void* mi_theap_realloc(mi_thea
 mi_decl_nodiscard mi_decl_export                  void* mi_theap_rezalloc(mi_theap_t* theap, void* p, size_t newsize)             mi_attr_noexcept mi_attr_alloc_size(3);
 
 // ------------------------------------------------------
+// Fast constant size allocations.
+// ------------------------------------------------------
+
+// Maybe unused: public inline API for applications; the library itself never calls these.
+MI_DECL_MAYBE_UNUSED static inline mi_decl_restrict void* mi_malloc_csize(size_t size) mi_attr_noexcept {
+  if (size <= MI_SMALL_SIZE_MAX) { return mi_malloc_small(size); } else { return mi_malloc(size); }
+}
+MI_DECL_MAYBE_UNUSED static inline mi_decl_restrict void* mi_zalloc_csize(size_t size) mi_attr_noexcept {
+  if (size <= MI_SMALL_SIZE_MAX) { return mi_zalloc_small(size); } else { return mi_zalloc(size); }
+}
+MI_DECL_MAYBE_UNUSED static inline mi_decl_restrict void* mi_theap_malloc_csize(mi_theap_t* theap, size_t size) mi_attr_noexcept {
+  if (size <= MI_SMALL_SIZE_MAX) { return mi_theap_malloc_small(theap,size); } else { return mi_theap_malloc(theap,size); }
+}
+MI_DECL_MAYBE_UNUSED static inline mi_decl_restrict void* mi_theap_zalloc_csize(mi_theap_t* theap, size_t size) mi_attr_noexcept {
+  if (size <= MI_SMALL_SIZE_MAX) { return mi_theap_zalloc_small(theap,size); } else { return mi_theap_malloc(theap,size); }
+}
+MI_DECL_MAYBE_UNUSED static inline void mi_free_csize(void* p, size_t size) mi_attr_noexcept {
+  if (size <= MI_SMALL_SIZE_MAX) { mi_free_small(p); } else { mi_free(p); }
+}
+
+// ------------------------------------------------------
 // Experimental
 // ------------------------------------------------------
 
@@ -430,16 +599,6 @@ mi_decl_export bool  mi_manage_memory(void* start, size_t size, bool is_committe
 
 // unsafe: assumes the page belonging to `p` is only accessed by the calling thread.
 mi_decl_export bool mi_unsafe_heap_page_is_under_utilized(mi_heap_t* heap, void* p, size_t perc_threshold) mi_attr_noexcept;
-
-// Owner-thread only: abandon pages and delete the theap (not its heap or live blocks).
-mi_decl_export void mi_theap_delete(mi_theap_t* theap) mi_attr_noexcept;
-
-// Abandon all theap pages, preserving live blocks and the theap for reuse. The owner must be the current thread or quiescent outside mimalloc (excluding concurrent heap/theap deletion).
-mi_decl_export void mi_theap_quiescent_abandon(mi_theap_t* theap) mi_attr_noexcept;
-
-// For runtime's: return the current owner thread-id of the page containing an allocation.
-mi_decl_nodiscard mi_decl_export size_t mi_thread_id_of(const void* p) mi_attr_noexcept;
-
 
 // ------------------------------------------------------
 // Deprecated
@@ -471,7 +630,7 @@ typedef enum mi_option_e {
   mi_option_show_stats,                 // print statistics on termination
   mi_option_verbose,                    // print verbose messages
   // advanced options
-  mi_option_deprecated_eager_commit,
+  mi_option_deprecated_eager_commit,    
   mi_option_arena_eager_commit,         // eager commit arenas? Use 2 to enable just on overcommit systems (=2)
   mi_option_purge_decommits,            // should a memory purge decommit? (=1). Set to 0 to use memory reset on a purge (instead of decommit)
   mi_option_allow_large_os_pages,       // allow use of large (2 or 4 MiB) OS pages, implies eager commit.
@@ -482,7 +641,7 @@ typedef enum mi_option_e {
   mi_option_deprecated_page_reset,
   mi_option_deprecated_abandoned_page_purge,
   mi_option_deprecated_segment_reset,
-  mi_option_deprecated_eager_commit_delay,
+  mi_option_deprecated_eager_commit_delay, 
   mi_option_purge_delay,                // memory purging is delayed by N milli seconds; use 0 for immediate purging or -1 for no purging at all. (=10)
   mi_option_use_numa_nodes,             // 0 = use all available numa nodes, otherwise use at most N nodes.
   mi_option_disallow_os_alloc,          // 1 = do not use OS memory for allocation (but only programmatically reserved arenas)
@@ -492,44 +651,58 @@ typedef enum mi_option_e {
   mi_option_deprecated_max_segment_reclaim,  // max. percentage of the abandoned segments can be reclaimed per try (=10%)
   mi_option_destroy_on_exit,            // if set, release all memory on exit; sometimes used for dynamic unloading but can be unsafe
   mi_option_arena_reserve,              // initial memory size for arena reservation (= 1 GiB on 64-bit) (internally, this value is in KiB; use `mi_option_get_size`)
-  mi_option_arena_purge_mult,           // multiplier for `purge_delay` for the purging delay for arenas (=10)
+  mi_option_arena_purge_mult,           // multiplier for `purge_delay` for the purging delay for arenas (=4, #486)
   mi_option_deprecated_purge_extend_delay,
   mi_option_disallow_arena_alloc,       // 1 = do not use arena's for allocation (except if using specific arena id's)
   mi_option_retry_on_oom,               // retry on out-of-memory for N milli seconds (=400), set to 0 to disable retries. (only on windows)
   mi_option_deprecated_visit_abandoned, // allow visiting theap blocks from abandoned threads (=0)
   mi_option_guarded_min,                // only used when building with MI_GUARDED: minimal rounded object size for guarded objects (=0)
   mi_option_guarded_max,                // only used when building with MI_GUARDED: maximal rounded object size for guarded objects (=0)
-  mi_option_unsafe_guarded_precise,     // disregard minimal alignment requirement to always place guarded blocks exactly in front of a guard page (=0)
-  mi_option_guarded_sample_rate,        // guard an object in the min/max range about every N requested bytes (=0)
+  mi_option_guarded_precise,            // disregard minimal alignment requirement to always place guarded blocks exactly in front of a guard page (=0)
+  mi_option_guarded_sample_rate,        // 1 out of N allocations in the min/max range will be guarded (=1000)
   mi_option_guarded_sample_seed,        // can be set to allow for a (more) deterministic re-execution when a guard page is triggered (=0)
   mi_option_generic_collect,            // collect theaps every N (=10000) generic allocation calls
-  mi_option_page_reclaim_on_free,       // heap-creation default for reclaim on free: -1 disallow, 0 originating theap only (default), 1 allow across theaps
+  mi_option_page_reclaim_on_free,       // reclaim abandoned pages on a free (=0). -1 disallowr always, 0 allows if the page originated from the current theap, 1 allow always
   mi_option_page_full_retain,           // retain N full (small) pages per size class (=2)
   mi_option_page_max_candidates,        // max candidate pages to consider for allocation (=4)
   mi_option_max_vabits,                 // max user space virtual address bits to consider (=48)
   mi_option_pagemap_commit,             // commit the full pagemap (to always catch invalid pointer uses) (=0)
   mi_option_page_commit_on_demand,      // commit page memory on-demand
   mi_option_page_max_reclaim,           // don't reclaim pages of the same originating theap if we already own N pages (in that size class) (=-1 (unlimited))
-  mi_option_page_cross_thread_max_reclaim, // don't reclaim pages across threads if we already own N pages (in that size class) (=32)
+  mi_option_page_cross_thread_max_reclaim, // don't reclaim pages across threads if we already own N pages (in that size class) (=16)
   mi_option_allow_thp,                  // allow transparent huge pages? (=1) (on Android =0 by default). Set to 0 to disable THP for the process.
-  mi_option_arena_purge_min_size,       // set minimal purge size (in KiB) (=0). By default set to either 64 or 2048 if THP is enabled.
-  mi_option_arena_max_object_size,      // set maximal object size that can be allocated in an arena (in KiB) (=2GiB on 64-bit).
-  mi_option_arena_is_numa_local,        // experimental: associate local numa node with an initial arena allocation
-  mi_option_stats_merge_on_collect,     // on each theap collection, the theap stats are merged automatically with the parent heap
-  mi_option_profile_alloc_interval,     // number of allocated bytes between automatic snapshots of the heap profiler (=1GiB)
-  mi_option_profile_inuse_interval,     // number of in-use bytes grown between automatic snapshots of the heap profiler (=0, disabled)
-  mi_option_profile_time_interval,      // number of seconds between automatic snapshots of the  heap profiler (=0, disabled)
-  mi_option_profile_sample_rate,        // sample rate (in bytes) for heap profiler (=512 KiB)
-  mi_option_stats_merge_threshold,      // on a page stats update, merge theap stats into the parent heap if N bytes were freed/allocated; 0 disables (=4 MiB)
-  mi_option_arena_purge_immediate_size, // ranges above this size are purged immediately
+  mi_option_minimal_purge_size,         // set minimal purge size (in KiB) (=0). By default set to either 64 or 2048 if THP is enabled.
+  mi_option_arena_max_object_size,      // set maximal object size that can be allocated in an arena (in KiB) (=2GiB on 64-bit). 
+  mi_option_arena_is_numa_local,        // experimental
+  mi_option_prof,                       // enable the allocation sampling profiler at process start (MIMALLOC_PROF) (=0)
+  mi_option_prof_sample_rate,           // compat alias for the average byte interval between samples (=524288)
+  mi_option_prof_bt_max,                // max captured stack depth for the profiler (=32)
+  mi_option_prof_accum,                 // keep cumulative (alloc_*) profiler counters until mi_prof_reset (=0)
+  mi_option_prof_seed,                  // profiler sampling PRNG seed; 0 = nondeterministic (=0)
+  mi_option_prof_max_bytes,             // budget (in bytes) for profiler-internal arena memory; 0 = unbudgeted (=0)
+  mi_option_memory_events,              // enable opt-in allocation-change accounting/callbacks (MIMALLOC_MEMORY_EVENTS) (=0)
+  mi_option_purge_zeroes,               // zero-tracking (=0, #67/#337): after a decommit-purge that the OS documents as zero-filling, forget the slices were dirty so the next
+                                        // mi_zalloc skips its memset and untouched pages never become resident again. Linux + macOS; Windows never claims zero.
+                                        // Not to be confused with `purge_holes_eager_zero` below, the opposite knob (it zeroes MORE, for testing).
+  mi_option_scavenger,                  // run a background thread that purges scheduled arena memory (=1). imported from oven-sh/mimalloc @ 942b8342, MIT (#272)
+  // imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b). Appended
+  // after `scavenger`, NOT at Bun's slot numbers 50-53: slots 47+ diverged long ago (#264).
+  mi_option_purge_holes,                // discard the memory of free blocks inside still-used pages, on `mi_on_thread_idle` (=1)
+  mi_option_purge_holes_eager_zero,     // zero a range before discarding it, so a mis-scoped discard corrupts visibly (=0; forced on in debug builds). NOT zero-tracking -- see mi_option_purge_zeroes
+  mi_option_purge_holes_min_interval,   // do not sweep one thread's heaps more often than every N milli-seconds (=100)
+  mi_option_purge_holes_full_every,     // every N'th sweep of a thread walks every page, ignoring the per-page skip check (=64); 0 disables
+  mi_option_snapshot_on_exit,           // write a heap snapshot on process exit (=0). 1=on, 2=on with per-block freemaps. Path from MIMALLOC_SNAPSHOT_PATH or "mimalloc-snapshot.<pid>.bin". Bun parity (#338)
+  mi_option_page_reserve,               // at thread exit, keep an empty large page for the next thread of the heap instead of freeing it (=1); released after MI_PAGE_RESERVE_RELEASE_MULT (=10) purge delays. 0 = free it (upstream) (#493)
+  mi_option_resident_first,             // claim arena slices that are free but still resident (queued for purge) before any other free slices (=1). 0 = the plain search only (#493)
+  mi_option_large_span,                 // size a new large page (blocks of ~84-512 KiB) from its size class's demand on the thread: compact first, growing to 4 MiB (=1). 0 = always 4 MiB (upstream) (#532)
+  mi_option_large_span_max,             // the largest span (KiB) a demand-grown large page grows to (=1024: 1 MiB, two blocks of every large bin). 0 = 4 MiB (the #532 policy); a page always holds at least two blocks (#575)
   _mi_option_last,
   // legacy option names
   mi_option_large_os_pages = mi_option_allow_large_os_pages,
   mi_option_eager_region_commit = mi_option_arena_eager_commit,
   mi_option_reset_decommits = mi_option_purge_decommits,
   mi_option_reset_delay = mi_option_purge_delay,
-  mi_option_limit_os_alloc = mi_option_disallow_os_alloc,
-  mi_option_minimal_purge_size = mi_option_arena_purge_min_size
+  mi_option_limit_os_alloc = mi_option_disallow_os_alloc
 } mi_option_t;
 
 
@@ -552,6 +725,8 @@ mi_decl_export void mi_option_set_default(mi_option_t option, long value);
 // note: we use `mi_cfree` as "checked free" and it checks if the pointer is in our theap before free-ing.
 // -------------------------------------------------------------------------------------------------------
 
+mi_decl_export void  mi_cfree(void* p) mi_attr_noexcept;
+mi_decl_export void* mi__expand(void* p, size_t newsize) mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export size_t mi_malloc_size(const void* p)        mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export size_t mi_malloc_good_size(size_t size)     mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export size_t mi_malloc_usable_size(const void *p) mi_attr_noexcept;
@@ -560,33 +735,24 @@ mi_decl_export int mi_posix_memalign(void** p, size_t alignment, size_t size); /
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_memalign(size_t alignment, size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(2) mi_attr_alloc_align(1);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_valloc(size_t size)  mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(1);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_pvalloc(size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(1);
+mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_aligned_alloc(size_t alignment, size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(2) mi_attr_alloc_align(1);
 
 mi_decl_nodiscard mi_decl_export void* mi_reallocarray(void* p, size_t count, size_t size) mi_attr_noexcept mi_attr_alloc_size2(2,3);
 mi_decl_nodiscard mi_decl_export int   mi_reallocarr(void* ptrp, size_t count, size_t size) mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export void* mi_aligned_recalloc(void* p, size_t newcount, size_t size, size_t alignment) mi_attr_noexcept;
 mi_decl_nodiscard mi_decl_export void* mi_aligned_offset_recalloc(void* p, size_t newcount, size_t size, size_t alignment, size_t offset) mi_attr_noexcept;
 
-// C11
-mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_aligned_alloc(size_t alignment, size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(2) mi_attr_alloc_align(1);
+mi_decl_export void mi_free_size_aligned(void* p, size_t size, size_t alignment) mi_attr_noexcept;
+mi_decl_export void mi_free_aligned(void* p, size_t alignment)                   mi_attr_noexcept;
+mi_decl_export int  mi_dupenv_s(char** buf, size_t* size, const char* name)      mi_attr_noexcept;
 
-// C23
-mi_decl_export void  mi_free_aligned_sized( void* p, size_t alignment, size_t size ) mi_attr_noexcept;
-mi_decl_export void  mi_free_sized( void* p, size_t size ) mi_attr_noexcept;
+// wide characters
+mi_decl_export int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name)       mi_attr_noexcept;
+mi_decl_nodiscard mi_decl_export mi_decl_restrict wchar_t* mi_wcsdup(const wchar_t* s)  mi_attr_noexcept mi_attr_malloc;
+mi_decl_nodiscard mi_decl_export mi_decl_restrict unsigned char* mi_mbsdup(const unsigned char* s)  mi_attr_noexcept mi_attr_malloc;
 
-// MSVC
-mi_decl_export void* mi__expand(void* p, size_t newsize) mi_attr_noexcept;
-mi_decl_export int   mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept;
-mi_decl_export int   mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexcept;
-mi_decl_nodiscard mi_decl_export mi_decl_restrict wchar_t*       mi_wcsdup(const wchar_t* s) mi_attr_noexcept mi_attr_malloc;
-mi_decl_nodiscard mi_decl_export mi_decl_restrict unsigned char* mi_mbsdup(const unsigned char* s) mi_attr_noexcept mi_attr_malloc;
-
-// --------------------------------------------------------
-// C++ wrappers
-// The `mi_new` wrappers implement C++ semantics on out-of-memory
-// instead of directly returning `NULL`. (and call `std::get_new_handler`
-// and potentially raise a `std::bad_alloc` exception).
-// --------------------------------------------------------
-
+// The `mi_new` wrappers implement C++ semantics on out-of-memory instead of directly returning `NULL`.
+// (and call `std::get_new_handler` and potentially raise a `std::bad_alloc` exception).
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_new(size_t size)                   mi_attr_malloc mi_attr_alloc_size(1);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_new_aligned(size_t size, size_t alignment) mi_attr_malloc mi_attr_alloc_size(1) mi_attr_alloc_align(2);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_new_nothrow(size_t size)           mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(1);
@@ -598,73 +764,12 @@ mi_decl_nodiscard mi_decl_export void* mi_new_reallocn(void* p, size_t newcount,
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_heap_alloc_new(mi_heap_t* heap, size_t size)                 mi_attr_malloc mi_attr_alloc_size(2);
 mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_heap_alloc_new_n(mi_heap_t* heap, size_t count, size_t size) mi_attr_malloc mi_attr_alloc_size2(2, 3);
 
-mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_theap_alloc_new(mi_theap_t* theap, size_t size) mi_attr_malloc mi_attr_alloc_size(2);
-mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_theap_alloc_new_n(mi_theap_t* theap, size_t count, size_t size) mi_attr_malloc mi_attr_alloc_size2(2, 3);
-mi_decl_nodiscard mi_decl_export mi_decl_restrict void* mi_theap_alloc_new_nothrow(mi_theap_t* theap, size_t size) mi_attr_noexcept mi_attr_malloc mi_attr_alloc_size(2);
-
-
-// --------------------------------------------------------------------------
-// Inlined constant size allocations.
-// These are meant for runtime systems, or overrides where we need the best
-// performance for small, constant-size allocations.
-// These are only better than the regular functions if the size or alignment
-// are indeed constant at the call site.
-// --------------------------------------------------------------------------
-
-// Internal machine word size allocation. `wsize` is the allocation size in machine words (`sizeof(size_t)`)
-mi_decl_nodiscard mi_decl_restrict void* mi_wzalloc_small(size_t wsize) mi_attr_noexcept mi_attr_malloc;
-mi_decl_nodiscard mi_decl_restrict void* mi_wmalloc_small(size_t wsize) mi_attr_noexcept mi_attr_malloc;
-mi_decl_nodiscard mi_decl_restrict void* mi_theap_wmalloc_small(mi_theap_t* theap, size_t wsize) mi_attr_noexcept mi_attr_malloc;
-mi_decl_nodiscard mi_decl_restrict void* mi_theap_wzalloc_small(mi_theap_t* theap, size_t wsize) mi_attr_noexcept mi_attr_malloc;
-
-static inline size_t mi_wsize_from_size(size_t size) mi_attr_noexcept {
-  return (size + sizeof(size_t) - 1) / sizeof(size_t);
-}
-
-static inline mi_decl_restrict void* mi_malloc_csize(size_t size) mi_attr_noexcept {
-  if (size <= MI_SMALL_SIZE_MAX) { return mi_wmalloc_small(mi_wsize_from_size(size)); } else { return mi_malloc(size); }
-}
-static inline mi_decl_restrict void* mi_zalloc_csize(size_t size) mi_attr_noexcept {
-  if (size <= MI_SMALL_SIZE_MAX) { return mi_wzalloc_small(mi_wsize_from_size(size)); } else { return mi_zalloc(size); }
-}
-static inline mi_decl_restrict void* mi_theap_malloc_csize(mi_theap_t* theap, size_t size) mi_attr_noexcept {
-  assert(theap!=NULL);
-  if (size <= MI_SMALL_SIZE_MAX) { return mi_theap_wmalloc_small(theap,mi_wsize_from_size(size)); } else { return mi_theap_malloc(theap,size); }
-}
-static inline mi_decl_restrict void* mi_theap_zalloc_csize(mi_theap_t* theap, size_t size) mi_attr_noexcept {
-  assert(theap!=NULL);
-  if (size <= MI_SMALL_SIZE_MAX) { return mi_theap_wzalloc_small(theap,mi_wsize_from_size(size)); } else { return mi_theap_zalloc(theap,size); }
-}
-
-static inline void mi_free_csize(void* p, size_t size) mi_attr_noexcept {
-  if (size <= MI_SMALL_SIZE_MAX) { mi_free_small(p); } else { mi_free(p); }
-}
-static inline void mi_free_csize_nonnull(void* p, size_t size) mi_attr_noexcept {
-  assert(p!=NULL);
-  if (size <= MI_SMALL_SIZE_MAX) { mi_free_small_nonnull(p); } else { mi_free(p); }
-}
-static inline void mi_free_csize_aligned(void* p, size_t size, size_t aligned) mi_attr_noexcept {
-  if (aligned <= size && size <= MI_SMALL_SIZE_MAX) { mi_free_small(p); } else { mi_free(p); }
-}
-static inline void mi_free_csize_aligned_nonnull(void* p, size_t size, size_t aligned) mi_attr_noexcept {
-  assert(p!=NULL);
-  if (aligned <= size && size <= MI_SMALL_SIZE_MAX) { mi_free_small_nonnull(p); } else { mi_free(p); }
-}
-
-// As `mi_free_small` but `p` must be allocated on a page owned by the current thread (be very careful!)
-mi_decl_export void mi_free_small_local(void* p) mi_attr_noexcept;
-
-// As `mi_free_small_local` but `p` cannot be NULL as well.
-mi_decl_export void mi_free_small_local_nonnull(void* p) mi_attr_noexcept;
-
-
-// ------------------------------------------------------
-// C++ standard library allocator interface.
-// ------------------------------------------------------
-
 #ifdef __cplusplus
 }
 #endif
+
+#include "mimalloc/profile.h"
+#include "mimalloc/memory-events.h"
 
 // ---------------------------------------------------------------------------------------------
 // Implement the C++ std::allocator interface for use in STL containers.
@@ -692,8 +797,8 @@ template<class T> struct _mi_stl_allocator_common {
   using propagate_on_container_copy_assignment = std::true_type;
   using propagate_on_container_move_assignment = std::true_type;
   using propagate_on_container_swap            = std::true_type;
-  // no construct/destroy: std::allocator_traits provides them, and declaring them
-  // disables the memmove/memset/trivial-destroy fast paths of the STL containers
+  template <class U, class ...Args> void construct(U* p, Args&& ...args) { ::new(p) U(std::forward<Args>(args)...); }
+  template <class U> void destroy(U* p) mi_attr_noexcept { p->~U(); }
   #else
   void construct(pointer p, value_type const& val) { ::new(p) value_type(val); }
   void destroy(pointer p) { p->~value_type(); }

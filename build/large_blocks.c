@@ -3,7 +3,7 @@
  *
  * Containers (lists, dict entries and indices, the GC's mark stacks) grow by
  * reallocation. Through mimalloc every growth step of a big buffer copies it
- * into a fresh region, and with purging disabled the old regions stay resident:
+ * into a fresh region, and the freed old regions stay committed until a purge:
  * a 48 MB list peaked at 115 MB, a 2M-entry dict at 272 MB (106 MB with the
  * macOS allocator, which grows big blocks in place).
  *

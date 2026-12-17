@@ -8,6 +8,56 @@ terms of the MIT license. A copy of the license can be found in the file
 #ifndef MI_TYPES_H
 #define MI_TYPES_H
 
+// #414: EVERY observability subsystem is opt-in (owner decision 2026-09-19). The default
+// build -- including a consumer that compiles `src/static.c` directly with no CMake, e.g.
+// Bun's build -- is a plain fast allocator: profiler, memory-events, diagnostics, DHAT and
+// the owner gate are all compiled out, and the public API of each survives only as stubs.
+// Each fallback below matches its CMake `option(... OFF)` default; CMake keeps passing
+// -DMI_<X>=0/1 explicitly, which wins over these defaults since a command-line define is
+// not a re-definition. See README's C build section, and #415 for the follow-up that could
+// make memory-events free enough to default back on.
+//
+// #366: compile-time owner gate. When 1, every allocator operation takes the thread's own
+// `park_state` lock (the park protocol with its default inverted), so `mi_purge_all` can
+// sweep every registered thread. Off by default: the default build's fast path is byte-identical.
+#ifndef MI_OWNER_GATE
+#define MI_OWNER_GATE 0
+#endif
+
+// #267/#414: allocation sampling profiler (src/profile*.c). When 0 the sampling hooks, the
+// per-page record fields and the profiler's per-theap state all compile away; the public
+// `mi_prof_*` API survives as stubs (see the `#else` block at the end of src/profile.c).
+#ifndef MI_PPROF
+#define MI_PPROF 0
+#endif
+
+// #20/#414: allocation-change accounting and callbacks (src/memory-events.c). When 0 the
+// per-allocation hook sites compile away entirely and the public `mi_memory_*` API survives
+// as stubs. NOTE: DHAT dispatches through the memory-events slow paths, so the hook sites
+// are compiled in whenever `MI_MEMEVT || MI_DHAT` -- see include/mimalloc/internal.h.
+// The `mi_unwrapped_*` family is NOT part of this: it is a raw-OS allocation helper for
+// instrumentation callers, unrelated to tracking, and is real in every build.
+#ifndef MI_MEMEVT
+#define MI_MEMEVT 0
+#endif
+
+// #338/#269/#414: heap snapshot (src/heap-snapshot.c) and live-heap JSON dump
+// (src/heap-dump.c). When 0 both compile away and `mi_heap_snapshot`,
+// `mi_heap_snapshot_to_file`, `mi_heap_dump_json{,_ex}` and `mi_heap_get_seq` survive as
+// stubs. `mi_option_snapshot_on_exit` stays present in every build (Bun parity contract).
+#ifndef MI_DIAGNOSTICS
+#define MI_DIAGNOSTICS 0
+#endif
+
+// #371: compile-time switch for the exact DHAT v2 observer (src/dhat.c). When 0 the
+// per-allocation hook sites compile away entirely -- no call, no flag load -- and only the
+// public `mi_dhat_*` API survives, as stubs. Defaults to 0 to match CMake's `MI_DHAT=OFF`:
+// DHAT is opt-in (owner decision 2026-09-18), so a client -- or a build system that does
+// not set it, such as a direct `src/static.c` compile -- must define MI_DHAT=1 to get it.
+#ifndef MI_DHAT
+#define MI_DHAT 0
+#endif
+
 // --------------------------------------------------------------------------
 // This file contains the main type definitions for mimalloc:
 // mi_heap_t      : all data for a heap; usually there is just one main default heap.
@@ -22,19 +72,15 @@ terms of the MIT license. A copy of the license can be found in the file
 // mi_subproc_t   : all heaps belong to a sub-process (usually just the main one)
 // --------------------------------------------------------------------------
 
-#include "../mimalloc.h"
-#include "../mimalloc-stats.h"
-#include "../mimalloc-profile.h"
+
+#include <mimalloc-stats.h>
 #include <stddef.h>   // ptrdiff_t
 #include <stdint.h>   // uintptr_t, uint16_t, etc
 #include <stdbool.h>  // bool
 #include <limits.h>   // SIZE_MAX etc.
 #include <errno.h>    // error codes
-
-#include "decl.h"     // compiler dependent definitions
-#include "bits.h"     // size defines (MI_SIZE_SIZE etc), bit operations
+#include "bits.h"     // size defines (MI_INTPTR_SIZE etc), bit operations
 #include "atomic.h"   // _Atomic primitives
-#include "qsbr.h"     // quiescent state-based reclamation (qsbr) primitives (for runtime systems like CPython)
 
 // Minimal alignment necessary. On most platforms 16 bytes are needed
 // due to SSE registers for example. This must be at least `sizeof(void*)`
@@ -42,9 +88,6 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_MAX_ALIGN_SIZE  16   // sizeof(max_align_t)
 #endif
 
-#if MI_MAX_ALIGN_SIZE < MI_INTPTR_SIZE
-#error MI_MAX_ALIGN_SIZE must be at least MI_INTPTR_SIZE
-#endif
 
 // ------------------------------------------------------
 // Variants
@@ -57,27 +100,19 @@ terms of the MIT license. A copy of the license can be found in the file
 // #define MI_TRACK_VALGRIND 1
 // #define MI_TRACK_ASAN     1
 // #define MI_TRACK_ETW      1
-// #define MI_TRACK_CUSTOM   1
 
-// Define MI_STATS as 1 to maintain statistics; set it to 2 to have detailed statistics (but costs some performance).
-// #define MI_STATS 1
+// Define MI_STAT as 1 to maintain statistics; set it to 2 to have detailed statistics (but costs some performance).
+// #define MI_STAT 1
 
 // Define MI_SECURE to enable security mitigations
-// #define MI_SECURE 0  // no security mitigations
-// #define MI_SECURE 1  // + guard pages around metadata (and separated metadata), randomized arena/OS allocation addresses, abort on EFAULT (corrupted meta-data) (`-DMI_SECURE=MINIMAL`)
-// #define MI_SECURE 2  // + invalid-pointer check on free (checked lookup in page-map.h), clear free list `next` on allocation.
-// #define MI_SECURE 3  // + randomize relative allocation addresses within mimalloc pages
-// #define MI_SECURE 4  // + check buffer overflow (with padding), check double free, encode free lists (and detect corrupted free lists), decommit with mprotect (`-DMI_SECURE=ON`)
-// #define MI_SECURE 5  // + guard page at the end of each mimalloc page (expensive!), and byte-precise buffer overflow checks (`-DMI_SECURE=FULL`)
+// #define MI_SECURE 1  // guard pages around meta data, randomize arena allocation addresses (like ASLR), abort on detected meta data corruption
+// #define MI_SECURE 2  // randomize relative allocation addresses (within mimalloc pages)
+// #define MI_SECURE 3  // encode free lists (detect corrupted free list (buffer overflow), and invalid pointer free)
+// #define MI_SECURE 4  // checks for double free (may be more expensive) (`-DMI_SECURE=ON`)
+// #define MI_SECURE 5  // guard page at the end of each mimalloc page (expensive!) (`-DMI_SECURE_FULL=ON`)
 
 #if !defined(MI_SECURE)
 #define MI_SECURE 0
-#endif
-
-// Secure level 2 and higher always check for invalid pointers in `mi_free`
-#if MI_SECURE>=2 && !MI_FREE_IS_CHECKED
-#undef  MI_FREE_IS_CHECKED
-#define MI_FREE_IS_CHECKED 1
 #endif
 
 // Define MI_DEBUG for assertion and invariant checking
@@ -92,18 +127,13 @@ terms of the MIT license. A copy of the license can be found in the file
 #endif
 #endif
 
-// Statistics (0=only essential, 1=detailed (fast, can be enabled always), 2=slightly more expensive tracking of precise requested bytes)
-#ifndef MI_STATS
+// Statistics (0=only essential, 1=normal, 2=more fine-grained (expensive) tracking)
+#ifndef MI_STAT
 #if (MI_DEBUG>0)
-#define MI_STATS 2
+#define MI_STAT 2
 #else
-#define MI_STATS 1
+#define MI_STAT 0
 #endif
-#endif
-
-// Enable profiling support (0=off, 1=fast, can be enabled always, 2=allow fine-grained sample rates(<64 KiB), a tad more expensive)
-#ifndef MI_PROFILE
-#define MI_PROFILE  1
 #endif
 
 // Enable guard pages behind objects of a certain size (set by the MIMALLOC_GUARDED_MIN/MAX/SAMPLE_RATE options)
@@ -111,48 +141,26 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_GUARDED  1
 #endif
 
-// For profiling or guarded pages we need to sample every once in a while. (0=no sampling, 1=fast, 2=allow fine grained sample rates(<64 KiB), a tad more expensive)
-#ifndef MI_SAMPLE
-#if MI_PROFILE>1 || MI_GUARDED>1
-  #define MI_SAMPLE 2
-#elif MI_PROFILE || MI_GUARDED
-  #define MI_SAMPLE 1
-#else
-  #define MI_SAMPLE 0
-#endif
-#endif
-
 // Reserve extra padding at the end of each block to be more resilient against theap block overflows.
-// The padding can detect heap-block overflow on free, and provides byte-precise `mi_usable_size`.
-#if !defined(MI_PADDING)
-#if (MI_SECURE>=4 || MI_DEBUG>=1 || (MI_TRACK_VALGRIND || MI_TRACK_ASAN || MI_TRACK_ETW))
+// The padding can detect buffer overflow on free.
+#if !defined(MI_PADDING) && (MI_SECURE>=3 || MI_DEBUG>=1 || (MI_TRACK_VALGRIND || MI_TRACK_ASAN || MI_TRACK_ETW))
 #define MI_PADDING  1
-#else
-#define MI_PADDING  0
-#endif
 #endif
 
-// Check for byte-precise buffer overflow?
-#if !defined(MI_PADDING_CHECK_BYTES) && MI_PADDING && (MI_SECURE>=5 || MI_DEBUG>=1)
-#define MI_PADDING_CHECK_BYTES 1
+// Check padding bytes; allows byte-precise buffer overflow detection
+#if !defined(MI_PADDING_CHECK) && MI_PADDING && (MI_SECURE>=3 || MI_DEBUG>=1)
+#define MI_PADDING_CHECK 1
 #endif
 
 
 // Encoded free lists allow detection of corrupted free lists
 // and can detect buffer overflows, modify after free, and double `free`s.
-#if (MI_SECURE>=4 || MI_DEBUG>=1)
+#if (MI_SECURE>=3 || MI_DEBUG>=1)
 #define MI_ENCODE_FREELIST  1
 #endif
 
-// Deprecated (double-free is now checked with padding)
-// #if (MI_ENCODE_FREELIST && (MI_SECURE>=4 || MI_DEBUG!=0))
-// #define MI_CHECK_DOUBLE_FREE  1
-// #endif
-
-#if MI_SECURE>=4 || MI_PADDING || (MI_FREE_IS_CHECKED && MI_FREE_USE_PAGEMAP)
-#define MI_PAGE_KEY_COUNT 2
-#else
-#define MI_PAGE_KEY_COUNT 1
+#if (MI_ENCODE_FREELIST && (MI_SECURE>=4 || MI_DEBUG!=0))
+#define MI_CHECK_DOUBLE_FREE  1
 #endif
 
 // Enable large pages for objects between 64KiB and 512KiB.
@@ -165,51 +173,38 @@ terms of the MIT license. A copy of the license can be found in the file
 // Place page meta info at the start of the page area or keep it separate?
 // Separate keeps the page info at the arena start (default) which is more secure
 // and reduces wasted space due to alignment and block sizes.
+// (but also reserves more memory up front (about 2MiB per GiB))
 #if !defined(MI_PAGE_META_IS_SEPARATED)
-#define MI_PAGE_META_IS_SEPARATED    1
-#endif
-
-// We can choose to page meta info aligned at the start of every MI_PAGE_META_ALIGNED_CHUNKS
-// This can be used to have a faster `mi_free(_small)` as we can avoid a page_map lookup.
-// This only works if valid pointers are passed to `mi_free` though. However, checked
-// free `mi_cfree` can still use the page map to validate pointers.
-#if !MI_FREE_IS_CHECKED && !MI_FREE_USE_PAGEMAP && !MI_CHERI
-#if MI_PAGE_META_IS_SEPARATED
-#define MI_PAGE_META_IS_ALIGNED         1
-#define MI_PAGE_META_ALIGNED_CHUNKS     MI_SIZE_SIZE
+#if MI_PAGE_MAP_FLAT
+#define MI_PAGE_META_IS_SEPARATED    0
 #else
-#warning "cannot optimize free with alignment since the page meta data is not separated"
+#define MI_PAGE_META_IS_SEPARATED    1
 #endif
 #endif
 
 // We can choose to only put page info of small pages at the start of the page area.
 // This can be used to have a slightly faster `mi_free_small` function for specialized
 // cases (like language runtime systems).
-#if !defined(MI_PAGE_META_SMALL_IS_ALIGNED)
-// guarded can put small allocations into big blocks in a medium page (which would make `mi_free_small` fail)
-// on CHERI we cannot derive the page from a (bounded) user pointer
-#if (defined(MI_OPT_FREE_SMALL) && MI_OPT_FREE_SMALL==0) || MI_SECURE || MI_GUARDED || MI_CHERI
-#define MI_PAGE_META_SMALL_IS_ALIGNED   0
-#elif (MI_OPT_FREE_SMALL || MI_PAGE_META_IS_ALIGNED)
-#define MI_PAGE_META_SMALL_IS_ALIGNED   1
-#else
-#define MI_PAGE_META_SMALL_IS_ALIGNED   0
-#endif
+#if MI_OPT_FREE_SMALL && !defined(MI_PAGE_META_ALIGNED_FREE_SMALL)
+#define MI_PAGE_META_ALIGNED_FREE_SMALL   1
+#elif !defined(MI_PAGE_META_ALIGNED_FREE_SMALL)
+#define MI_PAGE_META_ALIGNED_FREE_SMALL   0
 #endif
 
 // Configuration checks
 #if !MI_PAGE_META_IS_SEPARATED && MI_SECURE
-#error "Secure mode should use separated page infos"
+#error "secure mode should use separated page infos"
 #endif
-#if MI_PAGE_META_SMALL_IS_ALIGNED && (MI_SECURE || MI_GUARDED)
-#error "Secure or guarded mode cannot use MI_OPT_FREE_SMALL (MI_PAGE_META_SMALL_IS_ALIGNED)"
+#if MI_PAGE_META_ALIGNED_FREE_SMALL && MI_SECURE
+#error "secure mode cannot use MI_OPT_FREE_SMALL (MI_PAGE_META_ALIGNED_FREE_SMALL)"
 #endif
-#if (MI_PAGE_META_IS_ALIGNED || MI_PAGE_META_SMALL_IS_ALIGNED) && MI_CHERI
-#error "Cannot have aligned page meta with CHERI"
+#if MI_PAGE_META_IS_SEPARATED && MI_PAGE_MAP_FLAT
+#error "cannot have a flat page map with separated page infos"
 #endif
-#if MI_QSBR && MI_CHERI
-#error "QSBR cannot be used with CHERI (as delayed concurrent reads would have the wrong capability)"
+#if MI_DEBUG && NDEBUG
+#warning "mimalloc assertions enabled in a release build"
 #endif
+
 
 // --------------------------------------------------------------
 // Sizes of internal data-structures
@@ -220,9 +215,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #ifndef MI_ARENA_SLICE_SHIFT
   #ifdef  MI_SMALL_PAGE_SHIFT   // backward compatibility
   #define MI_ARENA_SLICE_SHIFT              MI_SMALL_PAGE_SHIFT
-  #elif MI_SECURE && MI_OS_PROBABLE_PAGE_SIZE >= 64*MI_KiB
-  #define MI_ARENA_SLICE_SHIFT              (18)                        // 256 KiB as 64 KiB guard pages can be at most 1/4 of a slice (issue #1166)
-  #elif MI_SECURE>=5 && MI_OS_PROBABLE_PAGE_SIZE >= 16*MI_KiB
+  #elif MI_SECURE>=5 && ((__APPLE__ && MI_ARCH_ARM64) || (defined(PAGE_SIZE) && PAGE_SIZE >= 16*MI_KiB))
   #define MI_ARENA_SLICE_SHIFT              (17)                        // 128 KiB to not waste too much due to 16 KiB guard pages
   #else
   #define MI_ARENA_SLICE_SHIFT              (13 + MI_SIZE_SHIFT)        // 64 KiB (32 KiB on 32-bit)
@@ -245,7 +238,6 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_BCHUNK_BITS                    (1 << MI_BCHUNK_BITS_SHIFT)         // sub-bitmaps in arena's are "bchunks" of 512 bits
 #define MI_ARENA_SLICE_SIZE               (MI_ZU(1) << MI_ARENA_SLICE_SHIFT)  // arena's allocate in slices of 64 KiB
 #define MI_ARENA_SLICE_ALIGN              (MI_ARENA_SLICE_SIZE)
-#define MI_ARENA_CHUNK_SIZE               (MI_BCHUNK_BITS * MI_ARENA_SLICE_SIZE)
 
 #define MI_ARENA_MIN_OBJ_SLICES           (1)
 #define MI_ARENA_MAX_CHUNK_OBJ_SLICES     (MI_BCHUNK_BITS)                    // 32 MiB (or 8 MiB on 32-bit)
@@ -270,35 +262,169 @@ terms of the MIT license. A copy of the license can be found in the file
 #define MI_BIN_COUNT (MI_BIN_FULL+1)
 
 // We never allocate more than PTRDIFF_MAX (see also <https://sourceware.org/ml/libc-announce/2019/msg00001.html>)
-#define MI_MAX_ALLOC_SIZE         PTRDIFF_MAX
+#define MI_MAX_ALLOC_SIZE        PTRDIFF_MAX
 
-// Minimal commit for a page on-demand commit
-#define MI_PAGE_MIN_COMMIT_SIZE   (16*MI_KiB) /* MI_ARENA_SLICE_SIZE */
+// Minimal commit for a page on-demand commit 
+#define MI_PAGE_MIN_COMMIT_SIZE  (16*MI_KiB) /* MI_ARENA_SLICE_SIZE */
 
-// In secure mode, a guard slice is reserved in front of the arena info and around the separated page meta data
-// of aligned areas and direct OS allocations (but not on WebAssembly as it cannot protect memory)
-#if MI_SECURE && !defined(__wasi__) && !defined(__EMSCRIPTEN__)
-#define MI_ARENA_GUARD_SLICES         1
-#else
-#define MI_ARENA_GUARD_SLICES         0
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b).
+// Hole purging: a bitmap of the OS pages inside a mimalloc page whose memory has been
+// discarded. It is indexed by OS page (not by block), so its size does not depend on the
+// size class: a page needs `ceil(block_area / os_page_size)` bits. There is no extra bit
+// for the page header -- in v3 `mi_page_t` lives out of line, in the arena's meta slices
+// (`src/arena.c`, `page_ma_offset`), so the block area starts at the slice start and is
+// therefore OS-page aligned; `mi_page_purge_base`'s `align_down` is what keeps the count
+// (and the bit -> address mapping) right if a future layout ever put it back in the page.
+// So 256 bits covers, on every OS page size we support:
+//   4 KiB  OS page: small (64 KiB) = 16 bits, medium (512 KiB) = 128, large (4 MiB) = 1024
+//   16 KiB OS page: small = 4, medium = 32, large = 256  (fits, exactly at the limit)
+//   64 KiB OS page: small = 1, medium = 8,  large = 64
+// -- i.e. every small and medium page, and a large page from a 16 KiB OS page up. A large
+// page on a 4 KiB OS page would need 1024 bits, so there one bit covers 16 KiB instead
+// (`mi_page_purge_unit`, #477). The unit is computed at runtime, never at compile time:
+// `_mi_os_page_size()` is not a constant.
+#define MI_PAGE_PURGE_BITS                (256)
+#define MI_PAGE_PURGE_WORDS               (MI_PAGE_PURGE_BITS / 64)
+
+// #483: a thread publishes up to this many retired (emptied) large pages; the scavenger discards
+// the memory of one that stays retired for MI_RETIRED_RELEASE_MULT purge delays.
+#ifndef MI_RETIRED_PAGE_SLOTS
+#define MI_RETIRED_PAGE_SLOTS             (16)
+#endif
+#ifndef MI_RETIRED_RELEASE_MULT
+#define MI_RETIRED_RELEASE_MULT           (10)
+#endif
+// #493: an empty large page that a thread leaves behind at its exit is reserved (abandoned into
+// the arena, blocks formed and resident) for the next thread of the heap instead of freed; one
+// that nobody reclaims for this many purge delays goes back to the arena. The same value as
+// MI_RETIRED_RELEASE_MULT on purpose: both answer "how long may an emptied large page stay
+// resident in case its size class is wanted again", and the two must not disagree, or an idle
+// process would keep its reserved pages longer (or shorter) than its retired ones.
+#ifndef MI_PAGE_RESERVE_RELEASE_MULT
+#define MI_PAGE_RESERVE_RELEASE_MULT      (10)
 #endif
 
-// Is the page meta data of direct OS allocated pages separated in front of the page area? (between guard slices in secure mode)
-// Otherwise it is placed at the start of the page area itself.
-#if MI_PAGE_META_IS_ALIGNED || (MI_PAGE_META_IS_SEPARATED && MI_ARENA_GUARD_SLICES > 0)
-#define MI_PAGE_META_OS_IS_SEPARATED  1
-#else
-#define MI_PAGE_META_OS_IS_SEPARATED  0
+// #491: the one bound on "freed memory that stays idle is back with the OS within N ms"
+// (`_mi_release_bound_ms`, src/page-holes.c): the slower of the two page releases above (a released
+// page is purged at once, #486) and the arena purge of freed memory (MI_ARENA_PURGE_PERIODS arena
+// periods, #481), plus MI_RELEASE_SLACK_MS for the scavenger to wake and run.
+// Tests poll up to it and perf-ab holds the release time to it (ci/release_ratchet.json).
+#ifndef MI_RELEASE_SLACK_MS
+#define MI_RELEASE_SLACK_MS               (300)
+#endif
+#define MI_ARENA_PURGE_PERIODS            (2)   // #481: a range is purged at the second deadline after its free
+
+// #486: freed arena memory stays resident for one to MI_ARENA_PURGE_PERIODS arena purge periods of
+// `arena_purge_mult` x `purge_delay` (400-800 ms by default) in case it is reused, then goes back
+// to the OS. Measured on perf-ab's bursty row (pauses of 300 ms): 1 (100-200 ms) refaulted every
+// burst (~120,000 minor faults), 4 about 1,300, with the same peak and release time.
+#ifndef MI_ARENA_PURGE_MULT_DEFAULT
+#define MI_ARENA_PURGE_MULT_DEFAULT       (4)
 #endif
 
-#if MI_PAGE_META_IS_ALIGNED
-#define MI_PAGE_META_ALIGNED_COUNT    (MI_PAGE_META_ALIGNED_CHUNKS * MI_BCHUNK_BITS)
-#define MI_PAGE_META_ALIGNMENT        (MI_PAGE_META_ALIGNED_COUNT * MI_ARENA_SLICE_SIZE)  // 256 MiB (32 MiB on 32-bit)
-#define MI_PAGE_META_ALIGNED_OFFSET   (MI_ARENA_GUARD_SLICES * MI_ARENA_SLICE_SIZE)       // offset of the page meta data in an aligned area
-#define MI_ARENA_ALIGNMENT            MI_PAGE_META_ALIGNMENT
-#else
-#define MI_ARENA_ALIGNMENT            MI_ARENA_SLICE_ALIGN
+// #506: ... but only a freed range of MORE than this many slices (a large or singleton page) gets
+// that long window. A range of at most this many (default: a small or medium page, 1 or 8 slices)
+// keeps the short one of one to two `purge_delay`s, as before #486: a server workload (larson:
+// 8-1000 B blocks freed by other threads) churns small pages through the arena, and holding each
+// one four times longer raised its peak RSS 10-30% over Bun's mimalloc, while #486's refaults were
+// all large ones (the bursty row). 0 gives every range the long window (the #486 behaviour).
+#ifndef MI_ARENA_RETAIN_SHORT_MAX_SLICES
+#define MI_ARENA_RETAIN_SHORT_MAX_SLICES  (MI_MEDIUM_PAGE_SIZE / MI_ARENA_SLICE_SIZE)
 #endif
+// #506: ... and so does the singleton page a growing realloc moved its block out of
+// (`_mi_realloc_free_old`): a Vec that doubles never asks for the size it outgrew, and holding
+// each outgrown buffer for the long window kept a growing buffer's peak at three times its size
+// instead of two (+10-18% peak RSS on perf-ab's larson rows, whose per-table log grows so). 0 gives
+// the outgrown buffer the long window (the #486 behaviour).
+#ifndef MI_REALLOC_RETAIN_SHORT
+#define MI_REALLOC_RETAIN_SHORT           (1)
+#endif
+
+// #493 (strategy 9): a new page first tries to claim free slices that are still resident (queued
+// for purge, see above) before the plain free-slice search, which knows nothing of residency and
+// would often fault in fresh or purged memory instead. At most this many queued runs long enough
+// for the page are tried per allocation: a failed try is a run that another thread, the purge, or
+// an earlier allocation took (a stale queue bit), and after a handful of those the queue is
+// mostly stale, so the plain search is the better bet. Keeps the extra cost per page small.
+#ifndef MI_RESIDENT_FIRST_MAX_TRIES
+#define MI_RESIDENT_FIRST_MAX_TRIES       (8)
+#endif
+
+// #517: resident-first (#493) is only tried for claims of at least this many slices (default 16
+// = 1 MiB with 64 KiB slices: large and singleton pages). A small or medium page taking the first
+// queued run that fits bypasses the size-binned chunk layout of the plain search, so other size
+// classes' reusable runs are consumed and those classes spill into fresh chunks: the memory gate
+// peak rose 58.2 -> 61-63.7 MB (#514). Measured: >=16 restores 58.3 MB; #501's short-lived-thread
+// win comes from 4 MiB large pages (64 slices), which stay covered.
+#ifndef MI_RESIDENT_FIRST_MIN_SLICES
+#define MI_RESIDENT_FIRST_MIN_SLICES      (16)
+#endif
+
+// #532: a large page (blocks of ~84-512 KiB) is sized from what its size class ("bin") demands on
+// the theap that creates it, not fixed at MI_LARGE_PAGE_SIZE (src/large-span.c). Every thread used
+// to hold one 4 MiB page per large bin it touched, 98-99% of it never formed (#529, E4): about
+// 44 MiB per worker whatever its live bytes. A bin's page starts at a compact span; the span grows
+// geometrically up to MI_LARGE_PAGE_SIZE while that theap keeps filling the bin's pages, and decays
+// again when it stops. The accounting is per theap and per bin, kept in slow paths only (page full,
+// page creation); no thread count and no clock go into it. Compile-time opt-out: MI_LARGE_SPAN=0;
+// run-time: `mi_option_large_span` (MIMALLOC_LARGE_SPAN=0). Both give every large page 4 MiB.
+#ifndef MI_LARGE_SPAN
+#define MI_LARGE_SPAN                     (MI_ENABLE_LARGE_PAGES)
+#endif
+// the span of a bin's page before the theap has shown any demand beyond one page: 16 slices is
+// 1 MiB with 64 KiB slices (= MI_RESIDENT_FIRST_MIN_SLICES, so resident-first still applies), which
+// two blocks of every large bin fit in (see MI_LARGE_SPAN_MIN_BLOCKS)
+#ifndef MI_LARGE_SPAN_COMPACT_SLICES
+#define MI_LARGE_SPAN_COMPACT_SLICES      (16)
+#endif
+// #575: the largest span a bin's page grows to (KiB; `mi_option_large_span_max`, MIMALLOC_LARGE_SPAN_MAX).
+// Every thread keeps one page per large bin it uses and each is resident in full once it has held its
+// blocks (a page carved over resident slices keeps the old tenant's bytes), so 4 MiB spans made a
+// thread that cycles 96-512 KiB blocks hold ~19 MiB for 1.3 MiB live (large-class/8: 154 MiB against
+// jemalloc's 61). 1 MiB keeps two blocks of every large bin; a bin that needs more blocks uses more
+// pages, and repurposing (MI_LARGE_REPURPOSE_PER_TICK) moves them between bins. 0 = MI_LARGE_PAGE_SIZE
+// (the #532 behaviour); `-DMI_LARGE_SPAN_MAX_KIB=0` builds that in.
+#ifndef MI_LARGE_SPAN_MAX_KIB
+#define MI_LARGE_SPAN_MAX_KIB             (1024)
+#endif
+// each demand step multiplies the span by 2^MI_LARGE_SPAN_GROW_SHIFT (1: 1 -> 2 -> 4 MiB)
+#ifndef MI_LARGE_SPAN_GROW_SHIFT
+#define MI_LARGE_SPAN_GROW_SHIFT          (1)
+#endif
+// A page request comes when a bin has no page with a free block left on the theap. It is "full"
+// when a page of the bin filled up since the previous request (demand beyond what the theap holds)
+// and "quiet" otherwise (the bin's last page emptied and went away). The bin keeps a pressure
+// count, +1 per full and -1 per quiet request: the span steps up once it reaches
+// MI_LARGE_SPAN_GROW_REQUESTS and down once it reaches -MI_LARGE_SPAN_DECAY_REQUESTS. So a bin
+// that keeps filling its pages grows (every second request), while a single overflow -- one more
+// live block than a compact page holds, once -- does not (#532: on perf-ab's large-class rows the
+// top bins, two blocks per compact page, grew to 4 MiB on every such blip). At most 7 and 8.
+#ifndef MI_LARGE_SPAN_GROW_REQUESTS
+#define MI_LARGE_SPAN_GROW_REQUESTS       (2)
+#endif
+#ifndef MI_LARGE_SPAN_DECAY_REQUESTS
+#define MI_LARGE_SPAN_DECAY_REQUESTS      (4)
+#endif
+// a span always holds at least this many blocks, even when the page meta and a guard page sit in
+// it (an OS-allocated fallback page, MI_SECURE>=5): a page with one block would be a singleton
+#ifndef MI_LARGE_SPAN_MIN_BLOCKS
+#define MI_LARGE_SPAN_MIN_BLOCKS          (2)
+#endif
+// capacity of the per-theap table (the large bins: 11 with 64 KiB slices, fewer on 32-bit); a bin
+// past it just gets MI_LARGE_PAGE_SIZE
+#define MI_LARGE_SPAN_BINS                (16)
+
+#if MI_LARGE_SPAN
+// The demand accounting of one large bin on one theap (src/large-span.c), packed in one byte:
+// bits 0-2 the level (the span is MI_LARGE_SPAN_COMPACT_SLICES << (level * MI_LARGE_SPAN_GROW_SHIFT),
+// capped at MI_LARGE_PAGE_SIZE), bit 3 "a page of the bin filled up since the last page request",
+// bits 4-7 the pressure count, 4-bit two's complement (see MI_LARGE_SPAN_GROW_REQUESTS; 0 = none). One byte because
+// `mi_theap_t` sits just under the 8 KiB meta-allocator size class (8168 bytes in the largest
+// configuration, checked by `MI_THEAP_META_MAX_SIZE` below): 16 more bytes keep it there, 64
+// would not.
+typedef uint8_t mi_large_span_bin_t;
+#endif
+
 
 // ------------------------------------------------------
 // Arena's are large reserved areas of memory allocated from
@@ -338,11 +464,11 @@ typedef struct mi_subproc_s mi_subproc_t;
 typedef enum mi_memkind_e {
   MI_MEM_NONE,      // not allocated (or static)
   MI_MEM_EXTERNAL,  // not owned by mimalloc but provided externally (via `mi_manage_os_memory` for example)
-  MI_MEM_STATIC,    // allocated in a static area and should not be freed (the initial main theap data for example (`heap/process.c`))
+  MI_MEM_STATIC,    // allocated in a static area and should not be freed (the initial main theap data for example (`init.c`))
   MI_MEM_OS,        // allocated from the OS
   MI_MEM_OS_HUGE,   // allocated as huge OS pages (usually 1GiB, pinned to physical memory)
   MI_MEM_OS_REMAP,  // allocated in a remapable area (i.e. using `mremap`)
-  MI_MEM_ARENA,     // allocated from an arena (the usual case) (`arena/arena-alloc.c`)
+  MI_MEM_ARENA,     // allocated from an arena (the usual case) (`arena.c`)
   MI_MEM_MALLOC     // allocated with mi_malloc
 } mi_memkind_t;
 
@@ -383,11 +509,9 @@ typedef struct mi_memid_s {
   bool          is_pinned;          // `true` if we cannot decommit/reset/protect in this memory (e.g. when allocated using large (2Mib) or huge (1GiB) OS pages)
   bool          initially_committed;// `true` if the memory was originally allocated as committed
   bool          initially_zero;     // `true` if the memory was originally zero initialized
-  bool          guard_front : 1;    // `true` if a page has a guard page in front of its blocks (see `arena-page.c:mi_theap_page_guards`)
-  bool          guard_end : 1;      // `true` if a page has a guard page right after its blocks
 } mi_memid_t;
 
-#define MI_MEMID_INIT(kind)   {{{NULL,0}}, kind, true /* pinned */, true /* committed */, false /* zero */, false, false /* guard front and end */ }
+#define MI_MEMID_INIT(kind)   {{{NULL,0}}, kind, true /* pinned */, true /* committed */, false /* zero */ }
 #define MI_MEMID_STATIC       MI_MEMID_INIT(MI_MEM_STATIC)
 
 static inline bool mi_memid_is_os(mi_memid_t memid) {
@@ -402,25 +526,21 @@ static inline mi_arena_t* mi_memid_arena(mi_memid_t memid) {
   return (memid.memkind == MI_MEM_ARENA ? memid.mem.arena.arena : NULL);
 }
 
-// defined in arena.c
-mi_memid_t    _mi_memid_create(mi_memkind_t memkind);
-mi_memid_t    _mi_memid_none(void);
-mi_memid_t    _mi_memid_create_os(void* base, size_t size, bool committed, bool is_zero, bool is_large);
-mi_memid_t    _mi_memid_create_static(void* p, size_t size);
-mi_memid_t    _mi_memid_create_malloc(void* p, size_t size, bool iszero);
-size_t        _mi_memid_size(mi_memid_t memid);
-
 
 // ------------------------------------------------------
 // Mimalloc pages contain allocated blocks
 // ------------------------------------------------------
 
 // The free lists use encoded next fields
-// (Only actually encodes when MI_ENCODED_FREELIST is defined; on CHERI it only holds an address.)
+// (Only actually encodes when MI_ENCODED_FREELIST is defined.)
 typedef uintptr_t  mi_encoded_t;
 
 // thread id's
-typedef size_t     mi_thread_id_t;
+typedef size_t     mi_threadid_t;
+
+// Milliseconds as in `int64_t` to avoid overflows (declared here rather than with the
+// thread-local data below because `mi_page_t::retired_at` uses it, #483)
+typedef int64_t    mi_msecs_t;
 
 // free lists contain blocks
 typedef struct mi_block_s {
@@ -437,43 +557,20 @@ typedef struct mi_block_s {
 #define MI_PAGE_FLAG_BITS               (2)
 typedef size_t mi_page_flags_t;
 
-// There are two special thread_id's: 0 for pages that are abandoned (and not in a theap queue),
+// There are two special threadid's: 0 for pages that are abandoned (and not in a theap queue),
 // and 4 for abandoned & mapped threads -- abandoned-mapped pages are abandoned but also mapped
 // in an arena (in `mi_heap_t.arena_pages.pages_abandoned`) so these can be quickly found for reuse.
 // Abandoning partially used pages allows for sharing of this memory between threads (in particular if threads are blocked)
-#define MI_THREAD_ID_ABANDONED           MI_ZU(0)
-#define MI_THREAD_ID_ABANDONED_MAPPED    (MI_ZU(1) << MI_PAGE_FLAG_BITS)
-#define MI_THREAD_ID_DETACHED            (MI_ZU(2) << MI_PAGE_FLAG_BITS)
+#define MI_THREADID_ABANDONED           MI_ZU(0)
+#define MI_THREADID_ABANDONED_MAPPED    (MI_ZU(1) << MI_PAGE_FLAG_BITS)
+#define MI_THREADID_DETACHED            (MI_ZU(2) << MI_PAGE_FLAG_BITS)
 
 // Thread free list.
 // Points to a list of blocks that are freed by other threads.
 // The least-bit is set if the page is owned by the current thread. (`mi_page_is_owned`).
 // Ownership is required before we can read any non-atomic fields in the page.
-// This way we can push a block on the thread free list and try to claim ownership atomically in `alloc/free.c:mi_free_block_mt`.
+// This way we can push a block on the thread free list and try to claim ownership atomically in `free.c:mi_free_block_mt`.
 typedef uintptr_t mi_thread_free_t;
-
-// We store the currently used block count together with the total malloc call count as 16-bit numbers.
-// This is done for better codegen `mi_malloc/mi_free` (where we can increment both at once as `used_alloc += 0x10001` for example).
-// The `last_used` is the `used` count since the statistics are last updated; on 32-bit platforms this
-// is a separate field in `mi_page_t` but on 64-bit we use the upper 32-bits to store it.
-// We need the `alloc_count` and `last_used` to efficiently calculate allocation and free statistics even
-// in a release build; this way we can update the stats in the slow path (`_mi_page_update_stats`).
-typedef union mi_used_s {
-  size_t      used_alloc;         // used + alloc_count
-  // the following struct is unused but nice for debugging
-  struct {
-    uint16_t used_count;
-    uint16_t alloc_count;
-    #if MI_SIZE_SIZE >= 8
-    uint16_t last_used;
-    uint16_t last_alloc;
-    #endif
-  } le;  // little-endian layout
-} mi_used_t;
-
-static inline size_t mi_xused_used_count(mi_used_t xused)    { return (xused.used_alloc & 0xFFFF); }
-static inline size_t mi_xused_alloc_count(mi_used_t xused)   { return ((xused.used_alloc>>16) & 0xFFFF); }
-static inline mi_used_t mi_xused_used_reset(mi_used_t xused) { xused.used_alloc =  xused.used_alloc & ~0xFFFF; return xused; }
 
 // A page contains blocks of one specific size (`block_size`).
 // Each page has three list of free blocks:
@@ -497,34 +594,31 @@ static inline mi_used_t mi_xused_used_reset(mi_used_t xused) { xused.used_alloc 
 //   Combining the `thread_free` list with an ownership bit allows a concurrent `free` to atomically
 //   free an object and (re)claim ownership if the page was abandoned.
 // - If a page is not part of a theap it is called "abandoned"  (`theap==NULL`) -- in
-//   that case the `xthread_id` is 0 or 4 (4 is for abandoned pages that
+//   that case the `xthreadid` is 0 or 4 (4 is for abandoned pages that
 //   are in the `pages_abandoned` lists of an arena, these are called "mapped" abandoned pages).
 // - page flags are in the bottom 3 bits of `xthread_id` for the fast path in `mi_free`.
-// - The layout below is optimized for `alloc/free.c:mi_free` and `alloc/alloc.c:mi_page_alloc` -- do not change it without careful consideration.
+// - The layout is optimized for `free.c:mi_free` and `alloc.c:mi_page_alloc`
+// - Using `uint16_t` does not seem to slow things down
+
+struct mi_prof_record_s;
 
 typedef struct mi_page_s {
-  #if (MI_PAGE_META_IS_ALIGNED)
-  _Atomic(struct mi_page_s*) self;             // points to the actual page info (for pages that span multiple slices)
-  #endif
-  _Atomic(mi_thread_id_t)   xthread_id;        // thread this page belongs to. (= `theap->thread_id (or 0 or 4 if abandoned) | page_flags`)
-  mi_block_t*               free;              // list of available free blocks (`malloc` allocates from this list)
-  mi_block_t*               local_free;        // list of deferred free blocks by this thread (migrates to `free`)
-  size_t                    block_size;        // const: size available in each block (always `>0`)
-  mi_used_t                 xused;             // number of blocks in use (including blocks in `thread_free`) (and the allocated count for statistics)
-  #if MI_SIZE_SIZE < 8
-  uint16_t                  xlast_used;        // for statistics; on 64-bit platforms it is in bits 32..47 of xused.
-  uint16_t                  xlast_alloc;       // for sampling; on 64-bit platforms it is in bits 48..63 of xused.
-  #endif
+  _Atomic(mi_threadid_t)    xthread_id;        // thread this page belongs to. (= `theap->thread_id (or 0 or 4 if abandoned) | page_flags`)
 
-  uint8_t*                  page_start;        // const: start of the blocks (on CHERI, the capability from which all blocks are derived)
+  mi_block_t*               free;              // list of available free blocks (`malloc` allocates from this list)
+  uint32_t                  used;              // number of blocks in use (including blocks in `thread_free`)
   uint16_t                  capacity;          // number of blocks committed
-  uint16_t                  reserved;          // number of blocks reserved in memory
-  uint16_t                  slice_pcommitted;  // committed size in OS page sizes relative to the first arena slice of the page data (or 0 if the page is fully committed already)
   uint8_t                   retire_expire;     // expiration count for retired blocks
   bool                      free_is_zero;      // `true` if the blocks in the free list are zero initialized
-
-  // next cache line
+  
+  mi_block_t*               local_free;        // list of deferred free blocks by this thread (migrates to `free`)
   _Atomic(mi_thread_free_t) xthread_free;      // list of deferred free blocks freed by other threads (= `mi_block_t* | (1 if owned)`)
+
+  size_t                    block_size;        // const: size available in each block (always `>0`)
+  uint32_t                  page_ma_offset;    // const: offset relative to the page (in MI_MAX_ALIGN_SIZE parts) to the start of the blocks
+  uint16_t                  slice_pcommitted;  // committed size in OS page sizes relative to the first arena slice of the page data (or 0 if the page is fully committed already)
+  uint16_t                  reserved;          // number of blocks reserved in memory
+  
   mi_theap_t*               theap;             // the theap owning this page (may not be valid or NULL for abandoned pages)
   mi_heap_t*                heap;              // const: the heap owning this page
 
@@ -533,53 +627,141 @@ typedef struct mi_page_s {
   mi_memid_t                memid;             // const: provenance of the page memory
 
   #if (MI_ENCODE_FREELIST || MI_PADDING)
-  mi_addr_t                 keys[MI_PAGE_KEY_COUNT]; // const: one or two random keys to encode the free lists (see `_mi_block_next`) or padding canary
+  uintptr_t                 keys[2];           // const: two random keys to encode the free lists (see `_mi_block_next`) or padding canary
   #endif
-  #if MI_QSBR
-  _Atomic(mi_thread_id_t)   qsbr_xthread_id;   // thread id of the last owning thread (`theap->tld->thread_id`) | `MI_PAGE_QSBR_IN_QUEUE` (written only by the owning thread)
-  struct mi_page_s*         qsbr_next;
-  struct mi_page_s*         qsbr_prev;
-  mi_page_qsbr_t            qsbr;
+
+  #if MI_PPROF
+  struct mi_prof_record_s*  metadata;          // sampled live allocation records, or NULL (MI_PPROF)
+  bool                      has_metadata;      // `true` if profiler records are attached to this page
   #endif
+
+  // imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b).
+  // The OS pages inside this page whose memory was discarded to the OS. A block is
+  // "purged" exactly when it overlaps one of them (we discard an OS page only when every
+  // block overlapping it is free), and a purged block is held OFF every free list: mimalloc
+  // threads its free list through the free blocks themselves, so a discarded block cannot
+  // hold a `next` pointer. COLD: touched only by the idle hole-purge sweep, so it stays at
+  // the very tail of the struct, after this fork's own `metadata`/`has_metadata` (which the
+  // free path reads) and after every upstream field.
+  uint64_t                  purged[MI_PAGE_PURGE_WORDS];
+
+  // The discarded part of the *unformed tail*: the blocks in `[capacity,reserved)` are not
+  // formatted yet, but when the page is carved from a recycled arena slice their memory is
+  // already resident. Byte offsets from `page_start`, OS-page aligned, `lo == hi` when
+  // nothing is discarded. Deliberately NOT part of `purged` above: a bit there means "this
+  // block is free and off every free list" (`_mi_page_is_valid`), and these blocks do not
+  // exist yet. The region only ever shrinks from the left, as `capacity` grows.
+  uint32_t                  unformed_purged_lo;
+  uint32_t                  unformed_purged_hi;
+
+  // The `(capacity,used)` the last hole sweep left this page in, packed as `(capacity<<32)|used`.
+  // A sweep that finds it unchanged skips the page without walking its free list at all: nothing
+  // was allocated or freed in it since, so the sweep has nothing new to discard (see
+  // `_mi_page_purge_holes`). `MI_PAGE_SWEPT_NONE` means "unknown". Cold, like `purged` above.
+  uint64_t                  swept_state;
+
+  // #483: a retired large page published for the scavenger (`_mi_page_retire`): the owner's tld
+  // slot holding it (NULL when not published) and when the scavenger first saw it published (0 until
+  // then, #544: the owner does not read the clock to publish). Whoever clears the slot
+  // owns the page's memory until it puts it back.
+  // #493: `retired_at` doubles as the reserve stamp. It is cleared when a page is unpublished,
+  // so on an abandoned page (never published) a non-zero value means "reserved at that time"
+  // (`_mi_arenas_page_reserve`), and reclaiming the page clears it again.
+  _Atomic(struct mi_page_s*)* retired_slot;
+  mi_msecs_t                retired_at;
 } mi_page_t;
+
+// An impossible `(capacity,used)` (`used > capacity` never holds): "this page has no sweep state".
+#define MI_PAGE_SWEPT_NONE                (~(uint64_t)0)   // capacity is 16-bit, so a state with all upper bits set cannot occur
+
 
 // ------------------------------------------------------
 // Object sizes
 // ------------------------------------------------------
 
-#define MI_PAGE_ALIGN                     MI_ARENA_SLICE_ALIGN      // page area's must be aligned on this for the page map.
+#define MI_PAGE_ALIGN                     MI_ARENA_SLICE_ALIGN      // pages must be aligned on this for the page map.
 #define MI_PAGE_MIN_START_BLOCK_ALIGN     MI_MAX_ALIGN_SIZE         // minimal block alignment for the first block in a page (16b)
 #define MI_PAGE_MAX_START_BLOCK_ALIGN2    (4*MI_KiB)                // maximal block alignment for "power of 2"-sized blocks (such that we guarantee natural alignment)
 #define MI_PAGE_OSPAGE_BLOCK_ALIGN2       (4*MI_KiB)                // also aligns any multiple of this size to avoid TLB misses.
 #define MI_PAGE_MAX_OVERALLOC_ALIGN       MI_ARENA_SLICE_SIZE       // (64 KiB) limit for which we overallocate in arena pages, beyond this use OS allocation
 
-// Offset the first block in pages with larger blocks (using the unused space at the end of the page) spread across cache sets (issue #1121).
-#if !defined(MI_PAGE_CACHE_OFFSET)
-#define MI_PAGE_CACHE_OFFSET              1
-#endif
-#define MI_PAGE_CACHE_OFFSET_UNIT         (128)                                                     // offset granularity (power of 2 between 16 and 4KiB)
-#define MI_PAGE_CACHE_OFFSET_MAX          (MI_PAGE_OSPAGE_BLOCK_ALIGN2 - MI_PAGE_CACHE_OFFSET_UNIT) // maximal offset (32 possible offsets)
-// Offset the first block in pages with small blocks (< 512)
-#define MI_PAGE_SMALL_CACHE_OFFSET_UNIT   (64)
-#define MI_PAGE_SMALL_CACHE_OFFSET_MAX    (7*MI_PAGE_SMALL_CACHE_OFFSET_UNIT)
-
 // The max object sizes are intended to not waste more than ~ 12.5% internally over the page sizes.
 #define MI_SMALL_MAX_OBJ_SIZE             ((MI_SMALL_PAGE_SIZE-MI_PAGE_OSPAGE_BLOCK_ALIGN2)/6)   // = 10 KiB
 #if MI_ENABLE_LARGE_PAGES
-#define MI_MEDIUM_MAX_OBJ_SIZE            ((MI_MEDIUM_PAGE_SIZE-MI_PAGE_OSPAGE_BLOCK_ALIGN2)/6)  // ~ 84 KiB (but see `alloc/page.h:mi_block_size_is_medium`)
+#define MI_MEDIUM_MAX_OBJ_SIZE            ((MI_MEDIUM_PAGE_SIZE-MI_PAGE_OSPAGE_BLOCK_ALIGN2)/6)  // ~ 84 KiB
 #define MI_LARGE_MAX_OBJ_SIZE             (MI_LARGE_PAGE_SIZE/8)    // <= 512 KiB. note: this must be a nice power of 2 or we get rounding issues with `_mi_bin`
 #else
 #define MI_MEDIUM_MAX_OBJ_SIZE            (MI_MEDIUM_PAGE_SIZE/8)   // <= 64 KiB
 #define MI_LARGE_MAX_OBJ_SIZE             MI_MEDIUM_MAX_OBJ_SIZE    // note: this must be a nice power of 2 or we get rounding issues with `_mi_bin`
 #endif
 #define MI_LARGE_MAX_OBJ_WSIZE            (MI_LARGE_MAX_OBJ_SIZE/MI_SIZE_SIZE)
-#define MI_MAX_RECLAIM_OBJ_SIZE           (MI_LARGE_MAX_OBJ_SIZE/4) // only reclaim abandoned pages on free up to this block size
+
+// The largest block size whose abandoned page a free may reclaim (src/free.c). Upstream stops at
+// medium pages. With demand-sized spans (#532) a compact large page can be exactly filled by a
+// bin's live set: filling it abandons it, and at 7 of 8 blocks used it is still "mostly used", so
+// neither the owner's free nor its next allocation found it again. The bin opened a second page
+// and grew, which cost +48% peak RSS and +72% faults for 8 live 128 KiB blocks (#544). Large pages
+// are reclaimed only by their originating theap (see `mi_abandoned_page_try_reclaim`).
+// #544: the transparent-huge-page size the arena purge assumes (src/arena.c,
+// `mi_arena_purge_thp_neighbours`): purging a run also purges the never-used free slices of its
+// region, which a THP fault made resident. 0 turns that off.
+#ifndef MI_ARENA_PURGE_THP_REGION
+#define MI_ARENA_PURGE_THP_REGION         (2*MI_MiB)
+#endif
+// ... and only while the theap holds at most this many pages of the page's bin (0: none, so its
+// next allocation of the bin would open a new page)
+// #530: a large bin that needs a new page takes another large bin's retired (empty) page of the
+// same theap and re-carves it (src/page.c, `mi_page_repurpose_retired`) before asking the arena.
+// 0 turns it off.
+#ifndef MI_LARGE_REPURPOSE
+#define MI_LARGE_REPURPOSE                (MI_LARGE_SPAN && MI_SECURE < 5)
+#endif
+// #530: how many retired large pages a thread may repurpose per heartbeat (every 1000 generic
+// mallocs). Each take can make the donor bin take another's in turn (a cascade of re-carves: a page
+// re-init, no fault and no purge, so it costs no resident byte). #530 bounded it at 64 after a hot
+// large-class workload re-carved 469K pages (+16% CPU); #575 measured what the bound costs in
+// memory: a bin without a page then opens a fresh 1-4 MiB one while every other bin's retired page
+// stays resident, so large-class/8 kept ~10 pages per worker for ~8 live blocks. Raised to 1024, at
+// which large-class/8 and sparse-large-buffers/8 lose 18% and 29% of their peak (untimed probe).
+// `-DMI_LARGE_REPURPOSE_PER_TICK=64` restores the #530 bound.
+#ifndef MI_LARGE_REPURPOSE_PER_TICK
+#define MI_LARGE_REPURPOSE_PER_TICK       (1024)
+#endif
+// ... and the budget a new thread starts with, before its first heartbeat
+// ... and whether a bin with abandoned pages (typically an exited thread's) reclaims those first
+// (the arena path) instead. With short-lived threads, re-carving our own retired pages instead
+// left those stranded and cost the chart build's ephemeral row +3.4% CPU (1: -0.5%).
+// #575: a page miss of a large bin ages this thread's retired pages (`_mi_theap_collect_retired`: a page idle for
+// MI_RETIRE_CYCLES/4 = 4 agings is freed) at most once per this many generic mallocs. Every miss aged them before: on
+// large-class/8 a bin needs a page every ~5 operations, so a retired page died after ~20 of them and 66K pages went
+// back to the arena, each one re-requested at once (1100 instructions per round trip, the largest part of the
+// #575 CPU cost); never ageing them on a miss (the heartbeat only) kept 12% more resident on random-large/8, where a
+// bin is used every ~100 operations and its retired page is idle stock. 0 = every miss ages, as upstream.
+#ifndef MI_LARGE_AGE_STEP
+#define MI_LARGE_AGE_STEP                 (4)
+#endif
+#ifndef MI_LARGE_REPURPOSE_ABANDONED_FIRST
+#define MI_LARGE_REPURPOSE_ABANDONED_FIRST (1)
+#endif
+#ifndef MI_LARGE_REPURPOSE_FRESH
+#define MI_LARGE_REPURPOSE_FRESH          (MI_LARGE_REPURPOSE_PER_TICK)
+#endif
+#ifndef MI_RECLAIM_ON_FREE_LARGE_MAX_PAGES
+#define MI_RECLAIM_ON_FREE_LARGE_MAX_PAGES  (0)
+#endif
+#ifndef MI_RECLAIM_ON_FREE_MAX_SIZE
+#if MI_LARGE_SPAN
+#define MI_RECLAIM_ON_FREE_MAX_SIZE       MI_LARGE_MAX_OBJ_SIZE
+#else
+#define MI_RECLAIM_ON_FREE_MAX_SIZE       MI_MEDIUM_MAX_OBJ_SIZE
+#endif
+#endif
 
 #if (MI_LARGE_MAX_OBJ_WSIZE >= 655360)
 #error "mimalloc internal: define more bins"
 #endif
 
-// static invariant: MI_MAX_SINGLETON_BIN >= _mi_bin(MI_LARGE_MAX_OBJ_SIZE) (See heap/process.c for the size bins)
+// static invariant: MI_MAX_SINGLETON_BIN >= _mi_bin(MI_LARGE_MAX_OBJ_SIZE) (See init.c for the size bins)
 #if (MI_LARGE_MAX_OBJ_WSIZE <= 8192)     // 64 KiB
 #define MI_MAX_SINGLETON_BIN   (48)
 #elif (MI_LARGE_MAX_OBJ_WSIZE <= 32768)  // 256KiB
@@ -588,13 +770,6 @@ typedef struct mi_page_s {
 #define MI_MAX_SINGLETON_BIN   (60)
 #else
 #define MI_MAX_SINGLETON_BIN   MI_BIN_HUGE
-#endif
-
-// The small object max size must be larger than twice the small size max minus one,
-// such that any aligned allocation with `alignment <= size <= MI_SMALL_SIZE_MAX` will
-// be allocated in a small page (so `mi_free_csize` can delegate correctly to `mi_free_small`.
-#if MI_SMALL_MAX_OBJ_SIZE <= (2*(MI_SMALL_WSIZE_MAX * MI_SIZE_SIZE)-1)
-#error "mimalloc internal: the small object max size is too small"
 #endif
 
 // ------------------------------------------------------
@@ -635,7 +810,6 @@ typedef struct mi_page_queue_s {
   mi_page_t* last;
   size_t     count;
   size_t     block_size;
-  size_t     xcollect_score;          // how often full pages here revived by cross-thread frees
 } mi_page_queue_t;
 
 // Random context
@@ -654,7 +828,7 @@ typedef struct mi_padding_s {
   uint32_t delta;  // padding bytes before the block. (mi_full_usable_size(p) - delta == exact allocated bytes)
 } mi_padding_t;
 #define MI_PADDING_SIZE   (sizeof(mi_padding_t))
-#define MI_PADDING_WSIZE  ((MI_PADDING_SIZE + MI_SIZE_SIZE - 1) / MI_SIZE_SIZE)
+#define MI_PADDING_WSIZE  ((MI_PADDING_SIZE + MI_INTPTR_SIZE - 1) / MI_INTPTR_SIZE)
 #else
 #define MI_PADDING_SIZE   0
 #define MI_PADDING_WSIZE  0
@@ -665,63 +839,69 @@ typedef struct mi_padding_s {
 
 // A thread-local heap ("theap") owns a set of thread-local pages.
 struct mi_theap_s {
-  // put in front for fast small allocations
-  mi_page_t*            pages_free_direct[MI_PAGES_DIRECT];  // optimize: array where every entry points a page with possibly free blocks in the corresponding queue for that size.
-
-  // less frequently accessed fields
   mi_tld_t*             tld;                                 // thread-local data
   _Atomic(mi_heap_t*)   heap;                                // the heap this theap belongs to.
   _Atomic(mi_subproc_t*)subproc;                             // subproc this belongs too (always `subproc == heap->subproc` but needed for safe destruction)
-  _Atomic(size_t)       refcount;                            // reference count (needed for safe heap destroy)
-
-  // config
-  long                  page_full_retain;                    // how many full pages can be retained per queue (before abandoning them)
-  bool                  allow_page_reclaim;                  // `true` if this theap can reclaim abandoned pages
-  bool                  allow_page_abandon;                  // `true` if this theap can abandon pages to reduce memory footprint
-  bool                  is_detached;                         // `true` if `tld->thread_id == MI_THREAD_ID_DETACHED`
-  bool                  profile_never;                       // if `true`, this theap is never profiled (only the empty and meta theaps)
-  bool                  guard_front;                         // `true` if fresh pages get a guard page in front of the blocks (in secure mode, for meta theaps)
-  bool                  guard_end;                           // `true` if fresh pages get a guard page after the blocks (in secure mode, for meta theaps or always at level 5)
-
-  // sampling
-  size_t                sample_countdown;                    // sample countdown in requested bytes (don't change the field order; see `internal.h:mi_theap_get_free_small_page`)
-  size_t                sample_rate;                         // current sampling rate in requested bytes (or 0 to disable) (for profiling and guarded mode)
-  uint64_t              sample_requested;                    // total allocated/requested bytes since the last sample
-  size_t                profile_sample_rate;                 // sampling rate in requested bytes for profiling
-  size_t                profile_sample_countdown;            // countdown in requested bytes for profiling
-  size_t                guarded_sample_rate;                 // sampling rate in requested bytes for guarded objects
-  size_t                guarded_sample_countdown;            // countdown in requested bytes for guarded objects
-  size_t                guarded_size_min;                    // minimal size for guarded objects
-  size_t                guarded_size_max;                    // maximal size for guarded objects
-  uintptr_t             profiler_reserved1;                  // two fields available for a profiler (to avoid thread locals)
-  uintptr_t             profiler_reserved2;
-
-  // stats
+  _Atomic(size_t)       refcount;                            // reference count
+  
   unsigned long long    heartbeat;                           // monotonic heartbeat count
+  uintptr_t             cookie;                              // random cookie to verify pointers (see `_mi_ptr_cookie`)
   mi_random_ctx_t       random;                              // random number context used for secure allocation
   size_t                page_count;                          // total number of pages in the `pages` queues.
-  size_t                page_count_os;                       // number of non-arena pages in the `pages` queues
   size_t                page_retired_min;                    // smallest retired index (retired pages are fully free, but still in the page queues)
   size_t                page_retired_max;                    // largest retired index into the `pages` array.
   size_t                pages_full_size;                     // optimization: total size of blocks in the pages of the full queue (issue #1220)
   long                  generic_count;                       // how often is `_mi_malloc_generic` called?
   long                  generic_collect_count;               // how often is `_mi_malloc_generic` called without collecting?
 
-  // theaps belong to heaps and threads
   mi_theap_t*           tnext;                               // list of theaps in this thread
   mi_theap_t*           tprev;
   mi_theap_t*           hnext;                               // list of theaps of the owning `heap`
   mi_theap_t*           hprev;
 
-  // page queues
+  long                  page_full_retain;                    // how many full pages can be retained per queue (before abandoning them)
+  bool                  allow_page_reclaim;                  // `true` if this theap can reclaim abandoned pages
+  bool                  allow_page_abandon;                  // `true` if this theap can abandon pages to reduce memory footprint
+  bool                  is_detached;                         // `true` if `tld->thread_id == MI_THREADID_DETACHED`
+  #if MI_GUARDED
+  size_t                guarded_size_min;                    // minimal size for guarded objects
+  size_t                guarded_size_max;                    // maximal size for guarded objects
+  size_t                guarded_sample_rate;                 // sample rate (set to 0 to disable guarded pages)
+  size_t                guarded_sample_count;                // current sample count (counting down to 0)
+  #endif
+  #if MI_PPROF
+  bool                  prof_force_slow;                     // #267: poison `pages_free_direct` so every malloc misses
+                                                               // the fast path and lands in `_mi_malloc_generic` (where the
+                                                               // sampling countdown lives) while the profiler is running.
+                                                               // Set/cleared cross-thread by `_mi_subproc_prof_sync_force_slow`
+                                                               // (subproc.c) under `heap->theaps_lock`; a new theap reads the
+                                                               // current profiler state under that same lock in
+                                                               // `_mi_theap_init` (theap.c) so it is never missed by a
+                                                               // concurrent start. Ported strategy (not code) from
+                                                               // oven-sh/mimalloc @ 942b8342, MIT (`prof_force_slow` /
+                                                               // `MI_PAGE_HAS_PROF_SAMPLES`).
+  #endif
+  mi_page_t*            pages_free_direct[MI_PAGES_DIRECT];  // optimize: array where every entry points a page with possibly free blocks in the corresponding queue for that size.
   mi_page_queue_t       pages[MI_BIN_COUNT];                 // queue of pages for each size class (or "bin")
   mi_memid_t            memid;                               // provenance of the theap struct itself (meta or os)
   mi_stats_t            stats;                               // thread-local statistics
-  #if MI_QSBR
-  mi_page_t*           qsbr_first;
-  mi_page_t*           qsbr_last;
+  #if MI_LARGE_SPAN
+  mi_large_span_bin_t   large_span[MI_LARGE_SPAN_BINS];      // #532: per large bin demand accounting (src/large-span.c); last, so no fast-path offset moves
   #endif
 };
+
+// #573: `mi_theap_t` (plus the block padding) is allocated from the meta-allocator and sits at the
+// edge of its 8 KiB size class. Eight more bytes made CI ASan `test-resident-first-churn` flaky
+// (8168 -> 8176 bytes), and nothing said so at compile time. This is the largest size any
+// configuration has today (MI_PADDING on, the profiler, memory events, diagnostics and DHAT all
+// in); a field that does not fit goes into `mi_tld_t` instead, or the budget is raised here,
+// deliberately, after checking the size class. (A negative array size is the portable static
+// assert: MSVC's C mode has none in every supported version.)
+#ifndef MI_THEAP_META_MAX_SIZE
+#define MI_THEAP_META_MAX_SIZE            (8176)
+#endif
+#define MI_STATIC_ASSERT(name,cond)       typedef char mi_static_assert_##name[(cond) ? 1 : -1]
+MI_STATIC_ASSERT(theap_meta_size, sizeof(struct mi_theap_s) + MI_PADDING_SIZE <= MI_THEAP_META_MAX_SIZE);
 
 
 
@@ -735,7 +915,7 @@ struct mi_theap_s {
 struct mi_arena_pages_s;
 typedef struct mi_arena_pages_s mi_arena_pages_t;
 
-#define MI_MAX_ARENAS   (160)   // Limited for now (and takes up .bss).. but arena's scale up exponentially (see `_mi_arena_reserve`)
+#define MI_MAX_ARENAS   (160)   // Limited for now (and takes up .bss).. but arena's scale up exponentially (see `mi_arena_reserve`)
                                 // 160 arenas is enough for ~2 TiB memory
 
 // A dynamic thread-local variable; 0 for an invalid thread-local
@@ -749,19 +929,14 @@ typedef struct mi_heap_s {
   mi_thread_local_t     theap;                          // dynamic thread local for the thread-local theaps of this heap
 
   mi_arena_t*           exclusive_arena;                // if the heap should only allocate from a specific arena (or NULL)
-  long                  reclaim_on_free;                // reclaim policy captured at heap initialization
   int                   numa_node;                      // if >=0, prefer this numa node for allocations
-  #if MI_QSBR
-  bool                  qsbr_enabled;                   // immutable after heap initialization
-  #endif
-  _Atomic(size_t)       debug_fill_preserve;            // in debug mode, the first N bytes of a block are not filled with MI_DEBUG_UNINIT/FREED
 
   mi_theap_t*           theaps;                         // list of all thread-local theaps belonging to this heap (using the `hnext`/`hprev` fields)
-  mi_lock_t             theaps_lock;                    // protects the theaps list and serializes heap walks with thread-exit abandonment
-
-  _Atomic(mi_profiler_t*) profiler;
+  mi_lock_t             theaps_lock;                    // lock for the theaps list operations
 
   _Atomic(size_t)       abandoned_count[MI_BIN_COUNT];  // total count of abandoned pages in this heap
+  _Atomic(uintptr_t)    releasing;                      // set when `mi_heap_delete`/`mi_heap_destroy` starts: its pages are abandoned unmapped (Bun parity P10b, #317)
+  bool                  prefork_theaps;                 // #293: set in a forked child on every heap that existed at fork() (src/fork.c) and by `mi_heap_detach_theaps` (heap.c) when it skips a pre-fork theap; `mi_heap_visit_page_claim` (arena.c) then re-derives page ownership from the bitmaps
   mi_page_t*            os_abandoned_pages;             // list of pages that are OS allocated and not in an arena
   mi_lock_t             os_abandoned_pages_lock;        // lock for the os abandoned pages list (this lock protects list operations)
 
@@ -769,9 +944,6 @@ typedef struct mi_heap_s {
   mi_lock_t             arena_pages_lock;                // lock to update the arena_pages array
   mi_memid_t            memid;                           // provenance of the heap memory
   mi_stats_t            stats;                           // statistics for this heap; periodically updated by merging from each theap
-  #if MI_QSBR
-  mi_heap_qsbr_t        qsbr;
-  #endif
 } mi_heap_t;
 
 
@@ -783,6 +955,25 @@ typedef struct mi_heap_s {
 // Each thread can only belong to one subprocess
 // (and needs to call `mi_subproc_add_current_thread` before any allocations).
 // ------------------------------------------------------
+
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a).
+// Width of the scavenger's wait word (`mi_subproc_t::scavenger_wake`). The OS wait
+// primitive fixes it: Linux `futex` and Darwin `__ulock_wait(UL_COMPARE_AND_WAIT)` compare
+// exactly 32 bits, while Windows `WaitOnAddress` takes 1/2/4/8 bytes.
+//
+// It is pointer-width on Windows on purpose. The MSVC **C** atomics wrapper
+// (`mimalloc/atomic.h`, taken whenever `__STDC_NO_ATOMICS__` is defined -- i.e. `cl` without
+// `/std:c11 /experimental:c11atomics`, which is exactly how `rust/mimalloc-pprof/build.rs`
+// compiles the amalgamation for `x86_64-pc-windows-msvc`) implements `mi_atomic_load` /
+// `store` / `exchange` / `cas` ONLY at `uintptr_t` width, via `__iso_volatile_load`/`_store`.
+// A 32-bit field there would be read and written 8 bytes at a time, silently clobbering
+// whatever follows it. Every field this tree touches with the generic `mi_atomic_*` macros
+// must therefore be exactly pointer-width; `src/scavenger.c` static-asserts it.
+#if defined(_WIN32)
+typedef size_t   mi_scav_word_t;
+#else
+typedef uint32_t mi_scav_word_t;
+#endif
 
 struct mi_subproc_s {
   size_t                subproc_seq;                    // unique id for sub-processes
@@ -808,13 +999,26 @@ struct mi_subproc_s {
   _Atomic(size_t)       heap_count;                     // current heaps in this sub-process (== |heaps|)
   _Atomic(size_t)       heap_total_count;               // total created heaps in this sub-process
 
-  _Atomic(mi_profiler_t*) profiler;
-
   mi_memid_t            memid;                          // provenance of this memory block (meta or static)
   mi_subproc_t*         parent;                         // subproc in which this one was allocated
   mi_decl_align(8)                                      // needed on some 32-bit platforms
   mi_stats_t            stats;                          // subprocess statistics; updated for arena/OS stats like committed,
                                                         // and otherwise merged with heap stats when those are deleted
+
+  // imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a).
+  // DEVIATION from Bun, which puts `scavenger_wake` next to `purge_expire` and the tld
+  // registry before `thread_count`: appended at the TAIL here so that no existing field's
+  // offset moves. `mi_subproc_t::stats` is read and written from the free path
+  // (`mi_subproc_stat_*`), and shifting it re-lays it out across cache lines -- which
+  // measured as a consistent ~1.5-2 ns/alloc+free regression on the #154 microbenchmark
+  // before this was moved, for a struct nothing here needed to reorder.
+  mi_tld_t*             tlds;                           // list of tlds of this sub-process (walked by the scavenger for parked threads)
+  mi_lock_t             tlds_lock;                      // guards the `tlds` list structure only -- never held across a sweep
+  _Atomic(size_t)       parked_count;                   // threads currently parked; lets the scavenger skip the walk entirely
+  mi_decl_align(8)   // a LITERAL: MSVC's __declspec(align()) rejects `MI_SIZE_SIZE` (a parenthesized
+                     // expression) with C2059, and 8 over-aligns the 4-byte word harmlessly
+  _Atomic(mi_scav_word_t) scavenger_wake;               // wait word signalled when a purge is scheduled (the scavenger thread waits on this)
+  _Atomic(size_t)       retired_published;              // #483: 1 when some tld may hold a retired large page for the scavenger (appended at the tail, see above); #493: or the main heap a reserved one
 };
 
 
@@ -822,23 +1026,116 @@ struct mi_subproc_s {
 // Thread Local data
 // ------------------------------------------------------
 
-// Milliseconds as in `int64_t` to avoid overflows
-typedef int64_t  mi_msecs_t;
+// Allocation sampling profiler per-thread state (MI_PPROF).
+typedef struct mi_profiler_tld_s {
+  size_t   bytes_since_sample;
+  size_t   next_threshold;
+  uint64_t random;
+  uint64_t generation;
+} mi_profiler_tld_t;
+
+// Reentrancy-guard / in-flight-event scratch for the fork's hook implementations
+// (src/memory-events.c, src/dhat.c, src/profile.c). These used to be file-local
+// `mi_decl_thread` (`__thread`) variables, but on a macOS dylib the loader can lazily
+// instantiate a thread's `__thread` block via a dyld-interposed `calloc` the very first
+// time it is touched on that thread -- including from inside `_mi_thread_init_with_heap`
+// -> `_mi_meta_zalloc`, which already holds `subproc->theap_meta_lock` for that same
+// thread's own tld/theap allocation. Touching a `__thread` var from our hook there
+// reenters mimalloc and re-acquires that lock on the same thread (see issue #266).
+// Living inline in `mi_tld_t` avoids that: obtaining a thread's `mi_tld_t*` (see
+// `_mi_hooks_tld_peek` in mimalloc/hooks-tld.h) never touches a `mi_decl_thread`
+// variable and never allocates.
+typedef struct mi_hooks_tld_s {
+  int      memevt_suppress_depth;     // memory-events.c: reentrancy / internal-op suppression
+  int      dhat_observer_depth;       // dhat.c: reentrancy guard for the in-flight event below
+  struct {                            // dhat.c: in-flight event scratch; fields are opaque here
+    int        kind;                  // dhat_event_kind_t
+    void*      oldp;
+    void*      newp;
+    size_t     size;
+    uint64_t   at;
+    uint64_t   generation;
+    mi_page_t* page;
+    void*      pp;                    // dhat_pp_t*
+    bool       armed;
+  }        dhat_event;
+  int      prof_callback_depth;       // profile.c (MI_PPROF): reentrancy / suppression depth
+  bool     prof_lock_owner;           // profile.c (MI_PPROF): this thread already holds prof_lock
+} mi_hooks_tld_t;
+
+// imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a):
+// idle handoff states for `mi_tld_t::park_state`.
+// `size_t`-typed, not `uint32_t`: see `mi_scav_word_t` above -- the MSVC C atomics wrapper
+// only has pointer-width accessors, so every field reached through `mi_atomic_*` is one word.
+#define MI_PARK_RUNNING   (0)   // the owner is running: only the owner may touch its theaps
+#define MI_PARK_PARKED    (1)   // the owner blocked in `mi_on_thread_idle_start`: the scavenger may claim it
+#define MI_PARK_SWEEPING  (2)   // the scavenger claimed it and is doing the idle work right now
 
 // Thread local data
 struct mi_tld_s {
-  mi_thread_id_t         thread_id;            // thread id of this thread
+  mi_threadid_t         thread_id;            // thread id of this thread
   size_t                thread_seq;           // thread sequence id (linear count of created threads)
-  size_t                fork_epoch;           // fork epoch at creation; an older epoch means the thread does not exist in a forked child
   int                   numa_node;            // thread preferred numa node
   mi_subproc_t*         subproc;              // sub-process this thread belongs to.
   mi_theap_t*           theaps;               // list of theaps in this thread (so we can abandon all when the thread terminates)
   mi_lock_t             theaps_lock;          // lock as the theaps list is sometimes accessed from another thread (on `mi_heap_free`)
   bool                  recurse;              // true if deferred was called; used to prevent infinite recursion.
-  bool                  in_profiler;          // true while in a profiler `on_alloc` callback; nested allocations are not sampled
   bool                  is_in_threadpool;     // true if this thread is part of a threadpool (and can run arbitrary tasks)
   mi_memid_t            memid;                // provenance of the tld memory itself (meta or OS)
+  mi_profiler_tld_t     profiler;             // allocation sampling profiler state
+  mi_hooks_tld_t        hooks;                // memory-events/dhat/profiler hook reentrancy state (#266)
+
+  // imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7a).
+  // Idle handoff (`mi_on_thread_idle_start`). Kept at the tail: `mi_process_tld_main` /
+  // `mi_tld_detached` are initialized positionally in `src/init.c`, so a field inserted
+  // above silently shifts them. Zero is the correct initial value for every one of these
+  // (MI_PARK_RUNNING / NULL / unregistered).
+  _Atomic(size_t)       park_state;           // MI_PARK_*: whether another thread may sweep our theaps right now
+  _Atomic(size_t)       park_reclaim;         // set by the owner to get its theaps back; the sweep stops at the next page
+  mi_theap_t*           park_theap0;          // default theap, captured at the park (the scavenger has no TLS to find it)
+  _Atomic(size_t)       park_swept;           // this park's sweep is done: don't claim it again until the thread re-parks
+  mi_tld_t*             subproc_next;         // list of tlds in the subproc, so the scavenger can find parked threads
+
+  // imported from oven-sh/mimalloc @ 942b8342, MIT (issue #272 / Bun parity P7b).
+  // State of a running hole sweep of THIS thread's heaps. It lives on the tld being swept and
+  // never in a thread-local of the sweeping thread: besides the scavenger sweeping many tlds
+  // from one thread, `_mi_page_purge_holes_in_progress` is read from inside the allocator
+  // (`mi_page_free_collect_ex`), and on targets where `__thread` is emulated the first access
+  // on a thread allocates -- re-entering the collect that is reading it, without bound
+  // (oven-sh/bun#38051). Plain (non-atomic) fields: only the one thread doing the sweep -- the
+  // owner, or the scavenger holding this tld in MI_PARK_SWEEPING -- ever touches them.
+  // If one of these ever DOES need to be atomic, declare it `_Atomic(size_t)`, never
+  // `_Atomic(uint32_t)`: MSVC's plain-C atomic wrapper (`mimalloc/atomic.h`) only implements
+  // uintptr_t/int64_t-width primitives, so `mi_atomic_load_*` on a 32-bit field issues an
+  // 8-byte `__iso_volatile_load64` and reads the next field into the high half (C4133). The
+  // process-wide hole counters in `src/page-holes.c` are `int64_t` for the same reason -- they
+  // go through `mi_atomic_addi64_relaxed`, the 64-bit primitive, exactly as `mi_stat_counter_t`.
+  size_t                holes_sweep_seq;      // idle sweeps of this thread's heaps so far (`purge_holes_full_every`)
+  mi_msecs_t            holes_sweep_last;     // when the last one ran (`purge_holes_min_interval` pacing)
+  mi_msecs_t            holes_busy_last;      // when the owner last swept its large pages while busy (#477)
+  bool                  holes_sweeping;       // a sweep of this thread's heaps is in progress right now
+  bool                  holes_busy;           // ... and it is the owner's busy-time sweep (#477): leave pages used this period
+  bool                  holes_sweep_full;     // ... and it ignores `page->swept_state` (every N'th sweep)
+  size_t                holes_sweep_skipped;  // per-pass counters, folded into the process-wide ones by
+  size_t                holes_sweep_visited;  // `_mi_page_purge_holes_end` (a per-page atomic would cost real time)
+
+  // #366: owner gate / `mi_purge_all` state (docs/purge-all-implementation.md §3). Present in
+  // every build so the layout does not depend on MI_OWNER_GATE; only a gated build reads
+  // `gate_depth`. All at the tail (positional initialisers, see above); every atomic is
+  // word-width (MSVC-C atomics wrapper, see `mi_scav_atomic_widths_assert_t`).
+  size_t                gate_depth;           // owner-private recursion count: acquire on 0->1, release on 1->0
+  _Atomic(uintptr_t)    sweeper;              // thread id holding the MI_PARK_SWEEPING claim (authorises the foreign door)
+  _Atomic(size_t)       purge_epoch;          // `mi_purge_all` walk progress / registry cutoff
+  _Atomic(size_t)       gate_flags;           // MI_GATE_FLAG_*
+  size_t                fork_gen;             // #293: value of `_mi_fork_generation` when this tld was created (restamped for the thread that survives a fork, src/fork.c); a tld whose stamp is older belongs to a thread that did not survive a fork()
+  _Atomic(struct mi_page_s*) retired_pages[MI_RETIRED_PAGE_SLOTS];  // #483: this thread's retired large pages, for the scavenger
+  size_t                retired_used;         // #530: owner-private bitmask of the occupied `retired_pages` slots (only the owner fills or empties one)
+  uint32_t              large_age_mark;       // #575: `generic_count` (mod 2^32) when a large bin's page miss last aged the retired pages (two 32-bit fields: `mi_tld_t` sits at its 512-byte size class, ci/check_struct_sizes.py)
+  uint32_t              large_repurpose_left; // #530: retired large pages this thread may still repurpose until its next heartbeat (here, not in `mi_theap_t`, which sits at the edge of its 8 KiB meta size class)
 };
+
+#define MI_GATE_FLAG_ORPHAN          (1)   // pre-fork tld of a thread that did not survive the fork: never waited on, never swept
+#define MI_GATE_FLAG_RECLAIM_IGNORED (2)   // this claimed sweep ignores `park_reclaim` (MI_PURGE_FORCE)
 
 
 /* ----------------------------------------------------------------------------
@@ -857,13 +1154,19 @@ struct mi_tld_s {
 #define MI_ARENA_MIN_SIZE       (MI_BCHUNK_BITS * MI_ARENA_SLICE_SIZE)           // 32 MiB (or 8 MiB on 32-bit)
 #define MI_ARENA_MAX_SIZE       (MI_BITMAP_MAX_BIT_COUNT * MI_ARENA_SLICE_SIZE)  // 16 GiB
 
-typedef struct mi_bitmap_s  mi_bitmap_t;    // atomic bitmap  (defined in `src/arena/bitmap.h`)
-typedef struct mi_bbitmap_s mi_bbitmap_t;   // atomic binned bitmap (defined in `src/arena/bitmap.h`)
+typedef struct mi_bitmap_s  mi_bitmap_t;    // atomic bitmap  (defined in `src/bitmap.h`)
+typedef struct mi_bbitmap_s mi_bbitmap_t;   // atomic binned bitmap (defined in `src/bitmap.h`)
 
 struct mi_arena_pages_s {
   mi_bitmap_t* pages;                // all registered pages (abandoned and owned)
-  mi_bitmap_t* pages_abandoned[MI_ARENA_BIN_COUNT];  // abandoned pages per size bin (a set bit means the start of the page)
-  // followed by the bitmaps (whose siz`es depend on the arena size)
+  // Abandoned pages per size bin (a set bit means the start of the page). Each bitmap is
+  // allocated the first time a page of that bin is abandoned (`mi_arena_pages_abandoned_ensure`,
+  // src/arena.c); NULL means no page of that bin was ever abandoned. Eagerly laying out all
+  // MI_ARENA_BIN_COUNT of them cost a page fault per bitmap (one header write each, on its own
+  // OS page) for every heap that touched an arena, and most heaps never abandon a page.
+  // (Bun parity P10b, #317, ported from oven-sh/mimalloc @ 787be2a8, MIT.)
+  _Atomic(mi_bitmap_t*) pages_abandoned[MI_ARENA_BIN_COUNT];
+  // followed by the `pages` bitmap (whose size depends on the arena size)
 };
 
 
@@ -872,14 +1175,15 @@ typedef struct mi_arena_s {
   mi_memid_t          memid;                // provenance of the memory area
   mi_subproc_t*       subproc;              // subprocess this arena belongs to (`this 'element-of' this->subproc->arenas`)
   size_t              arena_idx;            // index in the arenas array
-  void*               start;                // actual start of the arena area (the arena_s info may come later due to guard pages etc.)
 
   size_t              slice_count;          // total size of the area in arena slices (of `MI_ARENA_SLICE_SIZE`)
   size_t              info_slices;          // initial slices reserved for the arena bitmaps
   int                 numa_node;            // associated NUMA node
   bool                is_exclusive;         // only allow allocations if specifically for this arena
+  bool                is_auto_reserved;     // created by mi_arena_reserve, not a public reserve/manage API
   mi_decl_align(8)                          // needed on some 32-bit platforms
-  _Atomic(mi_msecs_t) purge_expire;         // expiration time when slices can be purged from `slices_purge`.
+  _Atomic(mi_msecs_t) purge_expire;         // the next purge pass: every `purge_delay` while anything is queued for purge
+  _Atomic(mi_msecs_t) purge_long_expire;    // #506: the deadline of the long-window queue (`slices_purge` / `_aged`), `arena_purge_mult` x `purge_delay` apart
   mi_commit_fun_t*    commit_fun;           // custom commit/decommit memory
   void*               commit_fun_arg;       // user argument for a custom commit function
 
@@ -889,7 +1193,10 @@ typedef struct mi_arena_s {
   mi_bbitmap_t*       slices_free;          // is the slice free? (a binned bitmap with size classes)
   mi_bitmap_t*        slices_committed;     // is the slice committed? (i.e. accessible)
   mi_bitmap_t*        slices_dirty;         // is the slice potentially non-zero?
-  mi_bitmap_t*        slices_purge;         // slices that can be purged
+  mi_bitmap_t*        slices_purge;         // slices that can be purged (long window: large and singleton pages, #486)
+  mi_bitmap_t*        slices_purge_aged;    // #457: ... and were already queued at the previous purge deadline
+  mi_bitmap_t*        slices_purge_short;   // #506: slices that can be purged (short window: small and medium pages, outgrown realloc buffers)
+  mi_bitmap_t*        slices_purge_short_aged; // #506: ... and were already queued at the previous purge pass
   mi_page_t*          pages_meta;           // pre-allocated `slice_count` page meta info -- only used if `MI_PAGE_META_IS_SEPARATED!=0`
   mi_arena_pages_t    pages_main;           // arena page bitmaps for the main heap are allocated up front as well
 
