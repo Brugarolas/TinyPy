@@ -877,6 +877,65 @@ static sljit_s32 load_immediate(struct sljit_compiler *compiler, sljit_s32 dst, 
 			dst = TMP_ZERO; \
 	}
 
+/* dst = src << shift (an LSL alias of UBFM). */
+static sljit_s32 emit_lsl_imm(struct sljit_compiler *compiler, sljit_s32 flags, sljit_s32 dst, sljit_s32 src, sljit_s32 shift)
+{
+	sljit_ins inv_bits = (flags & INT_OP) ? W_OP : 0;
+	sljit_ins inst_bits;
+
+	if (flags & INT_OP)
+		inst_bits = (((sljit_ins)-shift & 0x1f) << 16) | ((31 - (sljit_ins)shift) << 10);
+	else
+		inst_bits = ((sljit_ins)1 << 22) | (((sljit_ins)-shift & 0x3f) << 16) | ((63 - (sljit_ins)shift) << 10);
+	inv_bits |= inv_bits >> 9;
+	return push_inst(compiler, (UBFM ^ inv_bits) | RD(dst) | RN(src) | inst_bits);
+}
+
+/* AArch64 has no multiply by an immediate (sljit loaded the constant
+   and used MADD: three cycles of latency). A positive constant m * 2^n with
+   m = 1, 2^k + 1 or 2^k - 1 takes shifted adds instead: x * 16 is one LSL,
+   x * 24 and x * 40 an ADD with a shifted operand and an LSL. Only for
+   products without flags (an overflow check needs the full multiply).
+   Returns -1 when the constant has no such form. */
+static sljit_s32 emit_mul_imm(struct sljit_compiler *compiler, sljit_s32 flags, sljit_s32 dst, sljit_s32 reg, sljit_sw imm)
+{
+	sljit_ins inv_bits = (flags & INT_OP) ? W_OP : 0;
+	sljit_uw value;
+	sljit_s32 shift = 0, k = 0;
+
+	if ((flags & INT_OP) ? (sljit_s32)imm <= 0 : imm <= 0)
+		return -1;
+	value = (flags & INT_OP) ? (sljit_uw)(sljit_u32)imm : (sljit_uw)imm;
+	while (!(value & 1)) {
+		value >>= 1;
+		shift++;
+	}
+
+	if (value == 1) {
+		if (shift == 0)
+			return push_inst(compiler, (ORR ^ inv_bits) | RD(dst) | RN(TMP_ZERO) | RM(reg));
+		return emit_lsl_imm(compiler, flags, dst, reg, shift);
+	}
+
+	if (!((value - 1) & (value - 2))) {
+		/* value = 2^k + 1: dst = reg + (reg << k). */
+		while (((sljit_uw)1 << k) != value - 1)
+			k++;
+		FAIL_IF(push_inst(compiler, (ADD ^ inv_bits) | RD(dst) | RN(reg) | RM(reg) | ((sljit_ins)k << 10)));
+	} else if (!((value + 1) & value)) {
+		/* value = 2^k - 1: dst = -(reg - (reg << k)). */
+		while (((sljit_uw)1 << k) != value + 1)
+			k++;
+		FAIL_IF(push_inst(compiler, (SUB ^ inv_bits) | RD(dst) | RN(reg) | RM(reg) | ((sljit_ins)k << 10)));
+		FAIL_IF(push_inst(compiler, (SUB ^ inv_bits) | RD(dst) | RN(TMP_ZERO) | RM(dst)));
+	} else
+		return -1;
+
+	if (shift == 0)
+		return SLJIT_SUCCESS;
+	return emit_lsl_imm(compiler, flags, dst, dst, shift);
+}
+
 static sljit_s32 emit_op_imm(struct sljit_compiler *compiler, sljit_s32 flags, sljit_s32 dst, sljit_sw arg1, sljit_sw arg2)
 {
 	/* dst must be register, TMP_REG1
@@ -913,10 +972,18 @@ static sljit_s32 emit_op_imm(struct sljit_compiler *compiler, sljit_s32 flags, s
 		case SLJIT_REV_S32:
 		case SLJIT_ADDC:
 		case SLJIT_SUBC:
-		case SLJIT_MUL:
 		case SLJIT_MULADD:
 			/* No form with immediate operand (except imm 0, which
 			is represented by a ZERO register). */
+			break;
+		case SLJIT_MUL:
+			if (!(flags & SET_FLAGS)) {
+				sljit_s32 result = emit_mul_imm(compiler, flags, dst, reg, imm);
+				if (result != -1) {
+					compiler->status_flags_state = 0;
+					return result;
+				}
+			}
 			break;
 		case SLJIT_MOV:
 			SLJIT_ASSERT(!(flags & SET_FLAGS) && (flags & ARG2_IMM) && arg1 == TMP_REG1);
