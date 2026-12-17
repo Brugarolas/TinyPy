@@ -6,8 +6,8 @@
 
 static void init_code(CodeObject* co, int nlocals) {
     memset(co, 0, sizeof(*co));
-    c11_vector__ctor(&co->codes, sizeof(Bytecode));
-    c11_vector__ctor(&co->codes_ex, sizeof(BytecodeEx));
+    c11_vector__ctor(&co->source_words, sizeof(Bytecode));
+    c11_vector__ctor(&co->source_locations, sizeof(BytecodeEx));
     c11_vector__ctor(&co->consts, 1);
     c11_vector__ctor(&co->varnames, 1);
     c11_vector__ctor(&co->names, 1);
@@ -16,14 +16,14 @@ static void init_code(CodeObject* co, int nlocals) {
     co->nlocals = nlocals;
 }
 static void destroy_code(CodeObject* co) {
-    c11_vector__dtor(&co->codes); c11_vector__dtor(&co->codes_ex);
+    c11_vector__dtor(&co->source_words); c11_vector__dtor(&co->source_locations);
     c11_vector__dtor(&co->consts); c11_vector__dtor(&co->varnames);
     c11_vector__dtor(&co->names); c11_vector__dtor(&co->blocks);
     c11_vector__dtor(&co->func_decls);
 }
 static void emit(CodeObject* co, Opcode op, int arg) {
     Bytecode bc={(uint16_t)op,(uint16_t)arg}; BytecodeEx ex={1,-1};
-    c11_vector__push(Bytecode,&co->codes,bc); c11_vector__push(BytecodeEx,&co->codes_ex,ex);
+    c11_vector__push(Bytecode,&co->source_words,bc); c11_vector__push(BytecodeEx,&co->source_locations,ex);
 }
 static int lower_ok(CodeObject* co, int loop_header) {
     JitFrontendOptions options; jit_frontend_options_init(&options);

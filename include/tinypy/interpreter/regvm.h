@@ -17,6 +17,8 @@ enum {
 
 /* Build and cache a register-bytecode body for a function declaration. */
 RegCode* RegVM__ensure_code(FuncDecl* decl);
+/* Experimental eager cache for parser-origin SSA. Failure leaves lazy compilation intact. */
+void RegVM__try_parser_code(FuncDecl* decl, const struct PyHirParser* seed);
 
 /* The same for code run as a module, class body or exec/eval frame. */
 RegCode* RegVM__ensure_exec_code(CodeObject* co);

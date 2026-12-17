@@ -52,9 +52,6 @@ typedef struct Bytecode {
     uint16_t arg;
 } Bytecode;
 
-void Bytecode__set_signed_arg(Bytecode* self, int arg);
-bool Bytecode__is_forward_jump(const Bytecode* self);
-
 typedef struct BytecodeEx {
     int32_t lineno;
     int32_t iblock;
@@ -72,8 +69,8 @@ typedef struct CodeObject {
     SourceData_ src;
     c11_string* name;
 
-    c11_vector /*T=Bytecode*/ codes;
-    c11_vector /*T=BytecodeEx*/ codes_ex;
+    c11_vector /*T=uint32_t*/ source_words;
+    c11_vector /*T=BytecodeEx or PyHirLocationRun*/ source_locations;
 
     c11_vector /*T=py_TValue*/ consts;
     c11_vector /*T=py_Name*/ varnames;
@@ -90,6 +87,12 @@ typedef struct CodeObject {
     int end_line;
     /* Synthetic function holding a module-level loop; presented as the module frame. */
     bool is_outline;
+    /* False only for synthetic fixtures using the compatibility projection. */
+    bool source_packed;
+    /* Last run index returned by PyHirSource__location. A hint only: every
+     * use is bounds-checked and validated against the run array, so a stale
+     * or concurrently written value merely costs a binary search. */
+    int32_t location_hint;
     /*
      * Lazily lowered register bytecode when this code runs as a module, class
      * body or exec/eval frame; never serialized. Function bodies use
@@ -137,13 +140,20 @@ typedef struct FuncDecl {
     uint8_t regcode_state;
 
     /*
-     * Auto-memoization (interpreter/memo.h), recomputed from the bytecode after
-     * every compile or load; never serialized. memo_pure: the body has no
+     * Auto-memoization (interpreter/memo.h), computed from parser HIR or
+     * reconstructed on load; never serialized. memo_pure: the body has no
      * observable effects besides calling its globals. memo_state: nonzero
      * while calls must go through the memo table (MEMO_PENDING/MEMO_ACTIVE).
      */
     uint8_t memo_pure;
     uint8_t memo_state;
+    uint8_t memo_analyzed;
+    uint8_t memo_global_count;
+    /* Unique indexes into code.names. Typical summaries need no allocation. */
+    union {
+        uint16_t small[4];
+        uint16_t* large;
+    } memo_globals;
     struct MemoTable* memo;
 } FuncDecl;
 

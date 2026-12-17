@@ -26,7 +26,7 @@ typedef enum Opcode {
     OP_IMPORT_PATH, OP_POP_IMPORT_STAR, OP_UNPACK_SEQUENCE, OP_UNPACK_EX, OP_BEGIN_CLASS, OP_END_CLASS,
     OP_STORE_CLASS_ATTR, OP_ADD_CLASS_ANNOTATION, OP_WITH_ENTER, OP_WITH_EXIT, OP_BEGIN_TRY, OP_END_TRY,
     OP_EXCEPTION_MATCH, OP_HANDLE_EXCEPTION, OP_RAISE, OP_RAISE_ASSERT, OP_RE_RAISE, OP_PUSH_EXCEPTION,
-    OP_FORMAT_STRING
+    OP_FORMAT_STRING, OP_END_ASYNC_FOR
 } Opcode;
 
 typedef struct Bytecode { uint16_t op; uint16_t arg; } Bytecode;
@@ -34,8 +34,10 @@ typedef struct BytecodeEx { int32_t lineno; int32_t iblock; } BytecodeEx;
 typedef struct CodeObject {
     void* src;
     c11_string* name;
-    c11_vector codes;
-    c11_vector codes_ex;
+    c11_vector source_words;
+    c11_vector source_locations;
+    bool source_packed;
+    int32_t location_hint;
     c11_vector consts;
     c11_vector varnames;
     c11_vector names;

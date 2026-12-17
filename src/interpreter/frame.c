@@ -1,3 +1,4 @@
+#include "tinypy/compiler/hir_source.h"
 #include "tinypy/interpreter/frame.h"
 #include "tinypy/common/memorypool.h"
 #include "tinypy/interpreter/vm.h"
@@ -120,8 +121,7 @@ void Frame__gc_mark(py_Frame* self, c11_vector* p_stack) {
 int Frame__lineno(const py_Frame* self) {
     int ip = self->ip;
     if(ip >= 0) {
-        BytecodeEx* ex = c11__at(BytecodeEx, &self->co->codes_ex, ip);
-        return ex->lineno;
+        return PyHirSource__location(self->co, ip).lineno;
     }
     if(!self->is_locals_special) return self->co->start_line;
     return 0;
@@ -130,7 +130,7 @@ int Frame__lineno(const py_Frame* self) {
 int Frame__iblock(const py_Frame* self) {
     int ip = self->ip;
     if(ip < 0) return -1;
-    return c11__getitem(BytecodeEx, &self->co->codes_ex, ip).iblock;
+    return PyHirSource__location(self->co, ip).iblock;
 }
 
 int Frame__getglobal(py_Frame* self, py_Name name) {

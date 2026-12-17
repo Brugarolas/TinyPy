@@ -1,0 +1,26 @@
+#pragma once
+
+#include "tinypy/compiler/hir_opt.h"
+
+#ifndef PK_HIR_GVN
+#define PK_HIR_GVN 1
+#endif
+/* Keep constants inside native loop regions by default: the JIT uses their
+ * immediate values for specialization. Interpreter-only builds can hoist. */
+#ifndef PK_HIR_LICM
+#define PK_HIR_LICM (!PK_ENABLE_JIT)
+#endif
+
+typedef struct PyHirHoist {
+    int32_t insertion_ip; /* before the preheader's last operation */
+    int32_t literal_ip;
+    int32_t loop_start, loop_end; /* source interval, end exclusive */
+} PyHirHoist;
+
+bool PyHirGvn__candidate(const PyHirCfg* cfg);
+void PyHirGvn__plan(const PyHirSsa* s, FrontendArena* scratch,
+                    PyHirRewrite* plan, const uint8_t* live_blocks,
+                    const uint8_t* live_params);
+bool PyHirLicm__candidate(const PyHirCfg* cfg);
+bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan,
+                     const uint8_t* live_blocks, PyHirHoist* out);

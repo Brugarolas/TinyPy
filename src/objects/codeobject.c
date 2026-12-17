@@ -7,19 +7,6 @@
 #include <stdint.h>
 #include <assert.h>
 
-void Bytecode__set_signed_arg(Bytecode* self, int arg) {
-    self->arg = (int16_t)arg;
-    if((int16_t)self->arg != arg) {
-        c11__abort("Bytecode__set_signed_arg(): %d is not representable in int16_t", arg);
-    }
-}
-
-bool Bytecode__is_forward_jump(const Bytecode* self) {
-    Opcode op = self->op;
-    return (op >= OP_JUMP_FORWARD && op <= OP_LOOP_BREAK) ||
-           (op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE || op == OP_END_ASYNC_FOR);
-}
-
 void FuncDecl__dtor(void* p) {
     FuncDecl* self = p;
     if(self->regcode != NULL) {
@@ -54,6 +41,9 @@ FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     self->regcode_state = 0;
     self->memo_pure = 0;
     self->memo_state = 0;
+    self->memo_analyzed = 0;
+    self->memo_global_count = 0;
+    memset(&self->memo_globals, 0, sizeof(self->memo_globals));
     self->memo = NULL;
 
     c11_smallmap_n2d__ctor(&self->kw_to_index);
@@ -110,8 +100,8 @@ void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
     PK_INCREF(src);
     self->name = c11_string__new2(name.data, name.size);
 
-    c11_vector__ctor(&self->codes, sizeof(Bytecode));
-    c11_vector__ctor(&self->codes_ex, sizeof(BytecodeEx));
+    c11_vector__ctor(&self->source_words, sizeof(uint32_t));
+    c11_vector__ctor(&self->source_locations, sizeof(BytecodeEx));
 
     c11_vector__ctor(&self->consts, sizeof(py_TValue));
     c11_vector__ctor(&self->varnames, sizeof(py_Name));
@@ -127,6 +117,8 @@ void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
     self->start_line = -1;
     self->end_line = -1;
     self->is_outline = false;
+    self->source_packed = true;
+    self->location_hint = 0;
     self->exec_regcode = NULL;
 
     CodeBlock root_block = {CodeBlockType_NO_BLOCK, -1, 0, -1, -1};
@@ -142,8 +134,8 @@ void CodeObject__dtor(CodeObject* self) {
     PK_DECREF(self->src);
     c11_string__delete(self->name);
 
-    c11_vector__dtor(&self->codes);
-    c11_vector__dtor(&self->codes_ex);
+    c11_vector__dtor(&self->source_words);
+    c11_vector__dtor(&self->source_locations);
 
     c11_vector__dtor(&self->consts);
     c11_vector__dtor(&self->varnames);

@@ -4,8 +4,8 @@
  * Automatic memoization of pure functions (the same optimization as Napalm's
  * AutoMemoization).
  *
- * After the compiler (or a .pyc load) produces bytecode, Memo__analyze_code()
- * classifies every function from its bytecode alone:
+ * The parser classifies functions from source HIR; a legacy bytecode adapter
+ * reconstructs the same summary on .pyc load. The summary records:
  *  - pure: only locals, constants, arithmetic/comparison, control flow,
  *    iteration, immutable tuples/subscripts/unpacking, asserts, and calls of
  *    values it reads from globals. No attribute access, no global/subscript
@@ -71,7 +71,10 @@ typedef struct MemoCall {
 
 extern bool pk_memo_enabled;
 
-/* Classify every function under `co` (recursively). */
+struct PyHirSourceOp;
+/* Classify a newly parsed function before its source HIR is discarded. */
+void Memo__analyze_source(FuncDecl* decl, const struct PyHirSourceOp* ops, int count);
+/* Classify unprocessed functions under `co` (recursively, including .pyc loads). */
 void Memo__analyze_code(CodeObject* co);
 
 /* Snapshot the builtins memoized functions may call; after builtins are set up. */

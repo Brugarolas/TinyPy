@@ -12,8 +12,8 @@ static void dump_writer(const char* text, void* ctx) {
 
 static void code_init(CodeObject* co, int nlocals) {
     memset(co, 0, sizeof(*co));
-    c11_vector__ctor(&co->codes, sizeof(Bytecode));
-    c11_vector__ctor(&co->codes_ex, sizeof(BytecodeEx));
+    c11_vector__ctor(&co->source_words, sizeof(Bytecode));
+    c11_vector__ctor(&co->source_locations, sizeof(BytecodeEx));
     c11_vector__ctor(&co->consts, 1);
     c11_vector__ctor(&co->varnames, 1);
     c11_vector__ctor(&co->names, 1);
@@ -23,8 +23,8 @@ static void code_init(CodeObject* co, int nlocals) {
 }
 
 static void code_destroy(CodeObject* co) {
-    c11_vector__dtor(&co->codes);
-    c11_vector__dtor(&co->codes_ex);
+    c11_vector__dtor(&co->source_words);
+    c11_vector__dtor(&co->source_locations);
     c11_vector__dtor(&co->consts);
     c11_vector__dtor(&co->varnames);
     c11_vector__dtor(&co->names);
@@ -35,8 +35,8 @@ static void code_destroy(CodeObject* co) {
 static void emit(CodeObject* co, Opcode op, int arg, int line) {
     Bytecode bc = {(uint16_t)op, (uint16_t)arg};
     BytecodeEx ex = {line, -1};
-    c11_vector__push(Bytecode, &co->codes, bc);
-    c11_vector__push(BytecodeEx, &co->codes_ex, ex);
+    c11_vector__push(Bytecode, &co->source_words, bc);
+    c11_vector__push(BytecodeEx, &co->source_locations, ex);
 }
 
 int main(void) {

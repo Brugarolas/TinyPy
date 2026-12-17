@@ -24,6 +24,8 @@ extern "C" {
  * stack-to-register lowering pass.
  */
 typedef uint32_t RegBytecode;
+/* True only in unchecked RegVM dispatch. Never emitted for native code. */
+#define RBC_BOOL_VIRTUAL_GUARD 2u
 
 typedef enum RegOpcode {
     RBC_NOP = 0,
@@ -34,7 +36,7 @@ typedef enum RegOpcode {
     RBC_LOAD_NONE,
     RBC_LOAD_NIL,
     RBC_LOAD_ELLIPSIS,
-    RBC_LOAD_BOOL,
+    RBC_LOAD_BOOL, /* A = dst, B = bool or virtual guard, C = 0 or trace fallback local + 1 */
     RBC_LOAD_I16,
     RBC_LOAD_NAME_INT,
 
@@ -294,6 +296,37 @@ _Static_assert(sizeof(RegBytecode) == 4, "register bytecode word must stay 32-bi
 #define RBC_ASBX(op, a, sbx) RBC_ABX((op), (a), (uint16_t)(int16_t)(sbx))
 #define RBC_AX_ENCODE(op, ax) ((RegBytecode)((uint32_t)(op) | ((uint32_t)(ax) << 8)))
 
+/*
+ * Three-address attribute forms. When C has its high bit set, the name index
+ * is B (< 256) and the object is register C & 0x7F (< 128): LOAD_ATTR sets
+ * A = R[obj].name, LOAD_METHOD sets A, A+1 = method, self of R[obj], and
+ * STORE_ATTR does R[obj].name = R[A]. Otherwise the in-place forms apply
+ * (object in A, or A+1 for STORE_ATTR, name in Bx), which therefore carry
+ * name indices below 0x8000 in builds with three-address forms. Inline caches
+ * and quickening only rewrite the opcode byte, so every quickened variant
+ * keeps the operand layout.
+ *
+ * The lowering only emits them without the JIT: its native frontend and
+ * callee pattern matchers expect the in-place shapes, and there every
+ * decoder reads Bx unchanged.
+ */
+#ifndef PK_REG_THREE_ADDRESS
+#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#define PK_REG_THREE_ADDRESS 0
+#else
+#define PK_REG_THREE_ADDRESS 1
+#endif
+#endif
+#define RBC_ATTR3_FLAG 0x80u
+#define RBC_ATTR3_MAX_OBJECT 0x7Fu
+#define RBC_ATTR3_MAX_NAME 0xFFu
+#define RBC_ATTR_MAX_INPLACE_NAME (PK_REG_THREE_ADDRESS ? 0x7FFFu : 0xFFFFu)
+#define RBC_ATTR_IS3(i) (PK_REG_THREE_ADDRESS && (RBC_C(i) & RBC_ATTR3_FLAG) != 0)
+#define RBC_ATTR_NAME(i) (RBC_ATTR_IS3(i) ? (uint32_t)RBC_B(i) : (uint32_t)RBC_BX(i))
+#define RBC_ATTR_OBJECT(i, in_place) \
+    (RBC_ATTR_IS3(i) ? (uint32_t)(RBC_C(i) & RBC_ATTR3_MAX_OBJECT) : (uint32_t)(in_place))
+#define RBC_ATTR3(op, a, name, object) RBC_ABC((op), (a), (name), RBC_ATTR3_FLAG | (uint32_t)(object))
+
 #define REG_ADAPTIVE_WARMUP 3u
 #define REG_ADAPTIVE_MISS_LIMIT 2u
 #define REG_IC_NONE UINT16_MAX
@@ -438,6 +471,16 @@ typedef struct RegLowerError {
 typedef struct RegProfileSite RegProfileSite;
 typedef struct RegLoopProfile RegLoopProfile;
 
+/* Sparse replay of scalar local assignments removed from the fast path.
+ * Entries are sorted by (pc, literal_ip); only the tracing slow path reads them. */
+typedef struct RegTraceStore {
+    int32_t pc, literal_ip;
+} RegTraceStore;
+typedef struct RegTraceStores {
+    uint32_t count;
+    RegTraceStore entries[];
+} RegTraceStores;
+
 typedef struct RegCode {
     /* The body contains a try region (BEGIN_TRY). */
     bool has_handlers;
@@ -478,7 +521,23 @@ typedef struct RegCode {
      * before the RegCode dies, so this never dangles.
      */
     void* jit_code;
+    RegTraceStores* trace_stores;
 } RegCode;
+
+static inline uint32_t RegCode__trace_store_begin(const RegCode* code, int32_t pc) {
+    uint32_t lo=0, hi=code->trace_stores ? code->trace_stores->count : 0;
+    while(lo<hi) {
+        uint32_t mid=lo+(hi-lo)/2u;
+        if(code->trace_stores->entries[mid].pc<pc) lo=mid+1u;
+        else hi=mid;
+    }
+    return lo;
+}
+static inline bool RegCode__trace_store_at(const RegCode* code, int32_t pc) {
+    if(!code->trace_stores) return false;
+    uint32_t i=RegCode__trace_store_begin(code,pc);
+    return i<code->trace_stores->count && code->trace_stores->entries[i].pc==pc;
+}
 
 void RegCode__ctor(RegCode* self);
 void RegCode__dtor(RegCode* self);
@@ -494,6 +553,10 @@ bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error);
 
 /* Lower a function with precise knowledge of arguments that are bound at entry. */
 bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* error);
+struct PyHirParser;
+/* Only succeeds if the verified parser-origin SSA was actually emitted. */
+bool RegCode__lower_parser_function(RegCode* out, const FuncDecl* decl,
+                                    const struct PyHirParser* seed, RegLowerError* error);
 
 /* Validate register bounds, pool indices and control-flow targets. */
 bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* error);

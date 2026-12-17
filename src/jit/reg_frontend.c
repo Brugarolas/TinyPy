@@ -1,3 +1,4 @@
+#include "tinypy/compiler/hir_source.h"
 #include "tinypy/jit/reg_frontend.h"
 #include "tinypy/compiler/arena.h"
 
@@ -322,8 +323,8 @@ static bool build_blocks(RegMirContext* ctx) {
 static int32_t source_line(const RegMirContext* ctx, int32_t reg_pc) {
     if(ctx->source == NULL || reg_pc >= ctx->code->source_ip.length) return -1;
     const int32_t bc_ip = c11__getitem(int32_t, &ctx->code->source_ip, reg_pc);
-    if(bc_ip < 0 || bc_ip >= ctx->source->codes_ex.length) return -1;
-    return c11__getitem(BytecodeEx, &ctx->source->codes_ex, bc_ip).lineno;
+    if(bc_ip < 0 || bc_ip >= ctx->source->source_words.length) return -1;
+    return PyHirSource__location(ctx->source, bc_ip).lineno;
 }
 
 static bool create_mir(RegMirContext* ctx) {

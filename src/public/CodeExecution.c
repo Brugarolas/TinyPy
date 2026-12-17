@@ -1,10 +1,10 @@
+#include "tinypy/compiler/hir_source.h"
 #include "tinypy/objects/codeobject.h"
 #include "tinypy/objects/sourcedata.h"
 #include "tinypy/tinypy.h"
 
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/vm.h"
-#include "tinypy/interpreter/memo.h"
 #include "tinypy/compiler/compiler.h"
 #include <assert.h>
 #include <ctype.h>
@@ -32,7 +32,6 @@ static bool _py_compile(CodeObject* out,
         return false;
     }
     PK_DECREF(src);
-    Memo__analyze_code(out);
     return true;
 }
 
@@ -93,9 +92,12 @@ static bool
     CodeObject* co = py_touserdata(py_peek(-1));
     py_StackRef locals = py_peek(-2);
     int max_index = -1;
-    c11__foreach(Bytecode, &co->codes, bc) {
-        if(bc->op == OP_LOAD_NAME) {
-            c11_sv name = py_name2sv(c11__getitem(py_Name, &co->names, bc->arg));
+    const int32_t count = PyHirSource__count(co);
+    for(int32_t ip = 0; ip < count; ++ip) {
+        PyHirSourceOp op;
+        if(!PyHirSource__get(co, ip, &op)) continue;
+        if(op.opcode == OP_LOAD_NAME) {
+            c11_sv name = py_name2sv(c11__getitem(py_Name, &co->names, op.immediate));
             if(name.data[0] != '_') continue;
             int index;
             if(name.size == 1) {

@@ -12,14 +12,16 @@
 static _Thread_local FrontendArenaBlock* arena_cache[FRONTEND_ARENA_CACHE_SLOTS];
 
 static FrontendArenaBlock* block_take_cached(size_t capacity) {
+    int best = -1;
     for(int i = 0; i < FRONTEND_ARENA_CACHE_SLOTS; i++) {
         FrontendArenaBlock* block = arena_cache[i];
-        if(block != NULL && block->capacity >= capacity) {
-            arena_cache[i] = NULL;
-            return block;
-        }
+        if(block != NULL && block->capacity >= capacity &&
+           (best < 0 || block->capacity < arena_cache[best]->capacity)) best = i;
     }
-    return NULL;
+    if(best < 0) return NULL;
+    FrontendArenaBlock* block = arena_cache[best];
+    arena_cache[best] = NULL;
+    return block;
 }
 
 static void block_release(FrontendArenaBlock* block) {

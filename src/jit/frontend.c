@@ -1,3 +1,4 @@
+#include "tinypy/compiler/hir_source.h"
 #include "tinypy/jit/frontend.h"
 #include "tinypy/compiler/arena.h"
 
@@ -547,7 +548,7 @@ static bool build_bc_graph(LowerContext* ctx) {
     BcGraph* graph = &ctx->graph;
     memset(graph, 0, sizeof(*graph));
     graph->co = co;
-    graph->code_count = co->codes.length;
+    graph->code_count = co->source_words.length;
     c11_vector__ctor(&graph->blocks, sizeof(BcBlock));
 
     if(graph->code_count <= 0) return lower_fail(ctx, JIT_LOWER_INVALID_BYTECODE, -1, "empty CodeObject");
@@ -557,7 +558,7 @@ static bool build_bc_graph(LowerContext* ctx) {
     leaders[0] = true;
 
     for(int32_t ip = 0; ip < graph->code_count; ip++) {
-        Bytecode byte = c11__getitem(Bytecode, &co->codes, ip);
+        Bytecode byte = PyHirSource__word(co, ip);
         Opcode op = (Opcode)byte.op;
         if(op_is_unconditional_jump(op) || op_is_conditional_jump(op)) {
             int32_t target = jump_target(ip, byte.arg);
@@ -598,7 +599,7 @@ static bool build_bc_graph(LowerContext* ctx) {
     for(int32_t bi = 0; bi < graph->blocks.length; bi++) {
         BcBlock* block = c11__at(BcBlock, &graph->blocks, bi);
         int32_t last_ip = block->end_ip - 1;
-        Bytecode byte = c11__getitem(Bytecode, &co->codes, last_ip);
+        Bytecode byte = PyHirSource__word(co, last_ip);
         Opcode op = (Opcode)byte.op;
 
         if(op_is_unconditional_jump(op)) {
@@ -660,7 +661,7 @@ static bool analyze_stack_depths(LowerContext* ctx) {
         if((uint32_t)depth > ctx->graph.max_stack_depth) ctx->graph.max_stack_depth = (uint32_t)depth;
 
         for(int32_t ip = block->start_ip; ip < block->end_ip; ip++) {
-            Bytecode byte = c11__getitem(Bytecode, &ctx->co->codes, ip);
+            Bytecode byte = PyHirSource__word(ctx->co, ip);
             Opcode op = (Opcode)byte.op;
             int32_t required = opcode_stack_required(op, byte.arg);
             if(depth < required) {
@@ -2213,9 +2214,9 @@ static bool lower_selected_blocks(LowerContext* ctx) {
 
         bool terminated = false;
         for(int32_t ip = block->start_ip; ip < block->end_ip; ip++) {
-            Bytecode byte = c11__getitem(Bytecode, &ctx->co->codes, ip);
+            Bytecode byte = PyHirSource__word(ctx->co, ip);
             int32_t line = -1;
-            if(ip < ctx->co->codes_ex.length) line = c11__getitem(BytecodeEx, &ctx->co->codes_ex, ip).lineno;
+            if(ip < ctx->co->source_words.length) line = PyHirSource__location(ctx->co, ip).lineno;
             jit_builder_set_source(&builder, ip, line);
 
             LowerState before;
@@ -2368,7 +2369,7 @@ static bool lower_impl(const CodeObject* co,
     memset(&local_stats, 0, sizeof(local_stats));
     JitFrontendStats* stats = out_stats != NULL ? out_stats : &local_stats;
     memset(stats, 0, sizeof(*stats));
-    stats->bytecode_count = (uint32_t)co->codes.length;
+    stats->bytecode_count = (uint32_t)co->source_words.length;
 
     LowerContext ctx;
     memset(&ctx, 0, sizeof(ctx));

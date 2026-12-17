@@ -3,8 +3,9 @@
 #include <stdio.h>
 
 static void init_co(CodeObject* co, int nlocals) {
-    c11_vector__ctor(&co->codes, sizeof(Bytecode));
-    c11_vector__ctor(&co->codes_ex, sizeof(BytecodeEx));
+    memset(co, 0, sizeof(*co));
+    c11_vector__ctor(&co->source_words, sizeof(Bytecode));
+    c11_vector__ctor(&co->source_locations, sizeof(BytecodeEx));
     c11_vector__ctor(&co->consts, sizeof(py_TValue));
     c11_vector__ctor(&co->varnames, sizeof(py_Name));
     c11_vector__ctor(&co->names, sizeof(py_Name));
@@ -14,8 +15,8 @@ static void init_co(CodeObject* co, int nlocals) {
 }
 
 static void free_co(CodeObject* co) {
-    c11_vector__dtor(&co->codes);
-    c11_vector__dtor(&co->codes_ex);
+    c11_vector__dtor(&co->source_words);
+    c11_vector__dtor(&co->source_locations);
     c11_vector__dtor(&co->consts);
     c11_vector__dtor(&co->varnames);
     c11_vector__dtor(&co->names);
@@ -25,7 +26,7 @@ static void free_co(CodeObject* co) {
 
 static void emit(CodeObject* co, Opcode op, uint16_t arg) {
     Bytecode bc = {(uint16_t)op, arg};
-    c11_vector__push(Bytecode, &co->codes, bc);
+    c11_vector__push(Bytecode, &co->source_words, bc);
 }
 
 static void test_add_store_fuses(void) {

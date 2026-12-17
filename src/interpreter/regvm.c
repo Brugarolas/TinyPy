@@ -1,3 +1,5 @@
+#include "tinypy/compiler/hir_parser.h"
+#include "tinypy/compiler/hir_ea.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/jitbridge.h"
@@ -1303,6 +1305,25 @@ static PK_REGVM_COLD void reg_dump_code(const FuncDecl* decl, const RegCode* cod
     }
 }
 
+void RegVM__try_parser_code(FuncDecl* decl, const PyHirParser* seed) {
+    if(!decl || !seed || decl->regcode_state != REGCODE_UNBUILT ||
+       seed->ops.length > PK_HIR_DIRECT_MAX_OPS) return;
+    RegCode* code = RegCode__new();
+    if(!code) return;
+    RegLowerError error;
+    if(!RegCode__lower_parser_function(code, decl, seed, &error)) {
+        RegCode__delete(code);
+        return;
+    }
+    decl->regcode = code;
+    decl->regcode_state = REGCODE_READY;
+#if PK_HIR_PARSER_DIAGNOSTICS
+    fprintf(stderr, "[TinyPy parser SSA] %s: %d operations, %u registers\n",
+            decl->code.name->data, seed->ops.length, (unsigned)code->nregs);
+#endif
+    reg_dump_code(decl, code);
+}
+
 RegCode* RegVM__ensure_code(FuncDecl* decl) {
     if(decl == NULL) return NULL;
     if(decl->regcode_state == REGCODE_READY) return decl->regcode;
@@ -1386,7 +1407,7 @@ static PK_REGVM_COLD FrameResult reg_cannot_run(VM* self, py_Frame* frame) {
                  frame->co->name->data,
                  error.message[0] ? error.message : "register lowering failed");
     /* Point the traceback at the offending statement when the lowering knows it. */
-    int32_t ip = error.bytecode_ip >= 0 && error.bytecode_ip < frame->co->codes.length
+    int32_t ip = error.bytecode_ip >= 0 && error.bytecode_ip < PyHirSource__count(frame->co)
                      ? error.bytecode_ip
                      : -1;
     return RegVM__slow_error(self, frame, ip);
@@ -1771,10 +1792,13 @@ static PK_REGVM_COLD void reg_push_traceback(VM* self, py_Frame* frame, int32_t 
  * timeout. Returns false with TimeoutError set.
  */
 static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t source_ip) {
+    /* Synthetic, non-throwing HIR scalar moves have no source event. */
+    if(source_ip == -1) return true;
     frame->ip = source_ip;
     if(self->trace_info.func) {
-        Bytecode byte = c11__getitem(Bytecode, &frame->co->codes, source_ip);
-        bool is_virtual = byte.op == OP_RETURN_VALUE && byte.arg == BC_RETURN_VIRTUAL;
+        PyHirSourceOp source;
+        bool is_virtual = PyHirSource__get(frame->co, source_ip, &source) &&
+                          source.opcode == OP_RETURN_VALUE && source.immediate == BC_RETURN_VIRTUAL;
         if(!is_virtual) {
             SourceLocation loc = Frame__source_location(frame);
             SourceLocation prev_loc = self->trace_info.prev_loc;
@@ -1795,6 +1819,56 @@ static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t sourc
     }
 #endif
     return true;
+}
+
+/* Replay removed scalar assignments only while executing the checked path.
+ * Normal dispatch and JIT never consult this table. The verifier guarantees
+ * the original literal and destination are still available in the source. */
+static PK_REGVM_COLD bool reg_replay_stores(VM* self, py_Frame* frame, const RegCode* rc,
+                                           py_TValue* regs, int32_t pc) {
+    if(!rc->trace_stores || !self->trace_info.func) return true;
+    uint32_t i=RegCode__trace_store_begin(rc,pc);
+    for(;i<rc->trace_stores->count && rc->trace_stores->entries[i].pc==pc;++i) {
+        int32_t ip=rc->trace_stores->entries[i].literal_ip;
+        if(!reg_slow_step(self,frame,ip)) return false;
+        PyHirSourceHeader h=PyHirSource__header(frame->co,ip);
+        py_TValue* dst=&regs[PyHirSource__header(frame->co,ip+1).immediate];
+        switch((Opcode)h.opcode) {
+            case OP_LOAD_SMALL_INT: py_newint(dst,(int16_t)h.immediate); break;
+            case OP_LOAD_TRUE: py_newbool(dst,true); break;
+            case OP_LOAD_FALSE: py_newbool(dst,false); break;
+            case OP_LOAD_NONE: py_newnone(dst); break;
+            case OP_LOAD_CONST: *dst=c11__getitem(py_TValue,&frame->co->consts,h.immediate); break;
+            default: c11__unreachable();
+        }
+    }
+    return true;
+}
+
+enum { REG_SLOW_FAIL = 0, REG_SLOW_RUN = 1, REG_SLOW_DONE = 2 };
+
+/* Prelude of one slow-mode (traced/watchdog/opstats) dispatch. Returns
+ * REG_SLOW_RUN to execute code[here] normally, REG_SLOW_DONE when the
+ * instruction was fully executed here, REG_SLOW_FAIL with an exception set.
+ *
+ * HIR local truth specialization (LOAD_BOOL with C = local + 1) is valid only
+ * while the frame has not been externally edited; a trace callback can even
+ * reset the line state and re-enter on the same source line. The fast
+ * dispatch treats it as an ordinary constant; slow execution re-evaluates
+ * exactly the original NOT against the current local. */
+static PK_REGVM_COLD int reg_slow_prelude(VM* self, py_Frame* frame, const RegCode* rc,
+                                          py_TValue* regs, int32_t here) {
+    const RegBytecode inst = ((const RegBytecode*)rc->code.data)[here];
+    const int32_t source = ((const int32_t*)rc->source_ip.data)[here];
+    if(pk_regvm_opstats) reg_opstats_count(RBC_OP(inst));
+    if(!reg_replay_stores(self, frame, rc, regs, here)) return REG_SLOW_FAIL;
+    if(!reg_slow_step(self, frame, source)) return REG_SLOW_FAIL;
+    if(RBC_OP(inst) != RBC_LOAD_BOOL || RBC_C(inst) == 0) return REG_SLOW_RUN;
+    frame->ip = source;
+    const int value = pk_ceval_bool(&regs[RBC_C(inst) - 1u]);
+    if(value < 0) return REG_SLOW_FAIL;
+    py_newbool(&regs[RBC_A(inst)], !value);
+    return REG_SLOW_DONE;
 }
 
 /* LOAD_NAME: dynamic frame locals (dict or another frame's proxy), globals, builtins. */
@@ -2135,9 +2209,9 @@ static PK_REGVM_COLD bool reg_get_anext(VM* self, py_Ref out, py_Ref iterator) {
  * Shared like reg_exec_call(); the caller has synced frame->ip.
  */
 static PK_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, int32_t here,
-                                           RegOpcode op, unsigned A, py_Name name,
+                                           RegOpcode op, unsigned A, unsigned src, py_Name name,
                                            bool profile_enabled) {
-    py_TValue object = R[A];
+    py_TValue object = R[src];
     RegRuntimeSite* site = reg_runtime_site(rc, here);
     bool dequickened = false;
     if(profile_enabled)
@@ -2304,9 +2378,9 @@ static PK_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegCode*
 
 /* LOAD_ATTR / LOAD_ATTR_IC A, Bx (in place). The caller has synced frame->ip. */
 static PK_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, int32_t here,
-                                         RegOpcode op, unsigned A, py_Name name,
+                                         RegOpcode op, unsigned A, unsigned src, py_Name name,
                                          bool profile_enabled) {
-    py_TValue object = R[A];
+    py_TValue object = R[src];
     RegRuntimeSite* site = reg_runtime_site(rc, here);
     bool dequickened = false;
     if(profile_enabled)
@@ -2348,8 +2422,8 @@ static PK_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, in
 /* STORE_ATTR / STORE_ATTR_IC A, Bx: R[A + 1].name = R[A]. Syncs frame->ip itself. */
 static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                           int32_t here, int32_t source_ip, RegOpcode op,
-                                          unsigned A, py_Name name) {
-    py_Ref object = &R[A + 1];
+                                          unsigned A, unsigned obj, py_Name name) {
+    py_Ref object = &R[obj];
     RegRuntimeSite* site = reg_runtime_site(rc, here);
     if(op == RBC_STORE_ATTR_IC) {
         RegInlineCache* cache = reg_cache_at(rc, site);
@@ -2405,7 +2479,7 @@ static PK_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, Reg
                                                   int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
-    return reg_exec_load_method(self, rc, R, pc, op, RBC_A(inst),
+    return reg_exec_load_method(self, rc, R, pc, op, RBC_A(inst), RBC_A(inst),
                                 c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)), false);
 }
 
@@ -2440,14 +2514,14 @@ static PK_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, RegCo
                                                 int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
-    return reg_exec_load_attr(self, rc, R, pc, op, RBC_A(inst),
+    return reg_exec_load_attr(self, rc, R, pc, op, RBC_A(inst), RBC_A(inst),
                               c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)), false);
 }
 
 static PK_REGVM_NOINLINE bool reg_jit_store_attr(VM* self, py_Frame* frame, RegCode* rc,
                                                  int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
-    return reg_exec_store_attr(self, frame, rc, R, pc, ip, op, RBC_A(inst),
+    return reg_exec_store_attr(self, frame, rc, R, pc, ip, op, RBC_A(inst), RBC_A(inst) + 1u,
                                c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)));
 }
 
@@ -2819,6 +2893,10 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     }
 
 #define REG_SYNC_IP() do { frame->ip = source_ip[here]; } while(0)
+/* Attribute operands: three-address forms only exist without the JIT,
+ * where these fold to the in-place decoding. */
+#define REG_ATTR_OBJECT(inst, in_place) RBC_ATTR_OBJECT(inst, in_place)
+#define REG_ATTR_NAME(inst) RBC_ATTR_NAME(inst)
 /*
  * Unwind the in-flight exception: to a handler of this frame, else out of it.
  * Without an active try region this is a tail call, keeping the shared
@@ -3089,7 +3167,19 @@ reg_loop:
             REG_CASE(RBC_LOAD_NONE) py_newnone(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NIL) py_newnil(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_ELLIPSIS) py_newellipsis(&R[A]); REG_DISPATCH_NEXT();
-            REG_CASE(RBC_LOAD_BOOL) py_newbool(&R[A], B != 0); REG_DISPATCH_NEXT();
+            REG_CASE(RBC_LOAD_BOOL)
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_EA && PK_HIR_ADVANCED_EA && PK_HIR_LOCAL_EA && !PK_ENABLE_WATCHDOG
+                if(PK_REGVM_UNLIKELY(B==RBC_BOOL_VIRTUAL_GUARD)) {
+                    /* A GC callback at an earlier backedge may have enabled
+                     * tracing since this invocation selected fast dispatch. */
+                    if(reg_slow_checks(self)) {
+                        slow_checks=true; pc_limit=0; jit_enabled=profile_enabled=false;
+                    }
+                    py_newbool(&R[A], !slow_checks);
+                } else
+#endif
+                py_newbool(&R[A], B != 0);
+                REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_I16) py_newint(&R[A], RBC_SBX(inst)); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_NAME_INT) {
                 py_Name name = REG_NAMES[RBC_BX(inst)];
@@ -3146,8 +3236,8 @@ reg_loop:
             REG_CASE(RBC_LOAD_ATTR_OP_IC)
             REG_CASE(RBC_LOAD_ATTR_BRANCH_IC)
                 REG_SYNC_IP();
-                if(!reg_exec_load_attr(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
-                                       profile_enabled))
+                if(!reg_exec_load_attr(self, rc, R, here, op, A, REG_ATTR_OBJECT(inst, A),
+                                       REG_NAMES[REG_ATTR_NAME(inst)], profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
@@ -3155,8 +3245,8 @@ reg_loop:
             REG_CASE(RBC_LOAD_METHOD_IC)
             REG_CASE(RBC_LOAD_METHOD_CALL_IC)
                 REG_SYNC_IP();
-                if(!reg_exec_load_method(self, rc, R, here, op, A, REG_NAMES[RBC_BX(inst)],
-                                         profile_enabled))
+                if(!reg_exec_load_method(self, rc, R, here, op, A, REG_ATTR_OBJECT(inst, A),
+                                         REG_NAMES[REG_ATTR_NAME(inst)], profile_enabled))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
@@ -3178,7 +3268,7 @@ reg_loop:
             REG_CASE(RBC_STORE_ATTR)
             REG_CASE(RBC_STORE_ATTR_IC)
                 if(!reg_exec_store_attr(self, frame, rc, R, here, source_ip[here], op, A,
-                                        REG_NAMES[RBC_BX(inst)]))
+                                        REG_ATTR_OBJECT(inst, A + 1u), REG_NAMES[REG_ATTR_NAME(inst)]))
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_STORE_SUBSCR)
@@ -3723,6 +3813,16 @@ reg_loop:
                     pc_limit = 0;
                     jit_enabled = profile_enabled = false;
                 }
+                /* `x = f(...)`: the MOVE that stores the result usually comes
+                 * next. Run it here and save its dispatch, like the FOR_*
+                 * item stores (traced execution still steps it). */
+                if(PK_REGVM_LIKELY(!slow_checks)) {
+                    const RegBytecode _next = code[pc];
+                    if(RBC_OP(_next) == RBC_MOVE && RBC_B(_next) == A) {
+                        R[RBC_A(_next)] = R[A];
+                        pc++;
+                    }
+                }
                 REG_DISPATCH_NEXT();
 
             REG_CASE(RBC_LIST_APPEND)
@@ -3971,10 +4071,15 @@ reg_loop:
         }
     }
     if((uint32_t)pc < (uint32_t)code_length) {
-        /* Slow mode (pc_limit == 0): trace/watchdog step, then run the instruction. */
+        /* Slow mode (pc_limit == 0): trace/watchdog step, then run the instruction.
+         * All of it lives in one cold helper; any extra state or control edge
+         * here perturbs the register allocation of the whole dispatch loop. */
         here = pc;
-        if(pk_regvm_opstats) reg_opstats_count(RBC_OP(code[here]));
-        if(!reg_slow_step(self, frame, source_ip[here])) REG_FAIL();
+        switch(reg_slow_prelude(self, frame, rc, R, here)) {
+            case REG_SLOW_FAIL: REG_FAIL();
+            case REG_SLOW_DONE: ++pc; goto reg_loop;
+            default: break;
+        }
         goto reg_dispatch_one;
     }
     c11__abort("register bytecode fell off the end without RETURN");

@@ -269,7 +269,7 @@ static void test_const_pool(void) {
     CodeObject source;
     memset(&source, 0, sizeof(source));
     c11_vector__ctor(&source.consts, sizeof(py_TValue));
-    c11_vector__ctor(&source.codes_ex, sizeof(BytecodeEx));
+    c11_vector__ctor(&source.source_locations, sizeof(BytecodeEx));
     py_TValue value;
     memset(&value, 0, sizeof(value));
     c11_vector__push(py_TValue, &source.consts, value);
@@ -278,7 +278,7 @@ static void test_const_pool(void) {
     CHECK(ok);
     jit_region_destroy(&region);
     c11_vector__dtor(&source.consts);
-    c11_vector__dtor(&source.codes_ex);
+    c11_vector__dtor(&source.source_locations);
     code_destroy(&code);
 }
 

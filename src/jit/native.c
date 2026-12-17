@@ -97,9 +97,20 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_LIR_RESERVED_GPRS 2
 #define TINYJIT_LIR_FPRS 6
 #define TINYJIT_LIR_RESERVED_FPRS 2
-/* Callee-saved GPRs the allocator may use after S0-S2 (declared on entry only
- * when some island uses them). */
-#define TINYJIT_LIR_EXTRA_SAVED 2
+/*
+ * Callee-saved GPRs the allocator may use after S0-S2: as many as the target
+ * has beside the scratch registers (2 on x86-64, 7 on AArch64). Values live
+ * across a call anywhere in a loop, even a cold one, may only use these, and
+ * the rest go to stack slots; a loop value carried through a stack slot runs
+ * at two speeds on Apple cores (store-to-load renaming is predicted, and a
+ * rare call can make the predictor drop it for a long stretch). The entry
+ * saves only the ones an island uses.
+ */
+#define TINYJIT_LIR_EXTRA_SAVED_FIT (SLJIT_NUMBER_OF_REGISTERS - TINYJIT_LIR_GPRS - 3)
+#define TINYJIT_LIR_EXTRA_SAVED                                                            \
+    (SLJIT_NUMBER_OF_SAVED_REGISTERS - 3 < TINYJIT_LIR_EXTRA_SAVED_FIT                     \
+         ? SLJIT_NUMBER_OF_SAVED_REGISTERS - 3                                             \
+         : TINYJIT_LIR_EXTRA_SAVED_FIT)
 #define TINYJIT_RESUME_BASE 8192
 #define TINYJIT_ERROR_BASE 16384
 #define TINYJIT_RETURN_NONE 256
@@ -890,22 +901,28 @@ static sljit_s32 lir_phys_reg(JitLirOperand operand) {
     return SLJIT_R(operand.as.preg.index);
 }
 
-/* Whether the allocator put any value of `lir` in a callee-saved register. */
-static bool lir_uses_saved(const JitLirFunction* lir) {
+/* How many callee-saved GPRs `lir` needs declared: S0-S2 plus every extra one
+ * up to the highest the allocator gave a value (it takes the lowest first). */
+static sljit_s32 lir_saved_count(const JitLirFunction* lir) {
+    sljit_s32 count = 3;
     for(int b = 0; b < lir->blocks.length; b++) {
         const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, b);
         for(int i = 0; i < block->insts.length; i++) {
             const JitLirInst* inst = c11__at(JitLirInst, &block->insts, i);
             if(inst->removed) continue;
-            const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
-            const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
-            for(uint32_t k = 0; k < inst->defs.count; k++)
-                if(defs[k].kind == JIT_LIR_OPERAND_PREG && defs[k].as.preg.bank == JIT_PHYS_GPR_SAVED) return true;
-            for(uint32_t k = 0; k < inst->uses.count; k++)
-                if(uses[k].kind == JIT_LIR_OPERAND_PREG && uses[k].as.preg.bank == JIT_PHYS_GPR_SAVED) return true;
+            const JitLirOperand* operands[2] = {jit_lir_inst_defs(lir, inst), jit_lir_inst_uses(lir, inst)};
+            const uint32_t counts[2] = {inst->defs.count, inst->uses.count};
+            for(int side = 0; side < 2; side++) {
+                for(uint32_t k = 0; k < counts[side]; k++) {
+                    const JitLirOperand operand = operands[side][k];
+                    if(operand.kind == JIT_LIR_OPERAND_PREG && operand.as.preg.bank == JIT_PHYS_GPR_SAVED &&
+                       (sljit_s32)operand.as.preg.index >= count)
+                        count = (sljit_s32)operand.as.preg.index + 1;
+                }
+            }
         }
     }
-    return false;
+    return count;
 }
 
 static sljit_sw field_offset(unsigned reg, size_t field) {
@@ -14871,13 +14888,16 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
      * Integer arguments without the _R suffix are delivered by SLJIT directly in
      * saved registers: S0 = RegVM registers, S1 = TinyJitRun*, S2 = entry PC.
      */
-    /* Callee-saved registers beyond S0-S2 only when an island's values live
-     * in them (across a call): saving them costs every native entry. */
-    bool saved_values = false;
-    for(int i = 0; i < island_count && !saved_values; i++) saved_values = lir_uses_saved(&islands[i].lir);
+    /* Callee-saved registers beyond S0-S2 only as far as an island's values
+     * live in them (across a call): saving them costs every native entry. */
+    sljit_s32 saveds = 3;
+    for(int i = 0; i < island_count; i++) {
+        const sljit_s32 used = lir_saved_count(&islands[i].lir);
+        if(used > saveds) saveds = used;
+    }
     sljit_emit_enter(out.compiler, 0, SLJIT_ARGS3(W, P, P, W),
                      TINYJIT_LIR_GPRS | SLJIT_ENTER_FLOAT(TINYJIT_LIR_FPRS),
-                     3 + (saved_values ? TINYJIT_LIR_EXTRA_SAVED : 0), (sljit_s32)max_stack_bytes);
+                     saveds, (sljit_s32)max_stack_bytes);
     if(sljit_get_compiler_error(out.compiler) != SLJIT_SUCCESS) goto failure;
     /* Function entry uses PC 0; loop JIT requests enter at a hot loop header. */
     for(int pc = 0; pc < code->code.length; pc++) {

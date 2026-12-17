@@ -1,7 +1,17 @@
+#include "tinypy/compiler/hir_source.h"
 #include "tinypy/interpreter/regbytecode.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/compiler/arena.h"
+#include "tinypy/compiler/hir.h"
+#include "tinypy/compiler/hir_cfg.h"
+#include "tinypy/compiler/hir_control.h"
+#include "tinypy/compiler/hir_ssa.h"
+#include "tinypy/compiler/hir_parser.h"
+#include "tinypy/compiler/hir_opt.h"
+#include "tinypy/compiler/hir_ea.h"
+#include "tinypy/compiler/hir_gvn.h"
+#include "tinypy/compiler/hir_regalloc.h"
 
 #include "tinypy/common/utils.h"
 #include "tinypy/tinypy.h"
@@ -11,20 +21,17 @@
 #include <stdio.h>
 #include <string.h>
 
-#define REG_DEPTH_UNKNOWN INT32_MIN
 #define REG_MAX_REGISTERS 256u
+#define HIR_DEAD_REG UINT16_MAX
+
+#if PK_HIR_REQUIRE_DIRECT && (!PK_HIR_GLOBAL_SSA || !PK_HIR_OPTIMIZE)
+#error "PK_HIR_REQUIRE_DIRECT requires the SSA lowering pipeline"
+#endif
 
 typedef struct RegPatch {
     uint32_t code_index;
     int32_t target_ip;
 } RegPatch;
-
-typedef struct RegAnalysis {
-    int32_t* depth;
-    uint8_t* leader;
-    uint64_t* bound_in;
-    int32_t max_stack;
-} RegAnalysis;
 
 typedef struct RegBuilder {
     FrontendArena* arena;
@@ -32,18 +39,23 @@ typedef struct RegBuilder {
     const CodeObject* co;
     RegLowerError* error;
 
-    RegAnalysis analysis;
-    int32_t* legacy_to_reg;
+    PyHirCfg analysis;
+    int32_t* source_to_reg;
     c11_vector /*T=RegPatch*/ patches;
 
+#if !PK_HIR_REQUIRE_DIRECT
     uint16_t* vstack;
     int32_t vdepth;
+#endif
     uint16_t stack_base;
     uint16_t temp_base;
+    uint16_t alloc_base; /* first non-canonical register, including reusable EA slots */
+    uint16_t hoist_reg; /* pinned loop-invariant scalar, below alloc_base */
+    uint16_t virtual_base; /* stable scalar slots for the global EA plan */
     /*
      * Temporaries that may not be handed out: those on the virtual stack when
      * the current instruction started (including its operands) plus the ones
-     * it allocated. Everything else above temp_base is dead.
+     * it allocated. EA slots are also busy while a virtual value is live.
      */
     uint64_t temp_busy[REG_MAX_REGISTERS / 64];
     uint16_t max_reg_plus_one;
@@ -58,15 +70,6 @@ typedef struct RegBuilder {
     int32_t last_def_code_index;
     bool last_def_retargetable;
 } RegBuilder;
-
-typedef struct StackEffect {
-    int32_t fall_effect;
-    int32_t branch_effect;
-    int32_t target;
-    bool has_fallthrough;
-    bool has_branch;
-    bool terminal;
-} StackEffect;
 
 static void set_error(RegLowerError* error,
                       RegLowerStatus status,
@@ -84,477 +87,6 @@ static void set_error(RegLowerError* error,
 
 static bool is_binary_opcode(Opcode op) {
     return op >= OP_BINARY_ADD && op <= OP_COMPARE_GE;
-}
-
-static bool is_supported_opcode(Opcode op) {
-    switch(op) {
-        case OP_NO_OP:
-        case OP_POP_TOP:
-        case OP_DUP_TOP:
-        case OP_DUP_TOP_TWO:
-        case OP_ROT_TWO:
-        case OP_ROT_THREE:
-        case OP_LOAD_CONST:
-        case OP_LOAD_NONE:
-        case OP_LOAD_TRUE:
-        case OP_LOAD_FALSE:
-        case OP_LOAD_SMALL_INT:
-        case OP_LOAD_NAME_AS_INT:
-        case OP_LOAD_ELLIPSIS:
-        case OP_LOAD_FUNCTION:
-        case OP_LOAD_NULL:
-        case OP_LOAD_FAST:
-        case OP_LOAD_NONLOCAL:
-        case OP_LOAD_GLOBAL:
-        case OP_LOAD_ATTR:
-        case OP_LOAD_SELF_ATTR:
-        case OP_LOAD_METHOD:
-        case OP_LOAD_SUBSCR:
-        case OP_STORE_FAST:
-        case OP_STORE_GLOBAL:
-        case OP_STORE_ATTR:
-        case OP_STORE_SELF_ATTR:
-        case OP_STORE_SUBSCR:
-        case OP_DELETE_FAST:
-        case OP_DELETE_GLOBAL:
-        case OP_DELETE_ATTR:
-        case OP_DELETE_SUBSCR:
-        case OP_BUILD_IMAG:
-        case OP_BUILD_BYTES:
-        case OP_BUILD_TUPLE:
-        case OP_BUILD_LIST:
-        case OP_BUILD_DICT:
-        case OP_BUILD_SLICE:
-        case OP_BUILD_STRING:
-        case OP_BINARY_ADD:
-        case OP_BINARY_SUB:
-        case OP_BINARY_MUL:
-        case OP_BINARY_TRUEDIV:
-        case OP_BINARY_FLOORDIV:
-        case OP_BINARY_MOD:
-        case OP_BINARY_POW:
-        case OP_BINARY_LSHIFT:
-        case OP_BINARY_RSHIFT:
-        case OP_BINARY_AND:
-        case OP_BINARY_OR:
-        case OP_BINARY_XOR:
-        case OP_BINARY_MATMUL:
-        case OP_COMPARE_LT:
-        case OP_COMPARE_LE:
-        case OP_COMPARE_EQ:
-        case OP_COMPARE_NE:
-        case OP_COMPARE_GT:
-        case OP_COMPARE_GE:
-        case OP_IS_OP:
-        case OP_CONTAINS_OP:
-        case OP_JUMP_FORWARD:
-        case OP_POP_JUMP_IF_NOT_MATCH:
-        case OP_POP_JUMP_IF_FALSE:
-        case OP_POP_JUMP_IF_TRUE:
-        case OP_JUMP_IF_TRUE_OR_POP:
-        case OP_JUMP_IF_FALSE_OR_POP:
-        case OP_SHORTCUT_IF_FALSE_OR_POP:
-        case OP_LOOP_CONTINUE:
-        case OP_LOOP_BREAK:
-        case OP_CALL:
-        case OP_RETURN_VALUE:
-        case OP_LIST_APPEND:
-        case OP_DICT_ADD:
-        case OP_UNARY_NEGATIVE:
-        case OP_UNARY_NOT:
-        case OP_UNARY_INVERT:
-        case OP_GET_ITER:
-        case OP_FOR_ITER:
-        case OP_UNPACK_SEQUENCE:
-        case OP_UNPACK_EX:
-        case OP_MATCH_PATTERN:
-        case OP_RAISE:
-        case OP_RAISE_ASSERT:
-        case OP_YIELD_VALUE:
-        case OP_YIELD_RESUME:
-        case OP_GET_AWAITABLE:
-        case OP_AWAIT:
-        case OP_YIELD_FROM:
-        case OP_GET_AITER:
-        case OP_GET_ANEXT:
-        case OP_END_ASYNC_FOR:
-        case OP_ASYNC_WITH_ENTER:
-        case OP_ASYNC_WITH_EXIT:
-        case OP_BEGIN_TRY:
-        case OP_END_TRY:
-        case OP_HANDLE_EXCEPTION:
-        case OP_EXCEPTION_MATCH:
-        case OP_PUSH_EXCEPTION:
-        case OP_RE_RAISE:
-        case OP_PRINT_EXPR:
-        case OP_LOAD_NAME:
-        case OP_STORE_NAME:
-        case OP_DELETE_NAME:
-        case OP_LOAD_CLASS_GLOBAL:
-        case OP_BUILD_SET:
-        case OP_SET_ADD:
-        case OP_UNARY_STAR:
-        case OP_CALL_VARGS:
-        case OP_IMPORT_PATH:
-        case OP_POP_IMPORT_STAR:
-        case OP_BEGIN_CLASS:
-        case OP_END_CLASS:
-        case OP_STORE_CLASS_ATTR:
-        case OP_ADD_CLASS_ANNOTATION:
-        case OP_WITH_ENTER:
-        case OP_WITH_EXIT:
-        case OP_FORMAT_STRING: return true;
-        default: return false;
-    }
-}
-
-static bool stack_effect(const CodeObject* co, const Bytecode* bc, int32_t ip, StackEffect* out) {
-    memset(out, 0, sizeof(*out));
-    out->has_fallthrough = true;
-
-    Opcode op = (Opcode)bc->op;
-    if(!is_supported_opcode(op)) return false;
-
-    if(is_binary_opcode(op) || op == OP_IS_OP || op == OP_CONTAINS_OP) {
-        out->fall_effect = -1;
-        return true;
-    }
-
-    switch(op) {
-        case OP_BEGIN_TRY: {
-            int block = c11__getitem(BytecodeEx, &co->codes_ex, ip).iblock;
-            out->has_branch = true;
-            out->target = c11__getitem(CodeBlock, &co->blocks, block).end;
-            out->branch_effect = -(int32_t)bc->arg;
-            break;
-        }
-        case OP_END_TRY:
-        case OP_HANDLE_EXCEPTION:
-        case OP_EXCEPTION_MATCH:
-        case OP_GET_AWAITABLE:
-        case OP_AWAIT:
-        case OP_YIELD_FROM:
-        case OP_GET_AITER: break;
-        case OP_YIELD_RESUME:
-        case OP_GET_ANEXT:
-        case OP_PUSH_EXCEPTION: out->fall_effect = 1; break;
-        case OP_YIELD_VALUE: out->fall_effect = bc->arg == 1 ? 0 : -1; break;
-        case OP_ASYNC_WITH_ENTER: out->fall_effect = 2; break;
-        case OP_ASYNC_WITH_EXIT: out->fall_effect = -1; break;
-        case OP_END_ASYNC_FOR:
-            out->has_fallthrough = false;
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->branch_effect = -1;
-            break;
-        case OP_RE_RAISE:
-            out->has_fallthrough = false;
-            out->terminal = true;
-            break;
-        case OP_NO_OP:
-        case OP_ROT_TWO:
-        case OP_ROT_THREE:
-        case OP_BUILD_IMAG:
-        case OP_UNARY_NEGATIVE:
-        case OP_UNARY_NOT:
-        case OP_UNARY_INVERT:
-        case OP_UNARY_STAR:
-        case OP_GET_ITER:
-        case OP_BEGIN_CLASS:
-        case OP_DELETE_NAME:
-        case OP_FORMAT_STRING: out->fall_effect = 0; break;
-
-        case OP_POP_TOP:
-        case OP_STORE_FAST:
-        case OP_STORE_GLOBAL:
-        case OP_STORE_NAME:
-        case OP_LIST_APPEND:
-        case OP_SET_ADD:
-        case OP_PRINT_EXPR:
-        case OP_POP_IMPORT_STAR:
-        case OP_END_CLASS:
-        case OP_STORE_CLASS_ATTR:
-        case OP_ADD_CLASS_ANNOTATION:
-        case OP_WITH_EXIT:
-        case OP_DELETE_ATTR: out->fall_effect = -1; break;
-
-        case OP_DUP_TOP:
-        case OP_LOAD_CONST:
-        case OP_LOAD_NONE:
-        case OP_LOAD_TRUE:
-        case OP_LOAD_FALSE:
-        case OP_LOAD_SMALL_INT:
-        case OP_LOAD_NAME_AS_INT:
-        case OP_LOAD_ELLIPSIS:
-        case OP_LOAD_FUNCTION:
-        case OP_LOAD_NULL:
-        case OP_LOAD_FAST:
-        case OP_LOAD_NONLOCAL:
-        case OP_LOAD_GLOBAL:
-        case OP_LOAD_NAME:
-        case OP_LOAD_CLASS_GLOBAL:
-        case OP_IMPORT_PATH:
-        case OP_WITH_ENTER:
-        case OP_BUILD_BYTES: out->fall_effect = 1; break;
-
-        case OP_DUP_TOP_TWO: out->fall_effect = 2; break;
-        case OP_LOAD_ATTR: out->fall_effect = 0; break;
-        case OP_LOAD_SELF_ATTR: out->fall_effect = 1; break;
-        case OP_LOAD_METHOD: out->fall_effect = 1; break;
-        case OP_LOAD_SUBSCR: out->fall_effect = -1; break;
-        case OP_MATCH_PATTERN: out->fall_effect = -1; break;
-        case OP_STORE_ATTR: out->fall_effect = -2; break;
-        case OP_STORE_SELF_ATTR: out->fall_effect = -1; break;
-        case OP_STORE_SUBSCR: out->fall_effect = -3; break;
-        case OP_DELETE_FAST:
-        case OP_DELETE_GLOBAL: out->fall_effect = 0; break;
-        case OP_DELETE_SUBSCR: out->fall_effect = -2; break;
-        case OP_BUILD_TUPLE:
-        case OP_BUILD_LIST:
-        case OP_BUILD_SET: out->fall_effect = 1 - (int32_t)bc->arg; break;
-        case OP_BUILD_DICT: out->fall_effect = 1 - (int32_t)bc->arg * 2; break;
-        case OP_BUILD_SLICE: out->fall_effect = -2; break;
-        case OP_BUILD_STRING: out->fall_effect = 1 - (int32_t)bc->arg; break;
-        case OP_DICT_ADD: out->fall_effect = -2; break;
-
-        case OP_UNPACK_SEQUENCE: out->fall_effect = (int32_t)bc->arg - 1; break;
-        case OP_UNPACK_EX: out->fall_effect = (bc->arg & 255u) + (bc->arg >> 8); break;
-
-        case OP_JUMP_FORWARD:
-        case OP_LOOP_CONTINUE:
-        case OP_LOOP_BREAK:
-            out->has_fallthrough = false;
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->branch_effect = 0;
-            break;
-
-        case OP_POP_JUMP_IF_NOT_MATCH:
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->fall_effect = -2;
-            out->branch_effect = -2;
-            break;
-
-        case OP_POP_JUMP_IF_FALSE:
-        case OP_POP_JUMP_IF_TRUE:
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->fall_effect = -1;
-            out->branch_effect = -1;
-            break;
-
-        case OP_JUMP_IF_TRUE_OR_POP:
-        case OP_JUMP_IF_FALSE_OR_POP:
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->fall_effect = -1;
-            out->branch_effect = 0;
-            break;
-
-        case OP_SHORTCUT_IF_FALSE_OR_POP:
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->fall_effect = -1;
-            out->branch_effect = -1;
-            break;
-
-        case OP_FOR_ITER:
-            out->has_branch = true;
-            out->target = ip + (int16_t)bc->arg;
-            out->fall_effect = 1;
-            out->branch_effect = -1;
-            break;
-
-        case OP_CALL:
-        case OP_CALL_VARGS: {
-            uint16_t argc = bc->arg & 0xFFu;
-            uint16_t kwargc = bc->arg >> 8;
-            out->fall_effect = -(int32_t)(1u + argc + kwargc * 2u);
-            break;
-        }
-
-        case OP_RETURN_VALUE:
-            out->has_fallthrough = false;
-            out->terminal = true;
-            out->fall_effect = bc->arg == BC_NOARG ? -1 : 0;
-            break;
-
-        case OP_RAISE:
-            out->has_fallthrough = false;
-            out->terminal = true;
-            out->fall_effect = -1;
-            break;
-
-        case OP_RAISE_ASSERT:
-            out->has_fallthrough = false;
-            out->terminal = true;
-            out->fall_effect = bc->arg ? -1 : 0;
-            break;
-
-        default: return false;
-    }
-    return true;
-}
-
-static bool merge_depth(int32_t* depths,
-                        int32_t target,
-                        int32_t value,
-                        int32_t n,
-                        int32_t* work,
-                        int32_t* work_len,
-                        RegLowerError* error,
-                        int32_t from_ip) {
-    if(target < 0 || target > n) {
-        set_error(error,
-                  REG_LOWER_INVALID_BYTECODE,
-                  from_ip,
-                  "jump target %d is outside bytecode range [0, %d]",
-                  target,
-                  n);
-        return false;
-    }
-    if(value < 0) {
-        set_error(error,
-                  REG_LOWER_STACK_MISMATCH,
-                  from_ip,
-                  "negative stack depth %d",
-                  value);
-        return false;
-    }
-    if(depths[target] == REG_DEPTH_UNKNOWN) {
-        depths[target] = value;
-        work[(*work_len)++] = target;
-        return true;
-    }
-    if(depths[target] != value) {
-        set_error(error,
-                  REG_LOWER_STACK_MISMATCH,
-                  from_ip,
-                  "stack depth mismatch at bytecode %d: %d vs %d",
-                  target,
-                  depths[target],
-                  value);
-        return false;
-    }
-    return true;
-}
-
-static uint64_t transfer_bound(const Bytecode* bc, uint64_t mask) {
-    if(bc->op == OP_STORE_FAST && bc->arg < 64) mask |= UINT64_C(1) << bc->arg;
-    if(bc->op == OP_DELETE_FAST && bc->arg < 64) mask &= ~(UINT64_C(1) << bc->arg);
-    return mask;
-}
-
-static bool analyze(const CodeObject* co,
-                    FrontendArena* arena,
-                    uint64_t entry_bound,
-                    RegAnalysis* out,
-                    RegLowerError* error) {
-    const int32_t n = co->codes.length;
-    int32_t* depth = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
-    uint8_t* leader = FrontendArena__alloc(arena, (size_t)(n + 1));
-    uint64_t* bound_in = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(uint64_t));
-    uint8_t* bound_seen = FrontendArena__alloc(arena, (size_t)(n + 1));
-    int32_t* work = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
-    if(depth == NULL || leader == NULL || bound_in == NULL || bound_seen == NULL || work == NULL) {
-        set_error(error, REG_LOWER_OOM, -1, "out of memory during register-bytecode analysis");
-        return false;
-    }
-
-    for(int32_t i = 0; i <= n; i++) depth[i] = REG_DEPTH_UNKNOWN;
-    memset(leader, 0, (size_t)(n + 1));
-    memset(bound_seen, 0, (size_t)(n + 1));
-    depth[0] = 0;
-    leader[0] = 1;
-
-    int32_t work_len = 1;
-    work[0] = 0;
-    int32_t max_stack = 0;
-
-    const Bytecode* codes = (const Bytecode*)co->codes.data;
-    while(work_len > 0) {
-        int32_t ip = work[--work_len];
-        if(ip == n) continue;
-        int32_t current = depth[ip];
-        StackEffect effect;
-        if(!stack_effect(co, &codes[ip], ip, &effect)) {
-            set_error(error,
-                      REG_LOWER_UNSUPPORTED,
-                      ip,
-                      "opcode %u is not yet supported by the register interpreter",
-                      (unsigned)codes[ip].op);
-            return false;
-        }
-
-        if(current > max_stack) max_stack = current;
-        if(effect.has_fallthrough) {
-            int32_t next_depth = current + effect.fall_effect;
-            if(next_depth > max_stack) max_stack = next_depth;
-            if(!merge_depth(depth, ip + 1, next_depth, n, work, &work_len, error, ip)) {
-                return false;
-            }
-        }
-        if(effect.has_branch) {
-            int32_t branch_depth = current + effect.branch_effect;
-            if(branch_depth > max_stack) max_stack = branch_depth;
-            if(!merge_depth(depth,
-                            effect.target,
-                            branch_depth,
-                            n,
-                            work,
-                            &work_len,
-                            error,
-                            ip)) {
-                return false;
-            }
-            leader[effect.target] = 1;
-            if(effect.has_fallthrough && ip + 1 <= n) leader[ip + 1] = 1;
-        }
-    }
-
-    /* Definite-assignment analysis. Merge is intersection: a local is definitely
-     * bound only if it is bound on every incoming edge. This lattice only loses
-     * bits after a state has first been discovered, so the fixed point is finite. */
-    bound_seen[0] = 1;
-    bound_in[0] = entry_bound;
-    bool changed;
-    do {
-        changed = false;
-        for(int32_t ip = 0; ip < n; ip++) {
-            if(depth[ip] == REG_DEPTH_UNKNOWN || !bound_seen[ip]) continue;
-            StackEffect effect;
-            c11__rtassert(stack_effect(co, &codes[ip], ip, &effect));
-            uint64_t out_mask = transfer_bound(&codes[ip], bound_in[ip]);
-
-            int32_t succ[2];
-            int succ_count = 0;
-            if(effect.has_fallthrough) succ[succ_count++] = ip + 1;
-            if(effect.has_branch) succ[succ_count++] = effect.target;
-
-            for(int j = 0; j < succ_count; j++) {
-                int32_t target = succ[j];
-                if(target < 0 || target > n || depth[target] == REG_DEPTH_UNKNOWN) continue;
-                if(!bound_seen[target]) {
-                    bound_seen[target] = 1;
-                    bound_in[target] = out_mask;
-                    changed = true;
-                } else {
-                    uint64_t merged = bound_in[target] & out_mask;
-                    if(merged != bound_in[target]) {
-                        bound_in[target] = merged;
-                        changed = true;
-                    }
-                }
-            }
-        }
-    } while(changed);
-
-    out->depth = depth;
-    out->leader = leader;
-    out->bound_in = bound_in;
-    out->max_stack = max_stack;
-    return true;
 }
 
 void RegCode__ctor(RegCode* self) {
@@ -581,11 +113,13 @@ void RegCode__ctor(RegCode* self) {
     self->function_jit_state = (uint8_t)REG_JIT_COLD;
     self->reserved_profile = 0;
     self->jit_code = NULL;
+    self->trace_stores = NULL;
 }
 
 void RegCode__dtor(RegCode* self) {
     if(self->inplace_calls) py_free(self->inplace_calls);
     if(self->fusion) py_free(self->fusion);
+    if(self->trace_stores) py_free(self->trace_stores);
     c11_vector__dtor(&self->code);
     c11_vector__dtor(&self->source_ip);
     c11_vector__dtor(&self->runtime_sites);
@@ -628,19 +162,29 @@ static void temp_mark_busy(RegBuilder* b, uint32_t reg) {
     b->temp_busy[reg / 64] |= UINT64_C(1) << (reg % 64);
 }
 
+#if !PK_HIR_REQUIRE_DIRECT
 /* Instruction boundary: only temporaries still on the virtual stack stay allocated. */
 static void reset_temps(RegBuilder* b) {
     memset(b->temp_busy, 0, sizeof(b->temp_busy));
+    bool abstract_slot = false;
     for(int32_t i = 0; i < b->vdepth; i++) {
-        if(b->vstack[i] >= b->temp_base) temp_mark_busy(b, b->vstack[i]);
+        uint16_t reg = b->vstack[i];
+        if(reg == HIR_DEAD_REG) abstract_slot = true;
+        else if(reg >= b->alloc_base) temp_mark_busy(b,reg);
     }
+    /* A dead slot may denote an EA virtual. Conservatively reserve the
+     * scalar family whenever any abstract operand is present. */
+    if(abstract_slot)
+        for(uint32_t r=b->alloc_base; r<b->temp_base; ++r) temp_mark_busy(b,r);
 }
+
+#endif
 
 /* The lowest run of `count` free temporaries. */
 static bool alloc_range(RegBuilder* b, uint16_t count, uint16_t* out) {
-    uint32_t base = b->temp_base;
+    uint32_t base = b->alloc_base;
     uint32_t run = 0;
-    for(uint32_t reg = b->temp_base; reg < REG_MAX_REGISTERS && run < count; reg++) {
+    for(uint32_t reg = b->alloc_base; reg < REG_MAX_REGISTERS && run < count; reg++) {
         if(temp_is_busy(b, reg)) {
             run = 0;
             base = reg + 1;
@@ -688,6 +232,7 @@ static bool emit_move(RegBuilder* b, uint16_t dst, uint16_t src) {
     return emit_def(b, RBC_ABC(RBC_MOVE, dst, src, 0), dst, true);
 }
 
+#if !PK_HIR_REQUIRE_DIRECT
 static bool vpush(RegBuilder* b, uint16_t reg) {
     if(b->vdepth >= b->analysis.max_stack + 2) {
         set_error(b->error,
@@ -759,7 +304,7 @@ static bool materialize_stack(RegBuilder* b) {
     const int32_t n = b->vdepth;
     if(n <= 0) return true;
 
-    if(n > (int32_t)REG_MAX_REGISTERS + 2) {
+    if(n > (int32_t)(b->alloc_base - b->stack_base)) {
         set_error(b->error, REG_LOWER_STACK_MISMATCH, b->source_ip, "virtual stack overflow");
         return false;
     }
@@ -771,7 +316,9 @@ static bool materialize_stack(RegBuilder* b) {
     for(int32_t i = 0; i < n; i++) {
         src[i] = b->vstack[i];
         dst[i] = (uint16_t)(b->stack_base + i);
-        pending[i] = (uint8_t)(src[i] != dst[i]);
+        /* A dead SSA slot has no physical value to copy. Live incoming
+         * parameters are rooted by the global def/use analysis. */
+        pending[i] = (uint8_t)(src[i] != HIR_DEAD_REG && src[i] != dst[i]);
         if(pending[i]) pending_count++;
     }
 
@@ -812,12 +359,15 @@ static bool materialize_stack(RegBuilder* b) {
         }
     }
 
-    for(int32_t i = 0; i < n; i++) b->vstack[i] = (uint16_t)(b->stack_base + i);
+    for(int32_t i = 0; i < n; i++)
+        if(b->vstack[i] != HIR_DEAD_REG) b->vstack[i] = (uint16_t)(b->stack_base + i);
     return true;
 
 fail:
     return false;
 }
+
+#endif
 
 static bool emit_patch(RegBuilder* b, RegBytecode inst, int32_t target_ip) {
     uint32_t index = (uint32_t)b->out->code.length;
@@ -860,10 +410,11 @@ static RegOpcode binary_reg_opcode(Opcode op, uint16_t arg) {
  * its result: the lowest operand that is a temporary no longer on the stack
  * (so `t = a - 1` feeding a call window needs no copy), else a fresh one.
  */
+#if !PK_HIR_REQUIRE_DIRECT
 static bool result_reg(RegBuilder* b, uint16_t x, uint16_t y, uint16_t* out) {
     uint16_t best = UINT16_MAX;
-    if(x >= b->temp_base && count_stack_reg(b, x) == 0) best = x;
-    if(y != UINT16_MAX && y >= b->temp_base && y < best && count_stack_reg(b, y) == 0) best = y;
+    if(x != HIR_DEAD_REG && x >= b->alloc_base && count_stack_reg(b, x) == 0) best = x;
+    if(y != UINT16_MAX && y >= b->alloc_base && y < best && count_stack_reg(b, y) == 0) best = y;
     if(best != UINT16_MAX) {
         *out = best;
         return true;
@@ -892,7 +443,7 @@ static bool emit_binary(RegBuilder* b, Opcode op, uint16_t arg) {
 static bool gather_window_in_place(RegBuilder* b, int32_t start, uint16_t count,
                                    uint16_t* out_base) {
     const uint16_t r = b->vstack[start];
-    if(r < b->temp_base || (uint32_t)r + count > REG_MAX_REGISTERS) return false;
+    if(r < b->alloc_base || (uint32_t)r + count > REG_MAX_REGISTERS) return false;
     for(uint16_t i = 0; i < count; i++) {
         const uint16_t reg = (uint16_t)(r + i), src = b->vstack[start + i];
         if(src == reg) {
@@ -920,7 +471,7 @@ static bool gather_window_in_place(RegBuilder* b, int32_t start, uint16_t count,
  * otherwise a fresh range with `src` copied into its first register.
  */
 static bool inplace_dest(RegBuilder* b, uint16_t src, uint16_t width, uint16_t* out) {
-    bool reuse = src >= b->temp_base && (uint32_t)src + width <= REG_MAX_REGISTERS &&
+    bool reuse = src >= b->alloc_base && (uint32_t)src + width <= REG_MAX_REGISTERS &&
                  count_stack_reg(b, src) == 0;
     for(uint16_t k = 1; reuse && k < width; k++) reuse = !temp_is_busy(b, (uint32_t)src + k);
     if(reuse) {
@@ -991,7 +542,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
         case OP_LOAD_FAST:
             if(bc->arg >= b->co->nlocals) return false;
-            if((b->analysis.bound_in[b->source_ip] & (UINT64_C(1) << bc->arg)) == 0) {
+            if(!PyHirCfg__read_bound(&b->analysis, b->source_ip)) {
                 if(!emit_raw(b, RBC_ABC(RBC_CHECK_BOUND, bc->arg, 0, 0))) return false;
             }
             return vpush(b, bc->arg);
@@ -1025,11 +576,11 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
              */
             if(op == OP_LOAD_GLOBAL && b->stored_global_ip == b->source_ip - 1 &&
                b->stored_global_name == bc->arg && !b->analysis.leader[b->source_ip] &&
-               (c11__getitem(Bytecode, &b->co->codes, b->stored_global_ip).op == OP_STORE_GLOBAL ||
+               (PyHirSource__word(b->co, b->stored_global_ip).op == OP_STORE_GLOBAL ||
                 (b->stored_global_line ==
-                     c11__getitem(BytecodeEx, &b->co->codes_ex, b->stored_global_ip).lineno &&
+                     PyHirSource__location(b->co, b->stored_global_ip).lineno &&
                  b->stored_global_line ==
-                     c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).lineno))) {
+                     PyHirSource__location(b->co, b->source_ip).lineno))) {
                 b->stored_global_ip = b->source_ip;
                 return vpush(b, b->stored_global_reg);
             }
@@ -1069,7 +620,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             uint16_t object;
             if(op == OP_LOAD_SELF_ATTR) {
                 object = 0;
-                if((b->analysis.bound_in[b->source_ip] & UINT64_C(1)) == 0) {
+                if(!PyHirCfg__read_bound(&b->analysis, b->source_ip)) {
                     if(!emit_raw(b, RBC_ABC(RBC_CHECK_BOUND, 0, 0, 0))) return false;
                 }
             } else if(!vpop(b, &object)) {
@@ -1107,7 +658,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             if(op == OP_STORE_GLOBAL) {
                 b->stored_global_ip = b->source_ip;
                 b->stored_global_line =
-                    c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).lineno;
+                    PyHirSource__location(b->co, b->source_ip).lineno;
                 b->stored_global_name = bc->arg;
                 b->stored_global_reg = value;
             }
@@ -1177,7 +728,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             // STORE_ATTR A, Bx reads the window [value, object] = R[A], R[A + 1]
             if(op == OP_STORE_SELF_ATTR) {
                 if(b->vdepth < 1) return false;
-                if((b->analysis.bound_in[b->source_ip] & UINT64_C(1)) == 0) {
+                if(!PyHirCfg__read_bound(&b->analysis, b->source_ip)) {
                     if(!emit_raw(b, RBC_ABC(RBC_CHECK_BOUND, 0, 0, 0))) return false;
                 }
                 if(!vpush(b, 0)) return false;  // self, as if it had been pushed
@@ -1309,13 +860,13 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
                 if(b->vstack[i] >= base) can_lend = false;
             if(can_lend) {
                 if(b->out->inplace_calls == NULL) {
-                    b->out->inplace_calls = py_malloc((size_t)b->co->codes.length);
+                    b->out->inplace_calls = py_malloc((size_t)b->co->source_words.length);
                     if(b->out->inplace_calls == NULL) {
                         set_error(b->error, REG_LOWER_OOM, b->source_ip,
                                   "out of memory recording call-window liveness");
                         return false;
                     }
-                    memset(b->out->inplace_calls, 0, (size_t)b->co->codes.length);
+                    memset(b->out->inplace_calls, 0, (size_t)b->co->source_words.length);
                 }
                 b->out->inplace_calls[b->source_ip] = 1;
             }
@@ -1450,7 +1001,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_BEGIN_TRY: {
             /* The handler entry sees the canonical stack below the try depth. */
             if(!materialize_stack(b)) return false;
-            int32_t iblock = c11__getitem(BytecodeEx, &b->co->codes_ex, b->source_ip).iblock;
+            int32_t iblock = PyHirSource__location(b->co, b->source_ip).iblock;
             int32_t handler = c11__getitem(CodeBlock, &b->co->blocks, iblock).end;
             return emit_patch(b, RBC_ASBX(RBC_BEGIN_TRY, 0, 0), handler);
         }
@@ -1543,14 +1094,303 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
     }
 }
 
+#endif
+
+#if PK_ENABLE_HIR
+#include "hir_lower.inc"
+#endif
+
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
-                            FrontendArena* arena);
+                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering);
+
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+#if !PK_HIR_OPTIMIZE
+/* Only construct whole-body SSA when a pass can consume it. The separate
+ * arena releases the graph before register allocation and runtime metadata. */
+static uint8_t* hir_truth_plan(FrontendArena* arena, const PyHirCfg* cfg, uint8_t** live_blocks) {
+
+    int n = cfg->source->source_words.length;
+    bool candidate = false;
+    for(int ip = 0; ip < n; ++ip) {
+        Opcode op = (Opcode)PyHirSource__word(cfg->source, ip).op;
+        if(cfg->depth[ip] == PY_HIR_DEPTH_UNKNOWN ||
+           (op != OP_UNARY_NOT && op != OP_POP_JUMP_IF_TRUE && op != OP_POP_JUMP_IF_FALSE)) continue;
+        if(ip > 0 && !cfg->leader[ip]) {
+            /* These producers have no value facts yet. Most loop branches
+             * and ordinary local truth tests need no SSA construction. */
+            Opcode prev = (Opcode)PyHirSource__word(cfg->source, ip-1).op;
+            if(is_binary_opcode(prev) || prev == OP_LOAD_FAST || prev == OP_LOAD_GLOBAL ||
+               prev == OP_LOAD_NAME || prev == OP_LOAD_NONLOCAL || prev == OP_LOAD_ATTR ||
+               prev == OP_LOAD_SELF_ATTR || prev == OP_LOAD_SUBSCR || prev == OP_CALL ||
+               prev == OP_CALL_VARGS) continue;
+        }
+        candidate = true;
+        break;
+    }
+    if(!candidate || PyHirSsa__has_opaque_control(cfg)) return NULL;
+    FrontendArena scratch = {0};
+    PyHirSsa ssa;
+    uint8_t* plan = NULL;
+    if(PyHirSsa__build(&ssa, &scratch, cfg)) {
+        bool branches = false;
+        for(int ip = 0; ip < n; ++ip) {
+            if(ssa.ops[ip].folded_truth == PY_HIR_TRUTH_UNKNOWN) continue;
+            if(!plan) {
+                plan = FrontendArena__calloc(arena, (size_t)n, 1);
+                if(!plan) break;
+            }
+            plan[ip] = ssa.ops[ip].folded_truth;
+            branches |= PyHirSource__word(cfg->source, ip).op == OP_POP_JUMP_IF_TRUE || PyHirSource__word(cfg->source, ip).op == OP_POP_JUMP_IF_FALSE;
+        }
+        if(branches) {
+            int32_t* work = FrontendArena__alloc(&scratch, (size_t)cfg->block_count * sizeof(*work));
+            if(work) {
+                *live_blocks = FrontendArena__alloc(arena, (size_t)cfg->block_count);
+                if(*live_blocks) PyHirSsa__reachable(&ssa, *live_blocks, work);
+            }
+        }
+    }
+    FrontendArena__destroy(&scratch);
+    return plan;
+}
+
+static bool hir_fold_truth(RegBuilder* b, const Bytecode* bc, bool truth, bool skip_literal) {
+    uint16_t src = UINT16_MAX;
+    if(!skip_literal && !vpop(b, &src)) return false;
+    if(bc->op == OP_UNARY_NOT) {
+        uint16_t dst;
+        if(!result_reg(b, src, UINT16_MAX, &dst)) return false;
+        return emit_def(b, RBC_ABC(RBC_LOAD_BOOL, dst, truth, 0), dst, true) && vpush(b, dst);
+    }
+    /* Preserve an executable source anchor even on the fallthrough edge.
+     * Retain canonical copies required by the original CFG. */
+    bool take = truth == (bc->op == OP_POP_JUMP_IF_TRUE);
+    if(!materialize_stack(b)) return false;
+    return emit_patch(b, RBC_ASBX(RBC_JUMP, 0, 0),
+                      b->source_ip + (take ? (int16_t)bc->arg : 1));
+}
+
+static bool hir_scalar_literal(Opcode op) {
+    return op == OP_LOAD_CONST || op == OP_LOAD_SMALL_INT || op == OP_LOAD_NONE ||
+           op == OP_LOAD_TRUE || op == OP_LOAD_FALSE;
+}
+#else
+static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cfg,
+                                      uint8_t** live_blocks, uint8_t** live_params,
+                                      uint8_t* virtual_width, PyHirHoist* hoist, bool allow_extra,
+                                      FrontendArena* scratch, PyHirSsa* graph) {
+    if((uint32_t)cfg->source->source_words.length>PY_HIR_OPT_MAX_OPS ||
+       (uint32_t)cfg->max_stack>PY_HIR_OPT_MAX_STACK || !PyHirOpt__candidate(cfg) ||
+       (PyHirSsa__has_opaque_control(cfg) && (!PK_HIR_SPECIAL_SCCP || !PK_HIR_DIRECT_LOWER || !allow_extra))) return NULL;
+    const PyHirRewrite* result = NULL;
+    PyHirSsa ssa;
+    bool built = false;
+    if(graph->cfg) {
+        ssa = *graph;
+        built = PyHirSsa__analyze_lean(&ssa, scratch);
+    } else built = PyHirSsa__build_lean(&ssa, scratch, cfg);
+    if(built) {
+        *graph=ssa;
+        size_t n = (size_t)cfg->source->source_words.length;
+        size_t nb = (size_t)cfg->block_count;
+        PyHirRewrite* tmp = FrontendArena__alloc(scratch, n*sizeof(*tmp));
+        uint8_t* live = FrontendArena__alloc(scratch, nb);
+        uint32_t np = PyHirOpt__parameter_count(cfg);
+        uint8_t* params = FrontendArena__alloc(scratch, np ? np : 1);
+        /* Pass outputs live in the graph arena, but their work tables do not.
+         * Reuse the same scratch arena across independent passes. */
+        FrontendArena pass = {.minimum_capacity = 1024};
+        if(tmp && live && params && PyHirOpt__plan(&ssa, &pass, tmp, live, params)) {
+            FrontendArena__destroy(&pass);
+            uint8_t width = 0;
+#if PK_HIR_GLOBAL_EA
+            /* Avoid increasing register pressure near the encoding limit.
+             * The emitter can additionally retry without EA on failure. */
+            if(allow_extra && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + PY_HIR_EA_MAX_WIDTH + 16u < REG_MAX_REGISTERS)
+                width = PyHirEa__plan(&ssa,&pass,tmp,params);
+#else
+            (void)allow_extra;
+#endif
+            PyHirHoist candidate = {.insertion_ip=-1,.literal_ip=-1};
+            if(allow_extra) {
+                FrontendArena__destroy(&pass);
+                PyHirGvn__plan(&ssa,&pass,tmp,live,params);
+                if(!width && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + 17u < REG_MAX_REGISTERS)
+                    (void)PyHirLicm__plan(&ssa,tmp,live,&candidate);
+            }
+            bool changed = false;
+            for(size_t ip=0; ip<n; ++ip) changed |= tmp[ip].kind != PY_HIR_KEEP;
+            if(changed) {
+                PyHirRewrite* plan = FrontendArena__alloc(arena, n*sizeof(*plan));
+                uint8_t* keep = FrontendArena__alloc(arena, nb);
+                uint8_t* keep_params = np ? FrontendArena__alloc(arena, np) : NULL;
+                if(plan && keep && (!np || keep_params)) {
+                    memcpy(plan, tmp, n*sizeof(*plan));
+                    memcpy(keep, live, nb);
+                    if(np) memcpy(keep_params, params, np);
+                    result = plan;
+                    *live_blocks = keep;
+                    *live_params = keep_params;
+                    *virtual_width = width;
+                    *hoist = candidate;
+                }
+            }
+        }
+        FrontendArena__destroy(&pass);
+    }
+    return result;
+}
+
+#if !PK_HIR_REQUIRE_DIRECT
+static bool hir_apply_rewrite(RegBuilder* b, const Bytecode* bc, PyHirRewrite r) {
+    if(r.kind == PY_HIR_REUSE_VALUE) {
+        /* The compatibility emitter uses the source cursor index; the SSA
+         * emitter uses the definition ID without reconstructing the cursor. */
+        PyHirFlow flow;
+        if(!PyHirCfg__flow_at(b->co,b->source_ip,&flow) || flow.required_depth > b->vdepth ||
+           r.legacy_index >= b->vdepth-flow.required_depth) return false;
+        uint16_t source=b->vstack[r.legacy_index];
+        if(source==HIR_DEAD_REG) return false;
+        b->vdepth-=flow.required_depth;
+        b->last_def_retargetable=false;
+        return vpush(b,source);
+    }
+    if(r.kind == PY_HIR_REUSE_HOIST) {
+        if(b->hoist_reg >= b->alloc_base) return false;
+        b->last_def_retargetable=false;
+        return vpush(b,b->hoist_reg);
+    }
+    if(r.kind == PY_HIR_VIRTUAL_BUILD) {
+        unsigned width = r.inputs;
+        if(width < 1 || width > PY_HIR_EA_MAX_WIDTH || b->vdepth < (int32_t)width ||
+           b->virtual_base + width > b->temp_base) return false;
+        /* These slots double as regular temporaries when no virtual is live.
+         * Preserve outside aliases, then perform a parallel copy so a source
+         * in another scalar slot cannot be overwritten before it is read. */
+        int32_t start = b->vdepth-(int32_t)width;
+        for(unsigned i=0; i<width; ++i) temp_mark_busy(b,b->virtual_base+i);
+        for(unsigned i=0; i<width; ++i) {
+            uint16_t reg = (uint16_t)(b->virtual_base+i);
+            for(int32_t j=0; j<start; ++j) {
+                if(b->vstack[j] == reg) {
+                    if(!snapshot_stack_aliases(b,reg)) return false;
+                    break;
+                }
+            }
+        }
+        uint16_t src[PY_HIR_EA_MAX_WIDTH];
+        uint8_t pending[PY_HIR_EA_MAX_WIDTH];
+        unsigned remaining = 0;
+        for(unsigned i=0; i<width; ++i) {
+            src[i] = b->vstack[start+i];
+            if(src[i] == HIR_DEAD_REG) return false;
+            pending[i] = src[i] != b->virtual_base+i;
+            remaining += pending[i];
+        }
+        int32_t first = b->out->code.length;
+        while(remaining) {
+            bool progress = false;
+            for(unsigned i=0; i<width; ++i) {
+                if(!pending[i]) continue;
+                uint16_t dst = (uint16_t)(b->virtual_base+i);
+                bool busy = false;
+                for(unsigned j=0; j<width; ++j)
+                    if(pending[j] && src[j] == dst) { busy = true; break; }
+                if(busy) continue;
+                if(!emit_move(b,dst,src[i])) return false;
+                pending[i] = 0; --remaining; progress = true;
+            }
+            if(progress) continue;
+            unsigned i=0;
+            while(i<width && !pending[i]) ++i;
+            uint16_t dst = (uint16_t)(b->virtual_base+i), tmp;
+            if(!alloc_temp(b,&tmp) || !emit_move(b,tmp,dst)) return false;
+            for(unsigned j=0; j<width; ++j) if(pending[j] && src[j] == dst) src[j] = tmp;
+        }
+        /* An all-in-place construction still owns a trace source location. */
+        if(first == b->out->code.length && !emit_raw(b,RBC_ABC(RBC_MOVE,b->virtual_base,b->virtual_base,0))) return false;
+        b->vdepth = start;
+        b->last_def_retargetable = false;
+        return vpush(b,HIR_DEAD_REG);
+    }
+    if(r.kind == PY_HIR_VIRTUAL_UNPACK) {
+        unsigned width = r.inputs;
+        uint16_t placeholder;
+        if(width < 1 || width > PY_HIR_EA_MAX_WIDTH || b->virtual_base+width > b->temp_base ||
+           !vpop(b,&placeholder) || placeholder != HIR_DEAD_REG) return false;
+        b->last_def_retargetable = false;
+        for(unsigned i=width; i>0; --i)
+            if(!vpush(b,(uint16_t)(b->virtual_base+i-1))) return false;
+        return true;
+    }
+    if(r.kind == PY_HIR_FOLD_BRANCH) {
+        bool take = (r.immediate != 0) ==
+                    (bc->op == OP_POP_JUMP_IF_TRUE || bc->op == OP_JUMP_IF_TRUE_OR_POP);
+        bool keep = take && (bc->op == OP_JUMP_IF_TRUE_OR_POP || bc->op == OP_JUMP_IF_FALSE_OR_POP);
+        uint16_t ignored;
+        if(!keep && !vpop(b, &ignored)) return false;
+        if(!materialize_stack(b) || !emit_patch(b, RBC_ASBX(RBC_JUMP, 0, 0),
+                              b->source_ip + (take ? (int16_t)bc->arg : 1))) return false;
+        /* Continue with the fallthrough stack shape, even if it is dead. */
+        return !keep || vpop(b, &ignored);
+    }
+    if(r.kind>PY_HIR_REUSE_HOIST || r.inputs > 2 || b->vdepth < r.inputs) return false;
+    uint16_t x = HIR_DEAD_REG, y = HIR_DEAD_REG;
+    if(r.inputs && !vpop(b,&x)) return false;
+    if(r.inputs == 2 && !vpop(b,&y)) return false;
+    if(r.kind == PY_HIR_DROP_VALUE || r.kind == PY_HIR_DROP_STORE) {
+        b->last_def_retargetable = false;
+        return r.kind == PY_HIR_DROP_STORE || vpush(b, HIR_DEAD_REG);
+    }
+    uint16_t dst;
+    if(!result_reg(b,x,y,&dst)) return false;
+    if(r.kind == PY_HIR_FOLD_LOCAL_BOOL && x >= (uint16_t)b->co->nlocals) return false;
+    /* The C byte is zero for ordinary booleans. A nonzero value is the
+     * source local + 1, needed only by the trace/watchdog slow path. */
+    RegBytecode inst = r.kind == PY_HIR_FOLD_I16 ? RBC_ASBX(RBC_LOAD_I16,dst,r.immediate)
+                       : RBC_ABC(RBC_LOAD_BOOL,dst,r.immediate != 0,
+                                 r.kind == PY_HIR_FOLD_LOCAL_BOOL ? x+1u : 0u);
+    return emit_def(b,inst,dst,true) && vpush(b,dst);
+}
+
+static bool hir_has_dead(const RegBuilder* b) {
+    for(int32_t i=0; i<b->vdepth; ++i) if(b->vstack[i] == HIR_DEAD_REG) return true;
+    return false;
+}
+
+static bool hir_check_inputs(RegBuilder* b, const Bytecode* bc) {
+    switch((Opcode)bc->op) {
+        case OP_POP_TOP: case OP_DUP_TOP: case OP_DUP_TOP_TWO:
+        case OP_ROT_TWO: case OP_ROT_THREE: return true;
+        default: break;
+    }
+    PyHirFlow flow;
+    if(!PyHirCfg__flow(b->co,bc,b->source_ip,&flow) || flow.required_depth > b->vdepth) return false;
+    for(int32_t i=b->vdepth-flow.required_depth; i<b->vdepth; ++i) {
+        if(b->vstack[i] == HIR_DEAD_REG) {
+            set_error(b->error, REG_LOWER_INVALID_BYTECODE, b->source_ip, "live instruction consumes a dead HIR value");
+            return false;
+        }
+    }
+    return true;
+}
+#endif /* compatibility rewrite emitter */
+#endif
+
+#endif
+
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+#include "hir_direct.inc"
+#endif
 
 static bool lower_impl(RegCode* out,
                        FrontendArena* arena,
                        const CodeObject* co,
                        uint64_t entry_bound,
-                       RegLowerError* error) {
+                       RegLowerError* error, bool allow_extra, const PyHirParser* seed, bool* used_seed) {
+    (void)allow_extra;
+    (void)seed; (void)used_seed;
+    if(used_seed) *used_seed = false;
     if(error) {
         error->status = REG_LOWER_OK;
         error->bytecode_ip = -1;
@@ -1569,25 +1409,36 @@ static bool lower_impl(RegCode* out,
         return false;
     }
 
-    bool has_handlers = false, has_delete_fast = false;
-    c11__foreach(Bytecode, &co->codes, bc) {
-        if(bc->op == OP_BEGIN_TRY) has_handlers = true;
-        if(bc->op == OP_DELETE_FAST) has_delete_fast = true;
+    PyHirCfg analysis = {0};
+    PyHirCfgError cfg_error;
+    bool cfg_ok = seed && allow_extra ?
+        PyHirCfg__build_source(&analysis, arena, co, entry_bound,
+                              seed->ops.data, seed->ops.length, &cfg_error) :
+        PyHirCfg__build(&analysis, arena, co, entry_bound, &cfg_error);
+    if(!cfg_ok) {
+        RegLowerStatus status = REG_LOWER_INVALID_BYTECODE;
+        switch(cfg_error.status) {
+            case PY_HIR_CFG_UNSUPPORTED: status = REG_LOWER_UNSUPPORTED; break;
+            case PY_HIR_CFG_STACK_MISMATCH: status = REG_LOWER_STACK_MISMATCH; break;
+            case PY_HIR_CFG_OOM: status = REG_LOWER_OOM; break;
+            default: break;
+        }
+        set_error(error, status, cfg_error.ip, "%s", cfg_error.message);
+        return false;
     }
-    RegAnalysis analysis = {0};
-    if(!analyze(co, arena, entry_bound, &analysis, error)) return false;
-    /*
-     * A handler is entered from any point of its try body, but the analysis
-     * only follows the BEGIN_TRY edge. Without DELETE_FAST the bound set only
-     * grows along a path, so that edge's set is a subset of every point in the
-     * body and stays a sound approximation. DELETE_FAST can unbind a local in
-     * the body: then assume nothing is definitely bound.
-     */
-    if(has_handlers && has_delete_fast)
-        memset(analysis.bound_in, 0, (size_t)(co->codes.length + 1) * sizeof(uint64_t));
-    out->has_handlers = has_handlers;
+    const bool initial_no_jit=out->no_jit;
+    (void)initial_no_jit;
+    out->has_handlers = analysis.has_handlers;
     out->suspendable = false;
-    if((uint32_t)co->nlocals + (uint32_t)analysis.max_stack >= REG_MAX_REGISTERS) {
+    const bool legacy_exhausted=(uint32_t)co->nlocals+(uint32_t)analysis.max_stack>=REG_MAX_REGISTERS;
+    bool may_direct_rescue=false;
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER && PK_HIR_COMPACT_FRAMES
+    /* The old operand-stack bound is not a physical-register bound for SSA.
+     * Only the canonical edge slots and actual live values need registers. */
+    may_direct_rescue=(uint32_t)analysis.max_stack<=PY_HIR_STRUCT_MAX_CURSOR &&
+        (uint32_t)co->nlocals+(uint32_t)analysis.max_canonical_stack<REG_MAX_REGISTERS;
+#endif
+    if(legacy_exhausted && !may_direct_rescue) {
         set_error(error,
                   REG_LOWER_TOO_MANY_REGISTERS,
                   -1,
@@ -1611,15 +1462,16 @@ static bool lower_impl(RegCode* out,
     if(out->fusion) py_free(out->fusion);
     out->fusion = NULL;
     out->trivial_return = 0;
+    if(out->trace_stores) py_free(out->trace_stores);
+    out->trace_stores = NULL;
 
-    const int32_t n = co->codes.length;
-    int32_t* legacy_to_reg = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
-    uint16_t* vstack = FrontendArena__alloc(arena, (size_t)(analysis.max_stack + 2) * sizeof(uint16_t));
-    if(legacy_to_reg == NULL || vstack == NULL) {
+    const int32_t n = co->source_words.length;
+    int32_t* source_to_reg = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
+    if(source_to_reg == NULL) {
         set_error(error, REG_LOWER_OOM, -1, "out of memory during register lowering");
         return false;
     }
-    for(int32_t i = 0; i <= n; i++) legacy_to_reg[i] = -1;
+    for(int32_t i = 0; i <= n; i++) source_to_reg[i] = -1;
 
     RegBuilder b;
     memset(&b, 0, sizeof(b));
@@ -1628,76 +1480,239 @@ static bool lower_impl(RegCode* out,
     b.co = co;
     b.error = error;
     b.analysis = analysis;
-    b.legacy_to_reg = legacy_to_reg;
+    b.source_to_reg = source_to_reg;
     c11_vector__ctor(&b.patches, sizeof(RegPatch));
-    b.vstack = vstack;
     b.stack_base = (uint16_t)co->nlocals;
+#if PK_ENABLE_HIR && PK_HIR_COMPACT_FRAMES
+    b.temp_base = (uint16_t)(co->nlocals + analysis.max_canonical_stack);
+#else
     b.temp_base = (uint16_t)(co->nlocals + analysis.max_stack);
+#endif
+    b.alloc_base = b.temp_base;
     b.max_reg_plus_one = b.temp_base;
     b.last_def_code_index = -1;
     b.stored_global_ip = -2;
     out->temp_base = b.temp_base;
 
-    const Bytecode* codes = (const Bytecode*)co->codes.data;
+
     bool ok = true;
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+    uint8_t* live_blocks = NULL;
+#if PK_HIR_OPTIMIZE
+    uint8_t* live_params = NULL;
+#if !PK_HIR_REQUIRE_DIRECT
+    uint32_t param_offset = 0;
+#endif
+    uint8_t virtual_width = 0;
+    PyHirHoist hoist = {.insertion_ip=-1,.literal_ip=-1};
+    FrontendArena graph_arena={0};
+    PyHirSsa graph={0};
+    const bool parser_graph = seed && allow_extra &&
+        (PyHirLinear__finish(&seed->linear, &graph, &graph_arena, &analysis) ||
+         PyHirSsa__build_source(&graph, &graph_arena, &analysis,
+                               seed->ops.data, seed->ops.length));
+    const PyHirRewrite* opt_plan = NULL;
+    if(allow_extra || !PK_HIR_DIRECT_LOWER)
+        opt_plan = hir_opt_plan(arena, &analysis, &live_blocks, &live_params,
+                                &virtual_width, &hoist, allow_extra,&graph_arena,&graph);
+    if(hoist.insertion_ip >= 0) b.hoist_reg=b.temp_base;
+    else b.hoist_reg=HIR_DEAD_REG;
+    b.virtual_base = b.temp_base;
+    b.temp_base = (uint16_t)(b.temp_base + virtual_width);
+    b.max_reg_plus_one = b.temp_base;
+    /* The pin is a stable register for bytecode/JIT analysis, but the
+     * emitter can reuse it before entering or after leaving the loop. */
+    out->temp_base = (uint16_t)(b.temp_base + (hoist.insertion_ip >= 0));
+#else
+    const uint8_t* truth_plan = hir_truth_plan(arena, &analysis, &live_blocks);
+#endif
+#endif
 
-    for(int32_t ip = 0; ip < n; ip++) {
-        if(analysis.depth[ip] == REG_DEPTH_UNKNOWN) continue;
-        b.source_ip = ip;
-        b.legacy_to_reg[ip] = b.out->code.length;
+    /* Consume global scalar, EA, GVN and LICM plans in SSA form. */
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+    const bool direct_eligible = direct_candidate(&b.analysis,opt_plan);
+    bool direct_lowered = try_direct_lower(&b,opt_plan,live_blocks,live_params,&graph,&hoist,allow_extra);
+#else
+    bool direct_lowered = false;
+#endif
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+    if(used_seed) *used_seed = parser_graph && direct_lowered;
+    FrontendArena__destroy(&graph_arena);
+#endif
 
-        if(analysis.leader[ip]) {
-            b.vdepth = analysis.depth[ip];
-            b.last_def_retargetable = false;
-            for(int32_t i = 0; i < b.vdepth; i++) b.vstack[i] = (uint16_t)(b.stack_base + i);
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+    /* An optional transformation must not force a return to the legacy
+     * operand-stack allocator. Retry structural SSA without a rewrite plan. */
+    if(!direct_lowered && direct_eligible && allow_extra && opt_plan) {
+        /* All graph-owned data and this attempt's branch patches are dead. */
+        FrontendArena__destroy(arena);
+        return lower_impl(out,arena,co,entry_bound,error,false,NULL,used_seed);
+    }
+#endif
+    if(legacy_exhausted && !direct_lowered) {
+        set_error(error,REG_LOWER_TOO_MANY_REGISTERS,-1,
+                  "locals (%d) + operand stack (%d) exhaust 8-bit register space",
+                  co->nlocals,analysis.max_stack);
+        return false;
+    }
+
+#if PK_HIR_REQUIRE_DIRECT
+    if(!direct_lowered) {
+        set_error(error,REG_LOWER_UNSUPPORTED,-1,
+                  "direct HIR lowering unavailable (source/SSA budget, control or register pressure)");
+        return false;
+    }
+#else
+    if(!direct_lowered) {
+#if PK_HIR_DIRECT_DIAGNOSTICS
+        fprintf(stderr,"[TinyPy HIR compatibility] %s: %d operations\n",co->name?co->name->data:"?",n);
+#endif
+        b.vstack=FrontendArena__alloc(arena,(size_t)(analysis.max_stack+2)*sizeof(*b.vstack));
+        if(!b.vstack) {
+            set_error(error,REG_LOWER_OOM,-1,"out of memory during compatibility lowering");
+            return false;
         }
-        reset_temps(&b);
+    }
 
-        StackEffect effect;
-        if(!stack_effect(co, &codes[ip], ip, &effect)) {
-            set_error(error,
-                      REG_LOWER_UNSUPPORTED,
-                      ip,
-                      "opcode %u is not supported",
-                      (unsigned)codes[ip].op);
-            ok = false;
-            break;
+    /* The whole-body HIR CFG is the source of control-flow truth. Each block
+     * starts with canonical incoming parameters, and only fallthrough edges
+     * need the final parallel copy here (taken edges do it in the emitter). */
+    for(int32_t id = 0; !direct_lowered && ok && id < analysis.block_count; ++id) {
+        const PyHirBlock* block = &analysis.blocks[id];
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+        if(hoist.insertion_ip >= 0) {
+            bool inside=block->start>=hoist.loop_start && block->start<hoist.loop_end;
+            b.alloc_base=b.temp_base=(uint16_t)(b.hoist_reg+inside);
         }
 
-        if(!lower_instruction(&b, &codes[ip])) {
-            if(error && error->status == REG_LOWER_OK) {
-                set_error(error,
-                          REG_LOWER_INVALID_BYTECODE,
-                          ip,
-                          "failed to lower opcode %u",
-                          (unsigned)codes[ip].op);
+        const uint8_t* incoming_live = live_params ? live_params + param_offset : NULL;
+        param_offset += (uint32_t)block->parameter_count;
+#endif
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+        if(live_blocks && !live_blocks[id]) continue;
+#endif
+        if(block->start == n) continue;
+        b.vdepth = block->parameter_count;
+        b.last_def_retargetable = false;
+        for(int32_t i = 0; i < b.vdepth; ++i) {
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+            if(incoming_live && !incoming_live[i]) b.vstack[i] = HIR_DEAD_REG;
+            else
+#endif
+            b.vstack[i] = (uint16_t)(b.stack_base + i);
+        }
+
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+        int32_t next_rewrite = block->start;
+#endif
+        for(int32_t ip = block->start; ip < block->end; ++ip) {
+            b.source_ip = ip;
+            b.source_to_reg[ip] = b.out->code.length;
+            reset_temps(&b);
+
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+#if PK_HIR_OPTIMIZE
+            if(ip == hoist.insertion_ip) {
+                /* Reuse the preheader's existing register bank. If the pin
+                 * still holds an operand, snapshot it before overwriting. */
+                b.alloc_base=b.temp_base=(uint16_t)(b.hoist_reg+1);
+                /* Compiler-generated scalar moves have no Python line event. */
+                b.source_ip=-1;
+                if(!snapshot_stack_aliases(&b,b.hoist_reg) ||
+                   !emit_def(&b,hir_literal_word(PyHirSource__header(co, hoist.literal_ip),b.hoist_reg),b.hoist_reg,false)) {
+                    ok=false; break;
+                }
+                b.source_ip=ip;
             }
-            ok = false;
-            break;
-        }
+            if(opt_plan && opt_plan[ip].kind != PY_HIR_KEEP) {
+                if(!hir_apply_rewrite(&b, PY_HIR_WORD_PTR(co, ip), opt_plan[ip])) { ok = false; break; }
+                continue;
+            }
+#else
+            if(truth_plan) {
+                /* Remove a single-use adjacent literal only on the same
+                 * source line and within the same basic block. */
+                if(ip + 1 < block->end && truth_plan[ip+1] && hir_scalar_literal((Opcode)PyHirSource__word(co, ip).op) &&
+                   co->source_words.length > ip+1) {
 
-        if(effect.has_fallthrough && ip + 1 <= n && analysis.leader[ip + 1]) {
-            if(!materialize_stack(&b)) {
+                    if(PyHirSource__same_location(co, ip, ip+1)) {
+                        b.source_ip = ++ip;
+                        b.source_to_reg[ip] = b.out->code.length;
+                        if(!hir_fold_truth(&b, PY_HIR_WORD_PTR(co, ip), truth_plan[ip] == PY_HIR_TRUTH_TRUE, true)) {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if(truth_plan[ip]) {
+                    if(!hir_fold_truth(&b, PY_HIR_WORD_PTR(co, ip), truth_plan[ip] == PY_HIR_TRUTH_TRUE, false)) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+#endif
+#endif
+#if PK_ENABLE_HIR
+            int32_t region_end = block->end;
+            bool can_region = true;
+#if PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+            if(opt_plan) {
+                /* A regional rewrite must not eat another planned operation
+                 * or try to allocate a register for an abstract dead slot. */
+                if(next_rewrite <= ip) {
+                    next_rewrite = ip + 1;
+                    while(next_rewrite < block->end && opt_plan[next_rewrite].kind == PY_HIR_KEEP) ++next_rewrite;
+                }
+                region_end = next_rewrite;
+                if(hir_has_dead(&b)) {
+                    can_region = false;
+                    if(!hir_check_inputs(&b, PY_HIR_WORD_PTR(co, ip))) { ok = false; break; }
+                }
+            }
+#endif
+            const int32_t consumed = can_region ? try_lower_hir_region(&b, ip, region_end) : 0;
+            if(consumed < 0) {
+                ok = false;
+                break;
+            }
+            if(consumed > 0) {
+                ip += consumed - 1;
+                continue;
+            }
+#endif
+            if(!lower_instruction(&b, PY_HIR_WORD_PTR(co, ip))) {
+                if(error && error->status == REG_LOWER_OK) {
+                    set_error(error, REG_LOWER_INVALID_BYTECODE, ip,
+                              "failed to lower opcode %u", (unsigned)PyHirSource__word(co, ip).op);
+                }
                 ok = false;
                 break;
             }
         }
+        if(ok && block->successor_count != 0 &&
+           block->successors[0].kind == PY_HIR_EDGE_FALLTHROUGH &&
+           analysis.leader[block->end] && !materialize_stack(&b)) ok = false;
     }
 
+#endif /* compatibility emitter */
+
     if(ok) {
-        b.legacy_to_reg[n] = b.out->code.length;
+        b.source_to_reg[n] = b.out->code.length;
         c11__foreach(RegPatch, &b.patches, patch) {
             if(patch->target_ip < 0 || patch->target_ip > n ||
-               b.legacy_to_reg[patch->target_ip] < 0) {
+               b.source_to_reg[patch->target_ip] < 0) {
                 set_error(error,
                           REG_LOWER_INVALID_BYTECODE,
                           -1,
-                          "register jump targets unreachable legacy bytecode %d",
+                          "register jump targets unreachable HIR source operation %d",
                           patch->target_ip);
                 ok = false;
                 break;
             }
-            int32_t offset = b.legacy_to_reg[patch->target_ip] - (int32_t)patch->code_index;
+            int32_t offset = b.source_to_reg[patch->target_ip] - (int32_t)patch->code_index;
             if(offset < INT16_MIN || offset > INT16_MAX) {
                 set_error(error,
                           REG_LOWER_JUMP_TOO_FAR,
@@ -1712,11 +1727,50 @@ static bool lower_impl(RegCode* out,
         }
     }
 
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+    /* Attach replay records to a real instruction in the same basic block.
+     * An external incoming edge must never bypass the original store but
+     * enter its replay. If an optional rewrite erased the anchor, retry the
+     * entire lowering without optional transformations. */
+    if(ok && opt_plan) {
+        uint32_t count=0;
+        for(int32_t ip=0;ip<n;++ip)
+            if(opt_plan[ip].kind==PY_HIR_DROP_STORE && b.source_to_reg[ip]>=0) ++count;
+        if(count) {
+            RegTraceStores* replay=py_malloc(sizeof(*replay)+(size_t)count*sizeof(RegTraceStore));
+            if(!replay) ok=false;
+            else {
+                replay->count=0;
+                for(int32_t k=0;k<analysis.block_count && ok;++k) {
+                    const PyHirBlock* block=&analysis.blocks[k];
+                    for(int32_t ip=block->start;ip<block->end;++ip) {
+                        if(opt_plan[ip].kind!=PY_HIR_DROP_STORE || b.source_to_reg[ip]<0) continue;
+                        int32_t pc=b.source_to_reg[ip];
+                        if(ip<=block->start || b.source_to_reg[ip-1]!=pc || pc>=out->code.length) { ok=false; break; }
+                        int32_t anchor=c11__getitem(int32_t,&out->source_ip,pc);
+                        RegOpcode opcode=RBC_OP(c11__getitem(RegBytecode,&out->code,pc));
+                        if(anchor<=ip || anchor>=block->end || opcode==RBC_NOP || opcode==RBC_SUPER_DATA ||
+                           (replay->count && replay->entries[replay->count-1].pc>pc)) { ok=false; break; }
+                        replay->entries[replay->count++]=(RegTraceStore){pc,ip-1};
+                    }
+                }
+                if(ok && replay->count==count) out->trace_stores=replay;
+                else { py_free(replay); ok=false; }
+            }
+        }
+    }
+    const bool hir_rewritten = opt_plan != NULL;
+#else
+    const bool hir_rewritten = false;
+#endif
     if(ok) {
         out->nregs = b.max_reg_plus_one;
         if(out->nregs < (uint16_t)co->nlocals) out->nregs = (uint16_t)co->nlocals;
         out->no_jit = out->no_jit || out->has_handlers || out->suspendable;
-        ok = prepare_runtime(out, co, error, arena);
+        /* Source-to-register maps, CFG and rewrite plans are no longer
+         * needed. Do not overlap their lifetime with register allocation. */
+        FrontendArena__destroy(arena);
+        ok = prepare_runtime(out, co, error, arena, hir_rewritten, true);
     }
     if(!ok) {
         c11_vector__clear(&out->code);
@@ -1724,8 +1778,23 @@ static bool lower_impl(RegCode* out,
         c11_vector__clear(&out->runtime_sites);
         c11_vector__clear(&out->inline_caches);
         out->nregs = 0;
+        if(out->trace_stores) py_free(out->trace_stores);
+        out->trace_stores=NULL;
     }
 
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+    if(!ok && (hir_rewritten || direct_lowered) && allow_extra) {
+        out->no_jit=initial_no_jit;
+        /* Optional EA/GVN/LICM may increase pressure or jump distances.
+         * Retry with only the original global simplification plan. */
+        FrontendArena__destroy(arena);
+        return lower_impl(out,arena,co,entry_bound,error,false,NULL,used_seed);
+    }
+#endif
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER && PK_HIR_DIRECT_DIAGNOSTICS
+    if(ok && direct_lowered)
+        fprintf(stderr,"[TinyPy HIR direct] %s: %d operations, %u registers\n",co->name?co->name->data:"?",co->source_words.length,(unsigned)out->nregs);
+#endif
     return ok;
 }
 
@@ -1820,6 +1889,8 @@ static void mark_jump_targets(const RegCode* code, uint8_t* target) {
         }
         if(dst >= 0 && dst < code->code.length) target[dst] = 1;
     }
+    if(code->trace_stores) for(uint32_t i=0;i<code->trace_stores->count;++i)
+        target[code->trace_stores->entries[i].pc]=1;
 }
 
 static bool is_reg_control_terminator(RegOpcode op) {
@@ -1946,10 +2017,28 @@ static int bx_register_count(RegOpcode op) {
     }
 }
 
+/* LOAD_ATTR/LOAD_METHOD/STORE_ATTR families: may carry a three-address object operand. */
+static bool is_attr_access(RegOpcode op) {
+    switch(op) {
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+        case RBC_LOAD_METHOD: case RBC_LOAD_METHOD_IC: case RBC_LOAD_METHOD_CALL_IC:
+        case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC: return true;
+        default: return false;
+    }
+}
+
+static bool is_store_attr(RegOpcode op) { return op == RBC_STORE_ATTR || op == RBC_STORE_ATTR_IC; }
+
 /* Does `inst` name register `reg` at all (read or write)? Conservative for ABC forms. */
 static bool names_register(RegBytecode inst, uint8_t reg) {
-    const int bx_regs = bx_register_count(RBC_OP(inst));
+    const RegOpcode op = RBC_OP(inst);
+    int bx_regs = bx_register_count(op);
     if(bx_regs == 0) return RBC_A(inst) == reg || RBC_B(inst) == reg || RBC_C(inst) == reg;
+    if(is_attr_access(op) && RBC_ATTR_IS3(inst)) {
+        /* Three-address form: the object register replaces A (or A + 1). */
+        if(reg == RBC_ATTR_OBJECT(inst, 0)) return true;
+        if(is_store_attr(op)) bx_regs = 1;
+    }
     return reg >= RBC_A(inst) && reg < RBC_A(inst) + bx_regs;
 }
 
@@ -1986,7 +2075,7 @@ static void optimize_superinstructions(RegCode* code, uint8_t* target) {
      */
     for(int32_t pc = code->code.length - 2; pc >= 0; pc--) {
         const RegBytecode move = words[pc];
-        if(RBC_OP(move) != RBC_MOVE || RBC_A(move) < code->temp_base) continue;
+        if(RBC_OP(move) != RBC_MOVE || RBC_A(move) < code->temp_base || RegCode__trace_store_at(code,pc)) continue;
         int32_t next = pc + 1;
         while(next < code->code.length && !target[next] && RBC_OP(words[next]) == RBC_NOP) next++;
         if(next >= code->code.length || target[next]) continue;
@@ -2009,7 +2098,7 @@ static void optimize_superinstructions(RegCode* code, uint8_t* target) {
     /* Fold a temporary small-int load into the immediately consuming operation. */
     for(int32_t pc = 0; pc + 1 < code->code.length; pc++) {
         RegBytecode load = words[pc];
-        if(RBC_OP(load) != RBC_LOAD_I16) continue;
+        if(RBC_OP(load) != RBC_LOAD_I16 || RegCode__trace_store_at(code,pc)) continue;
         int32_t imm = RBC_SBX(load);
         if(imm < INT8_MIN || imm > INT8_MAX) continue;
 
@@ -2174,6 +2263,30 @@ static void invert_branches_over_jumps(RegCode* code, uint8_t* target) {
  * Branches into a removed NOP land on the next kept instruction; fused
  * compare-branches lose the NOP words they used to skip.
  */
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+/* Remove forward jumps to the following instruction only when that
+ * instruction can carry the same trace-line anchor. Leave virtual returns,
+ * fused payloads and jumps crossing a source boundary alone. The existing
+ * compactor rewrites all incoming branch offsets (including fused branches). */
+static void remove_fallthrough_jumps(RegCode* code, const CodeObject* co) {
+    if(!co->source_locations.data || !co->source_words.data || code->source_ip.length != code->code.length) return;
+    RegBytecode* words = code->code.data;
+    const int32_t* ips = code->source_ip.data;
+
+
+    for(int32_t pc=0; pc+1<code->code.length; ++pc) {
+        if(RBC_OP(words[pc]) != RBC_JUMP || RBC_SBX(words[pc]) != 1 || RegCode__trace_store_at(code,pc)) continue;
+        RegOpcode next = RBC_OP(words[pc+1]);
+        if(next == RBC_NOP || next == RBC_SUPER_DATA) continue;
+        int32_t a=ips[pc], b=ips[pc+1];
+        if(a < 0 || b < 0 || a >= co->source_words.length || b >= co->source_words.length ||
+           b >= co->source_words.length || !PyHirSource__same_location(co, a, b) ||
+           (PyHirSource__header(co, b).opcode == OP_RETURN_VALUE && PyHirSource__header(co, b).immediate == BC_RETURN_VIRTUAL)) continue;
+        words[pc] = RBC_ABC(RBC_NOP,0,0,0);
+    }
+}
+#endif
+
 static void compact_nops(RegCode* code, int32_t* map) {
     const int32_t n = code->code.length;
     RegBytecode* words = (RegBytecode*)code->code.data;
@@ -2218,8 +2331,30 @@ static void compact_nops(RegCode* code, int32_t* map) {
         source[out] = source[pc];
         out++;
     }
+    if(code->trace_stores) for(uint32_t i=0;i<code->trace_stores->count;++i)
+        code->trace_stores->entries[i].pc=map[code->trace_stores->entries[i].pc];
     code->code.length = out;
     code->source_ip.length = out;
+}
+
+/* The late allocator coalesces a dying MOVE input with its destination but
+ * keeps the instruction, leaving `MOVE r <- r`. Drop it when the following
+ * instruction has the same source location, which then still raises the
+ * line event on every path. Returns whether any instruction became a NOP. */
+static bool drop_self_moves(RegCode* code, const CodeObject* co) {
+    RegBytecode* words = (RegBytecode*)code->code.data;
+    const int32_t* source = (const int32_t*)code->source_ip.data;
+    bool changed = false;
+    for(int32_t pc = 0; pc + 1 < code->code.length; pc++) {
+        const RegBytecode w = words[pc];
+        if(RBC_OP(w) != RBC_MOVE || RBC_A(w) != RBC_B(w)) continue;
+        const int32_t here = source[pc], next = source[pc + 1];
+        if(here < 0 || next < 0 || here >= co->source_words.length || next >= co->source_words.length ||
+           !PyHirSource__same_location(co, here, next)) continue;
+        words[pc] = RBC_ABC(RBC_NOP, 0, 0, 0);
+        changed = true;
+    }
+    return changed;
 }
 
 static void init_runtime_sites(RegCode* code) {
@@ -2324,7 +2459,7 @@ void RegCode__reset_runtime(RegCode* code) {
 void RegCode__reset_profile(RegCode* code) { RegProfile__reset(code); }
 
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
-                            FrontendArena* arena) {
+                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering) {
     if(code == NULL || co == NULL) {
         set_error(error, REG_LOWER_INVALID_BYTECODE, -1, "null register bytecode");
         return false;
@@ -2343,7 +2478,20 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
     code->superinstruction_count = 0;
     optimize_superinstructions(code, (uint8_t*)scratch);
     invert_branches_over_jumps(code, (uint8_t*)scratch);
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+    if(hir_rewritten) remove_fallthrough_jumps(code, co);
+#else
+    (void)hir_rewritten;
+#endif
     compact_nops(code, scratch);
+#if PK_ENABLE_HIR && PK_HIR_REGALLOC
+    if(fresh_lowering) {
+        (void)PyHirRegAlloc__compact(code, co);
+        if(drop_self_moves(code, co)) compact_nops(code, scratch);
+    }
+#else
+    (void)fresh_lowering;
+#endif
     code->superinstruction_count += specialize_static_fusions(code);
     if(!RegCode__verify(code, co, error)) return false;
     code->trivial_return = 0;
@@ -2368,7 +2516,7 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
 
 bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error) {
     FrontendArena arena = {0};
-    bool ok = prepare_runtime(code, co, error, &arena);
+    bool ok = prepare_runtime(code, co, error, &arena, false, false);
     FrontendArena__destroy(&arena);
     return ok;
 }
@@ -2387,6 +2535,35 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
         return false;
     }
 
+    if(code->trace_stores) {
+        const RegTraceStores* t=code->trace_stores;
+        int32_t prev_pc=-1, prev_ip=-1;
+        bool valid=t->count && t->count<=(uint32_t)co->source_words.length/2u;
+        for(uint32_t i=0;valid && i<t->count;++i) {
+            RegTraceStore v=t->entries[i];
+            valid=v.pc>=0 && v.pc<code->code.length && v.pc>=prev_pc &&
+                  v.literal_ip>=0 && v.literal_ip<co->source_words.length-1 && v.literal_ip>prev_ip;
+            if(!valid) break;
+            PyHirSourceHeader h=PyHirSource__header(co,v.literal_ip), store=PyHirSource__header(co,v.literal_ip+1);
+            valid=store.opcode==OP_STORE_FAST && store.immediate<co->nlocals &&
+                v.literal_ip+1<c11__getitem(int32_t,&code->source_ip,v.pc) &&
+                RBC_OP(c11__getitem(RegBytecode,&code->code,v.pc))!=RBC_SUPER_DATA;
+            switch((Opcode)h.opcode) {
+                case OP_LOAD_SMALL_INT: case OP_LOAD_TRUE: case OP_LOAD_FALSE: case OP_LOAD_NONE: break;
+                case OP_LOAD_CONST:
+                    if(h.immediate>=co->consts.length || !co->consts.data) valid=false;
+                    else { py_Type type=c11__getitem(py_TValue,&co->consts,h.immediate).type;
+                        valid=valid && (type==tp_int || type==tp_bool || type==tp_float || type==tp_NoneType); }
+                    break;
+                default: valid=false;
+            }
+            prev_pc=v.pc; prev_ip=v.literal_ip;
+        }
+        if(!valid) {
+            set_error(error,REG_LOWER_INVALID_BYTECODE,-1,"invalid scalar trace replay table");
+            return false;
+        }
+    }
     for(int32_t pc = 0; pc < code->code.length; pc++) {
         RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         RegOpcode op = RBC_OP(inst);
@@ -2404,8 +2581,11 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_LOAD_NONE:
             case RBC_LOAD_NIL:
             case RBC_LOAD_ELLIPSIS:
-            case RBC_LOAD_BOOL:
             case RBC_LOAD_I16: ok = verify_reg(code, a); break;
+            case RBC_LOAD_BOOL:
+                ok = verify_reg(code,a) && ((b <= 1u && (!c || c-1u < (uint32_t)co->nlocals)) ||
+                    (b==RBC_BOOL_VIRTUAL_GUARD && !c && code->no_jit));
+                break;
             case RBC_LOAD_NAME_INT:
             case RBC_LOAD_GLOBAL:
             case RBC_LOAD_GLOBAL_IC:
@@ -2423,8 +2603,15 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_STORE_GLOBAL:
             case RBC_STORE_ATTR:
             case RBC_STORE_ATTR_IC:
-            case RBC_DELETE_GLOBAL:
             case RBC_DELETE_ATTR:
+                if(is_attr_access(op) && RBC_ATTR_IS3(inst)) {
+                    /* Three-address form: only decoded in builds without the JIT. */
+                    ok = verify_reg(code, a) && verify_reg(code, RBC_ATTR_OBJECT(inst, 0)) &&
+                         RBC_B(inst) < (uint32_t)co->names.length;
+                    if(op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC || op == RBC_LOAD_METHOD_CALL_IC)
+                        ok = ok && verify_reg(code, a + 1u);
+                    break;
+                }
                 ok = verify_reg(code, a) && bx < (uint32_t)co->names.length;
                 if(op == RBC_LOAD_METHOD || op == RBC_LOAD_METHOD_IC ||
                    op == RBC_LOAD_METHOD_CALL_IC || op == RBC_STORE_ATTR || op == RBC_STORE_ATTR_IC)
@@ -2614,6 +2801,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_ADD_CLASS_ANNOTATION:
                 ok = verify_reg(code, a) && bx < (uint32_t)co->names.length;
                 break;
+            case RBC_DELETE_GLOBAL:
             case RBC_DELETE_NAME: ok = bx < (uint32_t)co->names.length; break;
             case RBC_IMPORT_PATH: ok = verify_reg(code, a) && bx < (uint32_t)co->consts.length; break;
             case RBC_BUILD_SET: ok = verify_reg(code, a) && verify_range(code, b, c); break;
@@ -2674,31 +2862,32 @@ bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
     /* Module, class-body and exec/eval code runs once per execution: never compiled. */
     if(out) out->no_jit = true;
     FrontendArena arena = {0};
-    bool ok = lower_impl(out, &arena, co, 0, error);
+    bool ok = lower_impl(out, &arena, co, 0, error,true,NULL,NULL);
+    FrontendArena__destroy(&arena);
+    return ok;
+}
+
+static bool lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* error,
+                           const PyHirParser* seed, bool* used_seed) {
+    if(decl == NULL) {
+        set_error(error, REG_LOWER_INVALID_BYTECODE, -1, "null FuncDecl");
+        return false;
+    }
+    uint64_t entry_bound = PyHirCfg__entry_bound(decl);
+    FrontendArena arena = {0};
+    bool ok = lower_impl(out, &arena, &decl->code, entry_bound, error,true,seed,used_seed);
     FrontendArena__destroy(&arena);
     return ok;
 }
 
 bool RegCode__lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* error) {
-    if(decl == NULL) {
-        set_error(error, REG_LOWER_INVALID_BYTECODE, -1, "null FuncDecl");
-        return false;
-    }
-    uint64_t entry_bound = 0;
-    c11__foreach(int32_t, &decl->args, index) {
-        if(*index >= 0 && *index < 64) entry_bound |= UINT64_C(1) << *index;
-    }
-    c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
-        if(kv->index >= 0 && kv->index < 64) entry_bound |= UINT64_C(1) << kv->index;
-    }
-    if(decl->starred_arg >= 0 && decl->starred_arg < 64)
-        entry_bound |= UINT64_C(1) << decl->starred_arg;
-    if(decl->starred_kwarg >= 0 && decl->starred_kwarg < 64)
-        entry_bound |= UINT64_C(1) << decl->starred_kwarg;
-    FrontendArena arena = {0};
-    bool ok = lower_impl(out, &arena, &decl->code, entry_bound, error);
-    FrontendArena__destroy(&arena);
-    return ok;
+    return lower_function(out, decl, error, NULL, NULL);
+}
+
+bool RegCode__lower_parser_function(RegCode* out, const FuncDecl* decl,
+                                    const PyHirParser* seed, RegLowerError* error) {
+    bool used = false;
+    return seed && lower_function(out, decl, error, seed, &used) && used;
 }
 
 const char* RegOpcode__name(RegOpcode op) {

@@ -1,4 +1,5 @@
 #include "tinypy/objects/codeobject.h"
+#include "tinypy/compiler/hir_serialization.h"
 #include "tinypy/common/serialize.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/memo.h"
@@ -17,7 +18,7 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
 static void CodeObject__serialize(c11_serializer* s,
                                   const CodeObject* co,
                                   const struct SourceData* parent_src);
-static CodeObject CodeObject__deserialize(c11_deserializer* d, const char* filename, SourceData_ embedded_src);
+static bool CodeObject__deserialize(c11_deserializer* d, const char* filename, SourceData_ embedded_src, CodeObject* out);
 
 // Serialize a py_TValue constant
 static void TValue__serialize(c11_serializer* s, py_Ref val) {
@@ -113,19 +114,7 @@ static void CodeObject__serialize(c11_serializer* s,
     // name
     c11_serializer__write_cstr(s, co->name->data);
 
-    // codes
-    _Static_assert(sizeof(Bytecode) == sizeof(uint16_t) * 2, "");
-    c11_serializer__write_i32(s, co->codes.length);
-    c11_serializer__write_mark(s, '[');
-    c11_serializer__write_bytes(s, co->codes.data, co->codes.length * sizeof(Bytecode));
-    c11_serializer__write_mark(s, ']');
-
-    // codes_ex
-    _Static_assert(sizeof(BytecodeEx) == sizeof(int32_t) * 2, "");
-    c11_serializer__write_i32(s, co->codes_ex.length);
-    c11_serializer__write_mark(s, '[');
-    c11_serializer__write_bytes(s, co->codes_ex.data, co->codes_ex.length * sizeof(BytecodeEx));
-    c11_serializer__write_mark(s, ']');
+    PyHirWire__write(s, co);
 
     // consts
     c11_serializer__write_i32(s, co->consts.length);
@@ -180,7 +169,7 @@ static void CodeObject__serialize(c11_serializer* s,
 }
 
 // Deserialize CodeObject (initialize co before calling)
-static CodeObject CodeObject__deserialize(c11_deserializer* d, const char* filename, SourceData_ embedded_src) {
+static bool CodeObject__deserialize(c11_deserializer* d, const char* filename, SourceData_ embedded_src, CodeObject* out) {
     CodeObject co;
 
     // SourceData
@@ -204,20 +193,10 @@ static CodeObject CodeObject__deserialize(c11_deserializer* d, const char* filen
     // Clear the default root block that CodeObject__ctor adds
     c11_vector__clear(&co.blocks);
 
-    // codes
-    int codes_len = c11_deserializer__read_i32(d);
-    c11_deserializer__consume_mark(d, '[');
-    c11_vector__extend(&co.codes,
-                       c11_deserializer__read_bytes(d, codes_len * sizeof(Bytecode)),
-                       codes_len);
-    c11_deserializer__consume_mark(d, ']');
-    // codes_ex
-    int codes_ex_len = c11_deserializer__read_i32(d);
-    c11_deserializer__consume_mark(d, '[');
-    c11_vector__extend(&co.codes_ex,
-                       c11_deserializer__read_bytes(d, codes_ex_len * sizeof(BytecodeEx)),
-                       codes_ex_len);
-    c11_deserializer__consume_mark(d, ']');
+    if(!PyHirWire__read(d, &co)) {
+        CodeObject__dtor(&co);
+        return false;
+    }
 
     // consts
     int consts_len = c11_deserializer__read_i32(d);
@@ -266,6 +245,10 @@ static CodeObject CodeObject__deserialize(c11_deserializer* d, const char* filen
     c11_deserializer__consume_mark(d, '[');
     for(int i = 0; i < func_decls_len; i++) {
         FuncDecl_ decl = FuncDecl__deserialize(d, src);
+        if(!decl) {
+            CodeObject__dtor(&co);
+            return false;
+        }
         c11_vector__push(FuncDecl_, &co.func_decls, decl);
         c11_deserializer__consume_mark(d, '|');
     }
@@ -275,7 +258,8 @@ static CodeObject CodeObject__deserialize(c11_deserializer* d, const char* filen
     co.start_line = c11_deserializer__read_i32(d);
     co.end_line = c11_deserializer__read_i32(d);
 
-    return co;
+    *out = co;
+    return true;
 }
 
 // Serialize FuncDecl
@@ -334,7 +318,13 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
 
     // CodeObject (embedded)
     c11_deserializer__consume_mark(d, '{');
-    self->code = CodeObject__deserialize(d, NULL, embedded_src);
+    if(!CodeObject__deserialize(d, NULL, embedded_src, &self->code)) {
+        c11_vector__dtor(&self->args);
+        c11_vector__dtor(&self->kwargs);
+        c11_smallmap_n2d__dtor(&self->kw_to_index);
+        py_free(self);
+        return NULL;
+    }
     c11_deserializer__consume_mark(d, '}');
     
     // args
@@ -405,9 +395,13 @@ char* CodeObject__loads(const void* data, int size, const char* filename, CodeOb
         return error_msg;
     }
 
-    *out = CodeObject__deserialize(&d, filename, NULL);
+    if(!CodeObject__deserialize(&d, filename, NULL, out)) {
+        char* error_msg = c11_strdup(d.error_msg);
+        c11_deserializer__dtor(&d);
+        return error_msg;
+    }
     c11_deserializer__dtor(&d);
-    /* Memoization facts are derived from the bytecode, never serialized. */
+    /* Memoization facts are derived from the source operation view, never serialized. */
     Memo__analyze_code(out);
     return NULL;
 }

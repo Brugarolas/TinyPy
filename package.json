@@ -7,6 +7,7 @@
     "build:tinypy:pgo:clang": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto",
     "build:tinypy:pgo:gcc": "bun run build/tinypy.build.ts --release --lto full --compiler gcc --jit on --pgo auto",
     "build:tinypy:pgo:win": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on --pgo auto",
+    "build:tinypy:pgo:mac": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto --toolchain-dir \"$(brew --prefix llvm)/bin\"",
     "doctor": "bun run build/tinypy.build.ts --doctor",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test build/tests/*.test.js"

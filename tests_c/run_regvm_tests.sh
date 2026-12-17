@@ -10,6 +10,16 @@ mkdir -p "$OUT"
     -I"$ROOT/tests/stubs" \
     -I"$ROOT/include" \
     "$ROOT/src/interpreter/regbytecode.c" \
+    "$ROOT/src/compiler/hir.c" \
+    "$ROOT/src/compiler/hir_cfg.c" \
+    "$ROOT/src/compiler/hir_source.c" \
+    "$ROOT/src/compiler/hir_ssa.c" \
+    "$ROOT/src/compiler/hir_parser.c" \
+    "$ROOT/src/compiler/hir_opt.c" \
+    "$ROOT/src/compiler/hir_locals.c" \
+    "$ROOT/src/compiler/hir_ea.c" \
+    "$ROOT/src/compiler/hir_gvn.c" \
+    "$ROOT/src/compiler/hir_control.c" \
     "$ROOT/src/interpreter/regprofile.c" \
     "$ROOT/tests/vector_stub.c" \
     "$ROOT/tests/reglower_smoke.c" \
@@ -41,6 +51,16 @@ mkdir -p "$OUT"
     -I"$ROOT/include" \
     "$ROOT/tests/adaptive_smoke.c" \
     "$ROOT/src/interpreter/regbytecode.c" \
+    "$ROOT/src/compiler/hir.c" \
+    "$ROOT/src/compiler/hir_cfg.c" \
+    "$ROOT/src/compiler/hir_source.c" \
+    "$ROOT/src/compiler/hir_ssa.c" \
+    "$ROOT/src/compiler/hir_parser.c" \
+    "$ROOT/src/compiler/hir_opt.c" \
+    "$ROOT/src/compiler/hir_locals.c" \
+    "$ROOT/src/compiler/hir_ea.c" \
+    "$ROOT/src/compiler/hir_gvn.c" \
+    "$ROOT/src/compiler/hir_control.c" \
     "$ROOT/src/interpreter/regprofile.c" \
     "$ROOT/src/interpreter/shape.c" \
     "$ROOT/tests/vector_stub.c" \
@@ -78,6 +98,16 @@ mkdir -p "$OUT"
     -I"$ROOT/include" \
     "$ROOT/tests/profile_smoke.c" \
     "$ROOT/src/interpreter/regbytecode.c" \
+    "$ROOT/src/compiler/hir.c" \
+    "$ROOT/src/compiler/hir_cfg.c" \
+    "$ROOT/src/compiler/hir_source.c" \
+    "$ROOT/src/compiler/hir_ssa.c" \
+    "$ROOT/src/compiler/hir_parser.c" \
+    "$ROOT/src/compiler/hir_opt.c" \
+    "$ROOT/src/compiler/hir_locals.c" \
+    "$ROOT/src/compiler/hir_ea.c" \
+    "$ROOT/src/compiler/hir_gvn.c" \
+    "$ROOT/src/compiler/hir_control.c" \
     "$ROOT/src/interpreter/regprofile.c" \
     "$ROOT/tests/vector_stub.c" \
     -Wl,--gc-sections \
@@ -92,6 +122,16 @@ mkdir -p "$OUT"
     "$ROOT/src/interpreter/jitbridge.c" \
     "$ROOT/src/interpreter/regprofile.c" \
     "$ROOT/src/interpreter/regbytecode.c" \
+    "$ROOT/src/compiler/hir.c" \
+    "$ROOT/src/compiler/hir_cfg.c" \
+    "$ROOT/src/compiler/hir_source.c" \
+    "$ROOT/src/compiler/hir_ssa.c" \
+    "$ROOT/src/compiler/hir_parser.c" \
+    "$ROOT/src/compiler/hir_opt.c" \
+    "$ROOT/src/compiler/hir_locals.c" \
+    "$ROOT/src/compiler/hir_ea.c" \
+    "$ROOT/src/compiler/hir_gvn.c" \
+    "$ROOT/src/compiler/hir_control.c" \
     "$ROOT/tests/vector_stub.c" \
     -Wl,--gc-sections \
     -o "$OUT/jitbridge_smoke"

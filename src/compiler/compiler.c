@@ -1,5 +1,10 @@
 #include "tinypy/compiler/compiler.h"
 #include "tinypy/compiler/buffer.h"
+#include "tinypy/compiler/hir_parser.h"
+#include "tinypy/interpreter/memo.h"
+#if PK_HIR_PARSER_EAGER
+#include "tinypy/interpreter/regvm.h"
+#endif
 #include "tinypy/common/vector.h"
 #include "tinypy/common/name.h"
 #include "tinypy/compiler/lexer.h"
@@ -53,6 +58,7 @@ typedef struct Expr {
 /* context.h */
 typedef struct Ctx {
     FrontendArena* arena;
+    PyHirParser hir;
     CodeObject* co;  // 1 CodeEmitContext <=> 1 CodeObject*
     FuncDecl* func;  // optional, weakref
     py_Name n_self;
@@ -73,6 +79,7 @@ static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break);
 static int Ctx__enter_block(Ctx* self, CodeBlockType type);
 static void Ctx__exit_block(Ctx* self);
 static int Ctx__emit_(Ctx* self, Opcode opcode, uint16_t arg, int line);
+static int Ctx__count(const Ctx* self);
 static int Ctx__emit_int(Ctx* self, int64_t value, int line);
 static int Ctx__emit_name(Ctx* self, py_Name name, int line);
 static void Ctx__patch_jump(Ctx* self, int index);
@@ -1079,6 +1086,8 @@ CallExpr* CallExpr__new(FrontendArena* arena, int line, Expr* callable) {
 /* context.c */
 static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self) {
     self->arena = arena;
+    PyHirParser__init(&self->hir, PK_HIR_PARSER_EAGER && func &&
+                      strcmp(co->src->filename->data, "<bind>") != 0);
     self->co = co;
     self->func = func;
     self->n_self = n_self;
@@ -1129,7 +1138,7 @@ static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break) {
 }
 
 static int Ctx__enter_block(Ctx* self, CodeBlockType type) {
-    CodeBlock block = {type, self->curr_iblock, self->co->codes.length, -1, -1};
+    CodeBlock block = {type, self->curr_iblock, Ctx__count(self), -1, -1};
     c11_vector__push(CodeBlock, &self->co->blocks, block);
     self->curr_iblock = self->co->blocks.length - 1;
     return self->curr_iblock;
@@ -1137,7 +1146,7 @@ static int Ctx__enter_block(Ctx* self, CodeBlockType type) {
 
 static void Ctx__exit_block(Ctx* self) {
     CodeBlock* block = c11__at(CodeBlock, &self->co->blocks, self->curr_iblock);
-    block->end = self->co->codes.length;
+    block->end = Ctx__count(self);
     self->curr_iblock = block->parent;
     assert(self->curr_iblock >= 0);
 }
@@ -1157,15 +1166,12 @@ static void Ctx__s_emit_decorators(Ctx* self, int count) {
     }
 }
 
+static int Ctx__count(const Ctx* self) {
+    return self->hir.ops.length;
+}
+
 static int Ctx__emit_(Ctx* self, Opcode opcode, uint16_t arg, int line) {
-    Bytecode bc = {(uint16_t)opcode, arg};
-    BytecodeEx bcx = {line, self->curr_iblock};
-    c11_vector__push(Bytecode, &self->co->codes, bc);
-    c11_vector__push(BytecodeEx, &self->co->codes_ex, bcx);
-    int i = self->co->codes.length - 1;
-    BytecodeEx* codes_ex = (BytecodeEx*)self->co->codes_ex.data;
-    if(line == BC_KEEPLINE) { codes_ex[i].lineno = i >= 1 ? codes_ex[i - 1].lineno : 1; }
-    return i;
+    return PyHirParser__emit(&self->hir, opcode, arg, line, self->curr_iblock);
 }
 
 static int Ctx__emit_int(Ctx* self, int64_t value, int line) {
@@ -1184,17 +1190,17 @@ static int Ctx__emit_name(Ctx* self, py_Name name, int line) {
     return Ctx__emit_(self, OP_LOAD_NAME_AS_INT, (uint16_t)index, line);
 }
 
+static void Ctx__patch_to(Ctx* self, int index, int target) {
+    PyHirParser__patch(&self->hir, index, target);
+}
+
 static void Ctx__patch_jump(Ctx* self, int index) {
-    Bytecode* co_codes = (Bytecode*)self->co->codes.data;
-    int target = self->co->codes.length;
-    Bytecode__set_signed_arg(&co_codes[index], target - index);
+    Ctx__patch_to(self, index, Ctx__count(self));
 }
 
 static void Ctx__emit_jump(Ctx* self, int target, int line) {
     int index = Ctx__emit_(self, OP_JUMP_FORWARD, BC_NOARG, line);
-    // should place after Ctx__emit_ because of realloc
-    Bytecode* co_codes = (Bytecode*)self->co->codes.data;
-    Bytecode__set_signed_arg(&co_codes[index], target - index);
+    Ctx__patch_to(self, index, target);
 }
 
 static int Ctx__add_varname(Ctx* self, py_Name name) {
@@ -1512,7 +1518,7 @@ static void push_global_context(Compiler* self, CodeObject* co) {
     Ctx__ctor(ctx, self->arena, co, NULL, self->contexts.length, self->n_self);
 }
 
-static Error* pop_context(Compiler* self) {
+static Error* pop_context(Compiler* self, bool extract_docstring) {
     // add a `return None` in the end as a guard
     // previously, we only do this if the last opcode is not a return
     // however, this is buggy...since there may be a jump to the end (out of bound) even if the last
@@ -1527,38 +1533,22 @@ static Error* pop_context(Compiler* self) {
     co->end_line = tk(j)->line;
 
     // some check here
-    c11_vector* codes = &co->codes;
     if(co->nlocals > PK_MAX_CO_VARNAMES) {
         return SyntaxError(self, "maximum number of local variables exceeded");
     }
     if(co->consts.length > 65530) {
         return SyntaxError(self, "maximum number of constants exceeded");
     }
-    // pre-compute block.end or block.end2
-    for(int i = 0; i < codes->length; i++) {
-        Bytecode* bc = c11__at(Bytecode, codes, i);
-        if(bc->op == OP_LOOP_CONTINUE) {
-            CodeBlock* block = c11__at(CodeBlock, &ctx()->co->blocks, bc->arg);
-            Bytecode__set_signed_arg(bc, block->start - i);
-        } else if(bc->op == OP_LOOP_BREAK) {
-            CodeBlock* block = c11__at(CodeBlock, &ctx()->co->blocks, bc->arg);
-            Bytecode__set_signed_arg(bc, (block->end2 != -1 ? block->end2 : block->end) - i);
-        } else if(bc->op == OP_FOR_ITER || bc->op == OP_FOR_ITER_YIELD_VALUE ||
-                  bc->op == OP_END_ASYNC_FOR) {
-            CodeBlock* block = c11__at(CodeBlock, &ctx()->co->blocks, bc->arg);
-            Bytecode__set_signed_arg(bc, block->end - i);
-        }
-    }
-    // pre-compute func->is_simple
+    // Classify functions from source operations, before compatibility projection.
     FuncDecl* func = ctx()->func;
+    PyHirSourceOp* source_ops = ctx()->hir.ops.data;
+#define SOURCE_OPCODE(i) (source_ops[i].opcode)
+#define SOURCE_ARG(i) (source_ops[i].immediate)
+    const int codes_length = Ctx__count(ctx());
     if(func) {
-        // check generator
-        Bytecode* codes = func->code.codes.data;
-        int codes_length = func->code.codes.length;
-
         for(int i = 0; i < codes_length; i++) {
-            if(codes[i].op == OP_YIELD_VALUE || codes[i].op == OP_FOR_ITER_YIELD_VALUE ||
-               codes[i].op == OP_YIELD_FROM) {
+            if(SOURCE_OPCODE(i) == OP_YIELD_VALUE || SOURCE_OPCODE(i) == OP_FOR_ITER_YIELD_VALUE ||
+               SOURCE_OPCODE(i) == OP_YIELD_FROM) {
                 func->type = func->type == FuncType_COROUTINE
                                  ? FuncType_ASYNC_GENERATOR : FuncType_GENERATOR;
                 break;
@@ -1566,7 +1556,7 @@ static Error* pop_context(Compiler* self) {
         }
         if(func->type == FuncType_ASYNC_GENERATOR) {
             for(int i = 0; i < codes_length; i++)
-                if(codes[i].op == OP_RETURN_VALUE && codes[i].arg == 0)
+                if(SOURCE_OPCODE(i) == OP_RETURN_VALUE && SOURCE_ARG(i) == 0)
                     return SyntaxError(self, "'return' with value in async generator");
         }
 
@@ -1585,6 +1575,27 @@ static Error* pop_context(Compiler* self) {
 
         assert(func->type != FuncType_UNSET);
     }
+    if(extract_docstring && func && codes_length >= 2 &&
+       SOURCE_OPCODE(0) == OP_LOAD_CONST && SOURCE_OPCODE(1) == OP_POP_TOP) {
+        py_TValue* c = c11__at(py_TValue, &co->consts, SOURCE_ARG(0));
+        if(py_isstr(c)) {
+            func->docstring = c11_strdup(py_tostr(c));
+            SOURCE_OPCODE(0) = OP_NO_OP;
+            SOURCE_OPCODE(1) = OP_NO_OP;
+            ctx()->hir.linear.active = false;
+        }
+    }
+#undef SOURCE_OPCODE
+#undef SOURCE_ARG
+
+    if(!PyHirParser__project(&ctx()->hir, co))
+        return SyntaxError(self, "invalid or out-of-range control flow in code object");
+    if(func) Memo__analyze_source(func, source_ops, codes_length);
+#if PK_HIR_PARSER_EAGER
+    if(func && !co->is_outline && strcmp(co->src->filename->data, "<bind>") != 0)
+        RegVM__try_parser_code(func, &ctx()->hir);
+#endif
+    PyHirParser__destroy(&ctx()->hir);
     c11_vector__pop(&self->contexts);
     return NULL;
 }
@@ -1658,7 +1669,7 @@ static Error* exprLambda(Compiler* self) {
     check(parse_expression(self, PREC_LAMBDA + 1, false));
     Ctx__s_emit_top(ctx());
     Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
-    check(pop_context(self));
+    check(pop_context(self, false));
     LambdaExpr* e = LambdaExpr__new(self->arena, line, decl_index);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
@@ -2406,7 +2417,7 @@ static Error* compile_while_loop(Compiler* self) {
     if(match(TK_ELSE)) {
         check(compile_block_body(self));
         CodeBlock* p_block = c11__at(CodeBlock, &ctx()->co->blocks, block);
-        p_block->end2 = ctx()->co->codes.length;
+        p_block->end2 = Ctx__count(ctx());
     }
     return NULL;
 }
@@ -2434,7 +2445,7 @@ static Error* compile_for_loop(Compiler* self) {
     if(match(TK_ELSE)) {
         check(compile_block_body(self));
         CodeBlock* p_block = c11__at(CodeBlock, &ctx()->co->blocks, block);
-        p_block->end2 = ctx()->co->codes.length;
+        p_block->end2 = Ctx__count(ctx());
     }
     return NULL;
 }
@@ -2447,7 +2458,7 @@ static Error* compile_async_for(Compiler* self) {
     Ctx__s_emit_top(ctx());
     Ctx__emit_(ctx(), OP_GET_AITER, 0, BC_KEEPLINE);
     int loop = Ctx__enter_block(ctx(), CodeBlockType_FOR_LOOP);
-    int start = ctx()->co->codes.length;
+    int start = Ctx__count(ctx());
     Ctx__enter_block(ctx(), CodeBlockType_TRY);
     Ctx__emit_(ctx(), OP_BEGIN_TRY, 0, BC_KEEPLINE);
     Ctx__emit_(ctx(), OP_GET_ANEXT, 0, BC_KEEPLINE);
@@ -2468,7 +2479,7 @@ static Error* compile_async_for(Compiler* self) {
     Ctx__exit_block(ctx());
     if(match(TK_ELSE)) {
         check(compile_block_body(self));
-        c11__at(CodeBlock, &ctx()->co->blocks, loop)->end2 = ctx()->co->codes.length;
+        c11__at(CodeBlock, &ctx()->co->blocks, loop)->end2 = Ctx__count(ctx());
     }
     return NULL;
 }
@@ -2668,7 +2679,7 @@ static Error* compile_outlined_loop(Compiler* self, bool is_for) {
     ctx()->is_outline = true;
     ctx()->level = 1;
     check(is_for ? compile_for_loop(self) : compile_while_loop(self));
-    check(pop_context(self));
+    check(pop_context(self, false));
     Ctx__emit_(ctx(), OP_LOAD_FUNCTION, decl_index, line);
     Ctx__emit_(ctx(), OP_LOAD_NULL, BC_NOARG, line);
     Ctx__emit_(ctx(), OP_CALL, 0, line);
@@ -2809,22 +2820,8 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
     }
     if(match(TK_ARROW)) check(consume_type_hints(self));
     check(compile_block_body(self));
-    check(pop_context(self));
+    check(pop_context(self, true));
 
-    if(decl->code.codes.length >= 2) {
-        Bytecode* codes = (Bytecode*)decl->code.codes.data;
-
-        if(codes[0].op == OP_LOAD_CONST && codes[1].op == OP_POP_TOP) {
-            // handle optional docstring
-            py_TValue* consts = decl->code.consts.data;
-            py_TValue* c = &consts[codes[0].arg];
-            if(py_isstr(c)) {
-                decl->docstring = c11_strdup(py_tostr(c));
-                codes[0].op = OP_NO_OP;
-                codes[1].op = OP_NO_OP;
-            }
-        }
-    }
 
     Ctx__emit_(ctx(), OP_LOAD_FUNCTION, decl_index, def_line);
     Ctx__s_emit_decorators(ctx(), decorators);
@@ -3377,7 +3374,7 @@ Error* Compiler__compile(Compiler* self, CodeObject* out) {
         Ctx__s_emit_top(ctx());
         consume(TK_EOF);
         Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
-        check(pop_context(self));
+        check(pop_context(self, false));
         return NULL;
     }
 
@@ -3385,7 +3382,7 @@ Error* Compiler__compile(Compiler* self, CodeObject* out) {
         check(compile_stmt(self));
         match_newlines();
     }
-    check(pop_context(self));
+    check(pop_context(self, false));
     return NULL;
 }
 
@@ -3424,6 +3421,8 @@ Error* pk_compile(SourceData_ src, CodeObject* out) {
     CodeObject__ctor(out, src, c11_string__sv(src->filename));
     err = Compiler__compile(&compiler, out);
     if(err) {
+        for(int i=0; i<compiler.contexts.length; ++i)
+            PyHirParser__destroy(&c11__at(Ctx, &compiler.contexts, i)->hir);
         // dispose the code object if error occurs
         CodeObject__dtor(out);
     }

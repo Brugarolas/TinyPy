@@ -1,4 +1,5 @@
 #include "tinypy/interpreter/memo.h"
+#include "tinypy/compiler/hir_source.h"
 
 #include "tinypy/interpreter/heap.h"
 #include "tinypy/interpreter/perf.h"
@@ -32,7 +33,7 @@ static void memo_read_settings(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Static analysis of the compiler's bytecode                                 */
+/* Static analysis of source HIR (legacy adapter on load)                                 */
 
 static bool memo_immutable_const(const py_TValue* v, int depth) {
     switch(v->type) {
@@ -123,7 +124,11 @@ static bool memo_pure_opcode(Opcode op, bool* worth) {
     }
 }
 
-static void memo_analyze_decl(FuncDecl* decl) {
+#define MEMO_MAX_DEPS 32
+
+static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int count) {
+    if(decl->memo_analyzed || count <= 0) return;
+    decl->memo_analyzed = 1;
     decl->memo_pure = 0;
     decl->memo_state = MEMO_OFF;
     if(decl->type != FuncType_SIMPLE && decl->type != FuncType_NORMAL) return;
@@ -135,12 +140,45 @@ static void memo_analyze_decl(FuncDecl* decl) {
     }
     const CodeObject* co = &decl->code;
     bool worth = false;
-    c11__foreach(Bytecode, &co->codes, bc) {
-        if(!memo_pure_opcode((Opcode)bc->op, &worth)) return;
-        if(bc->op == OP_LOAD_CONST &&
-           !memo_immutable_const(c11__at(py_TValue, &co->consts, bc->arg), 0))
-            return;
+    uint16_t globals[MEMO_MAX_DEPS];
+    unsigned global_count = 0;
+    for(int i = 0; i < count; ++i) {
+        Opcode op;
+        uint16_t arg;
+        if(source) {
+            op = (Opcode)source[i].opcode;
+            arg = source[i].immediate;
+        } else {
+            PyHirSourceOp entry;
+            if(!PyHirSource__get(co, i, &entry)) return;
+            op = (Opcode)entry.opcode;
+            arg = entry.immediate;
+        }
+        if(!memo_pure_opcode(op, &worth)) return;
+        if(op == OP_LOAD_CONST &&
+           (arg >= co->consts.length ||
+            !memo_immutable_const(c11__at(py_TValue, &co->consts, arg), 0))) return;
+        if(op == OP_LOAD_GLOBAL || op == OP_LOAD_NONLOCAL) {
+            if(arg >= co->names.length) return;
+            unsigned j = 0;
+            while(j < global_count && globals[j] != arg) ++j;
+            if(j == global_count) {
+                /* Every unique global needs at least one runtime dependency.
+                 * Larger summaries cannot satisfy the existing resolver limit. */
+                if(global_count == MEMO_MAX_DEPS) return;
+                globals[global_count++] = arg;
+            }
+        }
     }
+    if(global_count <= 4) {
+        memcpy(decl->memo_globals.small, globals, global_count * sizeof(*globals));
+    } else {
+        uint16_t* stored = py_malloc(global_count * sizeof(*stored));
+        if(!stored) return; /* Optional optimization: fail closed. */
+        memcpy(stored, globals, global_count * sizeof(*stored));
+        decl->memo_globals.large = stored;
+    }
+    decl->memo_global_count = (uint8_t)global_count;
     decl->memo_pure = 1;
     const int params = decl->args.length + decl->kwargs.length;
     if(pk_memo_enabled && worth && params >= 1 && params <= 2 && decl->starred_arg == -1 &&
@@ -148,11 +186,16 @@ static void memo_analyze_decl(FuncDecl* decl) {
         decl->memo_state = MEMO_PENDING;
 }
 
+void Memo__analyze_source(FuncDecl* decl, const PyHirSourceOp* ops, int count) {
+    memo_read_settings();
+    if(decl && ops && count > 0) memo_analyze_decl(decl, ops, count);
+}
+
 void Memo__analyze_code(CodeObject* co) {
     memo_read_settings();
     for(int i = 0; i < co->func_decls.length; i++) {
         FuncDecl* decl = c11__getitem(FuncDecl_, &co->func_decls, i);
-        memo_analyze_decl(decl);
+        memo_analyze_decl(decl, NULL, PyHirSource__count(&decl->code));
         Memo__analyze_code(&decl->code);
     }
 }
@@ -160,7 +203,6 @@ void Memo__analyze_code(CodeObject* co) {
 /* ------------------------------------------------------------------------- */
 /* Runtime tables                                                             */
 
-#define MEMO_MAX_DEPS 32
 #define MEMO_MAX_FUNCS 16
 #define MEMO_MIN_CAPACITY 64u
 /* Calls (cacheable or not) after which a table that never hit is switched off. */
@@ -316,9 +358,11 @@ static bool memo_resolve(VM* vm, const Function* fn, MemoResolve* r) {
         PyObject* owner = g->globals._obj;
         NameDict* dict = PyObject__dict(owner);
         const CodeObject* co = &g->decl->code;
-        c11__foreach(Bytecode, &co->codes, bc) {
-            if(bc->op != OP_LOAD_GLOBAL && bc->op != OP_LOAD_NONLOCAL) continue;
-            py_Name name = c11__getitem(py_Name, &co->names, bc->arg);
+        if(!g->decl->memo_analyzed || !g->decl->memo_pure) return false;
+        const uint16_t* globals = g->decl->memo_global_count <= 4 ?
+            g->decl->memo_globals.small : g->decl->memo_globals.large;
+        for(unsigned j = 0; j < g->decl->memo_global_count; ++j) {
+            py_Name name = c11__getitem(py_Name, &co->names, globals[j]);
             int index = NameDict__find_index(dict, name);
             if(index >= 0) {
                 if(!memo_add_dep(r, owner, dict, name, index) ||
@@ -574,6 +618,9 @@ void Memo__after_mark(VM* vm) {
 }
 
 void Memo__release(FuncDecl* decl) {
+    if(decl->memo_global_count > 4) py_free(decl->memo_globals.large);
+    memset(&decl->memo_globals, 0, sizeof(decl->memo_globals));
+    decl->memo_global_count = 0;
     MemoTable* t = decl->memo;
     if(t == NULL) return;
     decl->memo = NULL;
