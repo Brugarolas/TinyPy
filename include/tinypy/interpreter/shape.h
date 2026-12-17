@@ -39,6 +39,10 @@ struct ShapeArena {
     Shape* all_shapes;
     uint32_t shape_count;
     uint32_t next_id;
+    /* Most attributes any instance has had (the deepest shape's slot_count). */
+    uint16_t max_slot_count;
+    /* Instances created so far, saturating at PK_SHAPE_WARMUP_INSTANCES. */
+    uint16_t instances;
 };
 
 /*
@@ -53,13 +57,33 @@ struct ShapeStorage {
 };
 
 /*
- * Every shaped object is allocated with room for a first ShapeStorage of
- * PK_SHAPE_INLINE_CAPACITY slots right after its ShapeStorage* (one allocation
- * per instance, fields next to the header). Growing past it moves the values to
- * a heap storage; the inline block then stays unused.
+ * Every shaped object is allocated with room for a first ShapeStorage right
+ * after its ShapeStorage* (one allocation per instance, fields next to the
+ * header). Growing past it moves the values to a heap storage (and registers a
+ * finalizer to free it); the inline block then stays unused.
+ *
+ * The inline capacity follows the type: the most attributes any of its
+ * instances has had (ShapeArena::max_slot_count), so a class whose __init__
+ * sets two attributes gets instances with two slots. The first
+ * PK_SHAPE_WARMUP_INSTANCES instances get at least PK_SHAPE_INLINE_CAPACITY
+ * while that maximum is still being discovered. Shaped objects have no
+ * userdata (subclasses of native types use a NameDict), so the object size
+ * may vary per type.
  */
 #define PK_SHAPE_INLINE_CAPACITY 4u
+#define PK_SHAPE_MAX_INLINE_CAPACITY 32u
+#define PK_SHAPE_WARMUP_INSTANCES 8u
 #define PK_SHAPE_INLINE_BYTES (sizeof(ShapeStorage) + PK_SHAPE_INLINE_CAPACITY * sizeof(py_TValue))
+
+/* The inline capacity for a new instance of the arena's type (counts it). */
+static inline uint16_t ShapeArena__inline_capacity(ShapeArena* self) {
+    uint16_t capacity = self->max_slot_count;
+    if(self->instances < PK_SHAPE_WARMUP_INSTANCES) {
+        self->instances++;
+        if(capacity < PK_SHAPE_INLINE_CAPACITY) capacity = PK_SHAPE_INLINE_CAPACITY;
+    }
+    return capacity < PK_SHAPE_MAX_INLINE_CAPACITY ? capacity : PK_SHAPE_MAX_INLINE_CAPACITY;
+}
 
 ShapeArena* ShapeArena__new(void);
 void ShapeArena__delete(ShapeArena* self);
@@ -68,8 +92,9 @@ Shape* ShapeArena__transition(ShapeArena* self, Shape* from, py_Name name);
 int Shape__lookup(const Shape* shape, py_Name name);
 
 ShapeStorage* ShapeStorage__new(Shape* root);
-/* Initialize the inline storage block of a freshly allocated shaped object. */
-ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root);
+/* Initialize the inline storage block (`capacity` slots) of a freshly allocated
+ * shaped object. */
+ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root, uint16_t capacity);
 ShapeStorage* ShapeObject__storage(PyObject* object);
 ShapeStorage** ShapeObject__storage_ref(PyObject* object);
 void ShapeStorage__delete(ShapeStorage* self);

@@ -58,7 +58,8 @@ void py_initialize() {
     bool is_little_endian = *(char*)&x == 1;
     if(!is_little_endian) c11__abort("is_little_endian != true");
 
-    _Static_assert(sizeof(py_TValue) == 24, "sizeof(py_TValue) != 24");
+    _Static_assert(sizeof(py_TValue) == 16, "sizeof(py_TValue) != 16");
+    _Static_assert(offsetof(py_TValue, _i64) == 8, "offsetof(py_TValue, _i64) != 8");
     _Static_assert(offsetof(py_TValue, extra) == 4, "offsetof(py_TValue, extra) != 4");
 
     // check sizes

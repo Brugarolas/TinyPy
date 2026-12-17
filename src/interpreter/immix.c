@@ -439,6 +439,10 @@ static void immix_pin_address(ImmixSpace* self, uintptr_t address) {
     }
 }
 
+/* Scans whole native stack frames, including AddressSanitizer's redzones. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
 void ImmixSpace__pin_words(ImmixSpace* self, const void* from, const void* to) {
     if(self->chunks.length == 0) return;
     /* Most words are not heap addresses: filter by the heap's address range. */

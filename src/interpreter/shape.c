@@ -23,6 +23,7 @@ static Shape* shape_new(ShapeArena* arena,
     shape->added_name = added_name;
     shape->added_slot = added_slot;
     shape->slot_count = parent == NULL ? 0 : (uint16_t)(parent->slot_count + 1u);
+    if(shape->slot_count > arena->max_slot_count) arena->max_slot_count = shape->slot_count;
     shape->id = arena->next_id++;
     shape->next_alloc = arena->all_shapes;
     arena->all_shapes = shape;
@@ -106,13 +107,13 @@ ShapeStorage* ShapeStorage__new(Shape* root) {
     return storage;
 }
 
-ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root) {
+ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root, uint16_t capacity) {
     assert(root != NULL && root->parent == NULL);
     ShapeStorage* storage = block;
     storage->shape = root;
-    storage->capacity = PK_SHAPE_INLINE_CAPACITY;
+    storage->capacity = capacity;
     storage->is_inline = 1;
-    memset(storage->values, 0, (size_t)PK_SHAPE_INLINE_CAPACITY * sizeof(py_TValue));
+    memset(storage->values, 0, (size_t)capacity * sizeof(py_TValue));
     return storage;
 }
 

@@ -1,5 +1,88 @@
 # TinyPy lightweight tracing-region JIT
 
+## Memory footprint (2026-12-17)
+
+Peak memory had grown past CPython and, on `primes.py`, past PyPy. Most of it
+was not live data. Peak physical footprint (`/usr/bin/time -l`, MB) of the
+production build (`--lto full --jit on --pgo auto`, macOS arm64), before and
+after; "copy" is the same build with `TP_LARGE_NO_REMAP` (see below), an upper
+bound. PyPy is the Homebrew PyPy 2.7 (scripts using Python 3 syntax fail on it).
+
+| Workload | Before | After | Copy | CPython 3 | PyPy 2.7 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `benchmarks/primes.py` | 354.3 | 227.2 | 235.1 | 192.0 | 245.3 |
+| `benchmarks/loop_4.py` (2M-key dict) | 267.1 | 103.9 | 107.2 | 227.1 | 401.5 |
+| `benchmarks/gc_live_heap.py` | 44.6 | 25.0 | 24.9 | 31.3 | - |
+| `benchmarks/dict_iteration.py` | 23.8 | 11.2 | 14.5 | 21.9 | - |
+| `benchmarks/sort.py` | 12.6 | 7.5 | 7.5 | 10.7 | - |
+| 2M ints appended to a list | 113.9 | 36.4 | 39.7 | 84.4 | 169.4 |
+| `[False] * 5000001` | 117.8 | 79.6 | 79.6 | 43.7 | 58.1 |
+| 500k instances with an empty dict attribute | 164.0 | 79.4 | 82.6 | 88.1 | 66.3 |
+| 500k one-key dicts | 192.0 | 132.0 | 135.3 | 119.2 | 177.7 |
+
+Over the 40 benchmarks the production build is also 4% faster (geometric mean of
+time ratios 0.960; `loop_4` 0.62, `comprehension_build` 0.78, `primes` 0.84).
+
+- **Large blocks (`build/large_blocks.c`).** With mimalloc's purging disabled
+  (it saves page faults on small blocks), every growth step of a big container
+  copied it into a fresh region and the old ones stayed resident: a 48 MB list
+  peaked at 115 MB. Requests of 512 KB or more now get their own reservation
+  inside one 64 GB address range, reserved on the first such request (a
+  256 GB reservation cost 0.35 ms of process teardown) and aligned to its size,
+  so `free` recognizes them with a mask. A reservation has four times the
+  request's room: growing inside it only touches new pages. Past it, macOS
+  remaps the pages copy-on-write (`mach_vm_remap`, 2 ms for 128 MB instead of a
+  10 ms copy and twice the residency); Linux and Windows copy. Freed blocks
+  return their pages at once, except 16 MB of recently freed blocks kept for
+  reuse. Only mimalloc's public API is used, so another mimalloc (a fork) can be
+  dropped in. macOS counts remapped pages in the footprint only once they are
+  written: compile with `-DTP_LARGE_NO_REMAP` (copies) to measure an upper bound.
+- **Instances sized to their class.** Every instance had four inline attribute
+  slots; with more attributes it moved them to a malloc'd block (plus a
+  finalizer) and the inline block stayed dead. Each type's shape arena records
+  the most attributes any instance has had, and new instances get exactly that
+  many slots (at least four for the first eight instances, at most 32). A
+  `Node` with two attributes takes 64 bytes instead of 128.
+- **Small dicts.** The first index table has 8 slots (16 bytes) instead of 16
+  (it holds three keys); entries keep the vector minimum of four. Dict literals
+  size entries and indices once for their keys (`pk_dict_reserve`).
+- **16-byte `py_TValue`** (was 24): an 8-byte header and an 8-byte payload.
+  Lists, tuples, dict entries (56 -> 40 bytes), instance slots and frames shrink
+  by a third. Inline strings now hold up to 7 bytes (`PK_INLINE_STR_MAX`, was
+  15); longer strings are heap objects. `vec3`/`vec3i` (12 bytes) live from
+  `extra` (offset 4) to the end of the value; `vec4i` (16 bytes) is a heap
+  object. `py_newtrivial` takes at most 8 bytes. The JIT addressed values through
+  `sizeof`/`offsetof` except the resumed inline-call state (three words per
+  object in one value slot, now `TINYJIT_INLINE_OBJECT_SLOTS`). Index scaling
+  uses a shift (`emit_value_scale`); `sequence_iteration` was 2.5% slower with
+  the multiply.
+- **SLJIT (AArch64): multiply by an immediate** (`emit_mul_imm` in
+  `lib/sljit/sljit_src/sljitNativeARM_64.c`). AArch64 has no such instruction;
+  sljit loaded the constant and used MADD. Positive constants m * 2^n with
+  m = 1, 2^k + 1 or 2^k - 1 now take LSL / ADD or SUB with a shifted operand
+  (x * 16: `lsl #4`; x * 24, x * 40: `add` + `lsl`). Products that set flags
+  (overflow checks) keep the multiply. sljit's own test suite passes, and
+  9,360 constant/width/aliasing variants were checked against C.
+
+Validation: 199 tests pass with release JIT, release without JIT and the
+production build; with AddressSanitizer + UBSan (debug, JIT, system allocator;
+`-fno-sanitize=function,signed-integer-overflow`, both pre-existing classes)
+192 pass and the other 7 fail identically on the previous commit (native stack
+exhaustion in deep recursion under ASan, a left shift of a negative value). All
+40 benchmarks run under the sanitizers (`recursive` and `sum` exhaust the native
+stack as before). GC tests pass with `TINYPY_GC_STRESS=256 TINYPY_GC_VERIFY=1`,
+`TINYPY_GC_EVACUATE=all` and `TINYPY_GC_YOUNG_COPY=1`, except
+`719_gc_young_copy.py` under stress, which fails identically before. The
+conservative stack scan (`ImmixSpace__pin_words`) is excluded from ASan.
+`TINYPY_EXTRA_LDFLAGS` pairs with `TINYPY_EXTRA_CFLAGS` for such builds.
+
+Tests changed with the sizes they measure: `041_str.py` checks the new inline
+string limit (7 bytes); `716_gc_immix.py` grows its heap with 160-byte objects
+(the 48-byte `Box` no longer outgrew the heap's free blocks, also under GC
+stress); `718_gc_evacuation.py` keeps one instance in eight (one in four left
+most 128-byte lines live with 88-byte objects, and only blocks at least half
+empty are evacuated).
+
 ## Primes: container allocation and native iteration (2026-12-14)
 
 `benchmarks/primes.py` is unchanged, including its result assertions. On

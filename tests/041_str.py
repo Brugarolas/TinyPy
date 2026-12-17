@@ -278,5 +278,6 @@ assert f"{(1, 2, 3)}" == "(1, 2, 3)"
 # assert f"{stack[2:]}" == '[3, 4]'
 
 
-assert id('1' * 16) is not None
-assert id('1' * 15) is None
+# Strings of up to 7 bytes live inside the 16-byte value (no object, no id).
+assert id('1' * 8) is not None
+assert id('1' * 7) is None

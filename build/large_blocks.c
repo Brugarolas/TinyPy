@@ -8,8 +8,9 @@
  * macOS allocator, which grows big blocks in place).
  *
  * Buffers of TP_LARGE_MIN bytes or more therefore live in their own virtual
- * memory reservation inside one address range reserved at startup, so
- * telling them apart on free/realloc is a range check:
+ * memory reservation inside one address range (TP_LARGE_SPAN, aligned to its
+ * size and reserved on the first large request: reserving costs process
+ * startup/teardown time), so telling them apart on free/realloc is a mask:
  *   - A reservation has room for TP_LARGE_HEADROOM times the requested size.
  *     Growing within it touches new pages only (no copy, no extra residency).
  *   - Growing past it moves the block: on macOS the pages are remapped
@@ -75,9 +76,11 @@ void* tinypy_mimalloc_realloc(void* ptr, size_t size);
 #define TP_LARGE_RETAIN ((size_t)16 << 20)
 /* Data starts this far into its reservation, after the header. */
 #define TP_LARGE_HEADER 64u
+/* The address range for all large blocks (a power of two). */
+#define TP_LARGE_SPAN ((uintptr_t)64 << 30)
 /* Reservation classes: 2^TP_LARGE_MIN_CLASS .. 2^TP_LARGE_MAX_CLASS bytes. */
 #define TP_LARGE_MIN_CLASS 22
-#define TP_LARGE_MAX_CLASS 40
+#define TP_LARGE_MAX_CLASS 34
 #define TP_LARGE_CLASSES (TP_LARGE_MAX_CLASS - TP_LARGE_MIN_CLASS + 1)
 
 typedef struct LargeHeader {
@@ -98,9 +101,11 @@ typedef struct LargeFreeList {
     int capacity;
 } LargeFreeList;
 
-/* Written once at startup, before any other thread exists; read lock-free. */
-static uintptr_t large_base;
-static size_t large_span;
+/* The range's address; written once (under the lock), read lock-free. Until
+ * then UINTPTR_MAX, which no masked address equals. A thread can only hold a
+ * large block after the allocation that published it. */
+static uintptr_t large_base = UINTPTR_MAX;
+static bool large_unavailable; /* the range could not be reserved */
 static size_t large_page;
 
 static char* large_next; /* bump pointer for new reservations */
@@ -118,7 +123,7 @@ static void large_release(void) { pthread_mutex_unlock(&large_lock); }
 #endif
 
 static inline bool large_owns(const void* p) {
-    return (uintptr_t)p - large_base < large_span;
+    return ((uintptr_t)p & ~(TP_LARGE_SPAN - 1)) == __atomic_load_n(&large_base, __ATOMIC_RELAXED);
 }
 
 static size_t round_up(size_t n, size_t to) { return (n + to - 1) & ~(to - 1); }
@@ -131,17 +136,28 @@ static int class_of(size_t bytes) {
 
 /* --- OS primitives --------------------------------------------------------- */
 
-static bool os_reserve(size_t span) {
+/* Reserve TP_LARGE_SPAN bytes aligned to TP_LARGE_SPAN; 0 on failure. */
+static uintptr_t os_reserve(void) {
+    const size_t span = TP_LARGE_SPAN;
 #if defined(_WIN32)
-    void* p = VirtualAlloc(NULL, span, MEM_RESERVE, PAGE_NOACCESS);
-    if(p == NULL) return false;
+    for(int attempt = 0; attempt < 8; attempt++) {
+        char* p = VirtualAlloc(NULL, 2 * span, MEM_RESERVE, PAGE_NOACCESS);
+        if(p == NULL) return 0;
+        const uintptr_t aligned = ((uintptr_t)p + span - 1) & ~(span - 1);
+        VirtualFree(p, 0, MEM_RELEASE);
+        /* Another thread may take the address meanwhile: then retry. */
+        if(VirtualAlloc((void*)aligned, span, MEM_RESERVE, PAGE_NOACCESS) != NULL) return aligned;
+    }
+    return 0;
 #else
-    void* p = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if(p == MAP_FAILED) return false;
+    char* p = mmap(NULL, 2 * span, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if(p == MAP_FAILED) return 0;
+    const uintptr_t aligned = ((uintptr_t)p + span - 1) & ~(span - 1);
+    if(aligned > (uintptr_t)p) munmap(p, aligned - (uintptr_t)p);
+    const uintptr_t end = (uintptr_t)p + 2 * span;
+    if(end > aligned + span) munmap((void*)(aligned + span), end - (aligned + span));
+    return aligned;
 #endif
-    large_base = (uintptr_t)p;
-    large_span = span;
-    return true;
 }
 
 /* Make [base + from, base + to) readable and writable. */
@@ -169,7 +185,9 @@ static void os_decommit(char* base, size_t bytes) {
 /* Move the first `bytes` (page multiple) of `from` to `to`, whose range is
  * committed. True when the pages were remapped instead of copied. */
 static bool os_move(char* to, char* from, size_t bytes) {
-#if defined(__APPLE__)
+    /* TP_LARGE_NO_REMAP: always copy. macOS counts remapped pages in the
+     * footprint only once written, so measurements use it as an upper bound. */
+#if defined(__APPLE__) && !defined(TP_LARGE_NO_REMAP)
     mach_vm_address_t dst = (mach_vm_address_t)(uintptr_t)to;
     vm_prot_t cur, max;
     if(mach_vm_remap(mach_task_self(), &dst, bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
@@ -215,7 +233,7 @@ static LargeHeader* reservation_take(int k, size_t need) {
         }
     }
     if(base == NULL) {
-        if((size_t)(large_next - (char*)large_base) > large_span - reserved) return NULL;
+        if((size_t)(large_next - (char*)large_base) > TP_LARGE_SPAN - reserved) return NULL;
         base = large_next;
         large_next += reserved;
     }
@@ -238,12 +256,12 @@ static LargeHeader* reservation_take(int k, size_t need) {
     return header;
 }
 
-/* Called with the lock held. */
-static void reservation_give(LargeHeader* header) {
+/* Called with the lock held. `keep_pages`: the block may stay warm. */
+static void reservation_give(LargeHeader* header, bool keep_pages) {
     char* base = (char*)header;
     size_t committed = header->committed;
     const int k = class_of(header->reserved);
-    if(large_warm + committed > TP_LARGE_RETAIN) {
+    if(!keep_pages || large_warm + committed > TP_LARGE_RETAIN) {
         os_decommit(base, committed);
         committed = 0;
     }
@@ -262,10 +280,17 @@ static size_t reservation_for(size_t size) {
 
 static size_t commit_for(size_t size) { return round_up(size + TP_LARGE_HEADER, large_page); }
 
+static void large_init(void);
+
 static void* large_alloc(size_t size) {
     const int k = class_of(reservation_for(size));
     if(k > TP_LARGE_MAX_CLASS) return NULL;
     large_acquire();
+    if(large_base == UINTPTR_MAX) large_init();
+    if(large_unavailable) {
+        large_release();
+        return NULL;
+    }
     LargeHeader* header = reservation_take(k, commit_for(size));
     large_release();
     if(header == NULL) return NULL;
@@ -273,10 +298,10 @@ static void* large_alloc(size_t size) {
     return (char*)header + TP_LARGE_HEADER;
 }
 
-static void large_free_block(void* p) {
+static void large_free_block(void* p, bool keep_pages) {
     LargeHeader* header = (LargeHeader*)((char*)p - TP_LARGE_HEADER);
     large_acquire();
-    reservation_give(header);
+    reservation_give(header, keep_pages);
     large_release();
 }
 
@@ -289,7 +314,7 @@ static void* large_resize(void* p, size_t size) {
         void* q = mi_malloc(size);
         if(q == NULL) return NULL;
         memcpy(q, p, size);
-        large_free_block(p);
+        large_free_block(p, true);
         return q;
     }
     if(need <= header->reserved) {
@@ -304,23 +329,37 @@ static void* large_resize(void* p, size_t size) {
     }
     /* Past the reservation: move to a bigger one. */
     const int k = class_of(reservation_for(size));
-    if(k > TP_LARGE_MAX_CLASS) return NULL;
-    large_acquire();
-    LargeHeader* moved = reservation_take(k, need);
-    large_release();
-    if(moved == NULL) return NULL;
+    LargeHeader* moved = NULL;
+    if(k <= TP_LARGE_MAX_CLASS) {
+        large_acquire();
+        moved = reservation_take(k, need);
+        large_release();
+    }
+    if(moved == NULL) {
+        /* The range is full: continue in mimalloc. */
+        void* q = mi_malloc(size);
+        if(q == NULL) return NULL;
+        memcpy(q, p, header->size);
+        large_free_block(p, true);
+        return q;
+    }
     const size_t reserved = moved->reserved, committed = moved->committed;
     const size_t used = round_up(header->size + TP_LARGE_HEADER, large_page);
-    os_move((char*)moved, (char*)header, used);
+    const bool remapped = os_move((char*)moved, (char*)header, used);
     /* The header moved with the pages: rewrite it. */
     moved->reserved = reserved;
     moved->committed = committed;
     moved->size = size;
-    large_free_block(p);
+    /* Remapped pages are copy-on-write shared with the old range until it is
+     * released, so it never stays warm. */
+    large_free_block(p, !remapped);
     return (char*)moved + TP_LARGE_HEADER;
 }
 
+/* The first large request (with the lock held): reserve the range. Address
+ * space only, nothing is committed until a block uses it. */
 static void large_init(void) {
+    if(large_unavailable) return;
 #if defined(_WIN32)
     SYSTEM_INFO info;
     GetSystemInfo(&info);
@@ -329,26 +368,23 @@ static void large_init(void) {
     long page = sysconf(_SC_PAGESIZE);
     large_page = page > 0 ? (size_t)page : 4096;
 #endif
-    /* Address space only: nothing is committed until a block uses it. */
-    for(size_t span = (size_t)256 << 30; span >= ((size_t)4 << 30); span /= 2) {
-        if(os_reserve(span)) break;
+    const uintptr_t base = os_reserve();
+    if(base == 0) {
+        __atomic_store_n(&large_unavailable, true, __ATOMIC_RELAXED);
+        return;
     }
-    large_next = (char*)large_base;
+    large_next = (char*)base;
+    __atomic_store_n(&large_base, base, __ATOMIC_RELEASE);
 }
 
 #endif /* TP_LARGE_ENABLED */
 
 /* --- Allocation callbacks ---------------------------------------------------- */
 
-void tinypy_large_blocks_init(void) {
-#if TP_LARGE_ENABLED
-    large_init();
-#endif
-}
 
 void* tinypy_alloc(size_t size) {
 #if TP_LARGE_ENABLED
-    if(size >= TP_LARGE_MIN && large_span != 0) {
+    if(size >= TP_LARGE_MIN && !__atomic_load_n(&large_unavailable, __ATOMIC_RELAXED)) {
         void* p = large_alloc(size);
         if(p != NULL) return p;
     }
@@ -359,7 +395,7 @@ void* tinypy_alloc(size_t size) {
 void tinypy_free(void* p) {
 #if TP_LARGE_ENABLED
     if(large_owns(p)) {
-        large_free_block(p);
+        large_free_block(p, true);
         return;
     }
 #endif
@@ -372,7 +408,7 @@ void* tinypy_realloc(void* p, size_t size) {
         if(size == 0) size = 1;
         return large_resize(p, size);
     }
-    if(size >= TP_LARGE_MIN && large_span != 0) {
+    if(size >= TP_LARGE_MIN && !__atomic_load_n(&large_unavailable, __ATOMIC_RELAXED)) {
         void* q = large_alloc(size);
         if(q != NULL) {
             if(p != NULL) {

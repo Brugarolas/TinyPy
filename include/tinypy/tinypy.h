@@ -214,7 +214,7 @@ PK_API bool py_smarteval(const char* source, py_Ref module, ...) PY_RAISE PY_RET
 
 /// Create an `int` object.
 PK_API void py_newint(py_OutRef, py_i64);
-/// Create a trivial value object from the first `size` (<= 16) bytes of `data`.
+/// Create a trivial value object from the first `size` (<= 8) bytes of `data`.
 /// Every byte of `out` is set: what `data` does not fill is zero, `extra` included,
 /// so equal values are equal byte for byte, in memory and once pickled.
 /// To tag the value through `extra`, set it after this call.
@@ -309,7 +309,7 @@ PK_API void py_bindmagic(py_Type type, py_Name name, py_CFunction f);
 
 /// Convert an `int` object in python to `int64_t`.
 PK_API py_i64 py_toint(py_Ref);
-/// Get the address of the trivial value object (16 bytes).
+/// Get the address of the trivial value object (8 bytes).
 PK_API void* py_totrivial(py_Ref);
 /// Convert a `float` object in python to `double`.
 PK_API py_f64 py_tofloat(py_Ref);
@@ -952,7 +952,7 @@ typedef struct py_TValue {
         py_CFunction _cfunc;
         void* _obj;
         void* _ptr;
-        char _chars[16];
+        char _chars[8];
     };
 } py_TValue;
 #endif

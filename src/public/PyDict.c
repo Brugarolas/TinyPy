@@ -17,13 +17,13 @@
  * spread through their high bits. No 64-bit division is needed.
  */
 #define Dict__step(x) (((x) + 1) & mask)
-#define Dict__INITIAL_CAPACITY 16
+/* Eight index slots hold up to three entries (the 2/5 load limit of short
+ * indices): most small dicts (records, trie nodes, kwargs) never rebuild. */
+#define Dict__INITIAL_CAPACITY 8
 /* Empty dictionaries share a read-only index table and allocate entries only
  * on insertion. Keep the usual capacity/sentinels so all lookup paths work
  * without an extra empty-dictionary branch. */
 static const uint16_t Dict__empty_indices[Dict__INITIAL_CAPACITY] = {
-    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
-    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
     UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
     UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
 };
@@ -409,6 +409,19 @@ static bool dict__new__(int argc, py_Ref argv) {
     Dict* ud = py_newobject(py_retval(), cls, slots, sizeof(Dict));
     Dict__ctor(ud);
     return true;
+}
+
+void pk_dict_reserve(py_Ref object, int count) {
+    Dict* self = py_touserdata(object);
+    if(count <= 0 || self->length != 0 || self->entries.length != 0) return;
+    c11_vector__reserve(&self->entries, count); /* at least four, as every vector */
+    /* Index slots for `count` keys under the short load limit (2/5). */
+    uint32_t capacity = Dict__INITIAL_CAPACITY;
+    while((uint32_t)count > capacity * 2 / 5 && capacity < (UINT32_C(1) << 15)) capacity *= 2;
+    if(capacity != self->capacity) {
+        if(self->indices != Dict__empty_indices) py_free(self->indices);
+        Dict__alloc_indices(self, capacity);
+    }
 }
 
 void py_newdict(py_OutRef out) {

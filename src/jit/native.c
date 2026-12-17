@@ -139,6 +139,9 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_INLINE_SITE UINT64_C(0x544a4954494e4c4e)
 #define TINYJIT_MIR_INLINE_REGS 16
 #define TINYJIT_INLINE_OBJECTS 4
+/* Value slots holding one inline object's raw state (three words) after a
+ * resumed callee frame. */
+#define TINYJIT_INLINE_OBJECT_SLOTS ((3 * sizeof(int64_t) + sizeof(py_TValue) - 1) / sizeof(py_TValue))
 #define RUN_FIELD(field) ((sljit_sw)offsetof(TinyJitRun, field))
 #define RUN_MASK(index) (RUN_FIELD(masks) + (sljit_sw)(index) * (sljit_sw)sizeof(sljit_sw))
 #define IC_FIELD(field) ((sljit_sw)offsetof(RegInlineCache, field))
@@ -1004,6 +1007,19 @@ static void emit_guard_exit(TinyJitEmitter* out, struct sljit_jump* jump, int pc
     } else if(!jump_list_push(out->guard_sink, jump)) {
         out->failed = true;
     }
+}
+
+/* dst = src * sizeof(py_TValue), an index scaled to a byte offset. A shift
+ * for 16-byte values: an x86-64 IMUL by an immediate has three cycles of
+ * latency on the address path. (SLJIT's AArch64 backend now reduces constant
+ * multiplies to shifts itself, see emit_mul_imm in lib/sljit.) */
+#define TINYJIT_VALUE_SHIFT                                                                        \
+    (sizeof(py_TValue) == 16 ? 4 : sizeof(py_TValue) == 32 ? 5 : sizeof(py_TValue) == 8 ? 3 : -1)
+static void emit_value_scale(struct sljit_compiler* c, sljit_s32 dst, sljit_s32 src, sljit_sw srcw) {
+    if(TINYJIT_VALUE_SHIFT >= 0)
+        sljit_emit_op2(c, SLJIT_SHL, dst, 0, src, srcw, SLJIT_IMM, (sljit_sw)TINYJIT_VALUE_SHIFT);
+    else
+        sljit_emit_op2(c, SLJIT_MUL, dst, 0, src, srcw, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
 }
 
 static void emit_copy_word(struct sljit_compiler* compiler, unsigned dst,
@@ -7372,7 +7388,7 @@ static bool emit_region_seq_next(TinyJitEmitter* out, unsigned a, bool list, slj
     /* R1 = items; advance the index, then address the item it pointed at. */
     sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), index, SLJIT_MEM1(SLJIT_R0), index, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), index);
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R0, SLJIT_R0, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_R0, 0);
     for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)i - (sljit_sw)sizeof(py_TValue));
@@ -8161,7 +8177,7 @@ static bool emit_region_item_addr(TinyJitEmitter* out, const JitLirFunction* lir
     sljit_set_label(forward, bounds);
     /* Out of range either way (IndexError): the interpreter raises it. */
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, dst, 0), pc);
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R0, SLJIT_R0, 0);
     if(type == tp_tuple)
         sljit_emit_op2(c, SLJIT_ADD, dst, 0, SLJIT_R1, 0, SLJIT_IMM, ud);
     else
@@ -8233,7 +8249,7 @@ static bool emit_region_item_load(TinyJitEmitter* out, const JitLirFunction* lir
         sljit_s32 index;
         sljit_sw indexw;
         if(!lir_source(lir, jit_lir_inst_uses(lir, inst)[1], &index, &indexw)) return false;
-        sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, index, indexw, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+        emit_value_scale(c, SLJIT_R1, index, indexw);
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, addr, addrw);
     } else {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, addr, addrw);
@@ -8443,7 +8459,8 @@ static bool emit_mir_inline_guard(TinyJitEmitter* out, const TinyJitIsland* isla
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, max_recursion_depth));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
-                   (out->code->nregs + 2 + decl->regcode->nregs + TINYJIT_INLINE_OBJECTS) *
+                   (out->code->nregs + 2 + decl->regcode->nregs +
+                    TINYJIT_INLINE_OBJECTS * TINYJIT_INLINE_OBJECT_SLOTS) *
                        sizeof(py_TValue));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                        SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)), pc);
@@ -9308,7 +9325,7 @@ static void emit_shape_guard(TinyJitEmitter* out, int pc, unsigned reg) {
 /* R2 = &storage(R1)->values[cache(R0)->index0] - offsetof(values). */
 static void emit_shape_slot_address(struct sljit_compiler* c) {
     sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(index0));
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R2, SLJIT_R2, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
 }
 
@@ -10821,7 +10838,7 @@ static bool inline_list_item(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv*
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
                        (sljit_sw)(offsetof(PyObject, flex) + offsetof(List, data)));
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sw);
-        sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+        emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
         return true;
     }
@@ -10843,7 +10860,7 @@ static bool inline_list_item(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv*
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, sw * (sljit_sw)sizeof(py_TValue));
     } else {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, s, sw);
-        sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+        emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
     }
     return true;
@@ -11826,7 +11843,7 @@ static bool inline_for(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, int
             else
                 sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(PyObject, flex));
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, o->b.loc, o->b.locw);
-            sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+            emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
             sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
             for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
                 sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)i);
@@ -12176,7 +12193,7 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
             sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
                            (sljit_sw)(offsetof(PyObject, flex) + offsetof(List, length)));
             sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sw);
-            sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+            emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
                            (sljit_sw)(offsetof(PyObject, flex) + offsetof(List, data)));
             sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
@@ -12189,7 +12206,7 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
             sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, sw * (sljit_sw)sizeof(py_TValue));
         } else {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, s, sw);
-            sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)sizeof(py_TValue));
+            emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
             sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
         }
         inline_store_value(x, &store->value, SLJIT_R0, 0);
@@ -12243,7 +12260,8 @@ static sljit_sw SLJIT_FUNC tinyjit_resume_inlined(TinyJitRun* run, py_TValue* va
         if(entry == 0) break;
         pending[count].kind = (entry & 0xFu) - 1u;
         pending[count].reg = (entry >> 4) & 0xFFu;
-        memcpy(pending[count].words, argv + callee->nregs + (entry >> 12), sizeof(pending[count].words));
+        memcpy(pending[count].words, argv + callee->nregs + (entry >> 12) * TINYJIT_INLINE_OBJECT_SLOTS,
+               sizeof(pending[count].words));
         count++;
     }
     p0[0] = *callbase;
@@ -12336,7 +12354,8 @@ static bool inline_emit_resumes(TinyInlineCtx* x, unsigned caller_nregs, bool bo
                 inline_store_value(x, &constant, SLJIT_S0, at);
             } else if(v->kind == IV_RANGE || v->kind == IV_ITER) {
                 const TinyInlineObject* o = &resume->objects[v->slot];
-                const sljit_sw state = field_offset(caller_nregs + window + nregs + extra, 0);
+                const sljit_sw state =
+                    field_offset(caller_nregs + window + nregs + extra * TINYJIT_INLINE_OBJECT_SLOTS, 0);
                 if(o->kind == OBJ_LIST_ITER || o->kind == OBJ_TUPLE_ITER) {
                     inline_store_value(x, &o->a, SLJIT_S0, at);
                     inline_store_word(x, &o->b, state);
@@ -12985,7 +13004,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
         /* Resume stubs also store iterator state after the callee frame. */
         sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
                        (code->nregs + (bound ? 1 : 2) + x.rc->nregs + 2 * x.max_depth + x.max_frame_regs +
-                        TINYJIT_INLINE_OBJECTS) *
+                        TINYJIT_INLINE_OBJECTS * TINYJIT_INLINE_OBJECT_SLOTS) *
                            sizeof(py_TValue));
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                                       SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
@@ -13118,7 +13137,7 @@ static void emit_sequence_iteration(TinyJitEmitter* out, RegBytecode inst, int p
     emit_conditionally_branch(out, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R3, 0,
                               pc, pc + RBC_SBX(inst));
     sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), index, SLJIT_R1, 0, SLJIT_IMM, 1);
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
     emit_load_value(c, a + 1, SLJIT_R2, 0);
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
@@ -13419,7 +13438,7 @@ static void emit_list_append(TinyJitEmitter* out, RegBytecode inst, int pc) {
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, capacity));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R0, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, data));
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R0, SLJIT_R1, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R0, 0);
     emit_store_value(c, SLJIT_R2, 0, RBC_B(inst));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
@@ -13594,7 +13613,7 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
                    offsetof(PyObject, flex) + offsetof(List, data));
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
     for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0,
@@ -13827,7 +13846,7 @@ static void emit_tuple_load(TinyJitEmitter* out, RegBytecode inst, int pc) {
     if(positive == NULL || bounds == NULL) { out->failed = true; return; }
     sljit_set_label(positive, bounds);
     fail[3] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0);
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, sizeof(py_TValue));
+    emit_value_scale(c, SLJIT_R1, SLJIT_R1, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0, SLJIT_R1, 0);
     emit_load_value(c, RBC_A(inst), SLJIT_R2, offsetof(PyObject, flex));
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);

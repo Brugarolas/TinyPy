@@ -9,6 +9,14 @@ typedef struct PyObject PyObject;
 typedef struct VM VM;
 extern PK_THREAD_LOCAL VM* pk_current_vm;
 
+/*
+ * 16 bytes: an 8-byte header (type, is_ptr, `extra`) and an 8-byte payload.
+ * Lists, tuples, dict entries, instance slots and frames are arrays of these,
+ * so the size dominates the memory of most programs. Wider payloads use the
+ * bytes from `extra` on: inline strings (str.h: size in `extra`, up to
+ * PK_INLINE_STR_MAX bytes from offset 8) and vec3/vec3i (12 bytes from
+ * offset 4, vmath.c). vec4i is a heap object.
+ */
 typedef struct py_TValue {
     py_Type type;
     bool is_ptr;
@@ -22,14 +30,15 @@ typedef struct py_TValue {
         PyObject* _obj;
         c11_vec2 _vec2;
         c11_vec2i _vec2i;
-        c11_vec3 _vec3;
-        c11_vec3i _vec3i;
-        c11_vec4i _vec4i;
         c11_color32 _color32;
         void* _ptr;
-        char _chars[16];
+        char _chars[8];
     };
 } py_TValue;
+
+/* The longest string kept inside a py_TValue: its c11_string (int size, then
+ * the bytes and a NUL) starts at `extra`. */
+#define PK_INLINE_STR_MAX ((int)(16 - 4 - sizeof(int) - 1))
 
 /* Internal translation units know TValue's layout. Keep the opaque public
  * C-API functions available, including when their addresses are taken. */

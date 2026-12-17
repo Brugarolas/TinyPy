@@ -28,7 +28,7 @@ typedef struct { float x,y; } c11_vec2;
 typedef struct { int x,y; } c11_vec2i;
 typedef struct { float x,y,z; } c11_vec3;
 typedef struct { int x,y,z; } c11_vec3i;
-typedef struct py_TValue { py_Type type; bool is_ptr; int extra; union { int64_t _i64; double _f64; bool _bool; py_CFunction _cfunc; PyObject* _obj; void* _ptr; char _chars[16]; }; } py_TValue;
+typedef struct py_TValue { py_Type type; bool is_ptr; int extra; union { int64_t _i64; double _f64; bool _bool; py_CFunction _cfunc; PyObject* _obj; void* _ptr; char _chars[8]; }; } py_TValue;
 typedef py_TValue* py_Ref;
 typedef py_TValue* py_StackRef;
 typedef py_TValue* py_GlobalRef;

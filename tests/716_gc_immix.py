@@ -81,9 +81,16 @@ gc.collect()
 assert make_junk(5000) == 5000
 assert gc.collect() >= 5000
 
-# Memory of a large dead heap is returned.
+# Memory of a large dead heap is returned. Instances are sized to their
+# attributes: eight of them make 160-byte objects, whose 48 MB outgrow
+# whatever free blocks the heap already has (also under GC stress).
+class Wide:
+    def __init__(self, v):
+        self.a = self.b = self.c = self.d = v
+        self.e = self.f = self.g = self.h = v
+
 def grow(n):
-    big = [Box(i) for i in range(n)]
+    big = [Wide(i) for i in range(n)]
     return tinypy.memory_usage()
 
 gc.collect()

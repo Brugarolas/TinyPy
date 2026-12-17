@@ -2631,6 +2631,7 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
             return true;
         case RBC_BUILD_DICT:
             py_newdict(&R[A]);
+            pk_dict_reserve(&R[A], (int)C);
             for(unsigned i = 0; i < C; i++) {
                 if(!py_dict_setitem(&R[A], &R[B + i * 2], &R[B + i * 2 + 1])) return false;
             }
@@ -3336,6 +3337,7 @@ reg_loop:
             REG_CASE(RBC_BUILD_DICT)
                 REG_SYNC_IP();
                 py_newdict(&R[A]);
+                pk_dict_reserve(&R[A], C);
                 for(uint8_t i = 0; i < C; i++) {
                     if(!py_dict_setitem(&R[A], &R[B + i * 2], &R[B + i * 2 + 1]))
                         REG_FAIL();

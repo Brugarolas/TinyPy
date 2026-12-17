@@ -24,8 +24,10 @@ SCALE = 10 if '--child' in sys.argv or gc.stats()['threshold'] < 20000 else 1
 
 def workload():
     # Fragment the heap (every block keeps a live object: only moving objects
-    # gives blocks back), then let two majors notice and compact it.
-    keep = sparse(200000 // SCALE, 4)
+    # gives blocks back), then let two majors notice and compact it. Instances
+    # are sized to their attributes (88 bytes here), so keeping one in eight
+    # leaves most 128-byte lines empty: only blocks at least half empty move.
+    keep = sparse(200000 // SCALE, 8)
     before = tinypy.memory_usage()
     moved = gc.stats()['evacuated_objects']
     gc.collect()
@@ -33,7 +35,7 @@ def workload():
     after = tinypy.memory_usage()
     assert gc.stats()['evacuated_objects'] > moved
     for i, b in enumerate(keep):
-        assert b.v == i * 4, (i, b.v)
+        assert b.v == i * 8, (i, b.v)
     # Under TINYPY_GC_STRESS (tiny threshold) the heap is already compacted;
     # with every collection moving everything, the block that receives the
     # last copies makes the committed size vary by a block or two.

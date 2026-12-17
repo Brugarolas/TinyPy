@@ -142,6 +142,7 @@ async function main(): Promise<void> {
   const mimallocHeader = join(root, 'lib', 'mimalloc', 'include', 'mimalloc.h');
   const mimallocBootstrap = join(root, 'build', 'mimalloc_bootstrap.c');
   const mimallocRealloc = join(root, 'build', 'mimalloc_realloc.c');
+  const largeBlocks = join(root, 'build', 'large_blocks.c');
   const sljitSource = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.c');
   const sljitHeader = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.h');
   const nativeSource = join(root, 'src', 'jit', 'native.c');
@@ -161,7 +162,7 @@ async function main(): Promise<void> {
   }
 
   if (useMimalloc && !inspectionOnly) {
-    for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap, mimallocRealloc]) {
+    for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap, mimallocRealloc, largeBlocks]) {
       if (!existsSync(filename)) {
         throw new Error(`Mimalloc integration requires ${filename}. ` +
           'Check lib/mimalloc and the build/mimalloc_*.c integration files, or pass --allocator system.');
@@ -203,7 +204,9 @@ async function main(): Promise<void> {
       ...(windows ? { _CRT_SECURE_NO_WARNINGS: 1 } : {}),
     },
     libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
-    linkFlags: windows ? ['-static'] : [],
+    // TINYPY_EXTRA_LDFLAGS pairs with TINYPY_EXTRA_CFLAGS, e.g. -fsanitize=address.
+    linkFlags: [...(windows ? ['-static'] : []),
+      ...(process.env.TINYPY_EXTRA_LDFLAGS ?? '').split(' ').filter(Boolean)],
   });
 
   builder.addStaticLibrary('xxhash', {
@@ -225,10 +228,11 @@ async function main(): Promise<void> {
   }
 
   if (useMimalloc) {
-    // Official single-source mimalloc build plus our noinline realloc boundary.
-    // Keep the boundary here so it does not inherit interpreterCodegenFlags.
+    // Official single-source mimalloc build plus our noinline realloc boundary
+    // and the large block reservations (build/large_blocks.c). Keep them here
+    // so they do not inherit interpreterCodegenFlags.
     builder.addStaticLibrary('mimalloc', {
-      sources: ['lib/mimalloc/src/static.c', 'build/mimalloc_realloc.c'],
+      sources: ['lib/mimalloc/src/static.c', 'build/mimalloc_realloc.c', 'build/large_blocks.c'],
       includeDirs: ['lib/mimalloc/include'],
       defines: { MI_STATIC_LIB: 1 },
       // Mimalloc's native Windows dependencies; the builder propagates these
@@ -239,8 +243,8 @@ async function main(): Promise<void> {
   }
 
   /*
-   * GCC's generic x86 tuning expands many fixed-size py_TValue (24-byte) copies
-   * as `rep movs`, whose startup cost dominated object construction and the
+   * GCC's generic x86 tuning expanded many fixed-size py_TValue copies (24
+   * bytes when measured, 16 since 2026-12-17) as `rep movs`, whose startup cost dominated object construction and the
    * RegVM helpers. Inline unrolled moves are measured 7-17% faster on call- and
    * object-heavy benchmarks. Scoped to the interpreter library: mimalloc keeps
    * libc memcpy/memset for its large copies (a global flag slowed big dicts).

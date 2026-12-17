@@ -14,10 +14,10 @@ void(py_newint)(py_OutRef out, py_i64 val) {
 }
 
 void py_newtrivial(py_OutRef out, py_Type type, void* data, int size) {
-    assert(size <= 16);
+    assert(size <= (int)sizeof(out->_chars));
     // A trivial value is kept, compared and pickled as its raw bytes, so all of
     // them are set: zero first, which leaves `is_ptr` false and covers the padding
-    // after it, `extra` and whatever of the 16 bytes payload `data` does not fill.
+    // after it, `extra` and whatever of the 8 bytes payload `data` does not fill.
     // Only what is not zero is assigned after that. A caller that tags the value
     // through `extra` sets it after this call.
     memset(out, 0, sizeof(py_TValue));
@@ -40,7 +40,7 @@ void(py_newbool)(py_OutRef out, bool val) {
 void py_newstr(py_OutRef out, const char* data) { py_newstrv(out, (c11_sv){data, strlen(data)}); }
 
 char* py_newstrn(py_OutRef out, int size) {
-    if(size < 16) {
+    if(size <= PK_INLINE_STR_MAX) {
         out->type = tp_str;
         out->is_ptr = false;
         c11_string* ud = (c11_string*)(&out->extra);

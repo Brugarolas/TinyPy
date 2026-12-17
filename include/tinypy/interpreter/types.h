@@ -67,6 +67,9 @@ bool pk_dict_lookup_primitive(py_Ref self, py_Ref key, DictEntry** out);
  * and requires ordinary dispatch (including KeyError for a missing deletion).
  * May resize buffers and pace GC, but never collect, call Python or raise. */
 bool pk_dict_setitem_primitive(py_Ref self, py_Ref key, py_Ref value);
+/* An empty exact dict about to receive `count` keys (a literal): size its
+ * entries and indices once. No effect on a non-empty dict. */
+void pk_dict_reserve(py_Ref self, int count);
 bool pk_dict_delitem_primitive(py_Ref self, py_Ref key);
 
 void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack);

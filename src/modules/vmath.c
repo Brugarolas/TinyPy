@@ -60,37 +60,47 @@ c11_vec2i py_tovec2i(py_Ref self) {
     return self->_vec2i;
 }
 
+/* vec3 and vec3i take 12 bytes: from `extra` (offset 4) to the end of the
+ * value, so they stay unboxed in a 16-byte py_TValue. */
+#define PK_VEC3_AT(self) ((char*)(self) + offsetof(py_TValue, extra))
+_Static_assert(offsetof(py_TValue, extra) + sizeof(c11_vec3) == sizeof(py_TValue), "vec3 layout");
+_Static_assert(offsetof(py_TValue, extra) + sizeof(c11_vec3i) == sizeof(py_TValue), "vec3i layout");
+
 void py_newvec3(py_OutRef out, c11_vec3 v) {
     out->type = tp_vec3;
     out->is_ptr = false;
-    out->_vec3 = v;
+    memcpy(PK_VEC3_AT(out), &v, sizeof(v));
 }
 
 c11_vec3 py_tovec3(py_Ref self) {
     assert(self->type == tp_vec3);
-    return self->_vec3;
+    c11_vec3 v;
+    memcpy(&v, PK_VEC3_AT(self), sizeof(v));
+    return v;
 }
 
 void py_newvec3i(py_OutRef out, c11_vec3i v) {
     out->type = tp_vec3i;
     out->is_ptr = false;
-    out->_vec3i = v;
+    memcpy(PK_VEC3_AT(out), &v, sizeof(v));
 }
 
 c11_vec3i py_tovec3i(py_Ref self) {
     assert(self->type == tp_vec3i);
-    return self->_vec3i;
+    c11_vec3i v;
+    memcpy(&v, PK_VEC3_AT(self), sizeof(v));
+    return v;
 }
 
+/* vec4i (16 bytes) does not fit in a value: an immutable heap object. */
 void py_newvec4i(py_OutRef out, c11_vec4i v) {
-    out->type = tp_vec4i;
-    out->is_ptr = false;
-    out->_vec4i = v;
+    c11_vec4i* ud = py_newobject(out, tp_vec4i, 0, sizeof(c11_vec4i));
+    *ud = v;
 }
 
 c11_vec4i py_tovec4i(py_Ref self) {
     assert(self->type == tp_vec4i);
-    return self->_vec4i;
+    return *(c11_vec4i*)py_touserdata(self);
 }
 
 c11_mat3x3* py_newmat3x3(py_OutRef out) {

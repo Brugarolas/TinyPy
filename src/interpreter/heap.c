@@ -1449,7 +1449,19 @@ void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj) {
 PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int udsize) {
     assert(slots >= 0 || slots == -1 || slots == PK_OBJ_SHAPED_SLOTS);
     // Header + slots/shapes/dict + native userdata.
-    const size_t size = sizeof(PyObject) + PK_OBJ_SLOTS_SIZE(slots) + (size_t)udsize;
+    size_t size;
+    ShapeArena* arena = NULL;
+    uint16_t inline_capacity = 0;
+    if(slots == PK_OBJ_SHAPED_SLOTS) {
+        /* Sized for its type's attributes (shape.h); shaped objects have no userdata. */
+        assert(udsize == 0);
+        arena = pk_type_shape_arena(type);
+        inline_capacity = ShapeArena__inline_capacity(arena);
+        size = sizeof(PyObject) + sizeof(void*) + sizeof(ShapeStorage) +
+               (size_t)inline_capacity * sizeof(py_TValue);
+    } else {
+        size = sizeof(PyObject) + PK_OBJ_SLOTS_SIZE(slots) + (size_t)udsize;
+    }
     /* At least 16 bytes: an evacuated copy leaves its forwarding address after the header. */
     size_t rounded = (size + 7u) & ~(size_t)7u;
     if(rounded < 16u) rounded = 16u;
@@ -1482,9 +1494,8 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
                                                                    : PK_INST_ATTR_LOAD_FACTOR;
         NameDict__ctor((void*)obj->flex, load_factor);
     } else {
-        ShapeArena* arena = pk_type_shape_arena(type);
-        *(ShapeStorage**)obj->flex =
-            ShapeStorage__init_inline(obj->flex + sizeof(void*), ShapeArena__root(arena));
+        *(ShapeStorage**)obj->flex = ShapeStorage__init_inline(
+            obj->flex + sizeof(void*), ShapeArena__root(arena), inline_capacity);
     }
 
     /*
