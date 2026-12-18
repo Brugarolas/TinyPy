@@ -3,6 +3,7 @@
 #include "tinypy/interpreter/shape.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/regvm.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/tinypy.h"
@@ -1435,10 +1436,12 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback) {
         self->census_live = self->census_alloc = NULL;
         self->census_length = 0;
         self->debug_callback = *callback;
-        return;
+    } else {
+        if(self->census_alloc == NULL && !self->gc_collecting) census_start(self);
+        self->debug_callback = *callback;
     }
-    if(self->census_alloc == NULL && !self->gc_collecting) census_start(self);
-    self->debug_callback = *callback;
+    /* Python code at GC safepoints keeps versioned loops in their generic copy. */
+    if(pk_current_vm && &pk_current_vm->heap == self) RegVM__refresh_versioned(pk_current_vm, 0);
 }
 
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj) {

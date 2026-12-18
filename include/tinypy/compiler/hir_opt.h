@@ -30,6 +30,12 @@ typedef enum PyHirRewriteKind {
     PY_HIR_VIRTUAL_LOCAL_SKIP, /* remaining operations emitted by the build */
     PY_HIR_PEA_START, PY_HIR_PEA_SKIP, PY_HIR_PEA_ACTIVE,
     PY_HIR_PEA_PROJECT, PY_HIR_PEA_FLUSH, PY_HIR_PEA_END,
+    /* Unguarded scalar replacement where the frame is clean (PyHirBanks). */
+    PY_HIR_SCALAR_START,   /* BUILD_TUPLE/BUILD_LIST: copy the components into the bank */
+    PY_HIR_SCALAR_SKIP,    /* emits nothing: the binding's store, a projection's load and key */
+    PY_HIR_SCALAR_PROJECT, /* LOAD_SUBSCR p[immediate]: the bank register */
+    PY_HIR_SCALAR_STORE,   /* STORE_SUBSCR p[immediate] = v: moves v into the bank */
+    PY_HIR_REWRITE_LAST = PY_HIR_SCALAR_STORE,
 } PyHirRewriteKind;
 
 typedef struct PyHirRewrite {
@@ -37,6 +43,41 @@ typedef struct PyHirRewrite {
     uint8_t kind;
     union { uint8_t inputs; uint8_t legacy_index; };
 } PyHirRewrite;
+
+/*
+ * Scalar banks (hir_ea.c, clean partial escape analysis): a tuple or list
+ * bound to a local whose components live in the bank registers while the
+ * local's slot is not written. ops[ip] names the binding (PY_HIR_BANK_INDEX
+ * bits) and says whether the bank must stay reserved across the operation
+ * (PIN) and whether the binding is materialized into its slot just before
+ * it (FLUSH). NULL ops: no banks.
+ */
+#define PY_HIR_BANK_MAX 4u
+enum {
+    PY_HIR_BANK_INDEX = 3u,
+    PY_HIR_BANK_PIN = 4u,
+    PY_HIR_BANK_FLUSH = 8u,
+    PY_HIR_BANK_COND = 16u, /* the flush only if the binding's flag says it is virtual */
+    PY_HIR_BANK_KILL = 32u, /* after the operation (a store to the local): flag = real */
+    PY_HIR_BANK_LOAD = 64u, /* a tuple local guard unpacks the binding into the bank */
+};
+/*
+ * Frame state registers (below the allocator's base, reserved for the whole
+ * function, set by a prologue at entry): X, then one flag per binding that
+ * uses one. A flag is False while its binding is virtual (the local's slot is
+ * stale) and True otherwise; X becomes True when the frame is inspected or a
+ * global event invalidates the fast copy (RegVM__force_frame), and the range
+ * guard resets it. Both let a binding stay virtual across calls: whatever
+ * reads the frame's locals materializes it first.
+ */
+typedef struct PyHirBanks {
+    uint8_t* ops;
+    uint8_t count;
+    uint8_t slot[PY_HIR_BANK_MAX], width[PY_HIR_BANK_MAX], list[PY_HIR_BANK_MAX];
+    uint8_t flagged;     /* bit j: binding j uses a flag register */
+    bool state;          /* the function needs the state registers (X at least) */
+    uint16_t state_base; /* X; flag j at state_base + 1 + j (set by the lowering) */
+} PyHirBanks;
 
 /* Caller owns the output plan (one entry per source instruction) and live
  * block array and flattened parameter liveness (in CFG block order).

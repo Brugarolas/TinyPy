@@ -11,10 +11,13 @@
 #define PK_HIR_LICM (!PK_ENABLE_JIT)
 #endif
 
+/* Side information of a lowering plan beyond the per-operation rewrites:
+ * LICM's hoisted literal and escape analysis's scalar banks. */
 typedef struct PyHirHoist {
     int32_t insertion_ip; /* before the preheader's last operation */
     int32_t literal_ip;
     int32_t loop_start, loop_end; /* source interval, end exclusive */
+    PyHirBanks banks;
 } PyHirHoist;
 
 bool PyHirGvn__candidate(const PyHirCfg* cfg);

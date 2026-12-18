@@ -1,4 +1,5 @@
 #include "tinypy/compiler/hir_source.h"
+#include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/frame.h"
 #include "tinypy/common/memorypool.h"
 #include "tinypy/interpreter/vm.h"
@@ -166,6 +167,8 @@ int Frame__delglobal(py_Frame* self, py_Name name) {
 
 py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name) {
     assert(!self->is_locals_special);
+    /* The caller may read or write the slot: no binding of it stays virtual. */
+    RegVM__force_frame(pk_current_vm, self);
     int index = c11_smallmap_n2d__get(&self->co->varnames_inv, name, -1);
     if(index == -1) return NULL;
     return &self->locals[index];

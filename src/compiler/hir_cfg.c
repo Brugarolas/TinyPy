@@ -228,6 +228,18 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
             out->fall_effect = 1;
             out->branch_effect = -1;
             break;
+        case OP_GUARD_RANGE_LOOP:
+            /* The iterator stays on both edges (refined on the fallthrough). */
+            out->required_depth = 1;
+            out->has_branch = true;
+            out->target = target;
+            break;
+        case OP_GUARD_NUMERIC_LOCAL:
+        case OP_GUARD_RESUME:
+        case OP_GUARD_TUPLE_LOCAL:
+            out->has_branch = true;
+            out->target = target;
+            break;
         case OP_CALL:
         case OP_CALL_VARGS:
             out->required_depth = 2 + (int32_t)(arg & 255u) + (int32_t)(arg >> 8) * 2;
@@ -371,6 +383,23 @@ static void solve_bound(PyHirCfg* cfg, BlockFacts* facts, int32_t* work, uint64_
     }
 }
 
+/* Special control (PyHirSsa__has_opaque_control): handlers, classes,
+ * suspension and context managers carry opaque frame state. */
+static bool opaque_opcode(Opcode op) {
+    switch(op) {
+        case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION: case OP_EXCEPTION_MATCH:
+        case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_BEGIN_CLASS: case OP_END_CLASS:
+        case OP_ADD_CLASS_ANNOTATION: case OP_STORE_CLASS_ATTR: case OP_LOAD_CLASS_GLOBAL:
+        case OP_AWAIT: case OP_YIELD_FROM: case OP_YIELD_VALUE: case OP_YIELD_RESUME:
+        case OP_GET_AWAITABLE: case OP_GET_AITER: case OP_GET_ANEXT: case OP_END_ASYNC_FOR:
+        case OP_ASYNC_WITH_ENTER: case OP_ASYNC_WITH_EXIT: case OP_FOR_ITER_YIELD_VALUE:
+        case OP_WITH_ENTER: case OP_WITH_EXIT: return true;
+        default: return false;
+    }
+}
+
+bool PyHirCfg__opaque_opcode(Opcode op) { return opaque_opcode(op); }
+
 static bool needs_canonical_stack(Opcode op, const PyHirFlow* flow) {
     /* All branch operands are conservatively reserved, plus the non-branch
      * instructions whose lowering materializes the entire stack. */
@@ -394,11 +423,12 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
     cfg.depth = FrontendArena__alloc(arena, count * sizeof(*cfg.depth));
     cfg.leader = FrontendArena__calloc(arena, count, sizeof(*cfg.leader));
     cfg.bound_reads = FrontendArena__calloc(arena, (count + 7u) / 8u, 1);
+    cfg.flows = FrontendArena__calloc(arena, count, sizeof(*cfg.flows));
     /* Tiny bodies fit on the native compiler stack; large worklists are
      * allocated separately and released before SSA construction. */
     int32_t inline_work[32];
     int32_t* work = count <= 32 ? inline_work : FrontendArena__alloc(scratch, count * sizeof(*work));
-    if(cfg.depth == NULL || cfg.leader == NULL || cfg.bound_reads == NULL || work == NULL)
+    if(cfg.depth == NULL || cfg.leader == NULL || cfg.bound_reads == NULL || cfg.flows == NULL || work == NULL)
         return fail(error, PY_HIR_CFG_OOM, -1, "out of memory building HIR");
     for(int32_t i = 0; i <= n; ++i) cfg.depth[i] = PY_HIR_DEPTH_UNKNOWN;
     cfg.depth[0] = 0;
@@ -410,6 +440,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
         cfg.has_handlers |= shape.opcode == OP_BEGIN_TRY;
         has_delete_fast |= shape.opcode == OP_DELETE_FAST;
     }
+    bool opaque = cfg.has_handlers;
     int32_t work_len = 1;
     work[0] = 0;
     while(work_len > 0) {
@@ -424,6 +455,22 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
         if(current < flow.required_depth)
             return fail(error, PY_HIR_CFG_STACK_MISMATCH, ip, "opcode %u requires %d operands, has %d",
                         (unsigned)shape.opcode, flow.required_depth, current);
+        /* Each reachable operation is visited once: its depth is set once. */
+        if(flow.required_depth > INT16_MAX || flow.fall_effect < INT16_MIN || flow.fall_effect > INT16_MAX ||
+           flow.branch_effect < INT16_MIN || flow.branch_effect > INT16_MAX)
+            return fail(error, PY_HIR_CFG_UNSUPPORTED, ip, "operation stack effect too large");
+        cfg.flows[ip] = (PyHirOpFlow){
+            .target = flow.has_branch && flow.target >= 0 && flow.target <= n ? (int32_t)flow.target : 0,
+            .required_depth = (int16_t)flow.required_depth,
+            .fall_effect = (int16_t)flow.fall_effect,
+            .branch_effect = (int16_t)flow.branch_effect,
+            .flags = (uint8_t)(PY_HIR_OP_FLOW_KNOWN | (flow.has_fallthrough ? PY_HIR_OP_FLOW_FALLTHROUGH : 0) |
+                               (flow.has_branch ? PY_HIR_OP_FLOW_BRANCH : 0) |
+                               (flow.terminal ? PY_HIR_OP_FLOW_TERMINAL : 0)),
+        };
+        opaque |= opaque_opcode((Opcode)shape.opcode);
+        if(shape.opcode == OP_GUARD_RANGE_LOOP && cfg.range_guards < UINT16_MAX) ++cfg.range_guards;
+        if(shape.opcode == OP_GUARD_RESUME && cfg.resume_guards < UINT16_MAX) ++cfg.resume_guards;
         if(flow.has_fallthrough && !merge_depth(cfg.depth, ip + 1, (int64_t)current + flow.fall_effect,
                                                n, work, &work_len, error, ip)) return false;
         if(flow.has_branch) {
@@ -474,7 +521,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
         if(block->start == n) continue;
         const int32_t last = block->end - 1;
         PyHirFlow flow;
-        if(!source_flow(co, source, last, &flow))
+        if(!PyHirCfg__op_flow(&cfg, last, &flow))
             return fail(error, PY_HIR_CFG_INVALID, last, "invalid HIR block terminator");
         if(flow.has_fallthrough)
             block->successors[block->successor_count++] = (PyHirEdge){work[last + 1], PY_HIR_EDGE_FALLTHROUGH};
@@ -482,6 +529,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
             block->successors[block->successor_count++] = (PyHirEdge){work[flow.target],
                 source_shape(co, source, last).opcode == OP_BEGIN_TRY ? PY_HIR_EDGE_HANDLER_ENTRY : PY_HIR_EDGE_BRANCH};
     }
+    cfg.opaque_control = opaque ? 2 : 1;
     if(PK_HIR_VERIFY && !PyHirCfg__verify(&cfg)) return fail(error, PY_HIR_CFG_INVALID, -1, "HIR CFG verification failed");
     /* A handler can observe a deletion at any point in its try body. Until
      * exceptional edges are modeled per effect, retain the original safe

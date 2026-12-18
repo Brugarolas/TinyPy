@@ -384,6 +384,17 @@ bool PyHirRegAlloc__compact(RegCode* code, const CodeObject* co) {
 #if PK_HIR_REUSE_CANONICAL
     if(co && co->nlocals>=0 && (unsigned)co->nlocals<=base) base=(unsigned)co->nlocals;
 #endif
+    /* RegVM__force_frame reads the frame state and bank registers by number:
+     * keep them (and everything below) where the emitter put them. */
+    if(code->frame_state) {
+        const RegFrameState* state=code->frame_state;
+        unsigned high=state->inspected+1u;
+        for(unsigned j=0;j<state->count;++j) {
+            if(state->banks[j].flag+1u>high) high=state->banks[j].flag+1u;
+            if((unsigned)state->banks[j].bank+state->banks[j].width>high) high=(unsigned)state->banks[j].bank+state->banks[j].width;
+        }
+        if(high>base) base=high;
+    }
     const RegBytecode* words=code->code.data;
     if(!words) return false;
     /* BEGIN_CLASS publishes an address into the frame (VM::curr_class).

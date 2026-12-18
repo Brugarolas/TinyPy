@@ -314,7 +314,7 @@ static void global_escape(void) {
     assert(PyHirSsa__build(&s,&arena,&cfg));
     PyHirRewrite plan[COUNT(code)]; uint8_t live[COUNT(code)+1], params[COUNT(code)+1];
     assert(PyHirOpt__plan(&s,&arena,plan,live,params));
-    assert(PyHirEa__plan(&s,&arena,plan,params)==2);
+    assert(PyHirEa__plan(&s,&arena,plan,params,NULL)==2);
     assert(plan[4].kind==PY_HIR_VIRTUAL_BUILD && plan[8].kind==PY_HIR_VIRTUAL_BUILD);
     assert(plan[9].kind==PY_HIR_VIRTUAL_UNPACK && !params[0]);
     /* A real value on an incoming edge is not a virtual allocation. */
@@ -323,7 +323,7 @@ static void global_escape(void) {
     assert(PyHirCfg__build(&cfg,&arena,&co,3,&error));
     assert(PyHirSsa__build(&s,&arena,&cfg));
     assert(PyHirOpt__plan(&s,&arena,plan,live,params));
-    assert(PyHirEa__plan(&s,&arena,plan,params)==0);
+    assert(PyHirEa__plan(&s,&arena,plan,params,NULL)==0);
     FrontendArena__destroy(&arena);
 }
 #endif

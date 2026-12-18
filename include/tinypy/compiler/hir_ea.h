@@ -20,8 +20,10 @@
 #endif
 
 /* Bounded, nonescaping aggregate families with disjoint lifetimes. Each
- * incoming allocation in a family has the same width and one unpack site. */
-#define PY_HIR_EA_MAX_WIDTH 8u
+ * incoming allocation in a family has the same width and one unpack site.
+ * (PY_HIR_EA_MAX_WIDTH, the widest one, is in hir_ssa.h: SCCP shares it.) */
 bool PyHirEa__candidate(const PyHirCfg* cfg);
+/* banks->ops (one byte per source operation, zeroed) receives the scalar
+ * banks; pass NULL to plan without them. */
 uint8_t PyHirEa__plan(const PyHirSsa* s, FrontendArena* scratch,
-                     PyHirRewrite* plan, uint8_t* live_params);
+                     PyHirRewrite* plan, uint8_t* live_params, PyHirBanks* banks);

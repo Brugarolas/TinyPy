@@ -17,6 +17,9 @@
 #define PY_HIR_OPT_MAX_OPS 8192u
 #define PY_HIR_OPT_MAX_STACK 256u
 #define PY_HIR_STRUCT_MAX_CURSOR UINT16_MAX
+/* Widest tuple or list that escape analysis (hir_ea.h) and SCCP's
+ * aggregate facts (hir_sccp.inc) keep as scalars. */
+#define PY_HIR_EA_MAX_WIDTH 8u
 
 /* Operand IDs are one-based; zero is never a definition. Observable frame
  * locations additionally have a separate, conservative version SSA graph. */
@@ -110,6 +113,10 @@ typedef struct PyHirSsa {
     uint32_t operand_count, value_count;
     const struct PyHirLocals* locals;
     const struct PyHirControl* control;
+    /* [block] SCCP's local-fact analysis (functions with a versioned range
+     * loop only): the frame may be traced, or a call may have run since the
+     * range guard, at the block's entry. NULL when not computed: assume so. */
+    const uint8_t* traced;
     bool opaque_control;
 } PyHirSsa;
 

@@ -34,6 +34,8 @@ uint16_t PyHirSsa__effects(Opcode op) {
         case OP_BUILD_TUPLE: case OP_BUILD_LIST:
             return PY_HIR_EFFECT_ALLOCATE | PY_HIR_EFFECT_RAISE | PY_HIR_EFFECT_READ_HEAP | PY_HIR_EFFECT_WRITE_HEAP;
         case OP_JUMP_FORWARD: case OP_LOOP_BREAK: case OP_LOOP_CONTINUE: case OP_RETURN_VALUE:
+        case OP_GUARD_RANGE_LOOP: case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME:
+        case OP_GUARD_TUPLE_LOCAL:
             return PY_HIR_EFFECT_CONTROL;
         case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE: case OP_JUMP_IF_TRUE_OR_POP:
         case OP_JUMP_IF_FALSE_OR_POP: case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH:
@@ -50,19 +52,11 @@ uint16_t PyHirSsa__effects(Opcode op) {
 
 bool PyHirSsa__has_opaque_control(const PyHirCfg* cfg) {
     if(cfg->has_handlers) return true;
-
+    /* Decided by the CFG builder while it visited the reachable operations. */
+    if(cfg->opaque_control) return cfg->opaque_control == 2;
     for(int32_t ip=0; ip<cfg->source->source_words.length; ++ip) {
         if(cfg->depth[ip]==PY_HIR_DEPTH_UNKNOWN) continue;
-        switch((Opcode)PyHirSource__header(cfg->source, ip).opcode) {
-            case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION: case OP_EXCEPTION_MATCH:
-            case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_BEGIN_CLASS: case OP_END_CLASS:
-            case OP_ADD_CLASS_ANNOTATION: case OP_STORE_CLASS_ATTR: case OP_LOAD_CLASS_GLOBAL:
-            case OP_AWAIT: case OP_YIELD_FROM: case OP_YIELD_VALUE: case OP_YIELD_RESUME:
-            case OP_GET_AWAITABLE: case OP_GET_AITER: case OP_GET_ANEXT: case OP_END_ASYNC_FOR:
-            case OP_ASYNC_WITH_ENTER: case OP_ASYNC_WITH_EXIT: case OP_FOR_ITER_YIELD_VALUE:
-            case OP_WITH_ENTER: case OP_WITH_EXIT: return true;
-            default: break;
-        }
+        if(PyHirCfg__opaque_opcode((Opcode)PyHirSource__header(cfg->source, ip).opcode)) return true;
     }
     return false;
 }
@@ -164,6 +158,10 @@ static bool transfer(Opcode op, const PyHirFlow* f, const PyHirSsaOp* node,
         case OP_FOR_ITER:
             if(!branch) stack[depth] = node->result_base;
             break;
+        case OP_GUARD_RANGE_LOOP:
+            /* Only the fallthrough proves the iterator is a range iterator. */
+            if(!branch) stack[depth - 1] = node->result_base;
+            break;
         default:
             if((unsigned)next != start + keep + node->result_count) return false;
             for(unsigned i = 0; i < node->result_count; ++i) stack[start + keep + i] = node->result_base + i;
@@ -178,7 +176,7 @@ bool PyHirSsa__advance(const PyHirSsa* s, int32_t ip, PyHirValueId* stack, unsig
     unsigned keep, results, next;
 
     if(ip < 0 || ip >= s->cfg->source->source_words.length || *depth > SSA_MAX_STACK ||
-       !PyHirCfg__flow_at(s->cfg->source,ip,&flow) || !flow.has_fallthrough ||
+       !PyHirCfg__op_flow(s->cfg,ip,&flow) || !flow.has_fallthrough ||
        flow.has_branch || !contract((Opcode)PyHirSource__header(s->cfg->source, ip).opcode,&flow,&keep,&results) ||
        *depth < (unsigned)flow.required_depth || results != s->ops[ip].result_count ||
        !transfer((Opcode)PyHirSource__header(s->cfg->source, ip).opcode,&flow,&s->ops[ip],stack,*depth,keep,false,SSA_MAX_STACK,&next)) return false;
@@ -371,14 +369,18 @@ static bool construct_with_cursor(PyHirSsa* s, FrontendArena* arena, bool verify
                 (PyHirSourceHeader){source[ip].opcode, source[ip].immediate, source[ip].target} :
                 PyHirSource__header(cfg->source, ip);
             Opcode opcode = (Opcode)shape.opcode;
-            if(!(source ? PyHirCfg__flow_source(cfg->source, &source[ip], &flow) :
-                  PyHirCfg__flow_at(cfg->source, ip, &flow)) || !contract(opcode, &flow, &keep, &results) ||
+            /* The CFG cached the flow of every reachable operation (a seed's
+             * source matches it: PyHirSource__matches). */
+            if(!PyHirCfg__op_flow(cfg, ip, &flow) || !contract(opcode, &flow, &keep, &results) ||
                depth != (unsigned)cfg->depth[ip] || depth < (unsigned)flow.required_depth || results > SSA_MAX_VALUES-next)
                 return false;
             PyHirSsaOp* op = &s->ops[ip];
             unsigned req = cursor_only(opcode) ? 0u : (unsigned)flow.required_depth;
             uint16_t semantic_op = cursor_only(opcode) ? OP_NO_OP : shape.opcode;
-            uint16_t semantic_arg = cursor_only(opcode) || PyHirSource__is_branch(opcode) ? 0 : shape.immediate;
+            /* Branches carry targets, not immediates; a numeric guard keeps its slot. */
+            uint16_t semantic_arg = cursor_only(opcode) ||
+                (PyHirSource__is_branch(opcode) && opcode != OP_GUARD_NUMERIC_LOCAL &&
+                 opcode != OP_GUARD_TUPLE_LOCAL) ? 0 : shape.immediate;
             if(verify) {
                 if(!op->present || op->opcode != semantic_op || op->arg != semantic_arg || op->operand_count != req || op->operand_base != cursor ||
                    op->result_count != results || op->result_base != (results ? next+1 : 0) ||
@@ -537,6 +539,7 @@ bool PyHirSsa__analyze_lean(PyHirSsa* s, FrontendArena* arena) { return analyze(
 
 static bool analyze(PyHirSsa* s, FrontendArena* arena, bool lean) {
     const PyHirCfg* cfg = s->cfg;
+    s->traced = NULL;
     if(cfg->max_stack > (int)SSA_MAX_STACK || (unsigned)cfg->source->source_words.length > SSA_OPT_MAX_OPS ||
        s->value_count > SSA_OPT_MAX_VALUES || s->operand_count > SSA_OPT_MAX_OPERANDS) return false;
     const size_t count = (size_t)s->value_count+1;
@@ -582,7 +585,8 @@ static bool analyze(PyHirSsa* s, FrontendArena* arena, bool lean) {
     }
     FrontendArena solver = {.minimum_capacity = 512};
 #if PK_HIR_OPTIMIZE
-    if(!sccp(s, &solver)) {
+    if(!sccp(s, &solver, arena)) {
+        s->traced = NULL;
         FrontendArena__reset(&solver);
         /* Never publish facts from an incomplete optimistic fixed point. */
         memset(s->fact_meta, 0, count*sizeof(*s->fact_meta));

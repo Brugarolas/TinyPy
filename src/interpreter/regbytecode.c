@@ -1,5 +1,6 @@
 #include "tinypy/compiler/hir_source.h"
 #include "tinypy/interpreter/regbytecode.h"
+#include "tinypy/compiler/hir_version.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/regprofile.h"
 #include "tinypy/compiler/arena.h"
@@ -114,12 +115,14 @@ void RegCode__ctor(RegCode* self) {
     self->reserved_profile = 0;
     self->jit_code = NULL;
     self->trace_stores = NULL;
+    self->frame_state = NULL;
 }
 
 void RegCode__dtor(RegCode* self) {
     if(self->inplace_calls) py_free(self->inplace_calls);
     if(self->fusion) py_free(self->fusion);
     if(self->trace_stores) py_free(self->trace_stores);
+    if(self->frame_state) py_free(self->frame_state);
     c11_vector__dtor(&self->code);
     c11_vector__dtor(&self->source_ip);
     c11_vector__dtor(&self->runtime_sites);
@@ -182,6 +185,24 @@ static void reset_temps(RegBuilder* b) {
 
 /* The lowest run of `count` free temporaries. */
 static bool alloc_range(RegBuilder* b, uint16_t count, uint16_t* out) {
+#if defined(__GNUC__) || defined(__clang__)
+    if(count == 1) {
+        /* The lowest free temporary: the first clear bit from alloc_base. */
+        for(uint32_t w = b->alloc_base / 64u; w < REG_MAX_REGISTERS / 64u; w++) {
+            uint64_t free = ~b->temp_busy[w];
+            if(w == b->alloc_base / 64u) free &= ~UINT64_C(0) << (b->alloc_base % 64u);
+            if(!free) continue;
+            const uint32_t reg = w * 64u + (uint32_t)__builtin_ctzll(free);
+            temp_mark_busy(b, reg);
+            *out = (uint16_t)reg;
+            if(reg + 1u > b->max_reg_plus_one) b->max_reg_plus_one = (uint16_t)(reg + 1u);
+            return true;
+        }
+        set_error(b->error, REG_LOWER_TOO_MANY_REGISTERS, b->source_ip,
+                  "register-bytecode lowering requires more than %u registers", REG_MAX_REGISTERS);
+        return false;
+    }
+#endif
     uint32_t base = b->alloc_base;
     uint32_t run = 0;
     for(uint32_t reg = b->alloc_base; reg < REG_MAX_REGISTERS && run < count; reg++) {
@@ -1100,6 +1121,16 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 #include "hir_lower.inc"
 #endif
 
+/* Lowered code lives as long as its function: drop the growth slack of its
+ * per-instruction vectors (code, source IPs; runtime sites are sized exactly). */
+static void shrink_vector(c11_vector* v) {
+    if(v->length <= 0 || v->capacity - v->length < 4) return;
+    void* data = py_realloc(v->data, (size_t)v->length * (size_t)v->elem_size);
+    if(data == NULL) return;
+    v->data = data;
+    v->capacity = v->length;
+}
+
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
                             FrontendArena* arena, bool hir_rewritten, bool fresh_lowering);
 
@@ -1203,11 +1234,14 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
         if(tmp && live && params && PyHirOpt__plan(&ssa, &pass, tmp, live, params)) {
             FrontendArena__destroy(&pass);
             uint8_t width = 0;
+            PyHirBanks banks = {0};
 #if PK_HIR_GLOBAL_EA
             /* Avoid increasing register pressure near the encoding limit.
              * The emitter can additionally retry without EA on failure. */
-            if(allow_extra && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + PY_HIR_EA_MAX_WIDTH + 16u < REG_MAX_REGISTERS)
-                width = PyHirEa__plan(&ssa,&pass,tmp,params);
+            if(allow_extra && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + PY_HIR_EA_MAX_WIDTH + 16u < REG_MAX_REGISTERS) {
+                if(ssa.traced) banks.ops = FrontendArena__calloc(scratch, n, 1);
+                width = PyHirEa__plan(&ssa,&pass,tmp,params,&banks);
+            }
 #else
             (void)allow_extra;
 #endif
@@ -1218,13 +1252,15 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
                 if(!width && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + 17u < REG_MAX_REGISTERS)
                     (void)PyHirLicm__plan(&ssa,tmp,live,&candidate);
             }
-            bool changed = false;
+            bool changed = banks.state;
             for(size_t ip=0; ip<n; ++ip) changed |= tmp[ip].kind != PY_HIR_KEEP;
             if(changed) {
                 PyHirRewrite* plan = FrontendArena__alloc(arena, n*sizeof(*plan));
                 uint8_t* keep = FrontendArena__alloc(arena, nb);
                 uint8_t* keep_params = np ? FrontendArena__alloc(arena, np) : NULL;
-                if(plan && keep && (!np || keep_params)) {
+                uint8_t* bank_ops = banks.count ? FrontendArena__alloc(arena, n) : NULL;
+                if(!banks.count) banks.ops = NULL;
+                if(plan && keep && (!np || keep_params) && (!banks.count || bank_ops)) {
                     memcpy(plan, tmp, n*sizeof(*plan));
                     memcpy(keep, live, nb);
                     if(np) memcpy(keep_params, params, np);
@@ -1233,6 +1269,11 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
                     *live_params = keep_params;
                     *virtual_width = width;
                     *hoist = candidate;
+                    if(banks.count || banks.state) {
+                        if(banks.count) memcpy(bank_ops, banks.ops, n);
+                        hoist->banks = banks;
+                        hoist->banks.ops = bank_ops;
+                    }
                 }
             }
         }
@@ -1452,6 +1493,9 @@ static bool lower_impl(RegCode* out,
     c11_vector__clear(&out->source_ip);
     c11_vector__clear(&out->runtime_sites);
     c11_vector__clear(&out->inline_caches);
+    /* About one instruction per source operation: grow once, trim at the end. */
+    c11_vector__reserve(&out->code, co->source_words.length + 8);
+    c11_vector__reserve(&out->source_ip, co->source_words.length + 8);
     out->quickened_count = 0;
     out->superinstruction_count = 0;
     out->nregs = 0;
@@ -1464,6 +1508,8 @@ static bool lower_impl(RegCode* out,
     out->trivial_return = 0;
     if(out->trace_stores) py_free(out->trace_stores);
     out->trace_stores = NULL;
+    if(out->frame_state) py_free(out->frame_state);
+    out->frame_state = NULL;
 
     const int32_t n = co->source_words.length;
     int32_t* source_to_reg = FrontendArena__alloc(arena, (size_t)(n + 1) * sizeof(int32_t));
@@ -1515,6 +1561,12 @@ static bool lower_impl(RegCode* out,
     if(allow_extra || !PK_HIR_DIRECT_LOWER)
         opt_plan = hir_opt_plan(arena, &analysis, &live_blocks, &live_params,
                                 &virtual_width, &hoist, allow_extra,&graph_arena,&graph);
+    if(hoist.banks.state) {
+        /* Frame state registers (PyHirBanks): below the allocator's base. */
+        hoist.banks.state_base = b.temp_base;
+        b.temp_base = (uint16_t)(b.temp_base + 1u + hoist.banks.count);
+        b.alloc_base = b.temp_base;
+    }
     if(hoist.insertion_ip >= 0) b.hoist_reg=b.temp_base;
     else b.hoist_reg=HIR_DEAD_REG;
     b.virtual_base = b.temp_base;
@@ -1531,7 +1583,25 @@ static bool lower_impl(RegCode* out,
     /* Consume global scalar, EA, GVN and LICM plans in SSA form. */
 #if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
     const bool direct_eligible = direct_candidate(&b.analysis,opt_plan);
-    bool direct_lowered = try_direct_lower(&b,opt_plan,live_blocks,live_params,&graph,&hoist,allow_extra);
+    bool direct_lowered = try_direct_lower(&b,opt_plan,live_blocks,live_params,&graph,&hoist,allow_extra,direct_eligible);
+    if(direct_lowered && hoist.banks.state) {
+        /* Where RegVM__force_frame finds the virtual bindings of a frame. */
+        RegFrameState* state = py_malloc(sizeof(*state));
+        if(state == NULL) c11__abort("out of memory");
+        {
+            memset(state, 0, sizeof(*state));
+            state->inspected = (uint8_t)hoist.banks.state_base;
+            state->count = hoist.banks.count;
+            for(unsigned j = 0; j < hoist.banks.count; ++j) {
+                state->banks[j].slot = hoist.banks.slot[j];
+                state->banks[j].bank = (uint8_t)b.virtual_base;
+                state->banks[j].width = hoist.banks.width[j];
+                state->banks[j].list = hoist.banks.list[j];
+                state->banks[j].flag = ((hoist.banks.flagged >> j) & 1u) ? (uint8_t)(hoist.banks.state_base + 1u + j) : 0;
+            }
+            out->frame_state = state;
+        }
+    }
 #else
     bool direct_lowered = false;
 #endif
@@ -2360,14 +2430,16 @@ static bool drop_self_moves(RegCode* code, const CodeObject* co) {
 static void init_runtime_sites(RegCode* code) {
     c11_vector__clear(&code->runtime_sites);
     c11_vector__clear(&code->inline_caches);
-    for(int32_t pc = 0; pc < code->code.length; pc++) {
-        RegRuntimeSite site;
-        memset(&site, 0, sizeof(site));
-        site.cache_index = REG_IC_NONE;
-        site.feedback_index = REG_PROFILE_NONE;
-        site.loop_index = REG_PROFILE_NONE;
-        c11_vector__push(RegRuntimeSite, &code->runtime_sites, site);
-    }
+    const int32_t n = code->code.length;
+    if(n > 0) c11_vector__reserve(&code->runtime_sites, n);
+    RegRuntimeSite site;
+    memset(&site, 0, sizeof(site));
+    site.cache_index = REG_IC_NONE;
+    site.feedback_index = REG_PROFILE_NONE;
+    site.loop_index = REG_PROFILE_NONE;
+    RegRuntimeSite* sites = code->runtime_sites.data;
+    for(int32_t pc = 0; pc < n; pc++) sites[pc] = site;
+    code->runtime_sites.length = n;
     code->quickened_count = 0;
     RegProfile__reset(code);
 }
@@ -2509,6 +2581,8 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
         }
         if(trivial) code->trivial_return = first;
     }
+    shrink_vector(&code->code);
+    shrink_vector(&code->source_ip);
     init_runtime_sites(code);
     return true;
 }
@@ -2584,7 +2658,9 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_LOAD_I16: ok = verify_reg(code, a); break;
             case RBC_LOAD_BOOL:
                 ok = verify_reg(code,a) && ((b <= 1u && (!c || c-1u < (uint32_t)co->nlocals)) ||
-                    (b==RBC_BOOL_VIRTUAL_GUARD && !c && code->no_jit));
+                    (b==RBC_BOOL_VIRTUAL_GUARD && code->no_jit && (!c || c-1u < code->nregs)) ||
+                    (b==RBC_BOOL_NUMERIC_GUARD && code->no_jit && c && c-1u < code->nregs) ||
+                    (b>=RBC_BOOL_TUPLE_GUARD && b<RBC_BOOL_TUPLE_GUARD+8u && code->no_jit && c && c-1u < code->nregs));
                 break;
             case RBC_LOAD_NAME_INT:
             case RBC_LOAD_GLOBAL:
@@ -2867,6 +2943,36 @@ bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
     return ok;
 }
 
+#if PK_HIR_RANGE_VERSIONING
+/* Register code lowered from a versioned view (hir_version.h): map its source
+ * IDs back to the persistent CodeObject. Both copies of an operation share
+ * one ID; an in-place call lends its window only if both copies may. Trace
+ * replay entries (frame DSE) name view IDs: give up versioning then. */
+static bool version_remap(RegCode* out, const PyHirVersioned* v, const CodeObject* co) {
+    if(out->trace_stores) return false;
+    int32_t* ips = out->source_ip.data;
+    for(int32_t pc = 0; pc < out->source_ip.length; pc++) {
+        if(ips[pc] < 0) continue;
+        if(ips[pc] >= v->count) return false;
+        ips[pc] = v->origin[ips[pc]];
+    }
+    if(out->inplace_calls) {
+        const int32_t n = co->source_words.length;
+        uint8_t* calls = py_malloc((size_t)n);
+        if(calls == NULL) return false;
+        memset(calls, 2, (size_t)n); /* 2: no copy seen yet */
+        for(int32_t ip = 0; ip < v->count; ip++) {
+            uint8_t* flag = &calls[v->origin[ip]];
+            *flag = *flag == 2 ? out->inplace_calls[ip] : (uint8_t)(*flag & out->inplace_calls[ip]);
+        }
+        for(int32_t ip = 0; ip < n; ip++) if(calls[ip] == 2) calls[ip] = 0;
+        py_free(out->inplace_calls);
+        out->inplace_calls = calls;
+    }
+    return true;
+}
+#endif
+
 static bool lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* error,
                            const PyHirParser* seed, bool* used_seed) {
     if(decl == NULL) {
@@ -2875,6 +2981,20 @@ static bool lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* er
     }
     uint64_t entry_bound = PyHirCfg__entry_bound(decl);
     FrontendArena arena = {0};
+#if PK_HIR_RANGE_VERSIONING
+    /* Range loops get a guarded fast copy; on any failure lower the original. */
+    if(seed == NULL) {
+        PyHirVersioned v;
+        if(PyHirVersion__build(&v, &decl->code)) {
+            bool ok = lower_impl(out, &arena, &v.view, entry_bound, error, true, NULL, NULL) &&
+                      version_remap(out, &v, &decl->code);
+            PyHirVersion__destroy(&v);
+            FrontendArena__destroy(&arena);
+            if(ok) return true;
+            arena = (FrontendArena){0};
+        }
+    }
+#endif
     bool ok = lower_impl(out, &arena, &decl->code, entry_bound, error,true,seed,used_seed);
     FrontendArena__destroy(&arena);
     return ok;

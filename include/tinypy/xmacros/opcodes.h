@@ -140,5 +140,14 @@ OPCODE(END_ASYNC_FOR)
 OPCODE(ASYNC_WITH_ENTER)
 OPCODE(ASYNC_WITH_EXIT)
 OPCODE(MATCH_PATTERN)
+/* Lowering only (range loop versioning, never serialized): keep the operand
+ * (an iterator) and branch to the target unless it is a builtin range
+ * iterator and the frame runs without line tracing. */
+OPCODE(GUARD_RANGE_LOOP)
+/* Lowering only, with GUARD_RANGE_LOOP: branch to the target unless the fast
+ * local at the immediate holds an int or a float. No operands. */
+OPCODE(GUARD_NUMERIC_LOCAL)
+OPCODE(GUARD_RESUME)
+OPCODE(GUARD_TUPLE_LOCAL)
 /**************************/
 #endif

@@ -15,7 +15,9 @@ typedef struct PyHirSourceOp {
  * Bytecode is only a compatibility value returned to transitional consumers. */
 static inline bool PyHirSource__is_branch(Opcode op) {
     return (op >= OP_JUMP_FORWARD && op <= OP_LOOP_BREAK) ||
-           op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE || op == OP_END_ASYNC_FOR;
+           op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE || op == OP_END_ASYNC_FOR ||
+           op == OP_GUARD_RANGE_LOOP || op == OP_GUARD_NUMERIC_LOCAL || op == OP_GUARD_RESUME ||
+           op == OP_GUARD_TUPLE_LOCAL;
 }
 
 /* Semantic source header, independent of the legacy relative-jump pair.
@@ -38,9 +40,19 @@ static inline PyHirSourceHeader PyHirSource__header(const CodeObject* co, int32_
     uint32_t word = c11__getitem(uint32_t, &co->source_words, ip);
     uint16_t op = (uint16_t)(word & UINT32_C(255));
     uint32_t payload = word >> 8;
+    /* A numeric local guard (lowering views only) packs its slot above a
+     * 16-bit target: PY_HIR_GUARD_PAYLOAD. */
+    if(op == OP_GUARD_NUMERIC_LOCAL)
+        return (PyHirSourceHeader){op, (uint16_t)(payload >> 16), (int32_t)(payload & UINT32_C(0xffff))};
+    /* A tuple local guard: slot | (width - 1) << 8 above an 11-bit target
+     * (versioned views stay below 2048 operations): PY_HIR_TUPLE_GUARD_PAYLOAD. */
+    if(op == OP_GUARD_TUPLE_LOCAL)
+        return (PyHirSourceHeader){op, (uint16_t)(payload >> 11), (int32_t)(payload & UINT32_C(0x7ff))};
     bool branch = PyHirSource__is_branch((Opcode)op);
     return (PyHirSourceHeader){op, branch ? 0 : (uint16_t)payload, branch ? (int32_t)payload : -1};
 }
+#define PY_HIR_GUARD_PAYLOAD(target, slot) ((uint32_t)(target) | ((uint32_t)(slot) << 16))
+#define PY_HIR_TUPLE_GUARD_PAYLOAD(target, immediate) ((uint32_t)(target) | ((uint32_t)(immediate) << 11))
 
 static inline Bytecode PyHirSource__word(const CodeObject* co, int32_t ip) {
     if(!co->source_packed) return c11__getitem(Bytecode, &co->source_words, ip);

@@ -36,7 +36,16 @@ typedef struct HirDirect {
     bool guarded_local;
     const PyHirHoist* hoist;
     PyHirValueId refs[REG_MAX_REGISTERS]; /* heads of live alias lists */
+    /* Registers whose alias list is not empty (refs[r] != 0), so resetting
+     * the busy temporaries before every operation copies four words instead
+     * of scanning every register. Kept by direct_set_head. */
+    uint64_t live[REG_MAX_REGISTERS / 64];
 } HirDirect;
+static void direct_set_head(HirDirect* d, unsigned reg, PyHirValueId head) {
+    d->refs[reg]=head;
+    const uint64_t bit=UINT64_C(1)<<(reg&63u);
+    if(head) d->live[reg>>6]|=bit; else d->live[reg>>6]&=~bit;
+}
 
 static bool direct_supported(Opcode op) {
     if(is_binary_opcode(op) || op == OP_IS_OP || op == OP_CONTAINS_OP) return true;
@@ -61,7 +70,8 @@ static bool direct_supported(Opcode op) {
         case OP_JUMP_FORWARD: case OP_LOOP_BREAK: case OP_LOOP_CONTINUE:
         case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE:
         case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP: case OP_FOR_ITER:
-        case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH:
+        case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH: case OP_GUARD_RANGE_LOOP:
+        case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME: case OP_GUARD_TUPLE_LOCAL:
         case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION:
         case OP_PUSH_EXCEPTION: case OP_EXCEPTION_MATCH: case OP_RE_RAISE:
         case OP_YIELD_VALUE: case OP_YIELD_RESUME: case OP_GET_AWAITABLE:
@@ -79,7 +89,7 @@ static bool direct_candidate(const PyHirCfg* cfg, const PyHirRewrite* plan) {
     for(int32_t ip=0;ip<co->source_words.length;++ip) {
         if(cfg->depth[ip]==PY_HIR_DEPTH_UNKNOWN) continue;
         if(!direct_supported((Opcode)PyHirSource__header(co, ip).opcode)) return false;
-        if(plan && plan[ip].kind>PY_HIR_PEA_END) return false;
+        if(plan && plan[ip].kind>PY_HIR_REWRITE_LAST) return false;
     }
     return true;
 }
@@ -88,7 +98,7 @@ static bool direct_bind(HirDirect* d, PyHirValueId id, uint16_t reg) {
        d->values[id].location!=DIRECT_UNBOUND || !ensure_reg(d->b,reg)) return false;
     HirDirectValue* value=&d->values[id];
     value->location=direct_location(reg,value->uses ? d->refs[reg] : 0);
-    if(value->uses) d->refs[reg]=id;
+    if(value->uses) direct_set_head(d,reg,id);
     return true;
 }
 static bool direct_read(HirDirect* d, PyHirValueId id, uint16_t* reg) {
@@ -104,15 +114,21 @@ static bool direct_consume(HirDirect* d, PyHirValueId id) {
         if(!at) return false;
         PyHirValueId next=d->values[id].location&DIRECT_ALIAS_MASK;
         if(prev) d->values[prev].location=direct_location(r,next);
-        else d->refs[r]=next;
+        else direct_set_head(d,r,next);
         d->values[id].location=direct_location(r,0);
     }
     return true;
 }
 static void direct_reset(HirDirect* d) {
-    memset(d->b->temp_busy,0,sizeof(d->b->temp_busy));
-    for(unsigned r=d->b->alloc_base;r<d->b->max_reg_plus_one;++r)
-        if(d->refs[r]) temp_mark_busy(d->b,r);
+    /* Busy: the registers from alloc_base up holding a live value. */
+    const unsigned base=d->b->alloc_base;
+    for(unsigned w=0;w<REG_MAX_REGISTERS/64;++w) {
+        const unsigned lo=w*64u;
+        uint64_t m=d->live[w];
+        if(base>=lo+64u) m=0;
+        else if(base>lo) m&=~UINT64_C(0)<<(base-lo);
+        d->b->temp_busy[w]=m;
+    }
     if(d->virtual_live || d->local_virtual_live)
         for(unsigned r=d->b->virtual_base;r<d->b->temp_base;++r) temp_mark_busy(d->b,r);
 }
@@ -138,7 +154,7 @@ static bool direct_snapshot(HirDirect* d, uint16_t reg) {
         d->values[i].location=direct_location(tmp,next);
         i=next;
     }
-    d->refs[tmp]=d->refs[reg]; d->refs[reg]=0; return true;
+    direct_set_head(d,tmp,d->refs[reg]); direct_set_head(d,reg,0); return true;
 }
 /* Can a dying temporary itself become the in-place result window? */
 static bool direct_reusable(HirDirect* d,uint16_t src,uint16_t width) {
@@ -210,6 +226,53 @@ static bool direct_edge(HirDirect* d,const PyHirValueId* ids,unsigned n,const ui
     }
     return direct_parallel_copy(d,b->stack_base,src,n,live,cond);
 }
+/* Frame state registers (PyHirBanks): X, and binding j's flag (0: none). */
+static uint16_t direct_bank_flag(const HirDirect* d,unsigned index) {
+    const PyHirBanks* k=&d->hoist->banks;
+    return k->state && ((k->flagged>>index)&1u) ? (uint16_t)(k->state_base+1u+index) : 0;
+}
+static bool direct_set_bool(HirDirect* d,uint16_t reg,bool value) {
+    return emit_raw(d->b,RBC_ABC(RBC_LOAD_BOOL,reg,value?1u:0u,0));
+}
+/* The register bank is reserved here for a scalar bank (which survives
+ * guards and inspection), not for the local EA's guarded forms. */
+static bool direct_bank_pinned(const HirDirect* d) {
+    const PyHirBanks* k=&d->hoist->banks;
+    return k->ops && (k->ops[d->b->source_ip]&PY_HIR_BANK_PIN);
+}
+/* At function entry: not yet proven clean (X), every binding real (flags). */
+static bool direct_prologue(HirDirect* d) {
+    const PyHirBanks* k=&d->hoist->banks;
+    const PyHirCfg* cfg=d->s->cfg;
+    if(!k->state) return true;
+    /* The prologue runs once: nothing may jump back to the entry block. */
+    for(int32_t j=0;j<cfg->block_count;++j)
+        for(unsigned e=0;e<cfg->blocks[j].successor_count;++e)
+            if(cfg->blocks[j].successors[e].block==0) return false;
+    const int32_t ip=d->b->source_ip;
+    d->b->source_ip=-1;
+    bool ok=direct_set_bool(d,k->state_base,true);
+    for(unsigned j=0;ok && j<k->count;++j) {
+        const uint16_t flag=direct_bank_flag(d,j);
+        if(flag) ok=direct_set_bool(d,flag,true);
+    }
+    d->b->source_ip=ip;
+    d->b->last_def_retargetable=false;
+    return ok;
+}
+
+/* Scalar banks (PyHirBanks): the binding's components in the bank registers,
+ * its slot not written. No guard: the planner proved the frame clean. */
+static const PyHirBanks* direct_banks(const HirDirect* d,unsigned* index,unsigned* width) {
+    const PyHirBanks* k=&d->hoist->banks;
+    if(!k->ops) return NULL;
+    const uint8_t bank=k->ops[d->b->source_ip];
+    *index=bank&PY_HIR_BANK_INDEX;
+    *width=k->width[*index];
+    if(!bank || *index>=k->count || !*width || *width>PY_HIR_EA_MAX_WIDTH ||
+       d->b->virtual_base+*width>d->b->temp_base || k->slot[*index]>=(unsigned)d->b->co->nlocals) return NULL;
+    return k;
+}
 static const uint8_t* direct_param_mask(const HirDirect* d,int32_t k);
 static bool direct_terminator(HirDirect* d,int32_t k,const PyHirSsaOp* op,const PyHirValueId* ids,const uint16_t* regs) {
     RegBuilder* b=d->b;
@@ -266,6 +329,74 @@ static bool direct_terminator(HirDirect* d,int32_t k,const PyHirSsaOp* op,const 
             return fall && fall->argument_count==n+2u && (!n || !memcmp(a,f,n*sizeof(*a))) &&
                 f[n]==ids[0] && f[n+1]==op->result_base && direct_edge(d,f,n+1,NULL,NULL) &&
                 ensure_reg(b,b->stack_base+n+1) && emit_patch(b,RBC_ASBX(RBC_FOR_ITER,b->stack_base+n,0),target);
+        case OP_GUARD_RANGE_LOOP: {
+            /* Both edges keep the iterator in the same canonical slot: the
+             * fallthrough's refined value is the operand itself. The guard is
+             * the virtual guard LOAD_BOOL with the iterator in C (RegVM). */
+            const unsigned iter=b->stack_base+n-1u;
+            uint16_t guard;
+            if(!fall || (d->local_virtual_live && !direct_bank_pinned(d)) || !n || fall->argument_count!=n ||
+               a[n-1]!=ids[0] || f[n-1]!=op->result_base ||
+               (n>1 && memcmp(a,f,(n-1)*sizeof(*a))) || iter>=255u || !direct_edge(d,a,n,NULL,NULL) ||
+               !alloc_temp(b,&guard)) return false;
+            b->out->no_jit=true;
+            /* The fast copy is entered clean: reset X (PyHirBanks). */
+            return emit_def(b,RBC_ABC(RBC_LOAD_BOOL,guard,RBC_BOOL_VIRTUAL_GUARD,iter+1u),guard,false) &&
+                emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target) &&
+                (!d->hoist->banks.state || direct_set_bool(d,d->hoist->banks.state_base,false));
+        }
+        case OP_GUARD_NUMERIC_LOCAL: {
+            /* Reads the local's slot itself: an unbound local just fails. A
+             * local kept virtual by the local EA would leave a stale slot. */
+            uint16_t guard;
+            if(!fall || (d->local_virtual_live && !direct_bank_pinned(d)) || fall->argument_count!=n ||
+               (n && memcmp(a,f,n*sizeof(*a))) || op->arg>=(unsigned)b->co->nlocals || op->arg>=255u ||
+               !direct_edge(d,a,n,NULL,NULL) || !alloc_temp(b,&guard)) return false;
+            b->out->no_jit=true;
+            return emit_def(b,RBC_ABC(RBC_LOAD_BOOL,guard,RBC_BOOL_NUMERIC_GUARD,op->arg+1u),guard,false) &&
+                emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target);
+        }
+        case OP_GUARD_RESUME: {
+            /* After calls in a fast copy: X set means the frame was inspected
+             * or a global event happened (RegVM__force_frame); continue in the
+             * generic copy, where every binding is real. Only scalar banks may
+             * be virtual here (they survive inspection; the local EA's may not). */
+            const PyHirBanks* k=&d->hoist->banks;
+            if(!fall || !k->state || (d->local_virtual_live && !direct_bank_pinned(d)) || d->virtual_live ||
+               fall->argument_count!=n || (n && memcmp(a,f,n*sizeof(*a))) ||
+               !direct_edge(d,a,n,NULL,NULL)) return false;
+            b->out->no_jit=true;
+            return emit_patch(b,RBC_ASBX(RBC_JUMP_IF_TRUE,k->state_base,0),target);
+        }
+        case OP_GUARD_TUPLE_LOCAL: {
+            /* A local that must hold an exact tuple of `width` numbers (a binding
+             * the loop carries over from before it): checked, then unpacked into
+             * the scalar bank when planned (PY_HIR_BANK_LOAD), else into
+             * temporaries just for the number checks. */
+            const unsigned slot=op->arg&255u, width=(op->arg>>8)+1u;
+            const PyHirBanks* k=&d->hoist->banks;
+            const bool load=k->ops && (k->ops[b->source_ip]&PY_HIR_BANK_LOAD);
+            uint16_t guard,base;
+            if(!fall || (d->local_virtual_live && !load) || d->virtual_live || fall->argument_count!=n ||
+               (n && memcmp(a,f,n*sizeof(*a))) || slot>=(unsigned)b->co->nlocals || slot>=255u ||
+               width>PY_HIR_EA_MAX_WIDTH || !direct_edge(d,a,n,NULL,NULL) || !alloc_temp(b,&guard)) return false;
+            if(load) {
+                unsigned index,bank_width;
+                if(!direct_banks(d,&index,&bank_width) || bank_width!=width || k->slot[index]!=slot) return false;
+                base=b->virtual_base;
+                for(unsigned i=0;i<width;++i) if(!direct_snapshot(d,(uint16_t)(base+i))) return false;
+            } else if(!alloc_range(b,(uint16_t)width,&base)) return false;
+            b->out->no_jit=true;
+            if(!emit_def(b,RBC_ABC(RBC_LOAD_BOOL,guard,RBC_BOOL_TUPLE_GUARD+width-1u,slot+1u),guard,false) ||
+               !emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target) ||
+               !ensure_reg(b,(uint16_t)(base+width-1u)) ||
+               !emit_raw(b,RBC_ABC(RBC_UNPACK_SEQUENCE,base,slot,width))) return false;
+            for(unsigned i=0;i<width;++i)
+                if(!emit_def(b,RBC_ABC(RBC_LOAD_BOOL,guard,RBC_BOOL_NUMERIC_GUARD,base+i+1u),guard,false) ||
+                   !emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target)) return false;
+            b->last_def_retargetable=false;
+            return true;
+        }
         default: return false;
     }
 }
@@ -391,6 +522,91 @@ static bool direct_partial(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r,cons
     return true;
 }
 
+/* Materialize the binding into its slot from the bank; with PY_HIR_BANK_COND
+ * only if its flag says it is still virtual. The flag becomes True. */
+static bool direct_bank_flush(HirDirect* d,uint8_t bank) {
+    RegBuilder* b=d->b;
+    unsigned index,width;
+    const PyHirBanks* k=direct_banks(d,&index,&width);
+    if(!k || d->virtual_live) return false;
+    const uint16_t slot=k->slot[index], flag=direct_bank_flag(d,index);
+    if((bank&PY_HIR_BANK_COND) && !flag) return false;
+    if(!direct_snapshot(d,slot)) return false;
+    int32_t branch=-1;
+    if(bank&PY_HIR_BANK_COND) {
+        branch=b->out->code.length;
+        if(!emit_raw(b,RBC_ASBX(RBC_JUMP_IF_TRUE,flag,0))) return false;
+    }
+    if(!emit_def(b,RBC_ABC(k->list[index]?RBC_BUILD_LIST:RBC_BUILD_TUPLE,slot,b->virtual_base,width),slot,false) ||
+       (flag && !direct_set_bool(d,flag,true))) return false;
+    if(branch>=0) {
+        const int32_t offset=b->out->code.length-branch;
+        c11__getitem(RegBytecode,&b->out->code,branch)=RBC_ASBX(RBC_JUMP_IF_TRUE,flag,offset);
+    }
+    b->last_def_retargetable=false;
+    return true;
+}
+/* r.value: the components to copy (the others are overwritten unread). The
+ * component computed by the previous instruction is written in place. */
+static bool direct_scalar_start(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r,const uint16_t* regs) {
+    RegBuilder* b=d->b;
+    unsigned index,width;
+    if(!direct_banks(d,&index,&width) || op->operand_count!=width || d->virtual_live) return false;
+    uint16_t src[PY_HIR_EA_MAX_WIDTH];
+    uint8_t copy[PY_HIR_EA_MAX_WIDTH];
+    unsigned n=0;
+    for(unsigned i=0;i<width;++i) {
+        copy[i]=(r.value>>i)&1u;
+        src[i]=copy[i]?regs[i]:(uint16_t)(b->virtual_base+i);
+    }
+    if(b->last_def_retargetable && b->last_def>=b->alloc_base && !d->refs[b->last_def]) {
+        for(unsigned i=0;i<width;++i) {
+            const uint16_t dst=(uint16_t)(b->virtual_base+i);
+            if(!copy[i] || src[i]!=b->last_def || d->refs[dst]) continue;
+            bool clash=false;
+            for(unsigned j=0;j<width;++j) clash|=j!=i && copy[j] && (src[j]==dst || src[j]==src[i]);
+            if(clash) break;
+            RegBytecode* inst=c11__at(RegBytecode,&b->out->code,b->last_def_code_index);
+            *inst=(*inst&~UINT32_C(0xff00))|((uint32_t)dst<<8);
+            b->last_def=dst;
+            src[i]=dst;
+            if(!ensure_reg(b,dst)) return false;
+            break;
+        }
+    }
+    for(unsigned i=0;i<width;++i) {
+        if(copy[i] && src[i]!=b->virtual_base+i && !direct_snapshot(d,(uint16_t)(b->virtual_base+i))) return false;
+        n+=copy[i];
+    }
+    if(n && !direct_parallel_copy(d,b->virtual_base,src,width,copy,NULL)) return false;
+    const uint16_t flag=direct_bank_flag(d,index);
+    if(flag && !direct_set_bool(d,flag,false)) return false;
+    b->last_def_retargetable=false;
+    return true;
+}
+/* p[k] = v: v goes into bank register k, retargeting v's definition when it
+ * is the dying result of the previous instruction. */
+static bool direct_scalar_store(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r) {
+    RegBuilder* b=d->b;
+    unsigned index,width;
+    if(!direct_banks(d,&index,&width) || op->operand_count!=3 || r.immediate<0 || (unsigned)r.immediate>=width) return false;
+    const PyHirValueId v=d->s->operands[op->operand_base];
+    const uint16_t dst=(uint16_t)(b->virtual_base+(unsigned)r.immediate);
+    uint16_t reg;
+    if(!direct_read(d,v,&reg) || !direct_consume(d,v)) return false;
+    if(reg==dst) return true;
+    if(!direct_snapshot(d,dst)) return false;
+    if(b->last_def_retargetable && b->last_def==reg && reg>=b->alloc_base && !d->refs[reg] &&
+       !direct_pinned_bank(d,reg)) {
+        RegBytecode* inst=c11__at(RegBytecode,&b->out->code,b->last_def_code_index);
+        *inst=(*inst&~UINT32_C(0xff00))|((uint32_t)dst<<8);
+        b->last_def=dst;
+        if(!ensure_reg(b,dst)) return false;
+    } else if(!emit_move(b,dst,reg)) return false;
+    b->last_def_retargetable=false;
+    return true;
+}
+
 static bool direct_materialize(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r) {
     RegBuilder* b=d->b;
     unsigned width=r.inputs;
@@ -412,6 +628,11 @@ static bool direct_rewrite(HirDirect* d,int32_t k,const PyHirSsaOp* op,PyHirRewr
     switch(r.kind) {
         case PY_HIR_DROP_VALUE: case PY_HIR_DROP_STORE: case PY_HIR_VIRTUAL_LOCAL_SKIP: return true;
         case PY_HIR_VIRTUAL_LOCAL_BUILD: return direct_local_build(d,op,r,regs);
+        case PY_HIR_SCALAR_PROJECT: {
+            unsigned index,width;
+            return direct_banks(d,&index,&width) && op->result_count==1 && r.immediate>=0 &&
+                (unsigned)r.immediate<width && direct_bind(d,op->result_base,(uint16_t)(b->virtual_base+(unsigned)r.immediate));
+        }
         case PY_HIR_PEA_START: case PY_HIR_PEA_SKIP: case PY_HIR_PEA_PROJECT:
             return direct_partial(d,op,r,regs);
         case PY_HIR_REUSE_HOIST:
@@ -475,7 +696,9 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
     uint16_t r[REG_MAX_REGISTERS],dst=HIR_DEAD_REG;
     if(op->operand_count>REG_MAX_REGISTERS) return false;
     unsigned kind=d->plan?d->plan[b->source_ip].kind:PY_HIR_KEEP;
-    d->local_virtual_live=kind>=PY_HIR_PEA_START && kind<=PY_HIR_PEA_END?d->plan[b->source_ip].inputs:0;
+    const uint8_t bank=d->hoist->banks.ops?d->hoist->banks.ops[b->source_ip]:0;
+    d->local_virtual_live=kind>=PY_HIR_PEA_START && kind<=PY_HIR_PEA_END?d->plan[b->source_ip].inputs:
+        (bank&PY_HIR_BANK_PIN)?d->hoist->banks.width[bank&PY_HIR_BANK_INDEX]:0;
     if(d->local_virtual_live && d->virtual_live) return false;
     direct_reset(d);
     if(b->source_ip==d->hoist->insertion_ip) {
@@ -498,6 +721,21 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
                 if(!direct_consume(d,id)) return false;
             }
         }
+    }
+    if((bank&PY_HIR_BANK_FLUSH) && !direct_bank_flush(d,bank)) return false;
+    /* Neither emits a dispatch nor binds a value: keep the retargetable
+     * definition for a following scalar store. */
+    if(kind==PY_HIR_SCALAR_SKIP) return true;
+    if(kind==PY_HIR_SCALAR_STORE) return direct_scalar_store(d,op,d->plan[b->source_ip]);
+    if(kind==PY_HIR_SCALAR_START) {
+        const PyHirRewrite rs=d->plan[b->source_ip];
+        if(op->operand_count>PY_HIR_EA_MAX_WIDTH) return false;
+        for(unsigned i=0;i<op->operand_count;++i) {
+            r[i]=HIR_DEAD_REG;
+            if(((rs.value>>i)&1u) && (!direct_read(d,ids[i],&r[i]) || !direct_consume(d,ids[i]))) return false;
+        }
+        d->guarded_local=true;
+        return direct_scalar_start(d,op,rs,r);
     }
     bool materialize=d->plan && d->plan[b->source_ip].kind==PY_HIR_VIRTUAL_MATERIALIZE;
     if(materialize && !direct_materialize(d,op,d->plan[b->source_ip])) return false;
@@ -718,7 +956,9 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
         case OP_RAISE_ASSERT: return emit_raw(b,op->arg?RBC_ABC(RBC_RAISE,r[0],1,0):RBC_ABC(RBC_RAISE,0,2,0));
         case OP_JUMP_FORWARD: case OP_LOOP_BREAK: case OP_LOOP_CONTINUE: case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE:
         case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP: case OP_FOR_ITER:
-        case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH: case OP_BEGIN_TRY: case OP_END_ASYNC_FOR: return direct_terminator(d,k,op,ids,r);
+        case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH: case OP_BEGIN_TRY: case OP_END_ASYNC_FOR:
+        case OP_GUARD_RANGE_LOOP: case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME: case OP_GUARD_TUPLE_LOCAL:
+            return direct_terminator(d,k,op,ids,r);
         default: return false;
     }
     if(!op->result_count || dst==HIR_DEAD_REG) return false;
@@ -803,7 +1043,9 @@ static bool direct_regions(HirDirect* d,FrontendArena* scratch) {
             if(!abstract && ip+1<b->end && hir_instruction(co,PyHirSource__header(co, ip),&inst[0]) &&
                (inst[0].op==PY_HIR_LITERAL || inst[0].op==PY_HIR_TUPLE || inst[0].op==PY_HIR_LIST)) {
                 for(int32_t at=ip;at<b->end && count<PY_HIR_MAX_INSTRUCTIONS;++at) {
-                    if(at==d->hoist->insertion_ip || (d->plan && d->plan[at].kind!=PY_HIR_KEEP) || PyHirSource__location(co, at).lineno!=PyHirSource__location(co, ip).lineno ||
+                    /* Regions bypass direct_op: none may cross a reserved scalar bank. */
+                    if(at==d->hoist->insertion_ip || (d->plan && d->plan[at].kind!=PY_HIR_KEEP) ||
+                       (d->hoist->banks.ops && d->hoist->banks.ops[at]) || PyHirSource__location(co, at).lineno!=PyHirSource__location(co, ip).lineno ||
                        PyHirSource__location(co, at).iblock!=PyHirSource__location(co, ip).iblock || !hir_instruction(co,PyHirSource__header(co, at),&inst[count])) break;
                     reduce|=inst[count].op==PY_HIR_DROP || inst[count].op==PY_HIR_UNPACK;
                     ++count;
@@ -920,6 +1162,13 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
                     if(!direct_count(&d,s->control->resume_operands[state->resume_operand_base+(unsigned)j])) return false;
             }
             if(plan && plan[ip].kind==PY_HIR_REUSE_VALUE && !direct_count(&d,plan[ip].value)) return false;
+            /* A scalar store reads only its value (the container and key are
+             * skipped), a scalar start only the components it copies. */
+            if(plan && plan[ip].kind==PY_HIR_SCALAR_STORE &&
+               (!s->ops[ip].operand_count || !direct_count(&d,s->operands[s->ops[ip].operand_base]))) return false;
+            if(plan && plan[ip].kind==PY_HIR_SCALAR_START)
+                for(unsigned j=0;j<s->ops[ip].operand_count && j<16;++j)
+                    if(((plan[ip].value>>j)&1u) && !direct_count(&d,s->operands[s->ops[ip].operand_base+j])) return false;
             if(!direct_real_inputs(&d,ip)) continue;
             const PyHirSsaOp* op=&s->ops[ip];
             for(unsigned j=0;j<op->operand_count;++j)
@@ -942,6 +1191,7 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
         if(!direct_block_live(&d,k) || block->start==block->end) continue;
         /* Only registers below the current high-water mark were ever bound. */
         memset(d.refs,0,(size_t)b->max_reg_plus_one*sizeof(d.refs[0])); b->last_def_retargetable=false;
+        memset(d.live,0,sizeof(d.live));
         d.virtual_live=d.local_virtual_live=0;
         if(hoist->insertion_ip>=0) {
             bool inside=block->start>=hoist->loop_start && block->start<hoist->loop_end;
@@ -956,12 +1206,19 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
             if(mask && !mask[i]) continue;
             if(!direct_bind(&d,sb->parameter_base+(unsigned)i,(uint16_t)(b->stack_base+i))) return false;
         }
+        if(k==0 && !direct_prologue(&d)) return false;
         for(int32_t ip=block->start;ip<block->end;++ip) {
             b->source_ip=ip; b->source_to_reg[ip]=b->out->code.length;
             if(d.regions && d.regions[ip].end) {
                 if(!direct_region(&d,&d.regions[ip],ip)) return false;
                 ip=d.regions[ip].end-1;
             } else if(!direct_op(&d,k,&s->ops[ip])) return false;
+            /* A store ended a binding that may have been virtual: it is real now. */
+            if(hoist->banks.ops && (hoist->banks.ops[ip]&PY_HIR_BANK_KILL)) {
+                const uint16_t flag=direct_bank_flag(&d,hoist->banks.ops[ip]&PY_HIR_BANK_INDEX);
+                if(!flag || !direct_set_bool(&d,flag,true)) return false;
+                b->last_def_retargetable=false;
+            }
         }
         if(block->successor_count==1 && block->successors[0].kind==PY_HIR_EDGE_FALLTHROUGH) {
             direct_reset(&d);
@@ -979,8 +1236,8 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
 /* Transactional direct emission. A regional rewrite that cannot preserve
  * its source anchor is optional: retry the same verified graph without it.
  * Do not rebuild the SSA graph or retain failed emission scratch. */
-static bool try_direct_lower(RegBuilder* b,const PyHirRewrite* plan,const uint8_t* live_blocks,const uint8_t* live_params,const PyHirSsa* graph,const PyHirHoist* hoist, bool regions) {
-    if(!direct_candidate(&b->analysis,plan)) {
+static bool try_direct_lower(RegBuilder* b,const PyHirRewrite* plan,const uint8_t* live_blocks,const uint8_t* live_params,const PyHirSsa* graph,const PyHirHoist* hoist, bool regions, bool eligible) {
+    if(!eligible) {
 #if PK_HIR_DIRECT_DIAGNOSTICS
         fprintf(stderr,"[TinyPy HIR fallback] %s: eligibility or budget (%d operations)\n",b->co->name?b->co->name->data:"?",b->co->source_words.length);
 #endif

@@ -197,6 +197,8 @@ static bool dynamic_identity(const PyHirCfg* cfg, int32_t ip) {
 
 bool PyHirOpt__candidate(const PyHirCfg* cfg) {
     const CodeObject* co = cfg->source;
+    /* A versioned range loop: SCCP knows its induction value is an int. */
+    if(cfg->range_guards) return true;
 
 #if PK_HIR_GLOBAL_EA
     if(PyHirEa__candidate(cfg)) return true;
@@ -235,9 +237,12 @@ bool PyHirOpt__candidate(const PyHirCfg* cfg) {
     return false;
 }
 
+static bool binary_operator(uint16_t op) { return op >= OP_BINARY_ADD && op <= OP_COMPARE_GE; }
+
 static bool removable(const CodeObject* co, const PyHirSsaOp* op, PyHirSourceHeader bc) {
     return op->result_count == 1 && op->effects == 0 &&
-           (literal(co, bc) || bc.opcode == OP_UNARY_NOT || bc.opcode == OP_UNARY_INVERT || bc.opcode == OP_IS_OP);
+           (literal(co, bc) || bc.opcode == OP_UNARY_NOT || bc.opcode == OP_UNARY_INVERT ||
+            bc.opcode == OP_IS_OP || binary_operator(bc.opcode));
 }
 
 /* Only a real emitted instruction can anchor a source line. A local load may
@@ -361,11 +366,18 @@ bool PyHirOpt__plan(const PyHirSsa* s, FrontendArena* scratch,
             } else if((bc.opcode == OP_UNARY_NOT || bc.opcode == OP_IS_OP) && op->folded_truth) {
                 r.kind = PY_HIR_FOLD_BOOL;
                 r.immediate = op->folded_truth == PY_HIR_TRUTH_TRUE;
-            } else if(bc.opcode == OP_UNARY_INVERT && op->effects == 0 && op->result_count == 1) {
+            } else if((bc.opcode == OP_UNARY_INVERT || binary_operator(bc.opcode)) &&
+                      op->effects == 0 && op->result_count == 1) {
+                /* Dispatch-free arithmetic with a known result (SCCP folds
+                 * it with RegVM's wrapping int64 semantics). */
                 const PyHirFact f = PyHirSsa__fact(s, op->result_base);
-                if(f.integer_known && f.integer >= INT16_MIN && f.integer <= INT16_MAX) {
+                if(f.exact && f.type == tp_int && f.integer_known &&
+                   f.integer >= INT16_MIN && f.integer <= INT16_MAX) {
                     r.kind = PY_HIR_FOLD_I16;
                     r.immediate = (int16_t)f.integer;
+                } else if(f.exact && f.type == tp_bool && f.truth && binary_operator(bc.opcode)) {
+                    r.kind = PY_HIR_FOLD_BOOL;
+                    r.immediate = f.truth == PY_HIR_TRUTH_TRUE;
                 }
             }
             if(dead && dead[ip]) r.kind=PY_HIR_DROP_STORE;

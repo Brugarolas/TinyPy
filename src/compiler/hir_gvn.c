@@ -58,6 +58,13 @@ static bool pure_operator(Opcode op) {
     return op == OP_IS_OP || op == OP_UNARY_NOT || op == OP_UNARY_INVERT;
 }
 
+/* A numbered operation: the pure operators, and numeric binary operations
+ * SCCP proved dispatch-free (effects cleared, only in versioned range loops). */
+static bool value_operator(const PyHirSsaOp* op) {
+    return pure_operator((Opcode)op->opcode) ||
+           (op->opcode >= OP_BINARY_ADD && op->opcode <= OP_COMPARE_GE && !op->effects);
+}
+
 /* Only reuse a value when the original source line still has a guaranteed
  * dispatch. The immediate successor must not be another optional rewrite or
  * a store that may retarget a preceding definition. */
@@ -99,7 +106,7 @@ static PyHirValueId number_op(const PyHirSsa* s, const PyHirSsaOp* op,
     NumberKey k={.op=op->opcode,.arg=op->arg};
     if(literal(s->cfg->source,(PyHirSourceHeader){op->opcode,op->arg,-1})) {
         k=literal_key(s->cfg->source,(PyHirSourceHeader){op->opcode,op->arg,-1});
-    } else if(pure_operator(opcode) && op->operand_count>=1 && op->operand_count<=2) {
+    } else if(value_operator(op) && op->operand_count>=1 && op->operand_count<=2) {
         k.a=numbers[s->operands[op->operand_base]];
         if(!k.a) return 0;
         if(op->operand_count==2) {
@@ -117,6 +124,7 @@ static PyHirValueId number_op(const PyHirSsa* s, const PyHirSsaOp* op,
 bool PyHirGvn__candidate(const PyHirCfg* cfg) {
 #if PK_HIR_GVN && !PK_ENABLE_WATCHDOG
     const CodeObject* co=cfg->source;
+    if(cfg->range_guards) return true; /* SSA is built anyway; arithmetic may be pure */
 
     /* A small recent-key filter avoids allocating SSA for ordinary bodies.
      * It is only a profitability hint; missed candidates are harmless. */
@@ -152,7 +160,7 @@ void PyHirGvn__plan(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* pla
     for(int32_t ip=0;ip<co->source_words.length;++ip) {
         const PyHirSsaOp* op=&s->ops[ip];
         if(op->present && op->result_count==1 && !op->effects &&
-           (pure_operator((Opcode)op->opcode) || literal(co,(PyHirSourceHeader){op->opcode,op->arg,-1}))) ++keys;
+           (value_operator(op) || literal(co,(PyHirSourceHeader){op->opcode,op->arg,-1}))) ++keys;
     }
     unsigned cap=16;
     while(cap<2u*keys) cap*=2;
@@ -287,10 +295,14 @@ bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan, const uint8_t* live_
             for(int32_t b=0;b<cfg->block_count && valid;++b) {
                 if(b>=header && b<=latch) continue;
                 const PyHirBlock* block=&cfg->blocks[b];
+                /* A versioned range loop's guard also enters the generic copy,
+                 * which lies after the fast copy: still a single entry. */
+                const bool guard=block->end>block->start &&
+                    PyHirSource__header(co,block->end-1).opcode==OP_GUARD_RANGE_LOOP;
                 for(unsigned j=0;j<block->successor_count;++j) {
                     int32_t t=block->successors[j].block;
                     if(t<header || t>latch) continue;
-                    if(t!=header || b>=header || block->successor_count!=1 || (pre>=0 && pre!=b)) { valid=false; break; }
+                    if(t!=header || b>=header || (block->successor_count!=1 && !guard) || (pre>=0 && pre!=b)) { valid=false; break; }
                     pre=b;
                 }
             }
@@ -302,7 +314,7 @@ bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan, const uint8_t* live_
             /* Insert before an instruction that always emits at its own
              * location. Do not invent a source line at an alias-only op. */
             if(anchor!=OP_JUMP_FORWARD && anchor!=OP_GET_ITER && anchor!=OP_LOOP_CONTINUE &&
-               !(anchor>=OP_BINARY_ADD && anchor<=OP_COMPARE_GE)) continue;
+               anchor!=OP_GUARD_RANGE_LOOP && !(anchor>=OP_BINARY_ADD && anchor<=OP_COMPARE_GE)) continue;
             int32_t candidates[16]; unsigned nc=0;
             for(int32_t b=header;b<=latch && nc<16;++b) {
                 if(!live_blocks[b]) continue;

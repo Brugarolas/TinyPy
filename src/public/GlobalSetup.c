@@ -1,4 +1,5 @@
 #include "tinypy/objects/codeobject.h"
+#include "tinypy/interpreter/regvm.h"
 #include "tinypy/tinypy.h"
 
 #include "tinypy/common/utils.h"
@@ -160,6 +161,8 @@ void py_sys_setargv(int argc, char** argv) {
 void py_sys_settrace(py_TraceFunc func, bool reset) {
     TraceInfo* info = &pk_current_vm->trace_info;
     info->func = func;
+    /* Traced frames must not keep locals virtual (scalar banks). */
+    if(func != NULL) RegVM__force_all_frames(pk_current_vm);
     if(!reset) return;
     if(info->prev_loc.src) {
         PK_DECREF(info->prev_loc.src);

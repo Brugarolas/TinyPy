@@ -32,9 +32,163 @@ static PyHirTruth sccp_identity(PyHirFact a, PyHirFact b, bool invert) {
     return identical != invert ? PY_HIR_TRUTH_TRUE : PY_HIR_TRUTH_FALSE;
 }
 
+static bool sccp_binary_opcode(Opcode op) { return op >= OP_BINARY_ADD && op <= OP_COMPARE_GE; }
+static bool sccp_int(PyHirFact f) { return f.defined && f.exact && f.type == tp_int; }
+/* An int or a float (possibly not knowing which: a numeric local guard). */
+static bool sccp_num(PyHirFact f) {
+    return f.defined && f.types && !(f.types & ~(PY_HIR_T_INT | PY_HIR_T_FLOAT));
+}
+static PyHirFact sccp_number(uint16_t types) {
+    if(types == PY_HIR_T_INT) return exact(tp_int, PY_HIR_TRUTH_UNKNOWN);
+    if(types == PY_HIR_T_FLOAT) return exact(tp_float, PY_HIR_TRUTH_UNKNOWN);
+    return (PyHirFact){.types = types, .defined = 1};
+}
+
+/* fastpath.h's pk_int_floordiv / pk_int_mod (b != 0), for folding. */
+static int64_t sccp_floordiv(int64_t a, int64_t b) {
+    if(b == -1) return (int64_t)(0 - (uint64_t)a);
+    int64_t q = a / b;
+    if(a % b != 0 && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+static int64_t sccp_mod(int64_t a, int64_t b) {
+    if(b == -1) return 0;
+    int64_t r = a % b;
+    if(r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+
+/*
+ * A binary operation the RegVM computes without dispatch (reg_binary and the
+ * specialized/superinstruction forms test these types first): never calls
+ * Python, never raises. Exact ints for every integer operator, divisions only
+ * by a known nonzero int; int/float mixes for + - *, comparisons and true
+ * division. Integers wrap as RegVM's int64 arithmetic does; shifts fold only
+ * for counts in [0, 63]. Bools are a separate type: they dispatch.
+ */
+static bool sccp_numeric(Opcode op, PyHirFact a, PyHirFact b, PyHirFact* out) {
+    const bool known = a.integer_known && b.integer_known;
+    const bool nonzero_int = sccp_int(b) && b.integer_known && b.integer != 0;
+    if(sccp_int(a) && sccp_int(b)) {
+        const uint64_t x = (uint64_t)a.integer, y = (uint64_t)b.integer;
+        const PyHirFact any = exact(tp_int, PY_HIR_TRUTH_UNKNOWN);
+        switch(op) {
+            case OP_BINARY_ADD: *out = known ? integer_fact((int64_t)(x + y)) : any; return true;
+            case OP_BINARY_SUB: *out = known ? integer_fact((int64_t)(x - y)) : any; return true;
+            case OP_BINARY_MUL: *out = known ? integer_fact((int64_t)(x * y)) : any; return true;
+            case OP_BINARY_AND: *out = known ? integer_fact((int64_t)(x & y)) : any; return true;
+            case OP_BINARY_OR: *out = known ? integer_fact((int64_t)(x | y)) : any; return true;
+            case OP_BINARY_XOR: *out = known ? integer_fact((int64_t)(x ^ y)) : any; return true;
+            case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
+                if(known && b.integer >= 0 && b.integer < 64)
+                    *out = integer_fact(op == OP_BINARY_LSHIFT ? (int64_t)(x << y) : a.integer >> b.integer);
+                else *out = any;
+                return true;
+            case OP_BINARY_FLOORDIV: case OP_BINARY_MOD:
+                if(!nonzero_int) return false;
+                *out = a.integer_known ? integer_fact(op == OP_BINARY_MOD ? sccp_mod(a.integer, b.integer)
+                                                                         : sccp_floordiv(a.integer, b.integer)) : any;
+                return true;
+            case OP_BINARY_TRUEDIV:
+                if(!nonzero_int) return false;
+                *out = exact(tp_float, PY_HIR_TRUTH_UNKNOWN);
+                return true;
+            case OP_COMPARE_LT: case OP_COMPARE_LE: case OP_COMPARE_EQ:
+            case OP_COMPARE_NE: case OP_COMPARE_GT: case OP_COMPARE_GE: {
+                PyHirTruth t = PY_HIR_TRUTH_UNKNOWN;
+                if(known) {
+                    const int64_t l = a.integer, r = b.integer;
+                    bool v = op == OP_COMPARE_LT ? l < r : op == OP_COMPARE_LE ? l <= r :
+                             op == OP_COMPARE_EQ ? l == r : op == OP_COMPARE_NE ? l != r :
+                             op == OP_COMPARE_GT ? l > r : l >= r;
+                    t = v ? PY_HIR_TRUTH_TRUE : PY_HIR_TRUTH_FALSE;
+                }
+                *out = exact(tp_bool, t);
+                return true;
+            }
+            default: return false;
+        }
+    }
+    if(sccp_num(a) && sccp_num(b)) {
+        switch(op) {
+            case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
+                /* int op int stays an int; anything with a float is a float. */
+                *out = sccp_number((uint16_t)((a.types & b.types & PY_HIR_T_INT) |
+                                              ((a.types | b.types) & PY_HIR_T_FLOAT)));
+                return true;
+            case OP_BINARY_TRUEDIV:
+                /* Float values are not tracked: only an int divisor is known nonzero. */
+                if(!nonzero_int) return false;
+                *out = exact(tp_float, PY_HIR_TRUTH_UNKNOWN); return true;
+            case OP_COMPARE_LT: case OP_COMPARE_LE: case OP_COMPARE_EQ:
+            case OP_COMPARE_NE: case OP_COMPARE_GT: case OP_COMPARE_GE:
+                *out = exact(tp_bool, PY_HIR_TRUTH_UNKNOWN); return true;
+            default: return false;
+        }
+    }
+    return false;
+}
+
+/* The effects of `op` under the current facts (its structural effects in
+ * op->effects are an upper bound). Only the CALL bit decides whether an
+ * operation may rebind this frame's locals (an exec reached from here). */
+static uint16_t sccp_effects(const PyHirSsa* s, const PyHirSsaOp* op, const uint8_t* pure) {
+    const PyHirValueId* ids = op->operand_count ? s->operands + op->operand_base : NULL;
+    const Opcode code = (Opcode)op->opcode;
+    if(pure && pure[op - s->ops]) return code == OP_STORE_SUBSCR ? PY_HIR_EFFECT_WRITE_HEAP : 0;
+    if(sccp_binary_opcode(code) && op->operand_count == 2) {
+        PyHirFact ignored;
+        if(sccp_numeric(code, PyHirSsa__fact(s, ids[0]), PyHirSsa__fact(s, ids[1]), &ignored)) return 0;
+        return op->effects;
+    }
+    switch(code) {
+        case OP_FOR_ITER: {
+            /* range_iterator__iternext: C, no dispatch, no exception. */
+            PyHirFact it = PyHirSsa__fact(s, ids[0]);
+            if(it.defined && it.exact && it.type == tp_range_iterator) return PY_HIR_EFFECT_CONTROL;
+            break;
+        }
+        case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE:
+        case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP:
+            if(fast_truth(PyHirSsa__fact(s, ids[0]))) return PY_HIR_EFFECT_CONTROL;
+            break;
+        case OP_UNARY_NOT:
+            if(fast_truth(PyHirSsa__fact(s, ids[0]))) return 0;
+            break;
+        case OP_UNARY_INVERT: {
+            PyHirFact a = PyHirSsa__fact(s, ids[0]);
+            if(a.exact && a.type == tp_int) return 0;
+            break;
+        }
+        case OP_STORE_GLOBAL:
+            /* A module's NameDict or a plain dict with a str key: never runs
+             * Python code (Frame__setglobal). */
+            return PY_HIR_EFFECT_WRITE_HEAP | PY_HIR_EFFECT_ALLOCATE;
+        case OP_LOAD_GLOBAL: case OP_LOAD_NONLOCAL:
+            /* The same lookups (Frame__getglobal, then builtins; or a closure
+             * cell): no Python code, at most a NameError. */
+            return PY_HIR_EFFECT_READ_HEAP | PY_HIR_EFFECT_RAISE;
+        default: break;
+    }
+    return op->effects;
+}
+
 static PyHirFact sccp_evaluate(const PyHirSsa* s, const PyHirSsaOp* op, Bytecode bc) {
     const PyHirValueId* ids = op->operand_count ? s->operands + op->operand_base : NULL;
+    if(sccp_binary_opcode((Opcode)bc.op) && op->operand_count == 2) {
+        PyHirFact a = PyHirSsa__fact(s, ids[0]), b = PyHirSsa__fact(s, ids[1]), f;
+        /* Stay optimistic until both operands are known (or known dynamic). */
+        if(!a.defined || !b.defined) return (PyHirFact){0};
+        if(sccp_numeric((Opcode)bc.op, a, b, &f)) return f;
+    }
     switch(bc.op) {
+        case OP_GUARD_RANGE_LOOP: return exact(tp_range_iterator, PY_HIR_TRUTH_UNKNOWN);
+        case OP_FOR_ITER: {
+            PyHirFact it = PyHirSsa__fact(s, ids[0]);
+            if(!it.defined) return (PyHirFact){0};
+            if(it.exact && it.type == tp_range_iterator) return exact(tp_int, PY_HIR_TRUTH_UNKNOWN);
+            break;
+        }
         case OP_UNARY_NOT: {
             PyHirFact a = PyHirSsa__fact(s, ids[0]);
             if(!a.defined) return (PyHirFact){0};
@@ -62,6 +216,255 @@ static PyHirFact sccp_evaluate(const PyHirSsa* s, const PyHirSsaOp* op, Bytecode
     return f;
 }
 
+/*
+ * Facts of fast locals, per block entry. A LOAD_FAST reads the fact of the
+ * value its slot holds, which an exact analysis can know: only exec/eval
+ * called with one argument while this frame is on top rebinds its fast
+ * locals (pk_push_special_locals). That needs an operation that may call
+ * (CALL effect under the current facts) or, through an embedder's trace
+ * callback, a line event: RegVM only raises those for a frame in its slow
+ * mode, which is sticky for the invocation and (in builds without the JIT,
+ * the only ones that version loops) is entered only at frame entry or after
+ * a call (CALL, CALL_VARGS, FOR_UNPACK). OP_GUARD_RANGE_LOOP passes only while
+ * the frame has never been slow, so after it no trace event can have reached
+ * this frame, and none can until the next call. Elsewhere every line
+ * boundary may be a trace event that clobbers all locals. GC callbacks
+ * (backedges, calls) get two arguments and cannot rebind them.
+ *
+ * The guard's proof is retroactive (the frame was never slow in this
+ * invocation), so each state has three parts: the facts with line-event
+ * clobbers (read by LOAD_FAST), the facts with call clobbers only, which
+ * become the first part on the guard's fallthrough, and the facts no call
+ * clobbers. The last become the other two on a resume guard's fallthrough
+ * (OP_GUARD_RESUME after calls in a fast copy): passing it proves that since
+ * the range guard nothing inspected the frame (RegVM__force_frame sets X),
+ * so no exec rebound a local and no tracing or replaced builtin appeared.
+ *
+ * Only versioned range loops make this worthwhile (lines rarely stay the
+ * same otherwise), so the analysis runs only in their functions.
+ */
+#define SCCP_AGG_MAX 4
+#define SCCP_AGG_WORDS 9 /* header + PY_HIR_EA_MAX_WIDTH components */
+enum { SCCP_AGG_TUPLE = 1, SCCP_AGG_LIST = 2 };
+
+typedef struct SccpLocals {
+    unsigned count;          /* tracked slots: all of nlocals */
+    unsigned width;          /* 3 * count: [effective][call clobbers only][no call clobbers] */
+    uint32_t* meta;          /* [block][width] packed like fact_meta; 0 = bottom */
+    int64_t* ints;           /* [block][width] integer payloads, NULL if impossible */
+    uint8_t* trace;          /* [block] the frame may be in slow (traced) mode */
+    uint8_t* seen;           /* [block] entry state initialized */
+    uint32_t cur_meta[192];
+    int64_t cur_ints[192];
+    uint8_t cur_trace;
+    /* Locals holding a tuple or list built in this function, while the
+     * frame is clean (cur_trace == 0: after the range guard, which also
+     * checked that list/tuple subscripts are the builtin ones, and no call
+     * since). Each record is SCCP_AGG_WORDS words: kind | width << 8, then
+     * the packed facts of its components (no integer payloads). A list that
+     * may be aliased (any other use of its local) loses its record. Three
+     * copies, like the facts: current, with call clobbers only, and with no
+     * call clobbers. */
+    unsigned agg_count;
+    unsigned agg_words;      /* 3 * agg_count * SCCP_AGG_WORDS */
+    int8_t agg_of[64];       /* slot -> record, -1 if untracked */
+    uint32_t* agg;           /* [block][agg_words] */
+    uint32_t cur_agg[3 * SCCP_AGG_MAX * SCCP_AGG_WORDS];
+    uint8_t* pure;           /* [ip] a subscript proven to be a builtin projection */
+} SccpLocals;
+
+static PyHirFact sccp_unpack(uint32_t m, int64_t value) {
+    int32_t type = (int32_t)(m & UINT32_C(0xffff));
+    if(type > INT16_MAX) type -= 65536;
+    return (PyHirFact){
+        .integer = (m & PY_HIR_FACT_INTEGER) ? value : 0,
+        .type = (py_Type)type,
+        .types = (uint16_t)((m >> 16) & PY_HIR_FACT_TYPE_MASK),
+        .exact = (uint8_t)((m >> 27) & 1u),
+        .truth = (uint8_t)((m >> 28) & 3u),
+        .defined = (uint8_t)((m >> 30) & 1u),
+        .integer_known = (uint8_t)((m >> 31) & 1u),
+    };
+}
+static uint32_t sccp_pack(PyHirFact f) {
+    return (uint16_t)f.type | ((uint32_t)f.types << 16) | ((uint32_t)f.exact << 27) |
+           ((uint32_t)f.truth << 28) | ((uint32_t)f.defined << 30) | ((uint32_t)f.integer_known << 31);
+}
+/* Clobber every slot: the effective part only (a line event) or the first
+ * two (a call), facts and aggregate records alike. */
+static void sccp_locals_top(SccpLocals* l, bool call) {
+    const unsigned n = call ? 2u * l->count : l->count;
+    for(unsigned i = 0; i < n; ++i) l->cur_meta[i] = PY_HIR_FACT_DEFINED;
+    for(unsigned a = 0; a < (call ? 2u : 1u) * l->agg_count; ++a) l->cur_agg[a * SCCP_AGG_WORDS] = 0;
+}
+static void sccp_locals_store(SccpLocals* l, unsigned slot, PyHirFact f) {
+    if(!l->ints) f.integer_known = 0, f.integer = 0;
+    const uint32_t m = f.defined ? sccp_pack(f) : 0;
+    for(unsigned part = 0; part < 3; ++part) {
+        l->cur_meta[part * l->count + slot] = m;
+        if(l->ints) l->cur_ints[part * l->count + slot] = f.integer;
+    }
+}
+/* Aggregate record a in copy `part` (0 current, 1 call clobbers only, 2 none). */
+static uint32_t* sccp_agg_part(SccpLocals* l, unsigned part, unsigned a) {
+    return l->cur_agg + (part * l->agg_count + a) * SCCP_AGG_WORDS;
+}
+static uint32_t* sccp_agg(SccpLocals* l, unsigned a) { return sccp_agg_part(l, 0, a); }
+/* After changing record a in the current copy (clean code): the same in all. */
+static void sccp_agg_publish(SccpLocals* l, unsigned a) {
+    for(unsigned part = 1; part < 3; ++part)
+        memcpy(sccp_agg_part(l, part, a), sccp_agg(l, a), SCCP_AGG_WORDS * sizeof(uint32_t));
+}
+/* Forget record a in every copy. */
+static void sccp_agg_forget(SccpLocals* l, unsigned a) {
+    for(unsigned part = 0; part < 3; ++part) sccp_agg_part(l, part, a)[0] = 0;
+}
+static void sccp_agg_copy(SccpLocals* l, unsigned to, unsigned from) {
+    if(l->agg_count) memcpy(sccp_agg_part(l, to, 0), sccp_agg_part(l, from, 0), l->agg_count * SCCP_AGG_WORDS * sizeof(uint32_t));
+}
+/* Copy one part of the facts over another (n slots, with integer payloads). */
+static void sccp_locals_copy(SccpLocals* l, unsigned to, unsigned from) {
+    memcpy(l->cur_meta + to * l->count, l->cur_meta + from * l->count, l->count * sizeof(uint32_t));
+    if(l->ints) memcpy(l->cur_ints + to * l->count, l->cur_ints + from * l->count, l->count * sizeof(int64_t));
+}
+/* Join the current state into block `dst`'s entry; true if it changed. */
+static bool sccp_locals_join(SccpLocals* l, int32_t dst, uint8_t trace) {
+    uint32_t* meta = l->meta + (size_t)dst * l->width;
+    int64_t* ints = l->ints ? l->ints + (size_t)dst * l->width : NULL;
+    uint32_t* agg = l->agg ? l->agg + (size_t)dst * l->agg_words : NULL;
+    if(!l->seen[dst]) {
+        l->seen[dst] = 1;
+        l->trace[dst] = trace;
+        memcpy(meta, l->cur_meta, l->width * sizeof(*meta));
+        if(ints) memcpy(ints, l->cur_ints, l->width * sizeof(*ints));
+        if(agg) memcpy(agg, l->cur_agg, l->agg_words * sizeof(*agg));
+        return true;
+    }
+    bool changed = false;
+    if(trace && !l->trace[dst]) { l->trace[dst] = 1; changed = true; }
+    for(unsigned a = 0; agg && a < 3u * l->agg_count; ++a) {
+        uint32_t* d = agg + a * SCCP_AGG_WORDS;
+        const uint32_t* in = l->cur_agg + a * SCCP_AGG_WORDS;
+        if(!d[0]) continue;
+        if(in[0] != d[0]) { d[0] = 0; changed = true; continue; }
+        for(unsigned i = 1; i <= (d[0] >> 8); ++i) {
+            if(!(in[i] & PY_HIR_FACT_DEFINED)) continue;
+            if(!(d[i] & PY_HIR_FACT_DEFINED)) { d[i] = in[i]; changed = true; continue; }
+            const uint32_t j = sccp_pack(join(sccp_unpack(d[i], 0), sccp_unpack(in[i], 0)));
+            if(j != d[i]) { d[i] = j; changed = true; }
+        }
+    }
+    for(unsigned i = 0; i < l->width; ++i) {
+        const uint32_t in = l->cur_meta[i];
+        if(!(in & PY_HIR_FACT_DEFINED)) continue; /* bottom adds nothing */
+        const int64_t in_int = ints ? l->cur_ints[i] : 0;
+        if(!(meta[i] & PY_HIR_FACT_DEFINED)) {
+            meta[i] = in;
+            if(ints) ints[i] = in_int;
+            changed = true;
+            continue;
+        }
+        PyHirFact a = sccp_unpack(meta[i], ints ? ints[i] : 0);
+        PyHirFact j = join(a, sccp_unpack(in, in_int));
+        if(equal_fact(a, j)) continue;
+        meta[i] = sccp_pack(j);
+        if(ints) ints[i] = j.integer;
+        changed = true;
+    }
+    return changed;
+}
+
+/* `LOAD_FAST p; <int constant>; LOAD_SUBSCR` (or STORE_SUBSCR, whose
+ * container and index are its second and third operands) at `ip`: the
+ * tracked record of p and the normalized index, or NULL. */
+static uint32_t* sccp_agg_site(SccpLocals* l, const PyHirSsa* s, int32_t start, int32_t ip, unsigned* index) {
+    if(ip < start + 2 || l->cur_trace || !l->agg_count) return NULL;
+    const PyHirSsaOp* op = &s->ops[ip];
+    const PyHirSsaOp* load = &s->ops[ip - 2];
+    const PyHirSsaOp* key = &s->ops[ip - 1];
+    const unsigned base = op->opcode == OP_STORE_SUBSCR ? 1u : 0u;
+    if((op->opcode != OP_LOAD_SUBSCR && op->opcode != OP_STORE_SUBSCR) || op->operand_count != base + 2u ||
+       load->opcode != OP_LOAD_FAST || load->result_count != 1 || load->arg >= 64 ||
+       key->result_count != 1 || s->operands[op->operand_base + base] != load->result_base ||
+       s->operands[op->operand_base + base + 1u] != key->result_base) return NULL;
+    const int a = l->agg_of[load->arg];
+    if(a < 0) return NULL;
+    uint32_t* rec = l->cur_agg + (unsigned)a * SCCP_AGG_WORDS;
+    const unsigned kind = rec[0] & 255u, width = rec[0] >> 8;
+    if(!kind || (op->opcode == OP_STORE_SUBSCR && kind != SCCP_AGG_LIST)) return NULL;
+    const PyHirFact k = PyHirSsa__fact(s, key->result_base);
+    if(!k.exact || k.type != tp_int || !k.integer_known) return NULL;
+    int64_t i = k.integer;
+    if(i < 0) i += (int64_t)width;
+    if(i < 0 || i >= (int64_t)width) return NULL;
+    *index = (unsigned)i;
+    return rec;
+}
+
+/* A LOAD_FAST at `ip` whose only use is the container of the subscript two
+ * operations later: it does not alias the object. */
+static bool sccp_agg_projection_load(const PyHirSsa* s, int32_t ip, int32_t end) {
+    if(ip + 2 >= end) return false;
+    const PyHirSsaOp* op = &s->ops[ip + 2];
+    const unsigned base = op->opcode == OP_STORE_SUBSCR ? 1u : 0u;
+    return (op->opcode == OP_LOAD_SUBSCR || op->opcode == OP_STORE_SUBSCR) && op->operand_count == base + 2u &&
+           s->ops[ip + 1].result_count == 1 && s->operands[op->operand_base + base] == s->ops[ip].result_base &&
+           s->operands[op->operand_base + base + 1u] == s->ops[ip + 1].result_base;
+}
+
+/* Join along an edge after a guard: a numeric local guard's fallthrough knows
+ * its local is a number, a tuple local guard's (slot | width << 8) that it is
+ * an exact tuple of numbers; the range guard's resets X (the third part
+ * restarts from the second); a resume guard's restores the third part. */
+enum { SCCP_EDGE_PLAIN, SCCP_EDGE_NUMERIC, SCCP_EDGE_TUPLE, SCCP_EDGE_RANGE, SCCP_EDGE_RESUME };
+static bool sccp_locals_edge(SccpLocals* l, int32_t dst, int kind, unsigned slot) {
+    if(kind == SCCP_EDGE_PLAIN) return sccp_locals_join(l, dst, l->cur_trace);
+    uint32_t meta[192], agg[3 * SCCP_AGG_MAX * SCCP_AGG_WORDS];
+    int64_t ints[192];
+    memcpy(meta, l->cur_meta, l->width * sizeof(uint32_t));
+    if(l->ints) memcpy(ints, l->cur_ints, l->width * sizeof(int64_t));
+    memcpy(agg, l->cur_agg, l->agg_words * sizeof(uint32_t));
+    uint8_t trace = 0;
+    if(kind == SCCP_EDGE_NUMERIC) {
+        const uint32_t number = sccp_pack(sccp_number(PY_HIR_T_INT | PY_HIR_T_FLOAT));
+        for(unsigned part = 0; part < 3; ++part) l->cur_meta[part * l->count + slot] = number;
+        trace = l->cur_trace;
+    } else if(kind == SCCP_EDGE_TUPLE) {
+        /* An exact tuple of `width` numbers (int or float) in `slot`. */
+        const unsigned width = slot >> 8;
+        slot &= 255u;
+        const uint32_t tuple = sccp_pack(exact(tp_tuple, PY_HIR_TRUTH_TRUE));
+        const uint32_t number = sccp_pack(sccp_number(PY_HIR_T_INT | PY_HIR_T_FLOAT));
+        for(unsigned part = 0; part < 3; ++part) {
+            l->cur_meta[part * l->count + slot] = tuple;
+            if(l->ints) l->cur_ints[part * l->count + slot] = 0;
+        }
+        const int a = slot < 64 ? l->agg_of[slot] : -1;
+        if(a >= 0 && width >= 1 && width <= PY_HIR_EA_MAX_WIDTH) {
+            uint32_t* rec = sccp_agg(l, (unsigned)a);
+            rec[0] = SCCP_AGG_TUPLE | (width << 8);
+            for(unsigned i = 1; i <= width; ++i) rec[i] = number;
+            sccp_agg_publish(l, (unsigned)a);
+        }
+        trace = l->cur_trace;
+    } else if(kind == SCCP_EDGE_RANGE) {
+        sccp_locals_copy(l, 0, 1);
+        sccp_locals_copy(l, 2, 1);
+        sccp_agg_copy(l, 0, 1);
+        sccp_agg_copy(l, 2, 1);
+    } else {
+        sccp_locals_copy(l, 0, 2);
+        sccp_locals_copy(l, 1, 2);
+        sccp_agg_copy(l, 0, 2);
+        sccp_agg_copy(l, 1, 2);
+    }
+    const bool changed = sccp_locals_join(l, dst, trace);
+    memcpy(l->cur_meta, meta, l->width * sizeof(uint32_t));
+    if(l->ints) memcpy(l->cur_ints, ints, l->width * sizeof(int64_t));
+    memcpy(l->cur_agg, agg, l->agg_words * sizeof(uint32_t));
+    return changed;
+}
+
 static void sccp_enqueue(int32_t id, int32_t* work, uint8_t* queued, int32_t* count) {
     if(!queued[id]) {
         queued[id] = 1;
@@ -69,7 +472,7 @@ static void sccp_enqueue(int32_t id, int32_t* work, uint8_t* queued, int32_t* co
     }
 }
 
-static bool sccp(PyHirSsa* s, FrontendArena* arena) {
+static bool sccp(PyHirSsa* s, FrontendArena* arena, FrontendArena* keep) {
     const PyHirCfg* cfg = s->cfg;
 
     size_t nb = (size_t)cfg->block_count;
@@ -127,11 +530,49 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena) {
             }
         }
     }
+    const CodeObject* co = cfg->source;
+    SccpLocals inline_locals;
+    SccpLocals* locals = NULL;
+    if(cfg->range_guards && !s->opaque_control && co->nlocals > 0 && co->nlocals <= 64) {
+        locals = &inline_locals;
+        locals->count = (unsigned)co->nlocals;
+        locals->width = 3u * locals->count;
+        locals->meta = FrontendArena__calloc(arena, nb * locals->width, sizeof(*locals->meta));
+        locals->ints = s->fact_integers ? FrontendArena__calloc(arena, nb * locals->width, sizeof(*locals->ints)) : NULL;
+        locals->trace = FrontendArena__calloc(arena, nb, 1);
+        locals->seen = FrontendArena__calloc(arena, nb, 1);
+        if(!locals->meta || (s->fact_integers && !locals->ints) || !locals->trace || !locals->seen) return false;
+        /* Aggregate records for the locals some `BUILD_TUPLE/BUILD_LIST n;
+         * STORE_FAST` assigns (n <= PY_HIR_EA_MAX_WIDTH), at most SCCP_AGG_MAX. */
+        locals->agg_count = 0;
+        locals->agg = NULL;
+        locals->pure = NULL;
+        memset(locals->agg_of, -1, sizeof(locals->agg_of));
+        for(int32_t ip = 1; ip < co->source_words.length && locals->agg_count < SCCP_AGG_MAX; ++ip) {
+            const PyHirSsaOp* st = &s->ops[ip];
+            const PyHirSsaOp* build = &s->ops[ip - 1];
+            if(!st->present || !build->present || st->opcode != OP_STORE_FAST || st->arg >= locals->count ||
+               (build->opcode != OP_BUILD_TUPLE && build->opcode != OP_BUILD_LIST) ||
+               !build->arg || build->arg > PY_HIR_EA_MAX_WIDTH || locals->agg_of[st->arg] >= 0) continue;
+            locals->agg_of[st->arg] = (int8_t)locals->agg_count++;
+        }
+        locals->agg_words = 3u * locals->agg_count * SCCP_AGG_WORDS;
+        if(locals->agg_count) {
+            locals->agg = FrontendArena__calloc(arena, nb * locals->agg_words, sizeof(*locals->agg));
+            locals->pure = FrontendArena__calloc(arena, (size_t)co->source_words.length, 1);
+            if(!locals->agg || !locals->pure) return false;
+        }
+        /* Entry: parameters and unbound slots are unknown; the caller may trace. */
+        sccp_locals_top(locals, true);
+        memset(locals->cur_ints, 0, sizeof(locals->cur_ints));
+        sccp_locals_join(locals, 0, 1);
+    }
     active[0] = 1;
     sccp_enqueue(0, work, queued, &count);
     /* Charge visits by block size plus edge arguments. On exhaustion use
      * the previous conservative solver, not a partially converged result. */
     uint64_t budget = 32u*((uint64_t)cfg->source->source_words.length + s->operand_count + nb + 1u);
+    if(locals) budget += 32u*(uint64_t)nb*locals->width;
     while(count) {
         int32_t id = work[--count];
         queued[id] = 0;
@@ -139,10 +580,54 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena) {
         const PyHirSsaBlock* sb = &s->blocks[id];
         uint64_t cost = (uint64_t)(b->end-b->start)+1u;
         for(unsigned e=0; e<b->successor_count; ++e) cost += sb->edges[e].argument_count;
+        if(locals) cost += locals->width;
         if(cost > budget) return false;
         budget -= cost;
+        if(locals) {
+            memcpy(locals->cur_meta, locals->meta + (size_t)id * locals->width, locals->width * sizeof(uint32_t));
+            if(locals->ints) memcpy(locals->cur_ints, locals->ints + (size_t)id * locals->width, locals->width * sizeof(int64_t));
+            if(locals->agg)
+                memcpy(locals->cur_agg, locals->agg + (size_t)id * locals->agg_words,
+                       locals->agg_words * sizeof(uint32_t));
+            locals->cur_trace = locals->trace[id];
+        }
         for(int32_t ip=b->start; ip<b->end; ++ip) {
             PyHirSsaOp* op = &s->ops[ip];
+            if(locals) {
+                /* A line event in a frame that may be traced clobbers every local. */
+                if(locals->cur_trace && (ip == b->start || !PyHirSource__same_location(co, ip-1, ip)))
+                    sccp_locals_top(locals, false);
+                if(op->opcode == OP_LOAD_FAST && op->arg < locals->count && op->result_count == 1) {
+                    PyHirFact f = sccp_unpack(locals->cur_meta[op->arg], locals->ints ? locals->cur_ints[op->arg] : 0);
+                    if(f.defined) sccp_update(s, op->result_base, f);
+                    /* Any use of a list other than a projection may alias it. */
+                    const int a = locals->agg_of[op->arg];
+                    if(a >= 0 && !sccp_agg_projection_load(s, ip, b->end))
+                        for(unsigned part = 0; part < 3; ++part) {
+                            uint32_t* rec = sccp_agg_part(locals, part, (unsigned)a);
+                            if((rec[0] & 255u) == SCCP_AGG_LIST) rec[0] = 0;
+                        }
+                    continue; /* reads change no slot and never call */
+                }
+                if(locals->pure && (op->opcode == OP_LOAD_SUBSCR || op->opcode == OP_STORE_SUBSCR)) {
+                    unsigned index;
+                    uint32_t* rec = sccp_agg_site(locals, s, b->start, ip, &index);
+                    locals->pure[ip] = rec != NULL;
+                    if(rec && op->opcode == OP_LOAD_SUBSCR) {
+                        sccp_update(s, op->result_base, sccp_unpack(rec[1 + index], 0));
+                        continue;
+                    }
+                    if(rec) {
+                        PyHirFact v = PyHirSsa__fact(s, s->operands[op->operand_base]);
+                        v.integer_known = 0;
+                        v.integer = 0;
+                        rec[1 + index] = v.defined ? sccp_pack(v) : 0;
+                        /* Clean here: every copy holds the same record. */
+                        sccp_agg_publish(locals, (unsigned)(rec - locals->cur_agg) / SCCP_AGG_WORDS);
+                        continue;
+                    }
+                }
+            }
             if(op->result_count == 1) {
                 sccp_update(s, op->result_base, sccp_evaluate(s, op, (Bytecode){op->opcode,op->arg}));
             } else {
@@ -150,6 +635,41 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena) {
                  * dynamic until their own semantic transfer is implemented. */
                 for(unsigned j=0; j<op->result_count; ++j)
                     sccp_update(s, op->result_base+j, (PyHirFact){.defined=1});
+            }
+            if(locals) {
+                if(op->opcode == OP_STORE_FAST && op->arg < locals->count && op->operand_count == 1) {
+                    sccp_locals_store(locals, op->arg, PyHirSsa__fact(s, s->operands[op->operand_base]));
+                    const int a = locals->agg_of[op->arg];
+                    if(a >= 0) {
+                        /* A fresh tuple or list keeps its components' facts. */
+                        uint32_t* rec = locals->cur_agg + (unsigned)a * SCCP_AGG_WORDS;
+                        const PyHirSsaOp* build = ip > b->start ? &s->ops[ip - 1] : NULL;
+                        rec[0] = 0;
+                        if(!locals->cur_trace && build &&
+                           (build->opcode == OP_BUILD_TUPLE || build->opcode == OP_BUILD_LIST) &&
+                           build->arg >= 1 && build->arg <= PY_HIR_EA_MAX_WIDTH && build->operand_count == build->arg &&
+                           build->result_count == 1 && s->operands[op->operand_base] == build->result_base) {
+                            for(unsigned i = 0; i < build->arg; ++i) {
+                                PyHirFact c = PyHirSsa__fact(s, s->operands[build->operand_base + i]);
+                                c.integer_known = 0;
+                                c.integer = 0;
+                                rec[1 + i] = c.defined ? sccp_pack(c) : 0;
+                            }
+                            rec[0] = (build->opcode == OP_BUILD_TUPLE ? SCCP_AGG_TUPLE : SCCP_AGG_LIST) |
+                                     ((uint32_t)build->arg << 8);
+                        }
+                        sccp_agg_publish(locals, (unsigned)a);
+                    }
+                } else if(op->opcode == OP_DELETE_FAST && op->arg < locals->count) {
+                    for(unsigned part = 0; part < 3; ++part)
+                        locals->cur_meta[part * locals->count + op->arg] = PY_HIR_FACT_DEFINED;
+                    if(op->arg < 64 && locals->agg_of[op->arg] >= 0)
+                        sccp_agg_forget(locals, (unsigned)locals->agg_of[op->arg]);
+                }
+                if(sccp_effects(s, op, locals->pure) & PY_HIR_EFFECT_CALL) {
+                    sccp_locals_top(locals, true);
+                    locals->cur_trace = 1; /* the callee may have started tracing */
+                }
             }
         }
         PyHirTruth truth = PY_HIR_TRUTH_UNKNOWN;
@@ -170,6 +690,23 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena) {
             if(conditional && truth && take != (edge.kind == PY_HIR_EDGE_BRANCH)) continue;
             bool changed = !active[edge.block];
             active[edge.block] = 1;
+            if(locals) {
+                /* Passing the range guard proves the frame never ran slow in
+                 * this invocation: no line event reached it, only calls clobbered. */
+                const Opcode last = b->start < b->end ? (Opcode)s->ops[b->end-1].opcode : OP_NO_OP;
+                const bool fall = edge.kind == PY_HIR_EDGE_FALLTHROUGH;
+                int kind = SCCP_EDGE_PLAIN;
+                unsigned slot = 0;
+                if(fall && last == OP_GUARD_NUMERIC_LOCAL && s->ops[b->end-1].arg < locals->count) {
+                    kind = SCCP_EDGE_NUMERIC;
+                    slot = s->ops[b->end-1].arg;
+                } else if(fall && last == OP_GUARD_TUPLE_LOCAL && (s->ops[b->end-1].arg & 255u) < locals->count) {
+                    kind = SCCP_EDGE_TUPLE;
+                    slot = (s->ops[b->end-1].arg & 255u) | ((((unsigned)s->ops[b->end-1].arg >> 8) + 1u) << 8);
+                } else if(fall && last == OP_GUARD_RANGE_LOOP) kind = SCCP_EDGE_RANGE;
+                else if(fall && last == OP_GUARD_RESUME) kind = SCCP_EDGE_RESUME;
+                changed |= sccp_locals_edge(locals, edge.block, kind, slot);
+            }
             PyHirValueId base = s->blocks[edge.block].parameter_base;
             const PyHirSsaEdge* se = &sb->edges[e];
             for(unsigned j=0; j<se->argument_count; ++j) {
@@ -209,7 +746,21 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena) {
             } else if(op->opcode == OP_UNARY_INVERT) {
                 PyHirFact f = PyHirSsa__fact(s, s->operands[op->operand_base]);
                 if(f.exact && f.type == tp_int) op->effects = 0;
+            } else if(sccp_binary_opcode((Opcode)op->opcode) || op->opcode == OP_FOR_ITER) {
+                op->effects = sccp_effects(s, op, NULL);
+            } else if(locals && locals->pure && locals->pure[ip]) {
+                /* A builtin projection of a tracked tuple or list (dispatch-free,
+                 * in range): no call, no exception. */
+                op->effects = sccp_effects(s, op, locals->pure);
             }
+        }
+    }
+    if(locals) {
+        /* Published for escape analysis (hir_ea.c): where the frame is clean. */
+        uint8_t* traced = FrontendArena__alloc(keep, nb);
+        if(traced) {
+            for(size_t b = 0; b < nb; ++b) traced[b] = !locals->seen[b] || locals->trace[b];
+            s->traced = traced;
         }
     }
     return true;

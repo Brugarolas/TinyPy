@@ -3,7 +3,9 @@
 #include "tinypy/common/vector.h"
 #include "tinypy/compiler/lexer.h"
 #include "tinypy/objects/sourcedata.h"
+#include <assert.h>
 #include <ctype.h>
+#include <string.h>
 
 #define is_raw_string_used(t) ((t) == TK_ID)
 
@@ -199,6 +201,66 @@ static Error* LexerError(Lexer* self, const char* fmt, ...) {
     return err;
 }
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+/*
+ * Keyword lookup without string comparisons (the binary search over
+ * TokenSymbols called strlen and strncmp on every probe: a fifth of the
+ * whole compilation time). Every keyword has at most eight bytes: a name of
+ * two to eight bytes, read as a little-endian integer, is hashed into this
+ * 64-slot linear-probing table, generated from the sorted keyword list in
+ * TokenSymbols (debug builds check it: lexer_keyword_table_ok).
+ */
+#define LEXER_KEYWORD_HASH(key) ((unsigned)(((key) * UINT64_C(0x9E3779B97F4A7C15)) >> 58))
+static const uint64_t lexer_keyword_keys[64] = {
+    UINT64_C(0x000000686374616d), UINT64_C(0x0000000000000000), UINT64_C(0x00000000006c6564), UINT64_C(0x0000000000000000),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000747065637865),
+    UINT64_C(0x0000000000000000), UINT64_C(0x00796c6c616e6966), UINT64_C(0x0000747265737361), UINT64_C(0x00000065736c6146),
+    UINT64_C(0x0000000000666564), UINT64_C(0x0000000000746f6e), UINT64_C(0x0000007373616c63), UINT64_C(0x0000000073736170),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000726f66),
+    UINT64_C(0x000000000000726f), UINT64_C(0x0000000000646e61), UINT64_C(0x000000636e797361), UINT64_C(0x0000000000000000),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000065757254),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x000000656c696877),
+    UINT64_C(0x000000006d6f7266), UINT64_C(0x00006c61626f6c67), UINT64_C(0x000000646c656979), UINT64_C(0x00006164626d616c),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000007469617761),
+    UINT64_C(0x000074726f706d69), UINT64_C(0x0000000000000000), UINT64_C(0x0000000066696c65), UINT64_C(0x0000000000000000),
+    UINT64_C(0x0000000065736c65), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000006e69), UINT64_C(0x00000000656e6f4e),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000006b61657262), UINT64_C(0x65756e69746e6f63),
+    UINT64_C(0x0000000000007369), UINT64_C(0x0000000068746977), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000007361),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000797274),
+    UINT64_C(0x0000006573696172), UINT64_C(0x00006e7275746572), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000006669),
+};
+/* Keyword index + 1 (TokenIndex TK_FALSE + index), 0 for an empty slot. */
+static const uint8_t lexer_keyword_slots[64] = {
+    26, 0, 13, 0, 0, 0, 0, 16, 0, 17, 6, 1, 12, 27, 10, 29,
+    0, 0, 0, 18, 28, 4, 7, 0, 0, 0, 0, 3, 0, 0, 0, 33,
+    19, 20, 35, 25, 0, 0, 0, 8, 22, 0, 14, 0, 15, 0, 23, 2,
+    0, 0, 9, 11, 24, 34, 0, 5, 0, 0, 0, 32, 30, 31, 0, 21,
+};
+
+static TokenIndex lexer_keyword(const char* name, int length) {
+    if(length < 2 || length > 8) return TK_ID;
+    uint64_t key = 0;
+    memcpy(&key, name, (size_t)length);
+    for(unsigned slot = LEXER_KEYWORD_HASH(key); lexer_keyword_slots[slot]; slot = (slot + 1) & 63u) {
+        if(lexer_keyword_keys[slot] == key) return (TokenIndex)(TK_FALSE + lexer_keyword_slots[slot] - 1);
+    }
+    return TK_ID;
+}
+
+#ifndef NDEBUG
+static bool lexer_keyword_table_ok(void) {
+    int count = 0;
+    for(unsigned slot = 0; slot < 64; slot++) count += lexer_keyword_slots[slot] != 0;
+    if(count != TK__COUNT__ - TK_FALSE) return false;
+    for(int k = TK_FALSE; k < TK__COUNT__; k++) {
+        const char* word = TokenSymbols[k];
+        if(lexer_keyword(word, (int)strlen(word)) != (TokenIndex)k) return false;
+    }
+    return true;
+}
+#endif
+#endif
+
 static Error* eat_name(Lexer* self) {
     self->curr_char--;
     while(true) {
@@ -223,8 +285,17 @@ static Error* eat_name(Lexer* self) {
 
     int length = (int)(self->curr_char - self->token_start);
     if(length == 0) return LexerError(self, "@id contains invalid char");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#ifndef NDEBUG
+    static int keyword_table_checked; /* debug builds only: a racy recheck is harmless */
+    if(!keyword_table_checked) {
+        assert(lexer_keyword_table_ok());
+        keyword_table_checked = 1;
+    }
+#endif
+    add_token(self, lexer_keyword(self->token_start, length));
+#else
     c11_sv name = {self->token_start, length};
-
     const char** KW_BEGIN = TokenSymbols + TK_FALSE;
     int KW_COUNT = TK__COUNT__ - TK_FALSE;
 #define less(a, b) (c11_sv__cmp2(b, a) > 0)
@@ -237,6 +308,7 @@ static Error* eat_name(Lexer* self) {
     } else {
         add_token(self, TK_ID);
     }
+#endif
     return NULL;
 }
 

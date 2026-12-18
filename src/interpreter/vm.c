@@ -84,6 +84,7 @@ static int BinTree__cmp_cstr(void* lhs, void* rhs) {
 
 void VM__ctor(VM* self) {
     self->top_frame = NULL;
+    self->reg_versioned = self->reg_versioned_ready = false;
 
     const static BinTreeConfig modules_config = {
         .f_cmp = BinTree__cmp_cstr,
@@ -307,6 +308,9 @@ void VM__ctor(VM* self) {
 
     self->main = py_newmodule("__main__");
     Memo__init_vm(self);
+    /* Builtin types are complete: from now on their namespace changes refresh it. */
+    self->reg_versioned_ready = true;
+    RegVM__refresh_versioned(self, 0);
 
 #if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
     TinyJit__attach(self);

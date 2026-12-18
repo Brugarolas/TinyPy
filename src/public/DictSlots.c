@@ -1,6 +1,7 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/shape.h"
 #include "tinypy/interpreter/typeinfo.h"
+#include "tinypy/interpreter/regvm.h"
 
 PK_INLINE py_Ref py_getreg(int i) { return pk_current_vm->reg + i; }
 
@@ -21,6 +22,14 @@ PK_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
     return NameDict__try_get(PyObject__dict(obj), name);
 }
 
+/* After a write to a type's namespace: what `__new__`/`__init__` and the magic
+ * methods resolve to may change, for this type and every subclass of it. */
+static void pk_type_namespace_changed(py_Ref type) {
+    VM* vm = pk_current_vm;
+    vm->type_version++;
+    if(vm->reg_versioned_ready) RegVM__refresh_versioned(vm, py_totype(type));
+}
+
 PK_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
@@ -28,18 +37,17 @@ PK_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
         ShapeStorage__set(pk_type_shape_arena(obj->type), ShapeObject__storage_ref(obj), name, val);
         return;
     }
-    // writing to a type's dict may change what `__new__`/`__init__` resolve to,
-    // for this type and for every subclass of it
-    if(self->type == tp_type) pk_current_vm->type_version++;
     NameDict__set(PyObject__dict(obj), name, val);
+    if(self->type == tp_type) pk_type_namespace_changed(self);
 }
 
 bool py_deldict(py_Ref self, py_Name name) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
     if(obj->slots == PK_OBJ_SHAPED_SLOTS) return ShapeStorage__del(ShapeObject__storage(obj), name);
-    if(self->type == tp_type) pk_current_vm->type_version++;
-    return NameDict__del(PyObject__dict(obj), name);
+    const bool found = NameDict__del(PyObject__dict(obj), name);
+    if(self->type == tp_type) pk_type_namespace_changed(self);
+    return found;
 }
 
 py_ItemRef py_emplacedict(py_Ref self, py_Name name) {
@@ -75,9 +83,9 @@ void py_cleardict(py_Ref self) {
         ShapeStorage__clear(ShapeObject__storage(obj));
         return;
     }
-    if(self->type == tp_type) pk_current_vm->type_version++;
     NameDict* dict = PyObject__dict(obj);
     NameDict__clear(dict);
+    if(self->type == tp_type) pk_type_namespace_changed(self);
 }
 
 py_Ref py_getslot(py_Ref self, int i) {

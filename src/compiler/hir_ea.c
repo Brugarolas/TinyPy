@@ -361,6 +361,370 @@ static bool plan_partial(const PyHirSsa* s,int32_t first,int32_t start,
     return true;
 }
 
+/*
+ * Unguarded scalar replacement where the frame is clean: after a versioned
+ * range loop's guard and before any call (SCCP's `traced`, hir_sccp.inc).
+ * There no trace event reaches the frame and no code that could read its
+ * locals runs, so a tuple or list bound to a local by `p = (a, b)` can live
+ * in the bank registers while p's slot keeps a stale value, with no guard
+ * and no checked copy (the generic copy of the loop is the checked path).
+ * SCCP proved each `p[k]` / `p[k] = v` a builtin, in-range projection.
+ *
+ * A forward analysis over the whole function tracks, per program point,
+ * whether p's slot may hold the real binding (SC_REAL) or a stale value
+ * (SC_STALE) and whether the bank holds its components on every path
+ * (SC_BANK). Projections read the bank; stores into a list write it; any
+ * other use of p, or an operation that may run Python code while the slot
+ * may be stale, materializes the binding first (only possible where the slot
+ * is stale on every path); a store to p ends the binding. A tuple keeps its
+ * components in the bank after materializing (they cannot change), so
+ * `if c: saved = p` merges a materialized and a virtual path. The stale slot
+ * may cross the loop's backedge: nothing reads it before p is rebound.
+ */
+/* SC_UNSURE: since an operation that may run Python code, the frame may have
+ * been inspected (the binding materialized, maybe rebound); a resume guard
+ * (OP_GUARD_RESUME) clears it on its fallthrough. */
+enum { SC_REAL = 1u, SC_STALE = 2u, SC_BANK = 4u, SC_REACHED = 8u, SC_UNSURE = 16u };
+#define SC_STATE (SC_REAL | SC_STALE | SC_BANK | SC_UNSURE)
+
+typedef struct ScalarWork {
+    const PyHirSsa* s;
+    int32_t start;      /* the BUILD; start + 1 is the STORE_FAST */
+    unsigned slot, width;
+    bool list;
+    /* A flag register says whether the binding is virtual: it can then be
+     * materialized conditionally, and (with resume) stay virtual across
+     * operations that may run code, materialized by RegVM__force_frame. */
+    bool flag, resume;
+    uint8_t* in;        /* [block] entry state */
+    /* Decisions (filled by the final pass only). */
+    PyHirRewrite* rewrite; /* [ip] kind PY_HIR_KEEP: unchanged */
+    uint8_t* bank;      /* [ip] PY_HIR_BANK_PIN / PY_HIR_BANK_FLUSH */
+    unsigned scalar_uses;
+} ScalarWork;
+
+/* Global and closure lookups and global stores never run Python code
+ * (Frame__getglobal / Frame__setglobal; hir_sccp.inc agrees). */
+static bool sc_global(const PyHirSsaOp* op) {
+    return op->opcode == OP_STORE_GLOBAL || op->opcode == OP_LOAD_GLOBAL || op->opcode == OP_LOAD_NONLOCAL;
+}
+
+/* May run Python code or suspend. */
+static bool sc_calls(const PyHirSsaOp* op) {
+    return !sc_global(op) && (op->effects & (PY_HIR_EFFECT_CALL | PY_HIR_EFFECT_SUSPEND));
+}
+
+/* Neither runs Python code nor touches a frame slot other than plain locals. */
+static bool sc_safe(const PyHirSsaOp* op) {
+    if(sc_global(op)) return true;
+    switch((Opcode)op->opcode) {
+        case OP_LOAD_FAST: case OP_STORE_FAST: case OP_DELETE_FAST: return true;
+        default: break;
+    }
+    return !(op->effects & (PY_HIR_EFFECT_CALL | PY_HIR_EFFECT_SUSPEND |
+                            PY_HIR_EFFECT_READ_FRAME | PY_HIR_EFFECT_WRITE_FRAME));
+}
+
+/* `LOAD_FAST slot; key; LOAD_SUBSCR|STORE_SUBSCR` at ip that SCCP proved a
+ * builtin projection: its normalized index, or -1. */
+static int sc_projection(const ScalarWork* w, int32_t ip, int32_t end, Opcode* kind) {
+    const PyHirSsa* s = w->s;
+    if(ip + 2 >= end) return -1;
+    const PyHirSsaOp* load = &s->ops[ip];
+    const PyHirSsaOp* key = &s->ops[ip + 1];
+    const PyHirSsaOp* op = &s->ops[ip + 2];
+    const unsigned base = op->opcode == OP_STORE_SUBSCR ? 1u : 0u;
+    if(load->opcode != OP_LOAD_FAST || load->arg != w->slot || load->result_count != 1 ||
+       key->result_count != 1 || (op->opcode != OP_LOAD_SUBSCR && op->opcode != OP_STORE_SUBSCR) ||
+       op->operand_count != base + 2u || s->operands[op->operand_base + base] != load->result_base ||
+       s->operands[op->operand_base + base + 1u] != key->result_base) return -1;
+    /* SCCP's marks: a builtin projection has no effects, a list store only writes. */
+    if(op->opcode == OP_LOAD_SUBSCR ? op->effects != 0 : op->effects != PY_HIR_EFFECT_WRITE_HEAP) return -1;
+    const PyHirFact k = PyHirSsa__fact(s, key->result_base);
+    if(!k.exact || k.type != tp_int || !k.integer_known) return -1;
+    int64_t i = k.integer;
+    if(i < 0) i += (int64_t)w->width;
+    if(i < 0 || i >= (int64_t)w->width) return -1;
+    *kind = (Opcode)op->opcode;
+    return (int)i;
+}
+
+/* A tuple local guard that loads this binding's components into the bank. */
+static bool sc_loads(const ScalarWork* w, const PyHirSsaOp* op) {
+    return op->opcode == OP_GUARD_TUPLE_LOCAL && !w->list && (op->arg & 255u) == w->slot &&
+           (unsigned)(op->arg >> 8) + 1u == w->width;
+}
+
+/* Transfer through block k from state st; with `decide`, record the plan.
+ * False: the binding cannot be replaced. */
+static bool sc_block(ScalarWork* w, int32_t k, uint8_t st, bool decide, uint8_t* out) {
+    const PyHirSsa* s = w->s;
+    const PyHirBlock* b = &s->cfg->blocks[k];
+    for(int32_t ip = b->start; ip < b->end; ++ip) {
+        const PyHirSsaOp* op = &s->ops[ip];
+        if(ip == w->start || ip == w->start + 1) {
+            if(decide) {
+                w->rewrite[ip] = (PyHirRewrite){.kind = ip == w->start ? PY_HIR_SCALAR_START : PY_HIR_SCALAR_SKIP,
+                                                .inputs = (uint8_t)w->width};
+                w->bank[ip] |= PY_HIR_BANK_PIN;
+            }
+            if(ip == w->start + 1) st = SC_STALE | SC_BANK;
+            continue;
+        }
+/* Materialize the binding before ip: needs the bank on every path where the
+ * binding is virtual (always true with a flag: the bank stays reserved while
+ * it may be). Conditional (on the flag) where the slot may be real already. */
+#define SC_FLUSH()                                                                               \
+        do {                                                                                     \
+            const bool cond_ = (st & (SC_REAL | SC_UNSURE)) != 0;                                \
+            if(cond_ ? !w->flag : !(st & SC_BANK)) return false;                                 \
+            if(decide) w->bank[ip] |= PY_HIR_BANK_FLUSH | PY_HIR_BANK_PIN | (cond_ ? PY_HIR_BANK_COND : 0u); \
+            st = SC_REAL | (!w->list && !(st & SC_UNSURE) ? (st & SC_BANK) : 0u);               \
+        } while(0)
+        Opcode kind;
+        const int index = sc_projection(w, ip, b->end, &kind);
+        if(index >= 0 && (kind == OP_LOAD_SUBSCR || w->list)) {
+            const bool certain = !(st & SC_UNSURE);
+            const bool scalar = kind == OP_LOAD_SUBSCR ? certain && (st & SC_BANK)
+                                                       : certain && (st & SC_BANK) && !(st & SC_REAL);
+            if(decide && (st & (SC_STALE | SC_BANK)))
+                for(int32_t j = ip; j <= ip + 2; ++j) w->bank[j] |= PY_HIR_BANK_PIN;
+            if(scalar) {
+                if(decide) {
+                    w->rewrite[ip] = w->rewrite[ip + 1] = (PyHirRewrite){.kind = PY_HIR_SCALAR_SKIP};
+                    w->rewrite[ip + 2] = (PyHirRewrite){
+                        .kind = kind == OP_LOAD_SUBSCR ? PY_HIR_SCALAR_PROJECT : PY_HIR_SCALAR_STORE,
+                        .immediate = (int16_t)index};
+                    ++w->scalar_uses;
+                }
+            } else if(st & SC_STALE) {
+                SC_FLUSH(); /* then the real subscript */
+            }
+            ip += 2;
+            continue;
+        }
+        /* Local guards read the slot too; a tuple local guard of this binding
+         * (entering the loop that rebinds it) also loads the bank. */
+        const bool reads = ((op->opcode == OP_LOAD_FAST || op->opcode == OP_DELETE_FAST) && op->arg == w->slot) ||
+                           ((op->opcode == OP_GUARD_NUMERIC_LOCAL || op->opcode == OP_GUARD_TUPLE_LOCAL) &&
+                            (op->arg & 255u) == w->slot);
+        if(decide && sc_loads(w, op)) w->bank[ip] |= PY_HIR_BANK_PIN | PY_HIR_BANK_LOAD;
+        const bool kill = op->opcode == OP_STORE_FAST && op->arg == w->slot;
+        const bool unsafe = !kill && !reads && !sc_safe(op);
+        if(decide && (st & (SC_STALE | SC_BANK))) w->bank[ip] |= PY_HIR_BANK_PIN;
+        if((st & SC_STALE) && (reads || (unsafe && !w->resume))) SC_FLUSH();
+#undef SC_FLUSH
+        if(kill) {
+            if(decide && w->flag && (st & SC_STALE)) w->bank[ip] |= PY_HIR_BANK_KILL;
+            st = SC_REAL;
+        } else if(unsafe && w->resume && (st & (SC_STALE | SC_BANK))) {
+            /* The frame may be inspected: the binding may become real (and be
+             * rebound) until the next resume guard proves otherwise. */
+            st |= SC_UNSURE;
+        } else if(sc_calls(op)) st &= ~SC_BANK;
+    }
+    *out = st;
+    return true;
+}
+
+static uint8_t sc_join(uint8_t old, uint8_t in) {
+    if(!(old & SC_REACHED)) return (uint8_t)(in | SC_REACHED);
+    return (uint8_t)(((old | in) & (SC_REAL | SC_STALE | SC_UNSURE)) | (old & in & SC_BANK) | SC_REACHED);
+}
+
+/* The state block k passes along its edge e. */
+static bool sc_edge(const ScalarWork* w, int32_t k, unsigned e, uint8_t st, uint8_t* out) {
+    const PyHirBlock* b = &w->s->cfg->blocks[k];
+    const Opcode last = b->end > b->start ? (Opcode)w->s->ops[b->end - 1].opcode : OP_NO_OP;
+    const bool fall = b->successors[e].kind == PY_HIR_EDGE_FALLTHROUGH;
+    if(last == OP_GUARD_RESUME) {
+        /* Passing: X is clear, nothing inspected the frame. Failing: X is
+         * set, RegVM__force_frame materialized every virtual binding. */
+        st = fall ? (uint8_t)(st & ~SC_UNSURE) : (uint8_t)SC_REAL;
+    } else if(last == OP_GUARD_RANGE_LOOP && fall && (st & SC_UNSURE)) {
+        return false; /* the guard resets X: an earlier inspection would be forgotten */
+    } else if(last == OP_GUARD_TUPLE_LOCAL && fall && sc_loads(w, &w->s->ops[b->end - 1])) {
+        st |= SC_BANK; /* the real tuple, and its components in the bank */
+    } else if(!fall && (last == OP_GUARD_RANGE_LOOP || last == OP_GUARD_NUMERIC_LOCAL || last == OP_GUARD_TUPLE_LOCAL)) {
+        st &= (uint8_t)~SC_BANK; /* to the generic copy: the bank was not loaded there */
+    }
+    *out = st;
+    return true;
+}
+
+static bool sc_analyze(ScalarWork* w, int32_t* work, uint8_t* queued) {
+    const PyHirCfg* cfg = w->s->cfg;
+    const size_t nb = (size_t)cfg->block_count;
+    memset(w->in, 0, nb);
+    memset(queued, 0, nb);
+    w->in[0] = SC_REACHED | SC_REAL;
+    int32_t count = 0;
+    work[count++] = 0;
+    queued[0] = 1;
+    /* Each entry state only gains possibilities (and loses the bank): at
+     * most a few changes per block. */
+    unsigned budget = 8u * (unsigned)nb + 64u;
+    while(count) {
+        if(!budget--) return false;
+        const int32_t k = work[--count];
+        queued[k] = 0;
+        uint8_t st;
+        if(!sc_block(w, k, w->in[k] & SC_STATE, false, &st)) return false;
+        const PyHirBlock* b = &cfg->blocks[k];
+        for(unsigned e = 0; e < b->successor_count; ++e) {
+            const int32_t t = b->successors[e].block;
+            uint8_t edge;
+            if(!sc_edge(w, k, e, st, &edge)) return false;
+            const uint8_t next = sc_join(w->in[t], edge);
+            if(next == w->in[t]) continue;
+            w->in[t] = next;
+            if(!queued[t]) { queued[t] = 1; work[count++] = t; }
+        }
+    }
+    return true;
+}
+
+/* Analyze and decide one binding in w's mode (w->flag, w->resume). */
+static bool sc_try(ScalarWork* w, int32_t* work, uint8_t* queued, int32_t k) {
+    const PyHirCfg* cfg = w->s->cfg;
+    const PyHirBlock* b = &cfg->blocks[k];
+    const size_t n = (size_t)cfg->source->source_words.length;
+    memset(w->rewrite, 0, n * sizeof(*w->rewrite));
+    memset(w->bank, 0, n);
+    w->scalar_uses = 0;
+    if(!sc_analyze(w, work, queued)) return false;
+    /* Decide each reached block once, from its final entry state. */
+    for(int32_t j = 0; j < cfg->block_count; ++j) {
+        uint8_t st;
+        if(!(w->in[j] & SC_REACHED)) continue;
+        if(!sc_block(w, j, w->in[j] & SC_STATE, true, &st)) return false;
+    }
+    /* Reserve the bank while the components are computed too: a temporary
+     * there could not fold into its consumer (bank registers are not
+     * block-local temporaries for the register peepholes). */
+    for(int32_t ip = b->start; ip < w->start; ++ip) w->bank[ip] |= PY_HIR_BANK_PIN;
+    /* Worth it only if the bank replaces a subscript and the binding does
+     * not escape unconditionally right after it is built. */
+    if(!w->scalar_uses) return false;
+    for(int32_t ip = w->start + 2; ip < b->end; ++ip) if(w->bank[ip] & PY_HIR_BANK_FLUSH) return false;
+    return true;
+}
+
+static bool plan_scalar(const PyHirSsa* s, FrontendArena* scratch, int32_t k, int32_t start,
+                        const uint32_t* uses, PyHirRewrite* plan, uint8_t* occupied, PyHirBanks* banks) {
+    const PyHirCfg* cfg = s->cfg;
+    const PyHirBlock* b = &cfg->blocks[k];
+    const PyHirSsaOp* build = &s->ops[start];
+    const PyHirSsaOp* store = build + 1;
+    const size_t n = (size_t)cfg->source->source_words.length, nb = (size_t)cfg->block_count;
+    if(banks->count >= PY_HIR_BANK_MAX || start + 1 >= b->end || !aggregate(build, build->arg) ||
+       !build->arg || build->arg > PY_HIR_EA_MAX_WIDTH || store->opcode != OP_STORE_FAST ||
+       store->operand_count != 1 || store->arg >= (unsigned)cfg->source->nlocals ||
+       s->operands[store->operand_base] != build->result_base ||
+       !free_site(plan, occupied, start) || !free_site(plan, occupied, start + 1)) return false;
+    /* Clean at the BUILD: no call since the block's clean entry. */
+    if(!s->traced || s->traced[k]) return false;
+    for(int32_t ip = b->start; ip < start; ++ip) if(sc_calls(&s->ops[ip])) return false;
+    ScalarWork w = {.s = s, .start = start, .slot = store->arg, .width = build->arg,
+                    .list = build->opcode == OP_BUILD_LIST};
+    w.in = FrontendArena__alloc(scratch, nb);
+    uint8_t* queued = FrontendArena__alloc(scratch, nb);
+    int32_t* work = FrontendArena__alloc(scratch, nb * sizeof(*work));
+    w.rewrite = FrontendArena__alloc(scratch, n * sizeof(*w.rewrite));
+    w.bank = FrontendArena__alloc(scratch, n);
+    if(!w.in || !queued || !work || !w.rewrite || !w.bank) return false;
+    /* First without a flag register; then with one (conditional
+     * materialization, and virtual across calls where resume guards follow
+     * them), which needs a prologue: nothing may jump back to the entry. */
+    bool ok = sc_try(&w, work, queued, k);
+    if(!ok) {
+        bool entry = true;
+        for(int32_t j = 0; j < cfg->block_count && entry; ++j)
+            for(unsigned e = 0; e < cfg->blocks[j].successor_count; ++e)
+                if(cfg->blocks[j].successors[e].block == 0) entry = false;
+        w.flag = entry;
+        w.resume = entry && cfg->resume_guards;
+        ok = entry && sc_try(&w, work, queued, k);
+    }
+    if(!ok) return false;
+    for(size_t ip = 0; ip < n; ++ip) {
+        if(w.rewrite[ip].kind != PY_HIR_KEEP && !free_site(plan, occupied, (int32_t)ip)) return false;
+        if(w.bank[ip] && (occupied[ip] || banks->ops[ip])) return false;
+    }
+    /* Components a list store overwrites before anything reads them (in the
+     * BUILD's block; a materialization reads them all, and so may anything
+     * that runs code) need no copy, and a single-use literal producing one
+     * needs no instruction. */
+    uint16_t live = (uint16_t)((1u << w.width) - 1u);
+    uint16_t decided = 0;
+    for(int32_t ip = start + 2; ip < b->end && decided != live; ++ip) {
+        if((w.bank[ip] & PY_HIR_BANK_FLUSH) || (w.rewrite[ip].kind == PY_HIR_KEEP && !sc_safe(&s->ops[ip]))) break;
+        if(w.rewrite[ip].kind != PY_HIR_SCALAR_PROJECT && w.rewrite[ip].kind != PY_HIR_SCALAR_STORE) continue;
+        const uint16_t bit = (uint16_t)(1u << w.rewrite[ip].immediate);
+        if(w.rewrite[ip].kind == PY_HIR_SCALAR_STORE && !(decided & bit)) live &= (uint16_t)~bit;
+        decided |= bit;
+    }
+    w.rewrite[start].value = live;
+    for(unsigned i = 0; i < w.width; ++i) {
+        if(live & (1u << i)) continue;
+        const PyHirValueId id = s->operands[build->operand_base + i];
+        for(int32_t ip = start - 1; ip >= b->start; --ip) {
+            const PyHirSsaOp* producer = &s->ops[ip];
+            if(producer->result_count != 1 || producer->result_base != id) continue;
+            const Opcode op = (Opcode)producer->opcode;
+            if((op == OP_LOAD_SMALL_INT || op == OP_LOAD_CONST || op == OP_LOAD_NONE || op == OP_LOAD_TRUE ||
+                op == OP_LOAD_FALSE) && uses[id] == 1 && free_site(plan, occupied, ip) && !banks->ops[ip])
+                w.rewrite[ip] = (PyHirRewrite){.kind = PY_HIR_SCALAR_SKIP};
+            break;
+        }
+    }
+    const uint8_t index = banks->count++;
+    banks->slot[index] = (uint8_t)w.slot;
+    banks->width[index] = (uint8_t)w.width;
+    banks->list[index] = w.list;
+    if(w.flag) {
+        banks->flagged |= (uint8_t)(1u << index);
+        banks->state = true;
+    }
+    for(size_t ip = 0; ip < n; ++ip) {
+        if(w.rewrite[ip].kind != PY_HIR_KEEP) plan[ip] = w.rewrite[ip];
+        if(w.bank[ip]) {
+            banks->ops[ip] = (uint8_t)(w.bank[ip] | index);
+            occupied[ip] = 1;
+        }
+    }
+    return true;
+}
+
+static uint8_t plan_scalars(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* plan,
+                            uint8_t* occupied, PyHirBanks* banks) {
+    const PyHirCfg* cfg = s->cfg;
+    if(!banks || !banks->ops || !s->traced || s->opaque_control || !cfg->range_guards) return 0;
+    /* Resume guards read X even when no binding is planned. */
+    if(cfg->resume_guards) banks->state = true;
+    uint8_t width = 0;
+    unsigned attempts = 0;
+    uint32_t* uses = NULL;
+    for(int32_t k = 0; k < cfg->block_count && attempts < 8; ++k) {
+        if(s->traced[k]) continue;
+        const PyHirBlock* b = &cfg->blocks[k];
+        for(int32_t ip = b->start; ip + 1 < b->end && attempts < 8; ++ip) {
+            const PyHirSsaOp* op = &s->ops[ip];
+            if((op->opcode != OP_BUILD_TUPLE && op->opcode != OP_BUILD_LIST) ||
+               s->ops[ip + 1].opcode != OP_STORE_FAST) continue;
+            ++attempts;
+            if(!uses) {
+                uses = FrontendArena__calloc(scratch, (size_t)s->value_count + 1, sizeof(*uses));
+                if(!uses) return width;
+                for(uint32_t j = 0; j < s->operand_count; ++j)
+                    if(s->operands[j] <= s->value_count) ++uses[s->operands[j]];
+            }
+            if(plan_scalar(s, scratch, k, ip, uses, plan, occupied, banks) && op->arg > width) width = (uint8_t)op->arg;
+        }
+    }
+    return width;
+}
+
 #endif
 
 static uint8_t plan_linear(const PyHirSsa* s,FrontendArena* scratch,
@@ -414,6 +778,19 @@ static uint8_t plan_linear(const PyHirSsa* s,FrontendArena* scratch,
 bool PyHirEa__candidate(const PyHirCfg* cfg) {
     if(join_candidate(cfg)) return true;
 #if PK_HIR_ADVANCED_EA && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if PK_HIR_LOCAL_EA
+    /* Scalar banks: a `BUILD_TUPLE/BUILD_LIST; STORE_FAST` in a function
+     * with a versioned range loop. */
+    if(cfg->range_guards) {
+        const CodeObject* co = cfg->source;
+        for(int32_t ip = 0; ip + 1 < co->source_words.length; ++ip) {
+            const PyHirSourceHeader h = PyHirSource__header(co, ip);
+            if((h.opcode == OP_BUILD_TUPLE || h.opcode == OP_BUILD_LIST) && h.immediate >= 1 &&
+               h.immediate <= PY_HIR_EA_MAX_WIDTH && PyHirSource__header(co, ip + 1).opcode == OP_STORE_FAST)
+                return true;
+        }
+    }
+#endif
     return linear_candidate(cfg);
 #else
     return false;
@@ -421,14 +798,23 @@ bool PyHirEa__candidate(const PyHirCfg* cfg) {
 }
 
 uint8_t PyHirEa__plan(const PyHirSsa* s,FrontendArena* scratch,
-                     PyHirRewrite* plan,uint8_t* live_params) {
+                     PyHirRewrite* plan,uint8_t* live_params,PyHirBanks* banks) {
     if(s->opaque_control || !PyHirEa__candidate(s->cfg)) return 0;
     uint8_t* occupied=FrontendArena__calloc(scratch,(size_t)s->cfg->source->source_words.length,1);
     if(!occupied) return 0;
     uint8_t width=plan_join(s,scratch,plan,live_params,occupied);
 #if PK_HIR_ADVANCED_EA && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if PK_HIR_LOCAL_EA
+    /* Before the guarded forms: where the frame is clean no guard is needed. */
+    uint8_t scalar=plan_scalars(s,scratch,plan,occupied,banks);
+    if(scalar>width) width=scalar;
+#else
+    (void)banks;
+#endif
     uint8_t extra=plan_linear(s,scratch,plan,occupied);
     if(extra>width) width=extra;
+#else
+    (void)banks;
 #endif
     return width;
 }

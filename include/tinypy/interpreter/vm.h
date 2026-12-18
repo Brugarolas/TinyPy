@@ -113,6 +113,12 @@ typedef struct VM {
      */
     uint64_t reg_builtin_version;
     uint32_t reg_builtin_flags;
+    /* Versioned range loops (hir_version.h) may enter their fast copy: exact
+     * list and tuple subscripts are the builtin ones and no Python code runs
+     * at GC safepoints. Recomputed (RegVM__refresh_versioned) only when the
+     * list, tuple or object namespaces or the GC debug callback change, so
+     * the loop guard reads one byte. */
+    bool reg_versioned, reg_versioned_ready;
 
     /* Auto-memoization (interpreter/memo.h): every table this VM created, and
      * the builtins a memoized function may call, as they were at startup. */

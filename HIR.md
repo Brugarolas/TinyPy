@@ -1506,3 +1506,424 @@ for t in tools/hir_*_verify.py; do python3 "$t" /path/to/tinypy; done
 * 15C-15E and 16 are not started. 15D needs native deoptimization able to
   represent unmaterialized locals before `PK_HIR_LOCAL_EA` can run with
   the JIT.
+
+## Phase 17: pipeline time (2026-12-17)
+
+Benchmark: `compile_bench.py`, 3000 functions of about 110 source operations
+each (loops, a try/except, unpacking, comprehension-free), each called once,
+no-JIT clang release (mimalloc, PGO off), hyperfine 30 runs:
+
+| Build | Wall time |
+| --- | ---: |
+| `d98679a` (before the HIR) | 44.1 ms |
+| Start of this phase | 65.9 ms |
+| After this phase | 55.8 ms |
+
+The JIT build moved the same way (67.5 -> 55.4 ms; base 44.5 ms). The emitted
+register bytecode is byte-for-byte identical before and after this phase for
+all 177 test and benchmark scripts (`TINYPY_REGVM_DUMP=1`).
+
+* **Lexer keywords** (`lexer_keyword`): the keyword lookup was a binary search
+  over `TokenSymbols` with `c11_sv__cmp2`, which called `strlen` and
+  `strncmp` on every probe: 21% of the whole run. Every keyword has at most
+  eight bytes, so a name of two to eight bytes is read as a little-endian
+  integer and found in a generated 64-slot linear-probing table (at most one
+  extra probe). Debug builds check the table against `TokenSymbols` once.
+  Big-endian hosts keep the binary search. -12% on its own.
+* **Per-operation flow cache** (`PyHirCfg::flows`, `PyHirCfg__op_flow`): the
+  CFG builder visits every reachable operation once and now keeps its stack
+  effect (12 bytes); SSA construction, block terminators and
+  `PyHirSsa__advance` read it instead of decoding the operation again. The
+  builder also records `opaque_control`, which `PyHirSsa__has_opaque_control`
+  rescanned twice per function. Small on its own (within noise).
+* **Direct emitter**: `direct_reset` ran before every operation and scanned
+  every register for live aliases (1.5M iterations here); a bitset of
+  registers with live aliases (`HirDirect::live`, kept by `direct_set_head`)
+  makes it four word copies. `direct_candidate` was evaluated twice.
+  Single-register temporaries come from the first clear bit (`ctz`) of the
+  busy bitset instead of a bit-by-bit scan.
+* **Output vectors**: `code` and `source_ip` are reserved at one instruction
+  per source operation instead of growing from four; `runtime_sites` is sized
+  exactly and filled in place. `prepare_runtime` trims the growth slack of
+  `code` and `source_ip`, which otherwise stayed allocated for the lifetime
+  of the function (up to half of 8 bytes per instruction).
+
+Remaining lowering cost (instrumented, 29 ms of the 56): direct emission
+7.6 ms, SSA construction 4.6, CFG 5.0, opt plan 3.9, runtime preparation 3.4,
+SCCP 2.8, control overlay 1.8. Lowering without the optimizing passes costs
+24 ms, so the structural pipeline (CFG, operand SSA, emission, preparation:
+about 30 passes over each function's operations, each a few ns per
+operation) dominates; reaching the old single-pass cost needs fusing passes.
+There is no repeated CFG or SSA construction: each function builds its CFG
+and SSA once, and the optimizing retry without a rewrite plan never ran here.
+
+### Range loop versioning needs exact local promotion first
+
+`for i in range(n)` stores the `FOR_ITER` result into the local `i`, and the
+body reads it back with `LOAD_FAST`. The SSA gives `LOAD_FAST` no facts (no
+local promotion, item 14B), so versioning the loop on a `range_iterator`
+guard would not make `i * 2` an int operation. Only `exec`/`eval` called
+from the frame itself rebind its fast locals: trace callbacks and the
+debugger's `evaluate` get a dict copy (`py_Frame_newlocals`). But any
+operation that may dispatch a one-argument method (truth tests, hashing,
+`__next__`, unary operators, calls) can reach `exec` bound as a method of a
+`str` subclass, so the existing rule (any `CALL` effect clobbers every local)
+is right. An exact promotion is still possible without speculation: a
+`LOAD_FAST x` reaching a `STORE_FAST x` along a path without clobbering
+operations reads the stored value. With integer facts on both operands,
+`+ - * & | ^ << >>` and comparisons never dispatch in the RegVM (its int
+fast paths come first), so SCCP can make them effect-free, which in turn
+keeps them from clobbering. Versioning `range` loops then gives the
+induction value its int fact.
+
+## Phase 18: exact local facts and range loop versioning (2026-12-18)
+
+Roadmap steps 1 (the exact part of 14B) and 2 (range loop versioning, part of
+16). Both only run in interpreter builds without the JIT and without the
+watchdog (`PK_HIR_RANGE_VERSIONING`, `include/tinypy/compiler/hir_version.h`;
+`-DPK_HIR_RANGE_VERSIONING=0` turns it off). JIT builds emit the same code as
+before.
+
+### Local facts in SCCP
+
+`hir_sccp.inc` (`SccpLocals`) keeps a fact per fast local at each block entry,
+so `LOAD_FAST` reads the fact of the value its slot holds: the exact
+promotion described at the end of phase 17. A `STORE_FAST` sets it, a
+`DELETE_FAST` or an operation with a `CALL` effect (under the current facts)
+clobbers it. A line boundary clobbers every local too while the frame may be
+traced, because a trace callback can write locals; RegVM only raises trace
+events in slow mode, which (in these builds) a frame enters only at entry or
+after `CALL`, `CALL_VARGS` or `FOR_UNPACK`.
+
+The range guard proves after the fact that the frame never ran slow, so each
+state has two halves: facts with line-event clobbers (read by `LOAD_FAST`) and
+facts with call clobbers only, which become the first half on the guard's
+fallthrough. The analysis runs only in functions with a versioned loop and at
+most 64 locals; its visits are charged to the SCCP budget.
+
+With int facts on both operands, `+ - * // % << >> & | ^` and comparisons
+never dispatch in RegVM (`//` and `%` need a known nonzero divisor, shifts fold
+only for 0..63); with int-or-float facts, `+ - *` (and `/` by a known nonzero
+int) and comparisons. SCCP folds them (wrapping like the VM) and gives them no
+effects, so they no longer clobber locals. GVN numbers them and the
+optimization plan can fold them into `LOAD_I16`/`LOAD_BOOL`.
+
+### Range loop versioning (`src/compiler/hir_version.c`)
+
+A `for x in range(...)` loop (FOR_ITER after GET_ITER after a positional call
+of a global/nonlocal/name `range`, closed by a jump to its header, nothing
+outside jumping into it) is duplicated into the source stream lowered for its
+function:
+
+    [0, h)  entry guards  fast copy of the loop  generic copy (the original)  [end, n)
+
+The persistent `CodeObject` is not modified: lowering reads a transient view
+(`PyHirVersioned`) and `version_remap` (`regbytecode.c`) maps the register
+code's source IDs back through `origin` (both copies share the original
+IDs; in-place call windows need both copies to allow them). If lowering the
+view fails, or frame DSE produced trace replay entries, the original is
+lowered instead. At most 4 loops per function, bodies of at most 160 source
+operations, functions of at most 1024; inner loops of a fast copy can be
+versioned again.
+
+The guards run once per loop entry, not per iteration: the fast copy loops on
+its own FOR_ITER. A failing guard jumps to the generic FOR_ITER with the
+iterator. `OP_GUARD_RANGE_LOOP` passes for a builtin range iterator in a
+frame that never ran slow; the FOR_ITER of the fast copy then yields exact
+ints. A loop is versioned only if some binary operation of its body computes
+on values derived from the induction variable and numeric literals (through
+locals assigned from them, until a call).
+
+### Numeric entry guards
+
+An accumulator (`total += i * k`), a loop invariant or the induction variable
+of an outer loop comes from before the loop, so SCCP knows nothing about it.
+Before the range guard, up to four `OP_GUARD_NUMERIC_LOCAL` check that such a
+local holds an int or a float; its fact becomes int-or-float on both halves.
+`version_plan` picks them: locals the body reads, that it never deletes and
+only assigns values derived from the induction variable, literals and the
+guarded locals themselves (greatest fixpoint), and that feed a derived binary
+operation. A local the body assigns must also be assigned before the loop,
+otherwise the guard would only send the first entry to the generic copy.
+
+### Encoding: no new RegVM opcode
+
+A new `RBC_GUARD_RANGE_LOOP` case in `reg_run` slowed the interpreter even
+with versioning off (`sequence_iteration` +31%), the same dispatch-loop
+perturbation as in phase 16. The guards reuse `LOAD_BOOL` forms followed by
+`JUMP_IF_FALSE`, only in code marked `no_jit`:
+
+* `LOAD_BOOL A, RBC_BOOL_VIRTUAL_GUARD, C`: `!slow_checks`, and with `C` set,
+  `R[C-1]` must be a `range_iterator`. Without `C` it is the local EA's
+  existing virtual guard.
+* `LOAD_BOOL A, RBC_BOOL_NUMERIC_GUARD (3), C`: `R[C-1]` is an int or a float.
+
+The virtual guard no longer enters slow mode itself when a GC callback
+enabled tracing at an earlier backedge: like the backedge, it leaves that to
+the next call. Guarded regions have no calls, and trace events only reach a
+frame in slow mode, so no unmaterialized local can be observed either way. The
+direct emitter refuses both guards inside a local EA region (a virtual local's
+slot is stale).
+
+LICM also accepts a preheader that ends in the range guard (its second
+successor is the generic copy, which lies after the loop region).
+
+### Results
+
+Constant folding through locals works (`k = 3; m = k * 4 + 1; if m > 10:`
+becomes `LOAD_I16 13` and a folded branch) and accumulators such as `t` in
+`t += i * 2` keep a numeric fact. 13 benchmarks have a versioned loop, 7 with
+numeric guards.
+
+Speed, though, barely changes yet. In RegVM the int and float fast paths of
+`reg_binary` come before any dispatch, so knowing the types alone saves no
+instruction; it only pays off where something consumes the facts:
+
+* no-JIT clang release: geomean of the 13 versioned benchmarks 1.001 against
+  the build without numeric guards; the whole suite moves within noise
+  (benchmarks whose register code is byte-identical move up to 8%).
+* no-JIT PGO: the build with versioning compiled out is 4% slower over the
+  whole suite, but by as much on benchmarks it does not version (`primes`
+  0.916, `descriptors` 0.898): PGO layout, not the feature. Within the
+  same layout (previous step) the gain was about 1%.
+* JIT production (PGO, full LTO) against the previous one: geomean 0.991, no
+  benchmark slower.
+* Pipeline: `compile_bench.py` 54.3 -> 54.2 ms.
+
+Tests: 200/200 in the no-JIT release, no-JIT PGO and JIT PGO builds; the
+debug build fails only `155_match_patterns.py`, which also fails at HEAD.
+`tests/hir_range_versioning.py` covers non-numeric accumulators (str, bool,
+objects with `__add__`), type changes and `exec` inside the loop, unbound and
+deleted locals, a shadowed or rebound `range`, and traced frames (the line
+profiler sees every line of the generic copy).
+`tests_c/hir_range_version_trace_smoke.c` enables tracing from a call inside
+the fast copy and rewrites a constant local from the trace callback. Each test
+fails on a build with one of the two clobbers removed from SCCP: the Python
+test without the call clobber (`exec` on the same line as the use), the C test
+without marking the frame as possibly traced after a call. The C integration
+tests must be compiled with the library's configuration macros (from
+`compile_commands.json`, e.g. `-DPK_ENABLE_JIT=0`), otherwise they see a
+different `VM` layout; all nine pass against the no-JIT library.
+
+### Next
+
+* 15B: in `escape_partial` and `list_sroa`, the arithmetic on the induction
+  variable is now effect-free in the fast copy, which is what the guarded
+  partial EA needed in order not to flush there.
+* 16: LICM still hoists a single repeated literal. `float_arithmetic` reloads
+  `0.5` and `2.0` with `LOAD_CONST` every iteration; invariant pure arithmetic
+  is not hoisted.
+* `remove_fallthrough_jumps` keeps a `JUMP +1` when a folded branch is on a
+  different line than its target (the jump anchors the line for tracing). In
+  a fast copy without calls no trace event can happen, so it could go.
+
+## Phase 19: scalar banks in versioned loops (15B, 2026-12-18)
+
+The guarded partial EA of phase 15 flushed at the first dynamic operation,
+rejected mixed-state merges and never virtualized subscripts. Inside the fast
+copy of a versioned range loop (phase 18) none of its guards are needed: the
+range guard already proved the frame untraced, and until the next call no
+trace event reaches it and no code that could read its locals runs. There a
+tuple or list bound to a local now lives in registers.
+
+| Benchmark (no-JIT) | Phase 18 | Phase 19 | Ratio |
+| --- | ---: | ---: | ---: |
+| `escape_partial`, clang release | 87.3 ms | 48.7 ms | 0.557 |
+| `list_sroa`, clang release | 121.0 ms | 30.9 ms | 0.255 |
+| `escape_partial`, PGO + full LTO | 81.1 ms | 42.4 ms | 0.523 |
+| `list_sroa`, PGO + full LTO | 97.5 ms | 29.1 ms | 0.298 |
+
+Every other benchmark keeps byte-identical register code (geomean of the
+whole suite 0.946 in both configurations, nothing slower). The JIT build emits
+the same code as before (geomean 0.993, within noise). `compile_bench.py`:
+55.7 -> 56.0 ms.
+
+`escape_partial`'s loop went from 15 dispatches and a tuple allocation per
+iteration to 10 dispatches; the tuple is built only on the rare
+`saved = p` path. `list_sroa`'s from 17 dispatches and a list to 7.
+
+### SCCP: aggregate facts (`hir_sccp.inc`)
+
+While the frame is clean (`cur_trace == 0`), up to four locals assigned by
+`BUILD_TUPLE/BUILD_LIST n; STORE_FAST` (n <= 8) carry the facts of their
+components. `LOAD_FAST p; <int constant>; LOAD_SUBSCR` in range gets the
+component's fact and no effects; `p[k] = v` on a tracked list updates it
+(effects: write heap only). A list loses its record at any other use of its
+local (it may be aliased); a tuple keeps it. Calls and line events of a
+possibly traced frame drop everything. `STORE_GLOBAL` no longer counts as a
+call for the local-fact analysis (it writes a NameDict or a plain dict with a
+str key, `Frame__setglobal`). SCCP publishes its per-block traced state
+(`PyHirSsa::traced`) for escape analysis.
+
+These facts assume builtin list and tuple subscripts and no Python code at GC
+safepoints. The range guard now also requires `VM::reg_versioned`, a byte
+recomputed (`RegVM__refresh_versioned`) only when the `list`, `tuple` or
+`object` namespaces or the GC debug callback change. A first version called a
+check function from the guard: with identical register code, benchmarks moved
+by -20% to +9% (`function_0`, `negation_int`, `float_branches`), the
+dispatch-loop perturbation again; reading one byte does not move anything.
+
+`version_plan` (hir_version.c) understands tuples and lists of derived values
+and their constant projections, so `total += p[0] + p[1]` guards `total`; its
+walk now merges the state at forward jump targets (a call on one arm of an
+`if` no longer clobbers the other arm).
+
+### Planner (`hir_ea.c`, `plan_scalars`)
+
+A forward analysis over the whole function tracks, per program point, whether
+p's slot may hold the real binding or a stale value and whether the bank holds
+its components on every path. The candidate's BUILD must be clean (SCCP).
+
+* `p[k]` reads bank register k (`PY_HIR_SCALAR_PROJECT`; the load and the key
+  are skipped); `p[k] = v` on a list moves v into it (`PY_HIR_SCALAR_STORE`,
+  retargeting v's definition when possible).
+* Any other use of p, or an operation that may call while the slot may be
+  stale, materializes the binding into its slot first (`PY_HIR_BANK_FLUSH`),
+  only where the slot is stale on every path; otherwise the candidate is
+  rejected. A store to p ends the binding.
+* A tuple keeps its components in the bank after materializing: `if c: saved
+  = p` joins a materialized and a virtual path, and later projections still
+  read registers. A list does not (an alias may change it).
+* The stale slot may cross the backedge: nothing reads p before the next
+  iteration rebinds it or the function returns.
+* Components a list store overwrites before any read are not copied, and
+  their single-use literal is not emitted.
+
+Ops executed while the slot may be stale cannot observe it on those paths:
+the stale paths start at a clean BUILD and any call on them materializes
+first, so they are never traced; a traced path reaching the same point has
+the real binding. The bank (`PyHirBanks`, carried in `PyHirHoist`) is
+reserved from the start of the BUILD's block to its last use; regional stack
+rewrites never cross it.
+
+### Tests
+
+* `tests/hir_scalar_banks.py`: conditional escape and identity, list stores,
+  aliases, returns, `del p`, out-of-range indices (`IndexError`), reads after
+  the loop, a loop-carried binding, `locals()`, `exec`, a replaced
+  `tuple.__getitem__` (before the loop and from a call inside it) and a GC
+  debug callback.
+* `tests_c/hir_range_version_trace_smoke.c`: a call on the loop's exit path
+  enables tracing; the callback reads p, which must be the real tuple.
+* Removing the materialization makes both fail.
+* 201/201 tests in the no-JIT and JIT release builds and both PGO builds; the
+  debug build fails only `155_match_patterns.py` (also at HEAD); the nine C
+  integration tests and `tests_c/run_hir_tests.sh` pass.
+
+### Not covered
+
+* A call anywhere on a path back to the loop header makes the whole loop
+  unclean (no candidates).
+* Loop-carried objects (p built before the loop, projected and rebuilt in
+  it), instances (15C) and wider aggregates.
+* Mixed merges need a stale slot on every path to materialize later; a
+  runtime "materialized" flag would allow conditional materialization.
+* Outside versioned loops the guarded forms of phase 15 are unchanged.
+
+## Phase 19b: scalar banks across calls, after the loop and across iterations (2026-12-18)
+
+Phase 19 left three gaps: a call anywhere in the loop disabled everything, a
+binding observed where the slot may or may not be materialized (`return p`
+after the loop) was rejected, and a tuple carried over from the previous
+iteration (`pos = (pos[0] + 1, pos[1] + i)`) was never virtual. All three are
+closed, without new dispatch-loop handlers except one `LOAD_BOOL` form.
+
+Micro-benchmarks (no-JIT clang release; none of the repository's benchmarks
+has these shapes, so their code is unchanged):
+
+| Loop body | Phase 19 | Phase 19b | Ratio |
+| --- | ---: | ---: | ---: |
+| `p = (i, i * 3); total += p[0] + p[1]`, then `return total, p` | 68.3 ms | 32.1 ms | 0.47 |
+| `p = (i, i + 1); total += p[0] * p[1]; out.append(total)` | 50.1 ms | 33.8 ms | 0.67 |
+| `k = step(i); p = (i, i * 2); total += p[0] + p[1]` | 51.9 ms | 34.3 ms | 0.66 |
+| `pos = (pos[0] + 1, pos[1] + i)` (pos built before the loop) | 62.4 ms | 25.9 ms | 0.42 |
+
+The repository's suite keeps byte-identical register code (geomean 1.001
+no-JIT PGO, 0.993 JIT PGO, 0.997 no-JIT release; `negation_float` +3.4% in the
+PGO build only, with identical code: profile layout). `compile_bench.py`
+within noise.
+
+### Frame state registers and conditional materialization
+
+A function with scalar banks that need them reserves, below the allocator's
+base, a register X and one flag per binding (`PyHirBanks::state_base`); a
+prologue sets them at entry (the entry block may have no predecessors, else
+the lowering falls back). A flag is False while its binding is virtual: set
+False by the BUILD, True by a materialization or a store to the local. Where
+the slot may hold the real binding on some paths and a stale value on others,
+a materialization is conditional (`JUMP_IF_TRUE flag; BUILD; flag = True`),
+which allows `return p` after the loop or an escape followed by an observer.
+The late register allocator keeps these and the bank registers fixed
+(`RegCode::frame_state` raises its base): the hook below reads them by number.
+
+### Lazy materialization: virtual across calls
+
+Whatever reads a frame's locals from outside its code first calls
+`RegVM__force_frame`: `py_Frame_newlocals` (locals(), debuggers, exception
+dumps), `exec`/`eval`'s special locals, and `Frame__getlocal_noproxy` (trace
+callbacks, C API). It sets X and builds every binding whose flag is False from
+its bank. Global events that invalidate fast copies do it for every frame
+(`RegVM__force_all_frames`): `py_sys_settrace`, `RegVM__refresh_versioned`
+turning `reg_versioned` off (a replaced list/tuple subscript, a GC debug
+callback).
+
+The versioning pass (`version_resume`) inserts `OP_GUARD_RESUME` in the fast
+copy after code that may run Python code: at statement boundaries, and inside
+an expression before a read of a local the loop binds to a tuple or list, or
+before such a binding's BUILD (the guard's edges carry the operands, at the
+cost of copying them to their canonical slots). It is one `JUMP_IF_TRUE X` to
+the same point of the generic copy, where every binding is real. Passing it
+proves that since the range guard nothing inspected the frame, no exec rebound
+a local, and no tracing or replaced builtin appeared. So:
+
+* SCCP keeps a third part of the local facts and aggregate records that no
+  call clobbers, restored on a resume guard's fallthrough (the range guard
+  restarts it from the call-only part). Facts, including accumulators' and
+  tuples' components, survive calls; the loop stays clean.
+* The planner lets a binding stay virtual across operations that may call
+  (state `SC_UNSURE` until the next resume guard: no bank reads meanwhile,
+  materializations conditional, a tuple's bank dropped if materialized then).
+* `version_plan` assumes calls forget nothing in loops that get resume guards,
+  so `k = step(i); p = (i, i * 2)` is still worth versioning.
+
+Global and closure lookups (`LOAD_GLOBAL`, `LOAD_NONLOCAL`) and `STORE_GLOBAL`
+never run Python code (`Frame__getglobal`, `Frame__setglobal`): SCCP, the
+planner and the guard placement treat them as inert, which avoids guards in
+`f(p[0])`. `LOAD_METHOD` may run a descriptor and still counts as a call.
+
+### Tuples carried across iterations
+
+`version_carried` finds locals assigned before the loop, read in the body by
+constant subscripts and rebound only by `BUILD_TUPLE n; STORE_FAST` (at most
+two). The loop entry checks each with `OP_GUARD_TUPLE_LOCAL` (between the
+numeric guards and the range guard): `LOAD_BOOL A, RBC_BOOL_TUPLE_GUARD + n - 1,
+slot + 1` (an exact tuple of n items, the one new `LOAD_BOOL` form), then
+`UNPACK_SEQUENCE` into the bank (or temporaries) and a numeric guard per
+component. SCCP's fallthrough gives the local an aggregate record of numbers;
+the planner enters the loop with the real tuple in the slot and its components
+in the bank, so `pos[0]` reads a register on the first iteration and the
+virtual binding on the others.
+
+### Tests
+
+`tests/hir_scalar_banks.py` adds bindings virtual across plain calls, seen by
+`locals()` and `eval` during a call, rebound by `exec`, a list mutated through
+`locals()`, exceptions and recursion inside the loop, tracing started and a
+GC callback installed by a call inside the loop, and carried tuples (empty
+loop identity, a list or a non-numeric tuple at entry, a wider tuple, escapes,
+nesting, calls). `tests_c/hir_range_version_trace_smoke.c` adds a native
+function that reads the caller's `p` with `Frame__getlocal_noproxy` while it
+is a scalar bank, then rebinds it. With the hook disabled or the resume guards
+removed, both tests fail. 201/201 in the no-JIT and JIT release and PGO
+builds; the debug build only fails `155_match_patterns.py` (also at HEAD); the
+nine C integration tests pass.
+
+### Still not covered
+
+* Mid-expression resume guards copy the operands to canonical slots: in
+  `out.append(p[0] + p[1])` the `LOAD_METHOD` forces one (two MOVEs and the
+  jump), which costs about what the projections save; the allocation is still
+  avoided.
+* Lists are not carried across iterations (an alias may change them), nor
+  tuples whose components are not numbers.
+* At most four bindings per function share one bank with disjoint lifetimes.

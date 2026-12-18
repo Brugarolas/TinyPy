@@ -43,6 +43,18 @@ typedef struct PyHirBlock {
 } PyHirBlock;
 _Static_assert(sizeof(PyHirBlock) == 24, "compact CFG block layout");
 
+/* The stack effect of a reachable operation, computed once while building the
+ * CFG so later passes (SSA construction, replay) need not decode it again. */
+typedef struct PyHirOpFlow {
+    int32_t target;
+    int16_t required_depth, fall_effect, branch_effect;
+    uint8_t flags; /* PY_HIR_OP_FLOW_* */
+} PyHirOpFlow;
+#define PY_HIR_OP_FLOW_KNOWN 1u
+#define PY_HIR_OP_FLOW_FALLTHROUGH 2u
+#define PY_HIR_OP_FLOW_BRANCH 4u
+#define PY_HIR_OP_FLOW_TERMINAL 8u
+
 typedef struct PyHirCfg {
     const CodeObject* source;
     PyHirBlock* blocks;
@@ -51,9 +63,16 @@ typedef struct PyHirCfg {
     int32_t* depth;
     uint8_t* leader;
     uint8_t* bound_reads; /* One bit per source operation requiring a local read. */
+    PyHirOpFlow* flows;   /* Per operation; flags 0 when unreachable. NULL: compute. */
     int32_t max_stack;
     int32_t max_canonical_stack;
     bool has_handlers;
+    /* PyHirSsa__has_opaque_control, decided by the builder: 0 unknown, 1 no, 2 yes. */
+    uint8_t opaque_control;
+    /* Reachable OP_GUARD_RANGE_LOOP operations (versioned range loops). */
+    uint16_t range_guards;
+    /* Reachable OP_GUARD_RESUME operations (after calls in their fast copies). */
+    uint16_t resume_guards;
 } PyHirCfg;
 
 typedef struct PyHirFlow {
@@ -99,4 +118,19 @@ uint64_t PyHirCfg__entry_bound(const FuncDecl* decl);
 bool PyHirCfg__flow(const CodeObject* co, const Bytecode* bc, int32_t ip, PyHirFlow* out);
 /* Analyze the persistent source operation at a stable ID. */
 bool PyHirCfg__flow_at(const CodeObject* co, int32_t ip, PyHirFlow* out);
+/* An operation with opaque frame state (see PyHirSsa__has_opaque_control). */
+bool PyHirCfg__opaque_opcode(Opcode op);
+/* The flow of a reachable operation of `cfg`: cached by the builder. */
+static inline bool PyHirCfg__op_flow(const PyHirCfg* cfg, int32_t ip, PyHirFlow* out) {
+    const PyHirOpFlow* f = cfg->flows ? &cfg->flows[ip] : NULL;
+    if(!f || !(f->flags & PY_HIR_OP_FLOW_KNOWN)) return PyHirCfg__flow_at(cfg->source, ip, out);
+    out->required_depth = f->required_depth;
+    out->fall_effect = f->fall_effect;
+    out->branch_effect = f->branch_effect;
+    out->target = f->flags & PY_HIR_OP_FLOW_BRANCH ? f->target : 0;
+    out->has_fallthrough = (f->flags & PY_HIR_OP_FLOW_FALLTHROUGH) != 0;
+    out->has_branch = (f->flags & PY_HIR_OP_FLOW_BRANCH) != 0;
+    out->terminal = (f->flags & PY_HIR_OP_FLOW_TERMINAL) != 0;
+    return true;
+}
 bool PyHirCfg__flow_source(const CodeObject* co, const struct PyHirSourceOp* op, PyHirFlow* out);

@@ -26,6 +26,12 @@ extern "C" {
 typedef uint32_t RegBytecode;
 /* True only in unchecked RegVM dispatch. Never emitted for native code. */
 #define RBC_BOOL_VIRTUAL_GUARD 2u
+/* LOAD_BOOL A, 3, C: R[A] = R[C - 1] is an int or a float (versioned range
+ * loops: hir_version.h). */
+#define RBC_BOOL_NUMERIC_GUARD 3u
+/* B = RBC_BOOL_TUPLE_GUARD + n - 1 (n <= 8): R[A] = R[C-1] is an exact tuple of n
+ * items (a tuple local guard, hir_version.h). */
+#define RBC_BOOL_TUPLE_GUARD 4u
 
 typedef enum RegOpcode {
     RBC_NOP = 0,
@@ -522,7 +528,19 @@ typedef struct RegCode {
      */
     void* jit_code;
     RegTraceStores* trace_stores;
+    /* Scalar banks that may be virtual across calls (hir_opt.h PyHirBanks),
+     * for RegVM__force_frame; NULL if none. */
+    struct RegFrameState* frame_state;
 } RegCode;
+
+/* Frame state of a body with scalar banks: register numbers in its frame. */
+typedef struct RegFrameState {
+    uint8_t inspected;  /* X */
+    uint8_t count;
+    struct {
+        uint8_t slot, bank, width, list, flag; /* flag 0: never virtual across a call */
+    } banks[4];
+} RegFrameState;
 
 static inline uint32_t RegCode__trace_store_begin(const RegCode* code, int32_t pc) {
     uint32_t lo=0, hi=code->trace_stores ? code->trace_stores->count : 0;

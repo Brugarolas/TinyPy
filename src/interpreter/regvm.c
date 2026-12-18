@@ -1,5 +1,6 @@
 #include "tinypy/compiler/hir_parser.h"
 #include "tinypy/compiler/hir_ea.h"
+#include "tinypy/compiler/hir_version.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/jitbridge.h"
@@ -491,6 +492,66 @@ static PK_REGVM_COLD uint32_t reg_refresh_builtins(VM* self) {
 static PK_INLINE uint32_t reg_builtins(VM* self) {
     return PK_REGVM_LIKELY(self->reg_builtin_version == self->type_version) ? self->reg_builtin_flags
                                                                            : reg_refresh_builtins(self);
+}
+
+/*
+ * Entry of a versioned range loop's fast copy (hir_version.h). Besides the
+ * iterator and the untraced frame, its code relies on exact list and tuple
+ * subscripts being the builtin ones (SCCP projects tracked tuples and lists,
+ * hir_sccp.inc; hir_ea.c keeps them in registers) and on no Python code
+ * running at GC safepoints. Both hold until the next call, which the fast
+ * copy's analyses treat as clobbering. The guard reads the precomputed flag:
+ * any code added to reg_run's dispatch loop, even a call, shifts it.
+ */
+void RegVM__refresh_versioned(VM* self, py_Type type_namespace) {
+    if(!self->reg_versioned_ready) return;
+    if(type_namespace && type_namespace != tp_list && type_namespace != tp_tuple && type_namespace != tp_object) return;
+    const bool was = self->reg_versioned;
+    self->reg_versioned = reg_method_is(tp_list, __getitem__, pk_list__getitem__) &&
+                          reg_method_is(tp_list, __setitem__, pk_list__setitem__) &&
+                          reg_method_is(tp_tuple, __getitem__, pk_tuple__getitem__) &&
+                          py_isnone(&self->heap.debug_callback);
+    /* Running fast copies relied on it: they leave at their next resume guard. */
+    if(was && !self->reg_versioned) RegVM__force_all_frames(self);
+}
+
+/*
+ * A frame's locals are about to be read or written from outside its code
+ * (locals(), exec/eval, a debugger or a trace callback), or a global event
+ * invalidates the fast copies of versioned loops (tracing, a replaced list or
+ * tuple subscript, a GC debug callback). Materialize the bindings its scalar
+ * banks keep virtual (hir_ea.c) and mark the frame (X), so that its code
+ * continues in the generic copy at the next resume guard.
+ */
+void RegVM__force_frame(VM* self, py_Frame* frame) {
+    (void)self;
+    if(frame == NULL || frame->is_locals_special || frame->p0 == NULL || frame->p0->type != tp_function) return;
+    Function* fn = py_touserdata(frame->p0);
+    if(fn->cfunc != NULL || fn->decl == NULL || &fn->decl->code != frame->co ||
+       fn->decl->regcode_state != REGCODE_READY || fn->decl->regcode == NULL) return;
+    const RegFrameState* state = fn->decl->regcode->frame_state;
+    if(state == NULL) return;
+    py_TValue* R = frame->locals;
+    py_newbool(&R[state->inspected], true);
+    for(unsigned j = 0; j < state->count; ++j) {
+        const uint8_t flag = state->banks[j].flag;
+        if(!flag || R[flag].type != tp_bool || py_tobool(&R[flag])) continue;
+        const unsigned width = state->banks[j].width, bank = state->banks[j].bank;
+        py_TValue* slot = &R[state->banks[j].slot];
+        if(state->banks[j].list) {
+            py_newlistn(slot, (int)width);
+            for(unsigned i = 0; i < width; ++i) py_list_setitem(slot, (int)i, &R[bank + i]);
+        } else {
+            py_TValue* items = py_newtuple(slot, (int)width);
+            for(unsigned i = 0; i < width; ++i) items[i] = R[bank + i];
+        }
+        py_newbool(&R[flag], true);
+    }
+}
+
+void RegVM__force_all_frames(VM* self) {
+    for(py_Frame* frame = self->top_frame; frame != NULL; frame = frame->f_back)
+        RegVM__force_frame(self, frame);
 }
 
 /* Inline `object[key]` for exact builtins; false (no effects) when the generic path is needed. */
@@ -3169,14 +3230,23 @@ reg_loop:
             REG_CASE(RBC_LOAD_NIL) py_newnil(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_ELLIPSIS) py_newellipsis(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_BOOL)
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_EA && PK_HIR_ADVANCED_EA && PK_HIR_LOCAL_EA && !PK_ENABLE_WATCHDOG
+#if PK_ENABLE_HIR && !PK_ENABLE_WATCHDOG && \
+    ((PK_HIR_GLOBAL_EA && PK_HIR_ADVANCED_EA && PK_HIR_LOCAL_EA) || PK_HIR_RANGE_VERSIONING)
                 if(PK_REGVM_UNLIKELY(B==RBC_BOOL_VIRTUAL_GUARD)) {
-                    /* A GC callback at an earlier backedge may have enabled
-                     * tracing since this invocation selected fast dispatch. */
-                    if(reg_slow_checks(self)) {
-                        slow_checks=true; pc_limit=0; jit_enabled=profile_enabled=false;
-                    }
-                    py_newbool(&R[A], !slow_checks);
+                    /* True while this invocation never ran slow (traced). The
+                     * guard does not enter slow mode itself: like a backedge,
+                     * it leaves that to the next call, so a guarded region
+                     * without calls never sees a trace event (hir_sccp.inc).
+                     * C, when set, is a register + 1 that must hold a builtin
+                     * range iterator (versioned range loops, hir_version.h;
+                     * see RegVM__refresh_versioned). */
+                    py_newbool(&R[A], !slow_checks && (!C || (R[C - 1].type == tp_range_iterator &&
+                                                             self->reg_versioned)));
+                } else if(PK_REGVM_UNLIKELY(B==RBC_BOOL_NUMERIC_GUARD)) {
+                    py_newbool(&R[A], R[C - 1].type == tp_int || R[C - 1].type == tp_float);
+                } else if(PK_REGVM_UNLIKELY(B>=RBC_BOOL_TUPLE_GUARD)) {
+                    py_newbool(&R[A], R[C - 1].type == tp_tuple &&
+                                          R[C - 1]._obj->slots == (int)(B - RBC_BOOL_TUPLE_GUARD + 1u));
                 } else
 #endif
                 py_newbool(&R[A], B != 0);

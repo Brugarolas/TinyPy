@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/interpreter/regvm.h"
 #include "tinypy/common/hash.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/objects/codeobject.h"
@@ -457,6 +458,7 @@ static void pk_push_special_locals() {
     } else {
         /* eval/exec read and write this frame's locals by name from now on. */
         RegJit__force_frame(pk_current_vm, frame);
+        RegVM__force_frame(pk_current_vm, frame);
         py_StackRef out = py_pushtmp();
         out->type = tp_locals;
         out->is_ptr = false;
