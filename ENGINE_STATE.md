@@ -1,5 +1,49 @@
 # TinyPy lightweight tracing-region JIT
 
+## Attribute reads in regions and region block layout (2026-12-18)
+
+**Attribute reads.** A loop reading attributes (`self.step + self.data[i]`)
+did not become one region: a field read was region-capable only when the
+next use was a numeric operation, and neither a compare-branch (`total <
+self.limit`) nor a subscript (`self.data[...]`) counted, so those reads were
+holes the region left and re-entered every iteration.
+
+- `region_use_type` counts compare-branches (`CMP_BRANCH`, `CMP_I8_BRANCH`)
+  as numeric uses, typed by their profile.
+- Any other field value is copied into the register (`region_copy_field`),
+  as a subscript copies a non-numeric item: `LOAD_FIELD` of no type gives the
+  checked slot's address, `ITEM_LOAD` copies the value from it.
+- In a region that runs no Python code, an instance whose register the
+  region never writes (a local or a global) has its class, shape and the
+  type_version checked once per entry, side entries included
+  (`region_entry_object`, `TINYJIT_FIELD_CHECKED`): nothing inside can store
+  an attribute (stores are holes, re-entered through the checks) and no
+  collection runs. Each read still checks the field value's type.
+
+`jb_attr` (the loop above): 70.8 ms -> 19.1 ms. Tests:
+`tests/jit/region_fields.py` (holes that store, add an attribute or change
+`__class__`, `exec` rebinding, globals, a list becoming a tuple, many
+objects), also under GC stress with evacuation.
+
+**Block layout.** Region blocks were emitted in MIR order: an exit block
+could sit between the loop body and its latch, and merge blocks that only
+jump were jumped through. After register allocation `lir_layout_region`
+reorders the LIR blocks: each block is followed by the successor it prefers
+(a JUMP's target, a branch's first successor in bytecode order), region
+exits (RETURN) go last, block 0 stays the entry, fall-through blocks keep
+their successor next. Jumps to blocks that only jump go to the final target
+(`lir_jump_target`). The hot path of `jb_cond` now takes one branch per
+iteration (the backedge) instead of three.
+
+Production build, whole suite (geomean): 0.915 of f007949 (phase 3: 0.947);
+`function_0`/`function_1` 0.80, `loop_0`/`loop_0_if`/`loop_1` 0.81,
+`float_branches` 0.87, `sort` 0.90. Micro-benchmarks against phase 3: bit
+tests 0.65, compare chains 0.84.
+
+Next candidates seen here: stores into real lists in regions (`primes`'
+`self.prime[n] = not self.prime[n]` is a hole every iteration), and the phi
+moves on loop backedges (values carried through two registers).
+
 ## SLJIT code generation, phase 3: new SLJIT operations (2026-12-18)
 
 New operations in the bundled SLJIT (`lib/sljit`, see its API_CHANGES), each

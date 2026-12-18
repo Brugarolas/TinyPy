@@ -259,8 +259,9 @@ typedef enum JitOpcode {
     JIT_OP_INLINE_CHECK,
     JIT_OP_CHECK_METHOD,
     /* Objects in an active native region. LOAD_FIELD: field plan imm.u32 of the
-     * object in register aux (shape-checked); a numeric result guards its type,
-     * a void one copies the value into register aux >> 8. CHECK_TYPE: exits
+     * object in register aux (shape-checked); a numeric result (type imm >> 32,
+     * tp_int or tp_float) guards its type, type 0 gives the slot's address
+     * (ITEM_LOAD copies the value from it). CHECK_TYPE: exits
      * unless register aux holds exactly type imm.u32. CONSTRUCT: a new instance
      * from the region's construction plan imm.u32 (operands: the numeric
      * arguments), stored into its register; exits when the class changed. */
