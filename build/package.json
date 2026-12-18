@@ -1,0 +1,12 @@
+{
+  "name": "tinypy-builder",
+  "version": "0.1.0",
+  "description": "The compilation configuration for TinyPy",
+  "main": "tinypy.build.ts",
+  "dependencies": {
+    "clank-builder": "^0.3.0"
+  },
+  "type": "module",
+  "author": "Andrés Brugarolas",
+  "license": "ISC"
+}

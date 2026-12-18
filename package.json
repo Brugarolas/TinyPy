@@ -1,7 +1,7 @@
 {
-  "name": "clank-builder",
-  "version": "0.1.0",
-  "description": "A tiny custom builder make in TypeScript because I hate dealing with old CMake setups",
+  "name": "tinypy",
+  "version": "0.4.0",
+  "description": "A fast, small, lightweight and embeddable Python engine",
   "main": "build/tinypy.build.ts",
   "scripts": {
     "build:tinypy:pgo:clang": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto",
@@ -17,7 +17,7 @@
     "typescript": "^7.0.2"
   },
   "type": "module",
-  "keywords": [ "build-system","custom-builder", "project-builder" ],
+  "keywords": [ "python", "jit", "embedded", "interpreter" ],
   "author": "Andrés Brugarolas",
   "license": "ISC"
 }
