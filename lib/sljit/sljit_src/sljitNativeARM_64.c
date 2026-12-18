@@ -894,8 +894,8 @@ static sljit_s32 emit_lsl_imm(struct sljit_compiler *compiler, sljit_s32 flags, 
 /* AArch64 has no multiply by an immediate (sljit loaded the constant
    and used MADD: three cycles of latency). A positive constant m * 2^n with
    m = 1, 2^k + 1 or 2^k - 1 takes shifted adds instead: x * 16 is one LSL,
-   x * 24 and x * 40 an ADD with a shifted operand and an LSL. Only for
-   products without flags (an overflow check needs the full multiply).
+   x * 24 and x * 40 an ADD with a shifted operand and an LSL. With overflow
+   checking, only positive powers of two use the fast path.
    Returns -1 when the constant has no such form. */
 static sljit_s32 emit_mul_imm(struct sljit_compiler *compiler, sljit_s32 flags, sljit_s32 dst, sljit_s32 reg, sljit_sw imm)
 {
@@ -909,6 +909,23 @@ static sljit_s32 emit_mul_imm(struct sljit_compiler *compiler, sljit_s32 flags, 
 	while (!(value & 1)) {
 		value >>= 1;
 		shift++;
+	}
+
+	if (flags & SET_FLAGS) {
+		if (value != 1)
+			return -1;
+
+		/* Preserve the input for the reverse shift, including memory-to-memory ops. */
+		if (dst == reg) {
+			FAIL_IF(push_inst(compiler, (MOV ^ inv_bits) | RD(TMP_LR) | RM(reg)));
+			reg = TMP_LR;
+		}
+
+		/* The product fits iff an arithmetic right shift recovers the input.
+		   As in the generic multiply, Z == 0 indicates signed overflow. */
+		FAIL_IF(emit_lsl_imm(compiler, flags, dst, reg, shift));
+		return push_inst(compiler, (SUBS ^ inv_bits) | RD(TMP_ZERO) | RN(reg)
+			| RM(dst) | (2 << 22) | ((sljit_ins)shift << 10));
 	}
 
 	if (value == 1) {
@@ -976,15 +993,14 @@ static sljit_s32 emit_op_imm(struct sljit_compiler *compiler, sljit_s32 flags, s
 			/* No form with immediate operand (except imm 0, which
 			is represented by a ZERO register). */
 			break;
-		case SLJIT_MUL:
-			if (!(flags & SET_FLAGS)) {
-				sljit_s32 result = emit_mul_imm(compiler, flags, dst, reg, imm);
-				if (result != -1) {
-					compiler->status_flags_state = 0;
-					return result;
-				}
+		case SLJIT_MUL: {
+			sljit_s32 result = emit_mul_imm(compiler, flags, dst, reg, imm);
+			if (result != -1) {
+				compiler->status_flags_state = 0;
+				return result;
 			}
 			break;
+		}
 		case SLJIT_MOV:
 			SLJIT_ASSERT(!(flags & SET_FLAGS) && (flags & ARG2_IMM) && arg1 == TMP_REG1);
 			return load_immediate(compiler, dst, imm);
