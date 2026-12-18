@@ -462,6 +462,9 @@ typedef struct TinyJitEmitter {
     /* Native-frame scratch area for inlined callees (SP-relative). */
     sljit_sw inline_stack_base;
     uint32_t inline_stack_size;
+    /* Region blocks up to this one were emitted with the compare chain of an
+     * earlier block (emit_compare_chain): nothing of their own. */
+    int chain_end;
 } TinyJitEmitter;
 
 /* An island (straight-line) or region (multi-block) with its own SSA LIR and RA. */
@@ -882,6 +885,23 @@ static sljit_s32 invert_condition(sljit_s32 condition) {
         case SLJIT_SIG_GREATER_EQUAL: return SLJIT_SIG_LESS;
         default: return -1;
     }
+}
+
+/* min/max of the ints in R0 (the first) and R1, into R0 without a branch
+ * (CSEL): R1 replaces R0 only when strictly beyond it, so ties keep the
+ * first argument as Python does. */
+static void emit_select_int(struct sljit_compiler* c, bool is_max) {
+    const sljit_s32 replace = is_max ? SLJIT_SIG_GREATER : SLJIT_SIG_LESS;
+    sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET(replace), SLJIT_R1, 0, SLJIT_R0, 0);
+    sljit_emit_select(c, replace, SLJIT_R0, SLJIT_R1, 0, SLJIT_R0);
+}
+
+/* The same for the floats in FR0 and FR1 (FCSEL): an unordered comparison
+ * (a NaN) keeps the first, as Python's `>` / `<` are then false. */
+static void emit_select_float(struct sljit_compiler* c, bool is_max) {
+    const sljit_s32 replace = is_max ? SLJIT_ORDERED_GREATER : SLJIT_ORDERED_LESS;
+    sljit_emit_fop1(c, SLJIT_CMP_F64 | SLJIT_SET(replace & 0xfe), SLJIT_FR1, 0, SLJIT_FR0, 0);
+    sljit_emit_fselect(c, replace, SLJIT_FR0, SLJIT_FR1, 0, SLJIT_FR0);
 }
 
 /* dst = (lhs cond rhs) as 0 or 1, without a branch (a flag-setting compare
@@ -1828,6 +1848,13 @@ mir_done:
 /* A compare whose only use is the branch right after it: the emitter jumps on
  * the condition instead of materializing a 0/1 value first. */
 #define TINYJIT_LIR_FUSED_COMPARE (1u << 30)
+/* Folded into the next instruction (see lir_fold_pair): an AND or a
+ * power-of-two MOD whose only use is a fused compare with zero (a bit or
+ * mask test, MASK_TEST on the compare), or a constant right shift whose only
+ * use is an AND with a low mask (a bit field, EXTRACT on the AND). */
+#define TINYJIT_LIR_FOLDED (1u << 29)
+#define TINYJIT_LIR_MASK_TEST (1u << 28)
+#define TINYJIT_LIR_EXTRACT (1u << 27)
 
 static bool mark_fused_compares(JitLirFunction* lir) {
     const int vreg_count = lir->vregs.length;
@@ -1868,6 +1895,41 @@ static bool mark_fused_compares(JitLirFunction* lir) {
                     previous->flags |= TINYJIT_LIR_FUSED_COMPARE;
             }
             previous = inst;
+        }
+    }
+    /* Masks tested against zero first: an AND they fold cannot also be a bit field. */
+    for(int pass = 0; pass < 2; pass++) {
+        c11__foreach(JitLirBlock, &lir->blocks, block) {
+            JitLirInst* previous = NULL;
+            c11__foreach(JitLirInst, &block->insts, inst) {
+                if(inst->removed || inst->op == JIT_LIR_NOP || inst->op == JIT_LIR_SAFEPOINT) continue;
+                JitLirInst* producer = previous;
+                previous = inst;
+                if(producer == NULL || producer->defs.count != 1 || producer->uses.count != 2 || inst->uses.count != 2 ||
+                   (producer->flags & TINYJIT_LIR_FOLDED) != 0u || (inst->flags & TINYJIT_LIR_FOLDED) != 0u)
+                    continue;
+                const JitLirOperand def = jit_lir_inst_defs(lir, producer)[0];
+                const JitLirOperand* operands = jit_lir_inst_uses(lir, inst);
+                const JitLirOperand by = jit_lir_inst_uses(lir, producer)[1];
+                if(def.kind != JIT_LIR_OPERAND_VREG || (int)def.as.vreg >= vreg_count || uses[def.as.vreg] != 1 ||
+                   operands[0].kind != JIT_LIR_OPERAND_VREG || operands[0].as.vreg != def.as.vreg ||
+                   operands[1].kind != JIT_LIR_OPERAND_IMM_I64 || by.kind != JIT_LIR_OPERAND_IMM_I64)
+                    continue;
+                const int64_t k = by.as.i64, m = operands[1].as.i64;
+                if(pass == 0) {
+                    if(inst->op == JIT_LIR_CMP_I64 && (inst->flags & TINYJIT_LIR_FUSED_COMPARE) != 0u && m == 0 &&
+                       (inst->aux == JIT_LIR_COND_EQ || inst->aux == JIT_LIR_COND_NE) &&
+                       (producer->op == JIT_LIR_AND_I64 ||
+                        (producer->op == JIT_LIR_MOD_I64 && k >= 2 && (k & (k - 1)) == 0))) {
+                        producer->flags |= TINYJIT_LIR_FOLDED;
+                        inst->flags |= TINYJIT_LIR_MASK_TEST;
+                    }
+                } else if(inst->op == JIT_LIR_AND_I64 && producer->op == JIT_LIR_SHR_I64 && k >= 0 && k < 64 && m > 0 &&
+                          ((uint64_t)m & ((uint64_t)m + 1u)) == 0u && 64 - __builtin_clzll((uint64_t)m) + k <= 64) {
+                    producer->flags |= TINYJIT_LIR_FOLDED;
+                    inst->flags |= TINYJIT_LIR_EXTRACT;
+                }
+            }
         }
     }
     if(!lir->use_scratch) free(uses);
@@ -7063,10 +7125,18 @@ static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, slj
                         sljit_s32 lhs, sljit_sw lhsw, sljit_s32 rhs, sljit_sw rhsw, int pc) {
     struct sljit_compiler* c = out->compiler;
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, rhs, rhsw);
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN), pc);
+    if(sljit_has_cpu_feature(SLJIT_HAS_CCMP) == 1) {
+        /* One exit for a zero or INT64_MIN divisor and an INT64_MIN dividend. */
+        sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_R1, 0, SLJIT_IMM, 0);
+        sljit_emit_ccmp(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_NOT_EQUAL, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN);
+        sljit_emit_ccmp(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_NOT_EQUAL, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN);
+        emit_guard_exit(out, sljit_emit_jump(c, SLJIT_EQUAL), pc);
+    } else {
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN), pc);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN), pc);
+    }
 #if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
     /* x86-64 division is substantially cheaper at 32 bits. Nonnegative
      * operands in this range also need no Python floor-sign correction.
@@ -7158,16 +7228,15 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
     struct sljit_compiler* c = out->compiler;
     const bool div = op == JIT_LIR_DIV_I64;
     (void)pc;
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
     if(d == 1) {
-        sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? SLJIT_R0 : SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? lhs : SLJIT_IMM, div ? lhsw : 0);
         return;
     }
     if((d & (d - 1)) == 0) {
         int k = 0;
         while((INT64_C(1) << k) != d) k++;
-        if(div) sljit_emit_op2(c, SLJIT_ASHR, dst, dstw, SLJIT_R0, 0, SLJIT_IMM, k);
-        else sljit_emit_op2(c, SLJIT_AND, dst, dstw, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(d - 1));
+        if(div) sljit_emit_op2(c, SLJIT_ASHR, dst, dstw, lhs, lhsw, SLJIT_IMM, k);
+        else sljit_emit_op2(c, SLJIT_AND, dst, dstw, lhs, lhsw, SLJIT_IMM, (sljit_sw)(d - 1));
         return;
     }
 #if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
@@ -7181,6 +7250,7 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
          * gives floor(n/d) for every uint32 n. Otherwise retain the general
          * signed magic path below. The 32x32 product fits in one 64-bit GPR. */
         if(multiplier * (uint64_t)d - scale < (UINT64_C(1) << log)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
             struct sljit_jump* wide = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0,
                                                     SLJIT_IMM, UINT32_MAX);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)multiplier);
@@ -7204,28 +7274,36 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
     int64_t magic;
     int shift;
     divisor_magic(d, &magic, &shift);
+    /* R0 = the high word of n * magic: one SMULH (x86-64: IMUL, rax and rdx
+     * being R0 and SLJIT's temporary), or the double-word product's high half. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)magic);
-    sljit_emit_op0(c, SLJIT_LMUL_SW); /* R1:R0 = n * magic */
-    if(magic < 0) sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, lhs, lhsw);
-    if(shift > 0) sljit_emit_op2(c, SLJIT_ASHR, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, shift);
-    sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R0, 0, lhs, lhsw, SLJIT_IMM, 63);
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_R0, 0); /* truncated q */
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)d);
-    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, lhs, lhsw, SLJIT_R0, 0); /* truncated r */
+    if(sljit_has_cpu_feature(SLJIT_HAS_MULH)) {
+        sljit_emit_op2r(c, SLJIT_MULH_SW, SLJIT_R0, lhs, lhsw, SLJIT_R1, 0);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
+        sljit_emit_op0(c, SLJIT_LMUL_SW); /* R1:R0 = n * magic */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R1, 0);
+    }
+    if(magic < 0) sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, lhs, lhsw);
+    if(shift > 0) sljit_emit_op2(c, SLJIT_ASHR, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, shift);
+    sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R1, 0, lhs, lhsw, SLJIT_IMM, 63);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0); /* truncated q */
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)d);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, lhs, lhsw, SLJIT_R1, 0); /* truncated r */
     /* Floor: a negative remainder (d > 0) moves the quotient down by one and
      * the remainder up by d. A branch: Python code rarely divides negative
      * numbers, and a predicted branch adds no latency where a branch-free
      * fix (r >> 63, masked) adds three dependent operations. */
-    struct sljit_jump* floor_ok = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)d);
-    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+    struct sljit_jump* floor_ok = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)d);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
     struct sljit_label* done = sljit_emit_label(c);
     if(floor_ok == NULL || done == NULL) {
         out->failed = true;
         return;
     }
     sljit_set_label(floor_ok, done);
-    sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? SLJIT_R1 : SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? SLJIT_R0 : SLJIT_R1, 0);
 #if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
     if(narrow_done != NULL) {
         struct sljit_label* finished = sljit_emit_label(c);
@@ -8575,13 +8653,276 @@ static bool emit_mir_inline_guard(TinyJitEmitter* out, const TinyJitIsland* isla
 #define TINYJIT_REGION_LIR_BLOCKS 512
 
 /* LIR block `b` of an island or region; jumps to other blocks are queued. */
+/* The instruction after / before `inst` in its block, skipping what emits nothing. */
+static const JitLirInst* lir_next_inst(const JitLirBlock* block, const JitLirInst* inst) {
+    const JitLirInst* end = (const JitLirInst*)block->insts.data + block->insts.length;
+    for(const JitLirInst* next = inst + 1; next < end; next++)
+        if(!next->removed && next->op != JIT_LIR_NOP && next->op != JIT_LIR_SAFEPOINT) return next;
+    return NULL;
+}
+
+static const JitLirInst* lir_prev_inst(const JitLirBlock* block, const JitLirInst* inst) {
+    const JitLirInst* begin = (const JitLirInst*)block->insts.data;
+    for(const JitLirInst* prev = inst; prev > begin;) {
+        prev--;
+        if(!prev->removed && prev->op != JIT_LIR_NOP && prev->op != JIT_LIR_SAFEPOINT) return prev;
+    }
+    return NULL;
+}
+
+/* The branch a fused compare jumps with (right after it), or NULL. */
+static const JitLirInst* lir_fused_branch(const JitLirFunction* lir, const JitLirBlock* block, const JitLirInst* cmp) {
+    if((cmp->flags & TINYJIT_LIR_FUSED_COMPARE) == 0u || cmp->defs.count != 1) return NULL;
+    const JitLirInst* end = (const JitLirInst*)block->insts.data + block->insts.length;
+    for(const JitLirInst* next = cmp + 1; next < end; next++) {
+        if(next->removed || next->op == JIT_LIR_NOP) continue;
+        if(next->op != JIT_LIR_BRANCH || next->uses.count != 1 ||
+           next->source.bytecode_ip != cmp->source.bytecode_ip ||
+           !lir_same_operand(jit_lir_inst_uses(lir, next)[0], jit_lir_inst_defs(lir, cmp)[0]))
+            return NULL;
+        return next;
+    }
+    return NULL;
+}
+
+/* A FOLDED producer and its consumer, still adjacent after register
+ * allocation with the value passing straight between them: the consumer
+ * reads the producer's operand instead (nothing in between writes it), and
+ * the producer emits nothing. Both sides ask this, so they agree. */
+static bool lir_fold_pair(const JitLirFunction* lir, const JitLirBlock* block, const JitLirInst* producer,
+                          const JitLirInst* consumer) {
+    if(producer == NULL || consumer == NULL || (producer->flags & TINYJIT_LIR_FOLDED) == 0u ||
+       lir_next_inst(block, producer) != consumer || producer->defs.count != 1 || producer->uses.count != 2 ||
+       consumer->uses.count != 2 ||
+       !lir_same_operand(jit_lir_inst_defs(lir, producer)[0], jit_lir_inst_uses(lir, consumer)[0]))
+        return false;
+    if((consumer->flags & TINYJIT_LIR_EXTRACT) != 0u)
+        return consumer->op == JIT_LIR_AND_I64 && producer->op == JIT_LIR_SHR_I64;
+    if((consumer->flags & TINYJIT_LIR_MASK_TEST) != 0u)
+        return consumer->op == JIT_LIR_CMP_I64 && lir_fused_branch(lir, block, consumer) != NULL;
+    return false;
+}
+
+/* The SLJIT condition of a LIR compare (JIT_LIR_COND_* in aux), or -1. */
+static sljit_s32 lir_compare_condition(uint32_t aux, bool floating) {
+    RegOpcode cmp;
+    switch(aux) {
+        case JIT_LIR_COND_EQ: cmp = RBC_CMP_EQ; break;
+        case JIT_LIR_COND_NE: cmp = RBC_CMP_NE; break;
+        case JIT_LIR_COND_LT: cmp = RBC_CMP_LT; break;
+        case JIT_LIR_COND_LE: cmp = RBC_CMP_LE; break;
+        case JIT_LIR_COND_GT: cmp = RBC_CMP_GT; break;
+        case JIT_LIR_COND_GE: cmp = RBC_CMP_GE; break;
+        default: return -1;
+    }
+    return floating ? float_compare_condition(cmp) : compare_condition(cmp);
+}
+
+/* An int comparison of a compare chain: lhs cond rhs. */
+typedef struct TinyChainCompare {
+    sljit_s32 cond;
+    sljit_s32 lhs, rhs;
+    sljit_sw lhsw, rhsw;
+} TinyChainCompare;
+
+/* The flags an integer compare for `cond` sets. */
+static sljit_s32 compare_flags(sljit_s32 cond) {
+    return cond <= SLJIT_NOT_ZERO ? SLJIT_SET_Z : SLJIT_SET(cond & 0xfe);
+}
+
+/* An immediate goes second (as SLJIT encodes it best): swap, mirroring the condition. */
+static void chain_compare_normalize(TinyChainCompare* cmp) {
+    if(cmp->lhs != SLJIT_IMM || cmp->rhs == SLJIT_IMM) return;
+    switch(cmp->cond) {
+        case SLJIT_SIG_LESS: cmp->cond = SLJIT_SIG_GREATER; break;
+        case SLJIT_SIG_LESS_EQUAL: cmp->cond = SLJIT_SIG_GREATER_EQUAL; break;
+        case SLJIT_SIG_GREATER: cmp->cond = SLJIT_SIG_LESS; break;
+        case SLJIT_SIG_GREATER_EQUAL: cmp->cond = SLJIT_SIG_LESS_EQUAL; break;
+        default: break;
+    }
+    const sljit_s32 r = cmp->lhs;
+    const sljit_sw rw = cmp->lhsw;
+    cmp->lhs = cmp->rhs;
+    cmp->lhsw = cmp->rhsw;
+    cmp->rhs = r;
+    cmp->rhsw = rw;
+}
+
+/* Region block `cb`, reached only from block `pred`, holding nothing but an
+ * int compare and the branch on it: the comparison and its targets. Its
+ * operands are registers, constants or spill slots, readable whatever the
+ * earlier comparisons gave. */
+static bool chain_block(const JitLirFunction* lir, int cb, int pred, TinyChainCompare* cmp,
+                        uint32_t* if_true, uint32_t* if_false) {
+    if(cb < 0 || cb >= lir->blocks.length) return false;
+    const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, cb);
+    if(block->predecessors.length != 1 ||
+       c11__getitem(JitLirBlockId, &block->predecessors, 0) != (JitLirBlockId)pred)
+        return false;
+    const JitLirInst* insts[2];
+    int n = 0;
+    c11__foreach(JitLirInst, &block->insts, inst) {
+        /* A SAFEPOINT only keeps values alive; it emits nothing. */
+        if(inst->removed || inst->op == JIT_LIR_NOP || inst->op == JIT_LIR_SAFEPOINT) continue;
+        if(n == 2) return false;
+        insts[n++] = inst;
+    }
+    if(n != 2) return false;
+    const JitLirInst* compare = insts[0];
+    const JitLirInst* branch = insts[1];
+    if(compare->op != JIT_LIR_CMP_I64 || (compare->flags & TINYJIT_LIR_FUSED_COMPARE) == 0u ||
+       compare->defs.count != 1 || compare->uses.count != 2 || compare->state != JIT_INVALID_LIR_STATE ||
+       branch->op != JIT_LIR_BRANCH || branch->uses.count != 1 ||
+       branch->source.bytecode_ip != compare->source.bytecode_ip ||
+       !lir_same_operand(jit_lir_inst_uses(lir, branch)[0], jit_lir_inst_defs(lir, compare)[0]))
+        return false;
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, compare);
+    cmp->cond = lir_compare_condition(compare->aux, false);
+    if(cmp->cond < 0 || !lir_source(lir, uses[0], &cmp->lhs, &cmp->lhsw) ||
+       !lir_source(lir, uses[1], &cmp->rhs, &cmp->rhsw))
+        return false;
+    *if_true = branch->target;
+    *if_false = branch->target2;
+    return true;
+}
+
+/*
+ * An int compare-branch ending block b, and the compare-branch blocks laid
+ * out after it that only the chain reaches, as one condition: `a < b and
+ * c < d`, `x == 1 or x == 5`. While "go to x if cond, else on to the next
+ * block" and that block goes to x on one of its outcomes, CCMP folds its
+ * comparison in (compared only when cond does not hold, else the flags say
+ * "x"); one jump leaves at the end. False (nothing emitted) when b + 1 is no
+ * such block.
+ */
+static bool emit_compare_chain(TinyJitEmitter* out, const JitLirFunction* lir, int b, TinyChainCompare first,
+                               uint32_t if_true, uint32_t if_false) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_s32 cond = first.cond;
+    uint32_t x = if_true, w = if_false;
+    int next = b + 1;
+    TinyChainCompare cmp;
+    uint32_t t, f;
+    if(w != (uint32_t)next) {
+        if(x != (uint32_t)next || invert_condition(cond) < 0) return false;
+        cond = invert_condition(cond);
+        x = if_false;
+        w = if_true;
+    }
+    if(!chain_block(lir, next, b, &cmp, &t, &f) || (t != x && f != x)) return false;
+    /* `first` keeps its own orientation: only the jump condition changed. */
+    first.cond = cond;
+    chain_compare_normalize(&first);
+    cond = first.cond;
+    sljit_emit_op2u(c, SLJIT_SUB | compare_flags(cond), first.lhs, first.lhsw, first.rhs, first.rhsw);
+    for(;;) {
+        /* Block `next` (= w) goes to t or f; one of them is x. */
+        uint32_t rest = f;
+        if(t != x) {
+            cmp.cond = invert_condition(cmp.cond);
+            rest = t;
+        }
+        chain_compare_normalize(&cmp);
+        const sljit_s32 skip = invert_condition(cond);
+        if(cmp.cond < 0 || skip < 0) {
+            out->failed = true;
+            return false;
+        }
+        sljit_emit_ccmp(c, SLJIT_SUB | compare_flags(cmp.cond), skip, cmp.cond, cmp.lhs, cmp.lhsw,
+                        cmp.rhs, cmp.rhsw);
+        cond = cmp.cond;
+        w = rest;
+        out->chain_end = next;
+        const int pred = next++;
+        /* Continue with the block now laid out next, if the chain reaches it. */
+        uint32_t nx = x, nw = w;
+        sljit_s32 ncond = cond;
+        if(nw != (uint32_t)next) {
+            if(nx != (uint32_t)next || invert_condition(ncond) < 0) break;
+            ncond = invert_condition(ncond);
+            nx = w;
+            nw = x;
+        }
+        if(!chain_block(lir, next, pred, &cmp, &t, &f) || (t != nx && f != nx)) break;
+        cond = ncond;
+        x = nx;
+        w = nw;
+    }
+    /* Go to x if cond, else to w; the next block emitted is `next`. */
+    if(x == (uint32_t)next) {
+        if(!block_jump(out, sljit_emit_jump(c, invert_condition(cond)), w)) return false;
+    } else {
+        if(!block_jump(out, sljit_emit_jump(c, cond), x)) return false;
+        if(w != (uint32_t)next && !block_jump(out, sljit_emit_jump(c, SLJIT_JUMP), w)) return false;
+    }
+    return true;
+}
+
+/* INPUT's value once its type was checked: the payload of register aux. */
+static void emit_input_payload(struct sljit_compiler* c, const JitLirFunction* lir, const JitLirInst* inst) {
+    const JitLirOperand def = jit_lir_inst_defs(lir, inst)[0];
+    const sljit_s32 dst = lir_phys_reg(def);
+    if(def.as.preg.bank == JIT_PHYS_FPR_SCRATCH) {
+        sljit_emit_fop1(c, inst->aux2 == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_S0),
+                        field_offset(inst->aux, offsetof(py_TValue, _f64)));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_S0), field_offset(inst->aux, offsetof(py_TValue, _i64)));
+    }
+}
+
+/* An INPUT whose check can join a chain: a register's type, or the type_version. */
+static bool chain_input(const JitLirInst* inst) {
+    return inst->op == JIT_LIR_INPUT && inst->defs.count == 1 && inst->aux < TINYJIT_MAX_REGS &&
+           inst->aux2 != TINYJIT_RAW_WORD0 && inst->aux2 != TINYJIT_RAW_WORD1;
+}
+
+/*
+ * Consecutive checked INPUTs of one PC and state leave through the same
+ * exit: their checks (frame and TinyJitRun loads only, valid whatever an
+ * earlier check found) chain by CCMP into one jump, then their payloads
+ * load in order. The last INPUT emitted, or NULL when `first` has no partner.
+ */
+static const JitLirInst* emit_input_chain(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirBlock* block,
+                                          const JitLirInst* first, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const JitLirInst* end = (const JitLirInst*)block->insts.data + block->insts.length;
+    const JitLirInst* members[8];
+    int count = 0;
+    for(const JitLirInst* inst = first; inst < end && count < 8; inst++) {
+        if(inst->removed || inst->op == JIT_LIR_NOP) continue;
+        if(!chain_input(inst) || inst->source.bytecode_ip != first->source.bytecode_ip || inst->state != first->state ||
+           lir_phys_reg(jit_lir_inst_defs(lir, inst)[0]) < 0)
+            break;
+        members[count++] = inst;
+    }
+    if(count < 2) return NULL;
+    for(int k = 0; k < count; k++) {
+        const JitLirInst* inst = members[k];
+        sljit_sw expected;
+        if(inst->aux2 == TINYJIT_VERSION_CHECK) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version));
+            expected = (sljit_sw)pk_current_vm->type_version;
+        } else {
+            sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                           field_offset(inst->aux, offsetof(py_TValue, type)));
+            expected = (sljit_sw)inst->aux2;
+        }
+        if(k == 0) sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_R0, 0, SLJIT_IMM, expected);
+        else sljit_emit_ccmp(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_EQUAL, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, expected);
+    }
+    emit_guard_exit(out, sljit_emit_jump(c, SLJIT_NOT_EQUAL), pc);
+    for(int k = 0; k < count; k++)
+        if(members[k]->aux2 != TINYJIT_VERSION_CHECK) emit_input_payload(c, lir, members[k]);
+    return members[count - 1];
+}
+
 static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int b) {
     const JitLirFunction* lir = &island->lir;
     struct sljit_compiler* c = out->compiler;
     const JitLirBlock* block = c11__at(JitLirBlock, &lir->blocks, b);
-    const JitLirInst* skip = NULL; /* a branch fused into its compare */
+    const JitLirInst* skip = NULL; /* emitted with an earlier instruction, up to here */
     c11__foreach(JitLirInst, &block->insts, inst) {
-        if(inst->removed || inst->op == JIT_LIR_NOP || inst == skip) continue;
+        if(inst->removed || inst->op == JIT_LIR_NOP || (skip != NULL && inst <= skip)) continue;
         /* Phi copies, split critical edges and the spill code around them carry
          * no source PC; none of them can fail. */
         const bool synthetic = inst->source.bytecode_ip < 0;
@@ -8594,6 +8935,9 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
         const JitLirOperand* defs = jit_lir_inst_defs(lir, inst);
         const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
         out->last_lir_op = (int)inst->op;
+        /* Emitted by the instruction after it (a bit test or a bit field). */
+        if((inst->flags & TINYJIT_LIR_FOLDED) != 0u && lir_fold_pair(lir, block, inst, lir_next_inst(block, inst)))
+            continue;
         switch(inst->op) {
             case JIT_LIR_RETURN:
                 /* aux 0: an island's end, falling through; otherwise a region exit. */
@@ -8715,6 +9059,14 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             const sljit_s32 dst = lir_phys_reg(defs[0]);
             if(dst < 0) return false;
             const bool fpr = defs[0].as.preg.bank == JIT_PHYS_FPR_SCRATCH;
+            if(chain_input(inst) && sljit_has_cpu_feature(SLJIT_HAS_CCMP) == 1) {
+                const JitLirInst* last = emit_input_chain(out, lir, block, inst, pc);
+                if(out->failed) return false;
+                if(last != NULL) {
+                    skip = last;
+                    goto instruction_done;
+                }
+            }
             if(inst->aux2 == TINYJIT_VERSION_CHECK) {
                 /* Canonical methods were checked at this type_version (compile time). */
                 emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
@@ -8815,31 +9167,23 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 rhs = SLJIT_FR0;
                 rhsw = 0;
             }
-            RegOpcode cmp;
-            switch(inst->aux) {
-                case JIT_LIR_COND_EQ: cmp = RBC_CMP_EQ; break;
-                case JIT_LIR_COND_NE: cmp = RBC_CMP_NE; break;
-                case JIT_LIR_COND_LT: cmp = RBC_CMP_LT; break;
-                case JIT_LIR_COND_LE: cmp = RBC_CMP_LE; break;
-                case JIT_LIR_COND_GT: cmp = RBC_CMP_GT; break;
-                case JIT_LIR_COND_GE: cmp = RBC_CMP_GE; break;
-                default: return false;
-            }
-            sljit_s32 cond = floating ? float_compare_condition(cmp) : compare_condition(cmp);
+            sljit_s32 cond = lir_compare_condition(inst->aux, floating);
             if(cond < 0) return false;
-            const JitLirInst* branch = NULL;
-            if((inst->flags & TINYJIT_LIR_FUSED_COMPARE) != 0u) {
-                const JitLirInst* end = (const JitLirInst*)block->insts.data + block->insts.length;
-                for(const JitLirInst* next = inst + 1; next < end; next++) {
-                    if(next->removed || next->op == JIT_LIR_NOP) continue;
-                    branch = next;
-                    break;
+            const JitLirInst* branch = lir_fused_branch(lir, block, inst);
+            /* (x & mask) or x % 2**k against zero: the AND folded in, x tested. */
+            const JitLirInst* masked = NULL;
+            if(branch != NULL && (inst->flags & TINYJIT_LIR_MASK_TEST) != 0u) {
+                masked = lir_prev_inst(block, inst);
+                if(!lir_fold_pair(lir, block, masked, inst)) masked = NULL;
+            }
+            if(branch != NULL && masked == NULL && !floating && island->lir.blocks.length > 1 &&
+               sljit_has_cpu_feature(SLJIT_HAS_CCMP) == 1) {
+                const TinyChainCompare first = {cond, lhs, rhs, lhsw, rhsw};
+                if(emit_compare_chain(out, &island->lir, b, first, branch->target, branch->target2)) {
+                    skip = branch;
+                    goto instruction_done;
                 }
-                if(branch != NULL &&
-                   (branch->op != JIT_LIR_BRANCH || branch->uses.count != 1 ||
-                    branch->source.bytecode_ip != inst->source.bytecode_ip ||
-                    !lir_same_operand(jit_lir_inst_uses(lir, branch)[0], defs[0])))
-                    branch = NULL;
+                if(out->failed) return false;
             }
             if(branch != NULL) {
                 uint32_t target = branch->target, other = branch->target2;
@@ -8851,8 +9195,29 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                     target = other;
                     other = (uint32_t)(b + 1);
                 }
-                struct sljit_jump* taken = floating ? sljit_emit_fcmp(c, cond, lhs, lhsw, rhs, rhsw)
-                                                    : sljit_emit_cmp(c, cond, lhs, lhsw, rhs, rhsw);
+                struct sljit_jump* taken;
+                if(masked != NULL) {
+                    sljit_s32 src;
+                    sljit_sw srcw;
+                    const JitLirOperand* by = jit_lir_inst_uses(lir, masked);
+                    if(!lir_source(lir, by[0], &src, &srcw) || by[1].kind != JIT_LIR_OPERAND_IMM_I64) return false;
+                    const uint64_t mask = masked->op == JIT_LIR_MOD_I64 ? (uint64_t)by[1].as.i64 - 1u
+                                                                       : (uint64_t)by[1].as.i64;
+                    const sljit_s32 zero = cond == SLJIT_EQUAL ? SLJIT_ZERO : SLJIT_NOT_ZERO;
+                    if(mask != 0u && (mask & (mask - 1u)) == 0u) {
+                        taken = sljit_emit_bit_jump(c, zero, src, srcw, __builtin_ctzll(mask)); /* TBZ / TBNZ */
+                    } else {
+                        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, src, srcw, SLJIT_IMM, (sljit_sw)mask); /* TST */
+                        taken = sljit_emit_jump(c, zero);
+                    }
+                } else if(!floating && rhs == SLJIT_IMM && rhsw == 0 && lhs != SLJIT_IMM &&
+                          (cond == SLJIT_SIG_LESS || cond == SLJIT_SIG_GREATER_EQUAL)) {
+                    /* The sign bit (AArch64: TBNZ / TBZ #63). */
+                    taken = sljit_emit_bit_jump(c, cond == SLJIT_SIG_LESS ? SLJIT_NOT_ZERO : SLJIT_ZERO, lhs, lhsw, 63);
+                } else {
+                    taken = floating ? sljit_emit_fcmp(c, cond, lhs, lhsw, rhs, rhsw)
+                                     : sljit_emit_cmp(c, cond, lhs, lhsw, rhs, rhsw);
+                }
                 if(!block_jump(out, taken, target)) return false;
                 if((int)other != b + 1 && !block_jump(out, sljit_emit_jump(c, SLJIT_JUMP), other)) return false;
                 skip = branch;
@@ -8898,6 +9263,18 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                     break;
             }
             sljit_emit_fop2(c, operation, dst, 0, lhs, lhsw, rhs, rhsw);
+        } else if((inst->flags & TINYJIT_LIR_EXTRACT) != 0u && lir_fold_pair(lir, block, lir_prev_inst(block, inst), inst)) {
+            /* (x >> k) & (2**n - 1): bits k..k+n-1 of x (AArch64: UBFX). */
+            const JitLirInst* shift = lir_prev_inst(block, inst);
+            const JitLirOperand* by = jit_lir_inst_uses(lir, shift);
+            const sljit_s32 dst = inst->defs.count == 1 ? lir_phys_reg(defs[0]) : -1;
+            sljit_s32 src;
+            sljit_sw srcw;
+            if(dst < 0 || uses[1].kind != JIT_LIR_OPERAND_IMM_I64 || by[1].kind != JIT_LIR_OPERAND_IMM_I64 ||
+               !lir_source(lir, by[0], &src, &srcw))
+                return false;
+            const int width = 64 - __builtin_clzll((uint64_t)uses[1].as.i64);
+            sljit_emit_extract(c, SLJIT_EXTRACT_U, dst, src, srcw, (sljit_s32)by[1].as.i64, (sljit_s32)width);
         } else if(!emit_lir_int_binary(out, lir, inst, pc)) {
             return false;
         }
@@ -8923,8 +9300,10 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
     /* The first PC may be a jump target even when all its work was deferred. */
     out->blocks[island->first_pc] = sljit_emit_label(c);
     if(out->blocks[island->first_pc] == NULL) return false;
+    out->chain_end = -1;
     for(int b = 0; b < block_count; b++) {
         labels[b] = sljit_emit_label(c);
+        if(labels[b] != NULL && b <= out->chain_end) continue; /* folded into a compare chain */
         if(labels[b] == NULL || !emit_lir_block(out, island, b)) {
             out->guard_sink = NULL;
             jit_trace(NULL, "island pc=%d: cannot emit LIR block b%d (%s)", island->first_pc, b,
@@ -11650,12 +12029,7 @@ static bool inline_minmax(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, cons
         if(c != NULL) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, ls, lw);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, rs, rw);
-            struct sljit_jump* keep = sljit_emit_cmp(c, is_max ? SLJIT_SIG_LESS_EQUAL : SLJIT_SIG_GREATER_EQUAL,
-                                                     SLJIT_R1, 0, SLJIT_R0, 0);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R1, 0);
-            struct sljit_label* done = sljit_emit_label(c);
-            if(keep == NULL || done == NULL) return inline_emit_failed(x);
-            sljit_set_label(keep, done);
+            emit_select_int(c, is_max);
             sljit_emit_op1(c, SLJIT_MOV, result.loc, result.locw, SLJIT_R0, 0);
         }
         env->regs[a] = result;
@@ -11672,13 +12046,7 @@ static bool inline_minmax(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, cons
         if(c != NULL) {
             if(ls != SLJIT_FR0) sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, ls, lw);
             if(rs != SLJIT_FR1) sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, rs, rw);
-            struct sljit_jump* keep = sljit_emit_fcmp(c, is_max ? SLJIT_UNORDERED_OR_LESS_EQUAL
-                                                                : SLJIT_UNORDERED_OR_GREATER_EQUAL,
-                                                      SLJIT_FR1, 0, SLJIT_FR0, 0);
-            sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_FR1, 0);
-            struct sljit_label* done = sljit_emit_label(c);
-            if(keep == NULL || done == NULL) return inline_emit_failed(x);
-            sljit_set_label(keep, done);
+            emit_select_float(c, is_max);
             sljit_emit_fop1(c, SLJIT_MOV_F64, result.loc, result.locw, SLJIT_FR0, 0);
         }
         env->regs[a] = result;
@@ -12938,22 +13306,19 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
         ok &= jump_list_push(&fails, sljit_emit_jump(c, SLJIT_OVERFLOW));
     } else {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 3, offsetof(py_TValue, _i64)));
-        keep = sljit_emit_cmp(c, maximum ? SLJIT_SIG_LESS_EQUAL : SLJIT_SIG_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R0, 0);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R1, 0);
+        emit_select_int(c, maximum);
+        keep = NULL;
     }
     struct sljit_label* integer_done = sljit_emit_label(c);
     emit_store_int(c, a, SLJIT_R0, 0);
     struct sljit_jump* done_int = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* float_start = sljit_emit_label(c);
     sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, _f64)));
-    struct sljit_jump* keep_float = NULL;
     if(absolute) {
         sljit_emit_fop1(c, SLJIT_ABS_F64, SLJIT_FR0, 0, SLJIT_FR0, 0);
     } else {
         sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 3, offsetof(py_TValue, _f64)));
-        keep_float = sljit_emit_fcmp(c, maximum ? SLJIT_UNORDERED_OR_LESS_EQUAL : SLJIT_UNORDERED_OR_GREATER_EQUAL,
-                                    SLJIT_FR1, 0, SLJIT_FR0, 0);
-        sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_FR1, 0);
+        emit_select_float(c, maximum);
     }
     struct sljit_label* float_done = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, 0), SLJIT_IMM, scalar_header_word(tp_float));
@@ -12962,12 +13327,11 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
     ok &= jump_list_bind(&fails, sljit_emit_label(c));
     emit_helper_call(out, pc);
     struct sljit_label* done = sljit_emit_label(c);
-    if(floating == NULL || keep == NULL || integer_done == NULL || done_int == NULL || float_start == NULL ||
-       float_done == NULL || (!absolute && keep_float == NULL) || done_float == NULL || done == NULL) ok = false;
+    if(floating == NULL || (absolute && keep == NULL) || integer_done == NULL || done_int == NULL || float_start == NULL ||
+       float_done == NULL || done_float == NULL || done == NULL) ok = false;
     if(ok) {
         sljit_set_label(floating, float_start);
-        sljit_set_label(keep, integer_done);
-        if(keep_float != NULL) sljit_set_label(keep_float, float_done);
+        if(keep != NULL) sljit_set_label(keep, integer_done);
         sljit_set_label(done_int, done);
         sljit_set_label(done_float, done);
         jit_trace(NULL, "native %s at caller pc=%d", absolute ? "abs" : maximum ? "max" : "min", pc);

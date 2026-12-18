@@ -10580,6 +10580,558 @@ static void test82(void)
 	successful_tests++;
 }
 
+/* Condition of `type` for src1 op src2 (SLJIT_SUB or SLJIT_ADD), computed in C. */
+static sljit_s32 test83_eval(sljit_s32 is_add, sljit_s32 is32, sljit_s32 type, sljit_sw a, sljit_sw b)
+{
+	sljit_uw ua, ub, ur, sign;
+	sljit_s32 overflow;
+
+	if (is32) {
+		a = (sljit_s32)a;
+		b = (sljit_s32)b;
+		ua = (sljit_u32)a;
+		ub = (sljit_u32)b;
+		sign = (sljit_uw)1 << 31;
+		ur = (is_add ? ua + ub : ua - ub) & 0xffffffff;
+	} else {
+		ua = (sljit_uw)a;
+		ub = (sljit_uw)b;
+		sign = (sljit_uw)1 << (sizeof(sljit_sw) * 8 - 1);
+		ur = is_add ? ua + ub : ua - ub;
+	}
+
+	/* Signed overflow: the operands' signs (b's inverted for a subtraction)
+	   agree and differ from the result's. */
+	if (is_add)
+		overflow = ((ua & sign) == (ub & sign)) && ((ur & sign) != (ua & sign));
+	else
+		overflow = ((ua & sign) != (ub & sign)) && ((ur & sign) != (ua & sign));
+
+	switch (type) {
+	case SLJIT_EQUAL: return ur == 0;
+	case SLJIT_NOT_EQUAL: return ur != 0;
+	case SLJIT_LESS: return ua < ub;
+	case SLJIT_GREATER_EQUAL: return ua >= ub;
+	case SLJIT_GREATER: return ua > ub;
+	case SLJIT_LESS_EQUAL: return ua <= ub;
+	case SLJIT_SIG_LESS: return a < b;
+	case SLJIT_SIG_GREATER_EQUAL: return a >= b;
+	case SLJIT_SIG_GREATER: return a > b;
+	case SLJIT_SIG_LESS_EQUAL: return a <= b;
+	case SLJIT_OVERFLOW: return overflow;
+	default: return !overflow;
+	}
+}
+
+/* The status flag setter of op for `type`. */
+static sljit_s32 test83_flags(sljit_s32 type)
+{
+	if (type <= SLJIT_NOT_EQUAL)
+		return SLJIT_SET_Z;
+	return SLJIT_SET(type & 0xfe);
+}
+
+static void test83(void)
+{
+	/* Test sljit_emit_ccmp. */
+	executable_code code;
+	struct sljit_compiler* compiler;
+	static const sljit_sw pairs64[][2] = {
+		{ 0, 0 }, { 1, 2 }, { -1, 1 }, { WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1), 1 },
+		{ WCONST(0x7fffffffffffffff, 0x7fffffff), 1 }, { 5, -31 }, { 3, 1000 }
+	};
+	static const sljit_sw pairs32[][2] = {
+		{ 0, 0 }, { 1, 2 }, { -1, 1 }, { -0x7fffffff - 1, 1 }, { 0x7fffffff, 1 }, { 5, -31 }
+	};
+	sljit_sw *results, *values;
+	sljit_s32 *expected;
+	sljit_s32 count, i, pass, type, else_type, p, q, mode, is_add, is32, npairs;
+	sljit_s32 op1, op2, failed = 0;
+	const sljit_sw (*pairs)[2];
+
+	if (verbose)
+		printf("Run test83\n");
+
+	count = (12 * 12 + 12 * 4) * (7 * 7 + 6 * 6);
+	results = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	values = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	expected = (sljit_s32*)malloc((size_t)count * sizeof(sljit_s32));
+	FAILED(!results || !values || !expected, "test83: out of memory\n");
+
+	compiler = sljit_create_compiler(NULL);
+	FAILED(!compiler, "cannot create compiler\n");
+
+	sljit_emit_enter(compiler, 0, SLJIT_ARGS2V(P, P), 4, 2, 0);
+
+	i = 0;
+	for (pass = 0; pass < 4; pass++) {
+		is_add = pass & 0x1;
+		is32 = pass >> 1;
+		pairs = is32 ? pairs32 : pairs64;
+		npairs = is32 ? 6 : 7;
+		for (type = SLJIT_EQUAL; type <= SLJIT_NOT_OVERFLOW; type++) {
+			for (else_type = SLJIT_EQUAL; else_type <= SLJIT_NOT_OVERFLOW; else_type++) {
+				/* An addition sets the zero and the overflow flags only. */
+				if (is_add && else_type > SLJIT_NOT_EQUAL && else_type < SLJIT_OVERFLOW)
+					continue;
+				for (p = 0; p < npairs; p++) {
+					for (q = 0; q < npairs; q++) {
+						mode = i % 4;
+						op1 = SLJIT_SUB | test83_flags(type) | (is32 ? SLJIT_32 : 0);
+						op2 = (is_add ? SLJIT_ADD : SLJIT_SUB) | test83_flags(else_type) | (is32 ? SLJIT_32 : 0);
+						values[i] = pairs[q][1];
+						sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, pairs[p][0]);
+						sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, pairs[p][1]);
+						sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, pairs[q][0]);
+						sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, pairs[q][1]);
+						sljit_emit_op2u(compiler, op1, SLJIT_R0, 0, SLJIT_R1, 0);
+						switch (mode) {
+						case 0:
+							sljit_emit_ccmp(compiler, op2, type, else_type, SLJIT_R2, 0, SLJIT_R3, 0);
+							break;
+						case 1:
+							sljit_emit_ccmp(compiler, op2, type, else_type, SLJIT_R2, 0, SLJIT_IMM, pairs[q][1]);
+							break;
+						case 2:
+							sljit_emit_ccmp(compiler, op2, type, else_type, SLJIT_R2, 0,
+								SLJIT_MEM1(SLJIT_S1), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw));
+							break;
+						default:
+							sljit_emit_ccmp(compiler, op2, type, else_type, SLJIT_IMM, pairs[q][0], SLJIT_R3, 0);
+							break;
+						}
+						sljit_emit_op_flags(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0),
+							(sljit_sw)i * (sljit_sw)sizeof(sljit_sw), else_type);
+						expected[i] = !test83_eval(0, is32, type, pairs[p][0], pairs[p][1])
+							|| test83_eval(is_add, is32, else_type, pairs[q][0], pairs[q][1]);
+						i++;
+					}
+				}
+			}
+		}
+	}
+
+	sljit_emit_return_void(compiler);
+
+	code.code = sljit_generate_code(compiler, 0, NULL);
+	CHECK(compiler);
+	sljit_free_compiler(compiler);
+
+	for (p = 0; p < i; p++)
+		results[p] = -1;
+
+	code.func2((sljit_sw)results, (sljit_sw)values);
+
+	for (p = 0; p < i && failed < 8; p++) {
+		if (results[p] != expected[p]) {
+			printf("test83 case %d failed (result %d)\n", (int)p, (int)results[p]);
+			failed++;
+		}
+	}
+
+	sljit_free_code(code.code, NULL);
+	free(results);
+	free(values);
+	free(expected);
+	FAILED(failed, "test83 failed\n");
+	successful_tests++;
+}
+
+static sljit_uw test84_mulh_uw(sljit_uw a, sljit_uw b)
+{
+	const sljit_s32 half = (sljit_s32)sizeof(sljit_uw) * 4;
+	const sljit_uw mask = ((sljit_uw)1 << half) - 1;
+	sljit_uw a0 = a & mask, a1 = a >> half, b0 = b & mask, b1 = b >> half;
+	sljit_uw p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+	sljit_uw middle = (p00 >> half) + (p01 & mask) + (p10 & mask);
+
+	return p11 + (p01 >> half) + (p10 >> half) + (middle >> half);
+}
+
+static sljit_sw test84_mulh(sljit_s32 op, sljit_sw a, sljit_sw b)
+{
+	sljit_uw high;
+
+	if (op & SLJIT_32) {
+		if ((op & ~SLJIT_32) == SLJIT_MULH_UW)
+			return (sljit_s32)(sljit_u32)(((sljit_uw)(sljit_u32)a * (sljit_uw)(sljit_u32)b) >> 32);
+		return (sljit_s32)(((sljit_sw)(sljit_s32)a * (sljit_sw)(sljit_s32)b) >> 32);
+	}
+
+	high = test84_mulh_uw((sljit_uw)a, (sljit_uw)b);
+	if ((op & ~SLJIT_32) == SLJIT_MULH_SW) {
+		if (a < 0)
+			high -= (sljit_uw)b;
+		if (b < 0)
+			high -= (sljit_uw)a;
+	}
+	return (sljit_sw)high;
+}
+
+#define TEST84_IMM 100
+#define TEST84_MEM 101
+#define TEST84_MEM_R0 102
+#define TEST84_MEM_R1 103
+
+static void test84(void)
+{
+	/* Test SLJIT_MULH_UW and SLJIT_MULH_SW. */
+	executable_code code;
+	struct sljit_compiler* compiler;
+	static const sljit_s32 ops[4] = { SLJIT_MULH_UW, SLJIT_MULH_SW, SLJIT_MULH_U32, SLJIT_MULH_S32 };
+	static const sljit_s32 regs[4] = { SLJIT_R0, SLJIT_R1, SLJIT_R2, SLJIT_S2 };
+	static const sljit_s32 src1_modes[5] = { SLJIT_R0, SLJIT_R1, SLJIT_R2, TEST84_IMM, TEST84_MEM };
+	static const sljit_s32 src2_modes[7] = { SLJIT_R0, SLJIT_R1, SLJIT_R2, TEST84_IMM, TEST84_MEM, TEST84_MEM_R0, TEST84_MEM_R1 };
+	static const sljit_sw pairs[8][2] = {
+		{ 3, 5 }, { -3, 5 }, { WCONST(0x7fffffffffffffff, 0x7fffffff), WCONST(0x7fffffffffffffff, 0x7fffffff) },
+		{ WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1), -1 },
+		{ WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1), WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1) },
+		{ WCONST(0x0123456789abcdef, 0x89abcdef), WCONST(-0x7edcba9876543210, -0x76543210) },
+		{ -1, -1 }, { WCONST(-0x123456789, -0x12345), 0x7fffffff }
+	};
+	sljit_sw *results, *values, *expected;
+	sljit_s32 *case_dst, *case_op;
+	sljit_s32 count, i, k, o, d, s1, s2, p, failed = 0;
+	sljit_s32 src1, src2, reg;
+	sljit_sw src1w, src2w, a, b, got, want;
+
+	if (verbose)
+		printf("Run test84\n");
+
+	if (!sljit_has_cpu_feature(SLJIT_HAS_MULH)) {
+		if (verbose)
+			printf("no mulh available, test84 is skipped\n");
+		successful_tests++;
+		return;
+	}
+
+	count = 4 * 4 * 5 * 7 * 8;
+	results = (sljit_sw*)malloc((size_t)count * 4 * sizeof(sljit_sw));
+	expected = (sljit_sw*)malloc((size_t)count * 4 * sizeof(sljit_sw));
+	values = (sljit_sw*)malloc((size_t)count * 2 * sizeof(sljit_sw));
+	case_dst = (sljit_s32*)malloc((size_t)count * sizeof(sljit_s32));
+	case_op = (sljit_s32*)malloc((size_t)count * sizeof(sljit_s32));
+	FAILED(!results || !values || !expected || !case_dst || !case_op, "test84: out of memory\n");
+
+	compiler = sljit_create_compiler(NULL);
+	FAILED(!compiler, "cannot create compiler\n");
+
+	sljit_emit_enter(compiler, 0, SLJIT_ARGS2V(P, P), 3, 3, 0);
+
+	i = 0;
+	for (o = 0; o < 4; o++)
+	for (d = 0; d < 4; d++)
+	for (s1 = 0; s1 < 5; s1++)
+	for (s2 = 0; s2 < 7; s2++)
+	for (p = 0; p < 8; p++) {
+		/* A memory operand's base register cannot hold the other operand. */
+		if ((src2_modes[s2] == TEST84_MEM_R0 && src1_modes[s1] == SLJIT_R0)
+				|| (src2_modes[s2] == TEST84_MEM_R1 && src1_modes[s1] == SLJIT_R1))
+			continue;
+		a = pairs[p][0];
+		b = (src1_modes[s1] == src2_modes[s2]) ? a : pairs[p][1];
+		values[2 * i] = a;
+		values[2 * i + 1] = b;
+		case_dst[i] = d;
+		case_op[i] = ops[o];
+
+		/* Every register starts with a value of its own; the ones not
+		   written must keep it. */
+		for (k = 0; k < 4; k++) {
+			expected[4 * i + k] = WCONST(0x5a5a5a5a00000000, 0x5a5a0000) + (sljit_sw)(i * 4 + k);
+			sljit_emit_op1(compiler, SLJIT_MOV, regs[k], 0, SLJIT_IMM, expected[4 * i + k]);
+		}
+
+		src1 = src1_modes[s1];
+		src1w = 0;
+		if (src1 == TEST84_IMM) {
+			src1 = SLJIT_IMM;
+			src1w = a;
+		} else if (src1 == TEST84_MEM) {
+			src1 = SLJIT_MEM1(SLJIT_S1);
+			src1w = (sljit_sw)(2 * i) * (sljit_sw)sizeof(sljit_sw);
+		} else {
+			sljit_emit_op1(compiler, SLJIT_MOV, src1, 0, SLJIT_IMM, a);
+			expected[4 * i + (src1 - SLJIT_R0)] = a;
+		}
+
+		src2 = src2_modes[s2];
+		src2w = 0;
+		if (src2 == TEST84_IMM) {
+			src2 = SLJIT_IMM;
+			src2w = b;
+		} else if (src2 == TEST84_MEM) {
+			src2 = SLJIT_MEM1(SLJIT_S1);
+			src2w = (sljit_sw)(2 * i + 1) * (sljit_sw)sizeof(sljit_sw);
+		} else if (src2 == TEST84_MEM_R0 || src2 == TEST84_MEM_R1) {
+			reg = (src2 == TEST84_MEM_R0) ? SLJIT_R0 : SLJIT_R1;
+			sljit_emit_op2(compiler, SLJIT_ADD, reg, 0, SLJIT_S1, 0, SLJIT_IMM, (sljit_sw)(2 * i) * (sljit_sw)sizeof(sljit_sw));
+			src2 = SLJIT_MEM1(reg);
+			src2w = (sljit_sw)sizeof(sljit_sw);
+			expected[4 * i + (reg - SLJIT_R0)] = (sljit_sw)(values + 2 * i);
+		} else if (src2 != src1) {
+			sljit_emit_op1(compiler, SLJIT_MOV, src2, 0, SLJIT_IMM, b);
+			expected[4 * i + (src2 - SLJIT_R0)] = b;
+		}
+
+		sljit_emit_op2r(compiler, ops[o], regs[d], src1, src1w, src2, src2w);
+		expected[4 * i + d] = test84_mulh(ops[o], a, b);
+
+		for (k = 0; k < 4; k++)
+			sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), (sljit_sw)(4 * i + k) * (sljit_sw)sizeof(sljit_sw), regs[k], 0);
+		i++;
+	}
+
+	sljit_emit_return_void(compiler);
+
+	code.code = sljit_generate_code(compiler, 0, NULL);
+	CHECK(compiler);
+	sljit_free_compiler(compiler);
+
+	code.func2((sljit_sw)results, (sljit_sw)values);
+
+	for (p = 0; p < i && failed < 8; p++) {
+		for (k = 0; k < 4; k++) {
+			got = results[4 * p + k];
+			want = expected[4 * p + k];
+			if (k == case_dst[p] && (case_op[p] & SLJIT_32)) {
+				got = (sljit_s32)got;
+				want = (sljit_s32)want;
+			}
+			if (got != want) {
+				printf("test84 case %d (op %d, dst %d) register %d failed\n", (int)p, (int)case_op[p], (int)case_dst[p], (int)k);
+				failed++;
+				break;
+			}
+		}
+	}
+
+	sljit_free_code(code.code, NULL);
+	free(results);
+	free(values);
+	free(expected);
+	free(case_dst);
+	free(case_op);
+	FAILED(failed, "test84 failed\n");
+	successful_tests++;
+}
+
+#undef TEST84_IMM
+#undef TEST84_MEM
+#undef TEST84_MEM_R0
+#undef TEST84_MEM_R1
+
+static void test85(void)
+{
+	/* Test sljit_emit_bit_jump. */
+	executable_code code;
+	struct sljit_compiler* compiler;
+	static const sljit_sw values[5] = {
+		0, -1, WCONST(0x5a5a5a5aa5a5a5a5, 0x5aa5a5a5), WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1), 1
+	};
+	sljit_sw *results, *expected, *mem;
+	struct sljit_jump *jump, *skip, *entry;
+	struct sljit_label *label;
+	sljit_s32 count, i, v, bit, bits, is32, type, mode, far, p, failed = 0;
+	sljit_sw value;
+
+	if (verbose)
+		printf("Run test85\n");
+
+	count = 2 * 5 * 64 * 2 + 64;
+	results = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	expected = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	mem = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	FAILED(!results || !expected || !mem, "test85: out of memory\n");
+
+	compiler = sljit_create_compiler(NULL);
+	FAILED(!compiler, "cannot create compiler\n");
+
+	sljit_emit_enter(compiler, 0, SLJIT_ARGS2V(P, P), 2, 2, 0);
+
+	i = 0;
+	for (is32 = 0; is32 < 2; is32++) {
+		bits = is32 ? 32 : (sljit_s32)(8 * sizeof(sljit_sw));
+		for (v = 0; v < 5; v++) {
+			for (bit = 0; bit < bits; bit++) {
+				for (type = SLJIT_ZERO; type <= SLJIT_NOT_ZERO; type++) {
+					value = values[v];
+					mem[i] = value;
+					mode = i % 3;
+					/* Every 17th case jumps over more than 32KB (the long form on ARM64). */
+					far = (i % 17) == 5;
+					if (mode == 0) {
+						sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, value);
+						jump = sljit_emit_bit_jump(compiler, type | (is32 ? SLJIT_32 : 0), SLJIT_R0, 0, bit);
+					} else if (mode == 1) {
+						jump = sljit_emit_bit_jump(compiler, type | (is32 ? SLJIT_32 : 0), SLJIT_MEM1(SLJIT_S1),
+							(sljit_sw)i * (sljit_sw)sizeof(sljit_sw), bit);
+					} else {
+						jump = sljit_emit_bit_jump(compiler, type | (is32 ? SLJIT_32 : 0), SLJIT_IMM, value, bit);
+					}
+					sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw), SLJIT_IMM, 0);
+					skip = sljit_emit_jump(compiler, SLJIT_JUMP);
+					if (far) {
+						for (p = 0; p < 9000; p++)
+							sljit_emit_op0(compiler, SLJIT_NOP);
+					}
+					label = sljit_emit_label(compiler);
+					sljit_set_label(jump, label);
+					sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw), SLJIT_IMM, 1);
+					label = sljit_emit_label(compiler);
+					sljit_set_label(skip, label);
+					expected[i] = (((sljit_uw)value >> bit) & 0x1) == (sljit_uw)(type == SLJIT_NOT_ZERO);
+					i++;
+				}
+			}
+		}
+	}
+
+	/* Backward jumps. */
+	for (bit = 0; bit < 64 && i < count; bit++) {
+		value = values[2];
+		entry = sljit_emit_jump(compiler, SLJIT_JUMP);
+		label = sljit_emit_label(compiler);
+		sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw), SLJIT_IMM, 1);
+		skip = sljit_emit_jump(compiler, SLJIT_JUMP);
+		if (bit % 8 == 3) {
+			for (p = 0; p < 9000; p++)
+				sljit_emit_op0(compiler, SLJIT_NOP);
+		}
+		sljit_set_label(entry, sljit_emit_label(compiler));
+		sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, value);
+		jump = sljit_emit_bit_jump(compiler, SLJIT_NOT_ZERO, SLJIT_R1, 0, bit % (sljit_s32)(8 * sizeof(sljit_sw)));
+		sljit_set_label(jump, label);
+		sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw), SLJIT_IMM, 0);
+		sljit_set_label(skip, sljit_emit_label(compiler));
+		expected[i] = ((sljit_uw)value >> (bit % (sljit_s32)(8 * sizeof(sljit_sw)))) & 0x1;
+		i++;
+	}
+
+	sljit_emit_return_void(compiler);
+
+	code.code = sljit_generate_code(compiler, 0, NULL);
+	CHECK(compiler);
+	sljit_free_compiler(compiler);
+
+	for (p = 0; p < i; p++)
+		results[p] = -1;
+
+	code.func2((sljit_sw)results, (sljit_sw)mem);
+
+	for (p = 0; p < i && failed < 8; p++) {
+		if (results[p] != expected[p]) {
+			printf("test85 case %d failed (result %d)\n", (int)p, (int)results[p]);
+			failed++;
+		}
+	}
+
+	sljit_free_code(code.code, NULL);
+	free(results);
+	free(expected);
+	free(mem);
+	FAILED(failed, "test85 failed\n");
+	successful_tests++;
+}
+
+static void test86(void)
+{
+	/* Test sljit_emit_extract. */
+	executable_code code;
+	struct sljit_compiler* compiler;
+	static const sljit_sw values[4] = {
+		WCONST(0x0123456789abcdef, 0x89abcdef), -1, WCONST(-0x7fffffffffffffff - 1, -0x7fffffff - 1),
+		WCONST(0x7edcba9876543210, 0x76543210)
+	};
+	static const sljit_s32 dsts[3] = { SLJIT_R0, SLJIT_R1, SLJIT_S2 };
+	sljit_sw *results, *expected, *mem;
+	sljit_s32 count, i, v, lsb, width, bits, is32, is_signed, mode, p, failed = 0;
+	sljit_sw value;
+	sljit_uw field, top;
+
+	if (verbose)
+		printf("Run test86\n");
+
+	count = 2 * 2 * 4 * 40 * 40;
+	results = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	expected = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	mem = (sljit_sw*)malloc((size_t)count * sizeof(sljit_sw));
+	FAILED(!results || !expected || !mem, "test86: out of memory\n");
+
+	compiler = sljit_create_compiler(NULL);
+	FAILED(!compiler, "cannot create compiler\n");
+
+	sljit_emit_enter(compiler, 0, SLJIT_ARGS2V(P, P), 2, 3, 0);
+
+	i = 0;
+	for (is32 = 0; is32 < 2; is32++)
+	for (is_signed = 0; is_signed < 2; is_signed++)
+	for (v = 0; v < 4; v++) {
+		bits = is32 ? 32 : (sljit_s32)(8 * sizeof(sljit_sw));
+		/* lsb and width: every value near the edges, a sample in between. */
+		for (lsb = 0; lsb < bits; lsb += (lsb < 3 || lsb > bits - 4) ? 1 : 7) {
+			for (width = 1; lsb + width <= bits; width += (width < 3 || lsb + width > bits - 3) ? 1 : 9) {
+				if (i >= count)
+					break;
+				value = values[v];
+				mem[i] = value;
+				mode = i % 3;
+				if (mode == 0) {
+					sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, value);
+					sljit_emit_extract(compiler, (is_signed ? SLJIT_EXTRACT_S : SLJIT_EXTRACT_U) | (is32 ? SLJIT_32 : 0),
+						dsts[i % 3], SLJIT_R1, 0, lsb, width);
+				} else if (mode == 1) {
+					sljit_emit_extract(compiler, (is_signed ? SLJIT_EXTRACT_S : SLJIT_EXTRACT_U) | (is32 ? SLJIT_32 : 0),
+						dsts[i % 3], SLJIT_MEM1(SLJIT_S1), (sljit_sw)i * (sljit_sw)sizeof(sljit_sw), lsb, width);
+				} else {
+					sljit_emit_extract(compiler, (is_signed ? SLJIT_EXTRACT_S : SLJIT_EXTRACT_U) | (is32 ? SLJIT_32 : 0),
+						dsts[i % 3], SLJIT_IMM, value, lsb, width);
+				}
+				/* MOV_S32 to memory writes four bytes: extend in the register. */
+				if (is32)
+					sljit_emit_op1(compiler, SLJIT_MOV_S32, dsts[i % 3], 0, dsts[i % 3], 0);
+				sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0),
+					(sljit_sw)i * (sljit_sw)sizeof(sljit_sw), dsts[i % 3], 0);
+
+				field = (sljit_uw)value;
+				if (is32)
+					field &= 0xffffffff;
+				field >>= lsb;
+				if (width < (sljit_s32)(8 * sizeof(sljit_uw)))
+					field &= ((sljit_uw)1 << width) - 1;
+				if (is_signed && width < (sljit_s32)(8 * sizeof(sljit_uw))) {
+					top = (sljit_uw)1 << (width - 1);
+					field = (field ^ top) - top;
+				}
+				expected[i] = is32 ? (sljit_sw)(sljit_s32)field : (sljit_sw)field;
+				i++;
+			}
+		}
+	}
+
+	sljit_emit_return_void(compiler);
+
+	code.code = sljit_generate_code(compiler, 0, NULL);
+	CHECK(compiler);
+	sljit_free_compiler(compiler);
+
+	code.func2((sljit_sw)results, (sljit_sw)mem);
+
+	for (p = 0; p < i && failed < 8; p++) {
+		if (results[p] != expected[p]) {
+			printf("test86 case %d failed\n", (int)p);
+			failed++;
+		}
+	}
+
+	sljit_free_code(code.code, NULL);
+	free(results);
+	free(expected);
+	free(mem);
+	FAILED(failed, "test86 failed\n");
+	successful_tests++;
+}
+
 #include "sljitTestCall.h"
 #include "sljitTestFloat.h"
 #include "sljitTestSimd.h"
@@ -10681,6 +11233,10 @@ int sljit_test(int argc, char* argv[])
 	test80();
 	test81();
 	test82();
+	test83();
+	test84();
+	test85();
+	test86();
 
 	if (verbose)
 		printf("---- Call tests ----\n");
@@ -10769,7 +11325,7 @@ int sljit_test(int argc, char* argv[])
 	sljit_free_unused_memory_exec();
 #endif /* SLJIT_EXECUTABLE_ALLOCATOR */
 
-#	define TEST_COUNT 138
+#	define TEST_COUNT 142
 
 	printf("SLJIT tests: ");
 	if (successful_tests == TEST_COUNT)

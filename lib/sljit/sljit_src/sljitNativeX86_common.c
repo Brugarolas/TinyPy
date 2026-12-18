@@ -1073,6 +1073,11 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_has_cpu_feature(sljit_s32 feature_type)
 	case SLJIT_HAS_ATOMIC:
 		return 1;
 
+#if (defined SLJIT_CONFIG_X86_64 && SLJIT_CONFIG_X86_64)
+	case SLJIT_HAS_MULH:
+		return 1;
+#endif /* SLJIT_CONFIG_X86_64 */
+
 	case SLJIT_HAS_MEMORY_BARRIER:
 #if (defined SLJIT_DETECT_SSE2 && SLJIT_DETECT_SSE2)
 		if (cpu_feature_list == 0)
@@ -2818,6 +2823,119 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2u(struct sljit_compiler *compil
 	return emit_test_binary(compiler, src1, src1w, src2, src2w);
 }
 
+#if (defined SLJIT_CONFIG_X86_64 && SLJIT_CONFIG_X86_64)
+
+#ifdef _WIN64
+
+/* Replaces register reg by with in a register or memory operand. */
+static sljit_s32 mulh_replace_reg(sljit_s32 src, sljit_s32 reg, sljit_s32 with)
+{
+	if (src == reg)
+		return with;
+	if (!(src & SLJIT_MEM))
+		return src;
+	if ((src & REG_MASK) == reg)
+		src = (src & ~REG_MASK) | with;
+	if (OFFS_REG(src) == reg)
+		src = (src & ~OFFS_REG_MASK) | TO_OFFS_REG(with);
+	return src;
+}
+
+static sljit_s32 mulh_reads_reg(sljit_s32 src, sljit_s32 reg)
+{
+	return src == reg || ((src & SLJIT_MEM) && ((src & REG_MASK) == reg || OFFS_REG(src) == reg));
+}
+
+#endif /* _WIN64 */
+
+/* SLJIT_MULH_UW / SLJIT_MULH_SW: the one operand MUL / IMUL leaves the high
+   word of rax * operand in rdx. rax is SLJIT_R0; rdx is TMP_REG1, or SLJIT_R1
+   on Win64. Both registers are preserved, except the destination. */
+static sljit_s32 emit_mulh(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 dst_reg,
+	sljit_s32 src1, sljit_sw src1w,
+	sljit_s32 src2, sljit_sw src2w)
+{
+	sljit_u8 *inst;
+	sljit_s32 mode32 = op & SLJIT_32;
+	sljit_s32 tmp;
+	sljit_sw tmpw;
+#ifdef _WIN64
+	const sljit_s32 rdx = SLJIT_R1;
+	sljit_s32 save_rdx;
+#else /* !_WIN64 */
+	const sljit_s32 rdx = TMP_REG1;
+#endif /* _WIN64 */
+	sljit_s32 save_rax = dst_reg != SLJIT_R0;
+
+#ifdef _WIN64
+	SLJIT_ASSERT(reg_map[SLJIT_R0] == 0 && reg_map[SLJIT_R1] == 2);
+#else /* !_WIN64 */
+	SLJIT_ASSERT(reg_map[SLJIT_R0] == 0 && reg_map[TMP_REG1] == 2);
+#endif /* _WIN64 */
+
+	/* Multiplication commutes: rax as the second operand would be overwritten
+	   by the first one. */
+	if (src2 == SLJIT_R0 && src1 != SLJIT_R0) {
+		tmp = src1;
+		tmpw = src1w;
+		src1 = src2;
+		src1w = src2w;
+		src2 = tmp;
+		src2w = tmpw;
+	}
+
+	/* Whole registers are saved and restored. */
+	compiler->mode32 = 0;
+#ifdef _WIN64
+	/* rdx is loaded with src2 before rax is loaded with src1: src1 then
+	   reads the saved copy of rdx. */
+	save_rdx = dst_reg != SLJIT_R1;
+	if (save_rax)
+		EMIT_MOV(compiler, TMP_REG1, 0, SLJIT_R0, 0);
+	if (save_rdx || mulh_reads_reg(src1, SLJIT_R1))
+		EMIT_MOV(compiler, TMP_REG2, 0, SLJIT_R1, 0);
+#else /* !_WIN64 */
+	if (save_rax)
+		EMIT_MOV(compiler, TMP_REG2, 0, SLJIT_R0, 0);
+#endif /* _WIN64 */
+	compiler->mode32 = mode32;
+
+	if (src2 == SLJIT_IMM || (src2 & SLJIT_MEM) || src2 == SLJIT_R0) {
+		EMIT_MOV(compiler, rdx, 0, src2, src2w);
+		src2 = rdx;
+		src2w = 0;
+#ifdef _WIN64
+		src1 = mulh_replace_reg(src1, SLJIT_R1, TMP_REG2);
+#endif /* _WIN64 */
+	}
+
+	if (src1 != SLJIT_R0)
+		EMIT_MOV(compiler, SLJIT_R0, 0, src1, src1w);
+
+	inst = emit_x86_instruction(compiler, 1, 0, 0, src2, 0);
+	FAIL_IF(!inst);
+	inst[0] = GROUP_F7;
+	inst[1] |= (GET_OPCODE(op) == SLJIT_MULH_UW) ? MUL : IMUL;
+
+	if (dst_reg != rdx)
+		EMIT_MOV(compiler, dst_reg, 0, rdx, 0);
+
+	compiler->mode32 = 0;
+#ifdef _WIN64
+	if (save_rax)
+		EMIT_MOV(compiler, SLJIT_R0, 0, TMP_REG1, 0);
+	if (save_rdx)
+		EMIT_MOV(compiler, SLJIT_R1, 0, TMP_REG2, 0);
+#else /* !_WIN64 */
+	if (save_rax)
+		EMIT_MOV(compiler, SLJIT_R0, 0, TMP_REG2, 0);
+#endif /* _WIN64 */
+	return SLJIT_SUCCESS;
+}
+
+#endif /* SLJIT_CONFIG_X86_64 */
+
 SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compiler, sljit_s32 op,
 	sljit_s32 dst_reg,
 	sljit_s32 src1, sljit_sw src1w,
@@ -2845,6 +2963,11 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compil
 		FAIL_IF(!inst);
 		*inst = ADD_rm_r;
 		return SLJIT_SUCCESS;
+#if (defined SLJIT_CONFIG_X86_64 && SLJIT_CONFIG_X86_64)
+	case SLJIT_MULH_UW:
+	case SLJIT_MULH_SW:
+		return emit_mulh(compiler, op, dst_reg, src1, src1w, src2, src2w);
+#endif /* SLJIT_CONFIG_X86_64 */
 	}
 
 	return SLJIT_SUCCESS;

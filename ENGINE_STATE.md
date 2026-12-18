@@ -1,5 +1,64 @@
 # TinyPy lightweight tracing-region JIT
 
+## SLJIT code generation, phase 3: new SLJIT operations (2026-12-18)
+
+New operations in the bundled SLJIT (`lib/sljit`, see its API_CHANGES), each
+native on AArch64 with an equivalent sequence elsewhere, covered by SLJIT's
+own tests (test83-test86: every condition pair, operand form, bit, field and
+far/backward jump; run on AArch64 and on x86-64 under Rosetta):
+
+- `sljit_emit_ccmp`: a conditional compare (CCMP / CCMN, 5-bit immediates or
+  a register): "if `type` holds, compare; else set the flags so `else_type`
+  holds". Elsewhere a short jump over the compare (a constant comparison
+  sets the flags when `else_type` is not the inverse of `type`);
+  `SLJIT_HAS_CCMP` says it is native.
+- `SLJIT_MULH_SW` / `SLJIT_MULH_UW` (`sljit_emit_op2r`): the high word of a
+  product (SMULH / UMULH; x86-64: one-operand IMUL / MUL, rax and rdx saved
+  around it; Win64 passes a syntax check only). `SLJIT_HAS_MULH`; x86-32 and
+  the other targets have none.
+- `sljit_emit_bit_jump`: jump on one bit (TBZ / TBNZ, +-32KB, farther through
+  the inverse test over a long jump); elsewhere TEST + Jcc, the sign bit a
+  comparison with zero.
+- `sljit_emit_extract`: a bit field (UBFX / SBFX); elsewhere two shifts, or
+  on x86 a shift and a mask.
+
+Their use in the JIT (`src/jit/native.c`):
+
+- Constant `//` and `%` take the high word with MULH (no unused low half,
+  no move into R0 first).
+- Compare chains: a region block holding only an int compare and its branch,
+  reached only from the block before it, whose outcome goes where that
+  block's branch already goes, folds into it with CCMP (`if a < b and c < d`,
+  `x == 1 or x == 5`, longer chains too); the folded blocks emit nothing
+  (`emit_compare_chain`; `tests/jit/compare_chains.py`).
+- Guard chains: consecutive checked INPUTs of one PC and state (types of
+  frame registers, the type_version) leave through one jump; the payloads
+  load after (`emit_input_chain`). The three checks of a variable `//`/`%`
+  chain the same way.
+- Bit tests: `x & m` or `x % 2**k` compared with zero, the AND having no
+  other use, test x directly: TBZ / TBNZ for one bit, TST otherwise; `x < 0`
+  / `x >= 0` test the sign bit. `(x >> k) & (2**n - 1)` is one UBFX
+  (k + n <= 64). Folding is decided before register allocation (single use,
+  adjacent) and checked again on both sides at emission (`lir_fold_pair`)
+  (`tests/jit/bit_tests.py`).
+- `min`/`max` of two ints or floats select without a branch (CSEL / FCSEL,
+  SLJIT's existing select); ties and NaN keep the first argument
+  (`tests/jit/minmax_select.py`).
+
+Not added: MSUB (TinyPy's int arithmetic checks overflow, a fused multiply
+would change float rounding, and the remainder of a constant division is
+already as short), CINC/CNEG (only `abs(int)` would use them).
+
+Production build, whole suite (geomean): 0.942 of f007949 (phase 2: 0.953);
+`loop_3` 0.90 and `dict_lookup` 0.89 against phase 2 (noisy machine: ±7% between runs of one build). Micro-benchmarks
+against phase 2 (JIT release): constant `//`/`%` 0.875, bit tests and min/max
+0.98. The x86-64 build (compile_commands rebuilt with `-arch x86_64`) passes
+the whole suite under Rosetta.
+
+Seen while here, for later: region block layout leaves jump chains in hot
+loops (a block that only jumps, exit blocks between the body and the
+backedge), worth several taken branches per iteration in `jb_cond`.
+
 ## SLJIT code generation, phases 0-2 (2026-12-18)
 
 Better use of what SLJIT already offers and fixes to the code the JIT emits,

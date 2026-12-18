@@ -800,6 +800,11 @@ static SLJIT_INLINE sljit_uw sljit_get_generated_code_size(struct sljit_compiler
 #define SLJIT_HAS_ATOMIC		14
 /* [Not emulated] Memory barrier support is available. */
 #define SLJIT_HAS_MEMORY_BARRIER		15
+/* [Emulated] Conditional compare (sljit_emit_ccmp) is supported. */
+#define SLJIT_HAS_CCMP			16
+/* [Not emulated] High word of a product (SLJIT_MULH_SW and SLJIT_MULH_UW
+   of sljit_emit_op2r) is supported. */
+#define SLJIT_HAS_MULH			17
 
 #if (defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86)
 /* [Not emulated] AVX support is available on x86. */
@@ -1412,9 +1417,18 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2u(struct sljit_compiler *compil
 /* Starting index of opcodes for sljit_emit_op2r. */
 #define SLJIT_OP2R_BASE			96
 
-/* Flags: - (may destroy flags) */
+/* dst_reg += src1 * src2
+   Flags: - (may destroy flags) */
 #define SLJIT_MULADD			(SLJIT_OP2R_BASE + 0)
 #define SLJIT_MULADD32			(SLJIT_MULADD | SLJIT_32)
+/* dst_reg = high word of the unsigned (UW) or signed (SW) double word
+   product src1 * src2 (the high 32 bits of a 32 x 32 bit product with SLJIT_32).
+   Note: only available when sljit_has_cpu_feature(SLJIT_HAS_MULH) is non-zero.
+   Flags: - (may destroy flags) */
+#define SLJIT_MULH_UW			(SLJIT_OP2R_BASE + 2)
+#define SLJIT_MULH_U32			(SLJIT_MULH_UW | SLJIT_32)
+#define SLJIT_MULH_SW			(SLJIT_OP2R_BASE + 3)
+#define SLJIT_MULH_S32			(SLJIT_MULH_SW | SLJIT_32)
 
 /* Similar to sljit_emit_fop2, except the destination is always a register. */
 SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compiler, sljit_s32 op,
@@ -1484,6 +1498,22 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2_shift(struct sljit_compiler *c
 	sljit_s32 src1, sljit_sw src1w,
 	sljit_s32 src2, sljit_sw src2w,
 	sljit_sw shift_arg);
+
+/* The following operations are used by sljit_emit_extract. */
+#define SLJIT_EXTRACT_U			0
+#define SLJIT_EXTRACT_S			1
+
+/* Bit field extraction: dst_reg = the width bits of src starting at bit
+   lsb, zero extended (SLJIT_EXTRACT_U) or sign extended (SLJIT_EXTRACT_S).
+   op can be combined (or'ed) with SLJIT_32
+   width >= 1 and lsb + width <= the operand width (32 with SLJIT_32,
+   the word size otherwise)
+   ARM64: UBFX / SBFX; elsewhere two shifts (or a shift and a mask).
+   Flags: - (may destroy flags) */
+SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_extract(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 dst_reg,
+	sljit_s32 src, sljit_sw srcw,
+	sljit_s32 lsb, sljit_s32 width);
 
 /* Starting index of opcodes for sljit_emit_op_src
    and sljit_emit_op_dst. */
@@ -1912,6 +1942,50 @@ SLJIT_API_FUNC_ATTRIBUTE struct sljit_jump* sljit_emit_op2cmpz(struct sljit_comp
 	sljit_s32 dst, sljit_sw dstw,
 	sljit_s32 src1, sljit_sw src1w,
 	sljit_s32 src2, sljit_sw src2w);
+
+/* Conditional compare: chains integer comparisons into one set of status
+   flags, so several conditions reach a single jump (ARM64: CCMP / CCMN).
+
+   When condition type holds for the current status flags, the flags are set
+   as sljit_emit_op2u(compiler, op, src1, src1w, src2, src2w) sets them.
+   Otherwise they are set so that condition else_type holds. Afterwards
+   else_type therefore holds exactly when type did not hold, or when it held
+   and the comparison satisfies else_type. Only else_type and its inverse
+   may be tested then.
+
+   op must be SLJIT_SUB or SLJIT_ADD (or their 32 bit forms) combined with
+     SLJIT_SET_Z and/or an SLJIT_SET_* flag valid for it, except SLJIT_SET_CARRY;
+     else_type must be a condition those flags allow
+   type must be an integer condition (SLJIT_EQUAL to SLJIT_NOT_OVERFLOW)
+     valid for the current flags, as for sljit_emit_jump
+
+   Example, jump when a != x or b != y:
+     sljit_emit_op2u(compiler, SLJIT_SUB | SLJIT_SET_Z, a, 0, x, 0);
+     sljit_emit_ccmp(compiler, SLJIT_SUB | SLJIT_SET_Z, SLJIT_EQUAL, SLJIT_NOT_EQUAL, b, 0, y, 0);
+     jump = sljit_emit_jump(compiler, SLJIT_NOT_EQUAL);
+   and when a < x and b > y, by its inverse:
+     sljit_emit_op2u(compiler, SLJIT_SUB | SLJIT_SET_SIG_LESS, a, 0, x, 0);
+     sljit_emit_ccmp(compiler, SLJIT_SUB | SLJIT_SET_SIG_LESS_EQUAL, SLJIT_SIG_LESS,
+       SLJIT_SIG_LESS_EQUAL, b, 0, y, 0);
+     jump = sljit_emit_jump(compiler, SLJIT_SIG_GREATER);
+
+   Emulated with jumps when sljit_has_cpu_feature(SLJIT_HAS_CCMP) is zero
+   (one forward jump when else_type is the inverse of type).
+   Flags: as described above. */
+SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_ccmp(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 type, sljit_s32 else_type,
+	sljit_s32 src1, sljit_sw src1w,
+	sljit_s32 src2, sljit_sw src2w);
+
+/* Jump when bit `bit` of src is set (type SLJIT_NOT_ZERO) or clear
+   (type SLJIT_ZERO). bit must be below the operand width: 32 with SLJIT_32,
+   the word size otherwise.
+   type can be combined (or'ed) with SLJIT_32 or SLJIT_REWRITABLE_JUMP
+   ARM64: TBNZ / TBZ (longer jumps through the inverse test); elsewhere a
+   test and a conditional jump (the sign bit: a comparison with zero).
+   Flags: may destroy flags (ARM64 keeps them). */
+SLJIT_API_FUNC_ATTRIBUTE struct sljit_jump* sljit_emit_bit_jump(struct sljit_compiler *compiler, sljit_s32 type,
+	sljit_s32 src, sljit_sw srcw, sljit_s32 bit);
 
 /* Set the destination of the jump to this label. */
 SLJIT_API_FUNC_ATTRIBUTE void sljit_set_label(struct sljit_jump *jump, struct sljit_label* label);

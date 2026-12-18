@@ -234,6 +234,8 @@ struct sljit_extended_label {
 #	define PATCH_B32	0x080
 #	define PATCH_ABS48	0x100
 #	define PATCH_ABS64	0x200
+/* A TBZ / TBNZ (with IS_CBZ and IS_COND): imm14, +-32KB. */
+#	define IS_TBZ		0x400
 #	define JUMP_SIZE_SHIFT	58
 #	define JUMP_MAX_SIZE	((sljit_uw)5)
 #endif /* SLJIT_CONFIG_ARM_64 */
@@ -1305,7 +1307,7 @@ static const char* op2_names[] = {
 };
 
 static const char* op2r_names[] = {
-	"muladd"
+	"muladd", "mulsub", "mulh.uw", "mulh.sw"
 };
 
 static const char* op_src_dst_names[] = {
@@ -1917,13 +1919,120 @@ static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_op2(struct sljit_compiler
 	CHECK_RETURN_OK;
 }
 
+static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_bit_jump(struct sljit_compiler *compiler, sljit_s32 type,
+	sljit_s32 src, sljit_sw srcw, sljit_s32 bit)
+{
+	if (SLJIT_UNLIKELY(compiler->skip_checks)) {
+		compiler->skip_checks = 0;
+		CHECK_RETURN_OK;
+	}
+
+#if (defined SLJIT_ARGUMENT_CHECKS && SLJIT_ARGUMENT_CHECKS)
+	CHECK_ARGUMENT(!(type & ~(0xff | SLJIT_32 | SLJIT_REWRITABLE_JUMP)));
+	CHECK_ARGUMENT((type & 0xff) == SLJIT_ZERO || (type & 0xff) == SLJIT_NOT_ZERO);
+	CHECK_ARGUMENT(bit >= 0 && bit < ((type & SLJIT_32) ? 32 : (sljit_s32)(8 * sizeof(sljit_sw))));
+	FUNCTION_CHECK_SRC(src, srcw);
+	compiler->last_flags = 0;
+#endif /* SLJIT_ARGUMENT_CHECKS */
+#if (defined SLJIT_VERBOSE && SLJIT_VERBOSE)
+	if (SLJIT_UNLIKELY(!!compiler->verbose)) {
+		fprintf(compiler->verbose, "  bit_jump%s%s %s, ", !(type & SLJIT_32) ? "" : "32",
+			!(type & SLJIT_REWRITABLE_JUMP) ? "" : ".r", jump_names[type & 0xff]);
+		sljit_verbose_param(compiler, src, srcw);
+		fprintf(compiler->verbose, ", #%d\n", (int)bit);
+	}
+#endif /* SLJIT_VERBOSE */
+	CHECK_RETURN_OK;
+}
+
+static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_extract(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 dst_reg,
+	sljit_s32 src, sljit_sw srcw,
+	sljit_s32 lsb, sljit_s32 width)
+{
+	if (SLJIT_UNLIKELY(compiler->skip_checks)) {
+		compiler->skip_checks = 0;
+		CHECK_RETURN_OK;
+	}
+
+#if (defined SLJIT_ARGUMENT_CHECKS && SLJIT_ARGUMENT_CHECKS)
+	CHECK_ARGUMENT((op & ~SLJIT_32) == SLJIT_EXTRACT_U || (op & ~SLJIT_32) == SLJIT_EXTRACT_S);
+	CHECK_ARGUMENT(FUNCTION_CHECK_IS_REG(dst_reg));
+	FUNCTION_CHECK_SRC(src, srcw);
+	CHECK_ARGUMENT(lsb >= 0 && width >= 1
+		&& lsb + width <= ((op & SLJIT_32) ? 32 : (sljit_s32)(8 * sizeof(sljit_sw))));
+	compiler->last_flags = 0;
+#endif /* SLJIT_ARGUMENT_CHECKS */
+#if (defined SLJIT_VERBOSE && SLJIT_VERBOSE)
+	if (SLJIT_UNLIKELY(!!compiler->verbose)) {
+		fprintf(compiler->verbose, "  extract.%s%s ", (op & ~SLJIT_32) == SLJIT_EXTRACT_U ? "u" : "s",
+			!(op & SLJIT_32) ? "" : "32");
+		sljit_verbose_reg(compiler, dst_reg);
+		fprintf(compiler->verbose, ", ");
+		sljit_verbose_param(compiler, src, srcw);
+		fprintf(compiler->verbose, ", #%d, #%d\n", (int)lsb, (int)width);
+	}
+#endif /* SLJIT_VERBOSE */
+	CHECK_RETURN_OK;
+}
+
+static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_ccmp(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 type, sljit_s32 else_type,
+	sljit_s32 src1, sljit_sw src1w,
+	sljit_s32 src2, sljit_sw src2w)
+{
+	if (SLJIT_UNLIKELY(compiler->skip_checks)) {
+		compiler->skip_checks = 0;
+		CHECK_RETURN_OK;
+	}
+
+#if (defined SLJIT_ARGUMENT_CHECKS && SLJIT_ARGUMENT_CHECKS)
+	CHECK_ARGUMENT(SLJIT_CHECK_OPCODE(op, 0) == SLJIT_ADD || SLJIT_CHECK_OPCODE(op, 0) == SLJIT_SUB);
+	CHECK_ARGUMENT(HAS_FLAGS(op));
+	CHECK_ARGUMENT(check_sljit_emit_op2_operation(compiler, op));
+	CHECK_ARGUMENT(!(op & VARIABLE_FLAG_MASK) || GET_FLAG_TYPE(op) != GET_FLAG_TYPE(SLJIT_SET_CARRY));
+	CHECK_ARGUMENT(type >= SLJIT_EQUAL && type <= SLJIT_NOT_OVERFLOW);
+	CHECK_ARGUMENT(else_type >= SLJIT_EQUAL && else_type <= SLJIT_NOT_OVERFLOW);
+
+	/* type is tested on the current flags, else_type on the flags of op. */
+	if (type <= SLJIT_NOT_ZERO)
+		CHECK_ARGUMENT(compiler->last_flags & SLJIT_SET_Z);
+	else
+		CHECK_ARGUMENT((type & 0xfe) == (compiler->last_flags & 0xff));
+
+	if (else_type <= SLJIT_NOT_ZERO)
+		CHECK_ARGUMENT(op & SLJIT_SET_Z);
+	else
+		CHECK_ARGUMENT((op & VARIABLE_FLAG_MASK) && (else_type & 0xfe) == GET_FLAG_TYPE(op));
+
+	FUNCTION_CHECK_SRC(src1, src1w);
+	FUNCTION_CHECK_SRC(src2, src2w);
+	compiler->last_flags = GET_FLAG_TYPE(op) | (op & (SLJIT_32 | SLJIT_SET_Z));
+#endif /* SLJIT_ARGUMENT_CHECKS */
+#if (defined SLJIT_VERBOSE && SLJIT_VERBOSE)
+	if (SLJIT_UNLIKELY(!!compiler->verbose)) {
+		fprintf(compiler->verbose, "  ccmp.%s %s%s%s%s%s ", jump_names[type],
+			op2_names[GET_OPCODE(op) - SLJIT_OP2_BASE], !(op & SLJIT_32) ? "" : "32",
+			!(op & SLJIT_SET_Z) ? "" : ".z", !(op & VARIABLE_FLAG_MASK) ? "" : ".",
+			!(op & VARIABLE_FLAG_MASK) ? "" : jump_names[GET_FLAG_TYPE(op)]);
+		sljit_verbose_param(compiler, src1, src1w);
+		fprintf(compiler->verbose, ", ");
+		sljit_verbose_param(compiler, src2, src2w);
+		fprintf(compiler->verbose, ", else %s\n", jump_names[else_type]);
+	}
+#endif /* SLJIT_VERBOSE */
+	CHECK_RETURN_OK;
+}
+
 static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_op2r(struct sljit_compiler *compiler, sljit_s32 op,
 	sljit_s32 dst_reg,
 	sljit_s32 src1, sljit_sw src1w,
 	sljit_s32 src2, sljit_sw src2w)
 {
 #if (defined SLJIT_ARGUMENT_CHECKS && SLJIT_ARGUMENT_CHECKS)
-	CHECK_ARGUMENT((op | SLJIT_32) == SLJIT_MULADD32);
+	CHECK_ARGUMENT((op | SLJIT_32) == SLJIT_MULADD32
+		|| (((op | SLJIT_32) == SLJIT_MULH_U32 || (op | SLJIT_32) == SLJIT_MULH_S32)
+			&& sljit_has_cpu_feature(SLJIT_HAS_MULH)));
 	CHECK_ARGUMENT(FUNCTION_CHECK_IS_REG(dst_reg));
 	FUNCTION_CHECK_SRC(src1, src1w);
 	FUNCTION_CHECK_SRC(src2, src2w);
@@ -3886,6 +3995,146 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_simd_op2(struct sljit_compiler *co
 }
 
 #endif /* !SLJIT_CONFIG_X86 && !SLJIT_CONFIG_ARM && !SLJIT_CONFIG_S390X && !SLJIT_CONFIG_LOONGARCH */
+
+#if !(defined SLJIT_CONFIG_ARM_64 && SLJIT_CONFIG_ARM_64)
+
+/* A test of the bit (the sign bit: a comparison with zero), then a jump. */
+SLJIT_API_FUNC_ATTRIBUTE struct sljit_jump* sljit_emit_bit_jump(struct sljit_compiler *compiler, sljit_s32 type,
+	sljit_s32 src, sljit_sw srcw, sljit_s32 bit)
+{
+	sljit_s32 is32 = type & SLJIT_32;
+	sljit_s32 jump_type;
+
+	CHECK_ERROR_PTR();
+	CHECK_PTR(check_sljit_emit_bit_jump(compiler, type, src, srcw, bit));
+
+	if (bit == (is32 ? 31 : (sljit_s32)(8 * sizeof(sljit_sw)) - 1)) {
+		jump_type = ((type & 0xff) == SLJIT_NOT_ZERO) ? SLJIT_SIG_LESS : SLJIT_SIG_GREATER_EQUAL;
+		SLJIT_SKIP_CHECKS(compiler);
+		return sljit_emit_cmp(compiler, jump_type | is32 | (type & SLJIT_REWRITABLE_JUMP), src, srcw, SLJIT_IMM, 0);
+	}
+
+	SLJIT_SKIP_CHECKS(compiler);
+	if (sljit_emit_op2u(compiler, SLJIT_AND | SLJIT_SET_Z | is32, src, srcw, SLJIT_IMM, (sljit_sw)((sljit_uw)1 << bit)))
+		return NULL;
+
+	SLJIT_SKIP_CHECKS(compiler);
+	return sljit_emit_jump(compiler, (type & 0xff) | (type & SLJIT_REWRITABLE_JUMP));
+}
+
+/* Two shifts, or (x86, a narrow field) a shift and a mask. */
+SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_extract(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 dst_reg,
+	sljit_s32 src, sljit_sw srcw,
+	sljit_s32 lsb, sljit_s32 width)
+{
+	sljit_s32 is32 = op & SLJIT_32;
+	sljit_s32 bits = is32 ? 32 : (sljit_s32)(8 * sizeof(sljit_sw));
+	sljit_s32 is_signed = (op & ~SLJIT_32) == SLJIT_EXTRACT_S;
+
+	CHECK_ERROR();
+	CHECK(check_sljit_emit_extract(compiler, op, dst_reg, src, srcw, lsb, width));
+
+	if (!is_signed && lsb + width == bits) {
+		SLJIT_SKIP_CHECKS(compiler);
+		return sljit_emit_op2(compiler, SLJIT_LSHR | is32, dst_reg, 0, src, srcw, SLJIT_IMM, lsb);
+	}
+
+#if (defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86)
+	if (!is_signed && width < 32) {
+		SLJIT_SKIP_CHECKS(compiler);
+		if (lsb == 0)
+			sljit_emit_op1(compiler, is32 ? SLJIT_MOV32 : SLJIT_MOV, dst_reg, 0, src, srcw);
+		else
+			sljit_emit_op2(compiler, SLJIT_LSHR | is32, dst_reg, 0, src, srcw, SLJIT_IMM, lsb);
+		SLJIT_SKIP_CHECKS(compiler);
+		return sljit_emit_op2(compiler, SLJIT_AND | is32, dst_reg, 0, dst_reg, 0, SLJIT_IMM, (sljit_sw)(((sljit_uw)1 << width) - 1));
+	}
+#endif /* SLJIT_CONFIG_X86 */
+
+	SLJIT_SKIP_CHECKS(compiler);
+	if (lsb + width == bits)
+		sljit_emit_op1(compiler, is32 ? SLJIT_MOV32 : SLJIT_MOV, dst_reg, 0, src, srcw);
+	else
+		sljit_emit_op2(compiler, SLJIT_SHL | is32, dst_reg, 0, src, srcw, SLJIT_IMM, bits - lsb - width);
+	SLJIT_SKIP_CHECKS(compiler);
+	return sljit_emit_op2(compiler, (is_signed ? SLJIT_ASHR : SLJIT_LSHR) | is32, dst_reg, 0, dst_reg, 0, SLJIT_IMM, bits - width);
+}
+
+/* sljit_emit_ccmp with jumps: when type does not hold, a comparison of two
+   constants under op sets the flags so that else_type holds. On x86 the flags
+   are read the same way whatever operation set them, so when else_type is
+   the inverse of type the flags already satisfy it: the comparison is just
+   skipped. */
+SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_ccmp(struct sljit_compiler *compiler, sljit_s32 op,
+	sljit_s32 type, sljit_s32 else_type,
+	sljit_s32 src1, sljit_sw src1w,
+	sljit_s32 src2, sljit_sw src2w)
+{
+	struct sljit_jump *compare;
+	struct sljit_jump *done = NULL;
+	struct sljit_label *label;
+	sljit_sw imm1 = 0, imm2 = 0;
+	sljit_s32 current_flags;
+
+	CHECK_ERROR();
+	CHECK(check_sljit_emit_ccmp(compiler, op, type, else_type, src1, src1w, src2, src2w));
+
+	current_flags = (op & (SLJIT_32 | ALL_STATUS_FLAGS_MASK))
+		| ((GET_OPCODE(op) == SLJIT_ADD) ? SLJIT_CURRENT_FLAGS_ADD : (SLJIT_CURRENT_FLAGS_SUB | SLJIT_CURRENT_FLAGS_COMPARE));
+
+#if (defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86)
+	if (else_type == (type ^ 0x1)) {
+		SLJIT_SKIP_CHECKS(compiler);
+		compare = sljit_emit_jump(compiler, else_type);
+		SLJIT_SKIP_CHECKS(compiler);
+		sljit_emit_op2u(compiler, op, src1, src1w, src2, src2w);
+		SLJIT_SKIP_CHECKS(compiler);
+		label = sljit_emit_label(compiler);
+		sljit_set_label(compare, label);
+		sljit_set_current_flags(compiler, current_flags);
+		return compiler->error;
+	}
+#endif /* SLJIT_CONFIG_X86 */
+
+	switch (else_type) {
+	case SLJIT_NOT_EQUAL:
+	case SLJIT_GREATER:
+	case SLJIT_SIG_GREATER:
+		imm1 = 1;
+		break;
+	case SLJIT_LESS:
+	case SLJIT_SIG_LESS:
+		imm2 = 1;
+		break;
+	case SLJIT_OVERFLOW:
+		if (GET_OPCODE(op) == SLJIT_ADD)
+			imm1 = (op & SLJIT_32) ? (sljit_sw)0x7fffffff : (sljit_sw)(~(sljit_uw)0 >> 1);
+		else
+			imm1 = (op & SLJIT_32) ? (sljit_sw)(-0x7fffffff - 1) : (sljit_sw)(~(~(sljit_uw)0 >> 1));
+		imm2 = 1;
+		break;
+	}
+
+	SLJIT_SKIP_CHECKS(compiler);
+	compare = sljit_emit_jump(compiler, type);
+	SLJIT_SKIP_CHECKS(compiler);
+	sljit_emit_op2u(compiler, op, SLJIT_IMM, imm1, SLJIT_IMM, imm2);
+	SLJIT_SKIP_CHECKS(compiler);
+	done = sljit_emit_jump(compiler, SLJIT_JUMP);
+	SLJIT_SKIP_CHECKS(compiler);
+	label = sljit_emit_label(compiler);
+	sljit_set_label(compare, label);
+	SLJIT_SKIP_CHECKS(compiler);
+	sljit_emit_op2u(compiler, op, src1, src1w, src2, src2w);
+	SLJIT_SKIP_CHECKS(compiler);
+	label = sljit_emit_label(compiler);
+	sljit_set_label(done, label);
+	sljit_set_current_flags(compiler, current_flags);
+	return compiler->error;
+}
+
+#endif /* !SLJIT_CONFIG_ARM_64 */
 
 #if !(defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86) \
 	&& !(defined SLJIT_CONFIG_ARM_64 && SLJIT_CONFIG_ARM_64)

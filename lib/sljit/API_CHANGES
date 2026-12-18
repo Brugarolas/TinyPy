@@ -1,5 +1,12 @@
 This file is the short summary of the API changes:
 
+18.12.2026 - Backward compatible (TinyPy)
+    New sljit_emit_ccmp (conditional compare, CCMP / CCMN on ARM64,
+    emulated with jumps elsewhere: SLJIT_HAS_CCMP), sljit_emit_bit_jump
+    (TBZ / TBNZ on ARM64) and sljit_emit_extract (UBFX / SBFX on ARM64).
+    New SLJIT_MULH_UW / SLJIT_MULH_SW operations of sljit_emit_op2r, the
+    high word of a product (ARM64 and x86-64: SLJIT_HAS_MULH).
+
 05.02.2025 - Non-backward compatible
     Rename sljit_emit_mov_addr to sljit_emit_op_addr
     and SLJIT_LABEL_ALIGN_SW to SLJIT_LABEL_ALIGN_W
