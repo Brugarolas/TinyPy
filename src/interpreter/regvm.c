@@ -1,6 +1,7 @@
 #include "tinypy/compiler/hir_parser.h"
 #include "tinypy/compiler/hir_ea.h"
 #include "tinypy/compiler/hir_version.h"
+#include "tinypy/compiler/hir_class.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regfusion.h"
 #include "tinypy/interpreter/jitbridge.h"
@@ -538,7 +539,35 @@ void RegVM__force_frame(VM* self, py_Frame* frame) {
         if(!flag || R[flag].type != tp_bool || py_tobool(&R[flag])) continue;
         const unsigned width = state->banks[j].width, bank = state->banks[j].bank;
         py_TValue* slot = &R[state->banks[j].slot];
-        if(state->banks[j].list) {
+        const PyHirClass* cls = state->banks[j].cls ? PyHirClass__get(state->banks[j].cls) : NULL;
+        const unsigned outer = state->banks[j].outer;
+        const uint32_t shape = state->banks[j].shape;
+        if(shape && outer) {
+            /* Nested tuples: the outer components first, in rooted temporaries
+             * (each allocation may move the objects built before it). */
+            py_StackRef parts = py_pushtmp();
+            for(unsigned i = 1; i < outer; ++i) py_pushtmp();
+            for(unsigned i = 0, off = 0; i < outer; ++i) {
+                const unsigned w = (shape >> (4u * i)) & 15u;
+                if(w) {
+                    py_TValue* items = py_newtuple(&parts[i], (int)w);
+                    for(unsigned k = 0; k < w; ++k) items[k] = R[bank + off + k];
+                } else parts[i] = R[bank + off];
+                off += w ? w : 1u;
+            }
+            if(cls) RegVM__class_build(cls, &parts[2], slot);
+            else if(state->banks[j].list) {
+                py_newlistn(slot, (int)outer);
+                for(unsigned i = 0; i < outer; ++i) py_list_setitem(slot, (int)i, &parts[i]);
+            } else {
+                py_TValue* items = py_newtuple(slot, (int)outer);
+                for(unsigned i = 0; i < outer; ++i) items[i] = parts[i];
+            }
+            py_shrink((int)outer);
+        } else if(cls) {
+            /* As constructed (by a class that may have changed since). */
+            RegVM__class_build(cls, &R[bank + 2u], slot);
+        } else if(state->banks[j].list) {
             py_newlistn(slot, (int)width);
             for(unsigned i = 0; i < width; ++i) py_list_setitem(slot, (int)i, &R[bank + i]);
         } else {

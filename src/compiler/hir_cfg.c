@@ -203,6 +203,7 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
             break;
         case OP_POP_JUMP_IF_FALSE:
         case OP_POP_JUMP_IF_TRUE:
+        case OP_GUARD_CTOR: /* pops the class on both edges */
             out->required_depth = 1;
             out->has_branch = true;
             out->target = target;

@@ -1927,3 +1927,170 @@ nine C integration tests pass.
 * Lists are not carried across iterations (an alias may change them), nor
   tuples whose components are not numbers.
 * At most four bindings per function share one bank with disjoint lifetimes.
+
+## Phase 20: virtual instances and nested tuples (15C, 2026-12-18)
+
+Scalar banks (phases 19 and 19b) now also hold instances of Python classes
+and tuples nested inside a binding. In a versioned range loop, `p = Point(i,
+i + 1)` followed by `p.x + p.y` neither calls the class nor allocates: the
+fields are the construction's arguments, in registers. `seg = ((a, b), (c,
+d))` keeps the four items in registers and `seg[0][1]` reads one of them.
+Objects are built only where something can observe them, as before.
+
+Micro-benchmarks (no-JIT clang release, 3M iterations; none of the
+repository's benchmarks has these shapes):
+
+| Loop body | Phase 19b | Phase 20 | Ratio |
+| --- | ---: | ---: | ---: |
+| `p = Point(i, i + 1); total += p.x + p.y` | 202.6 ms | 42.5 ms | 0.21 |
+| the same, `if i & 1023 == 0: saved = p` | 236.4 ms | 81.3 ms | 0.34 |
+| `v = Vec(i, 2); v.x = v.x * 2; v.y = v.y + v.x` | 294.3 ms | 54.8 ms | 0.19 |
+| `node = Node(i)` (two constant fields, one bool tested) | 242.3 ms | 33.3 ms | 0.14 |
+| `p = Point(i, i + 1); ...; out.append(total)` (a call) | 164.8 ms | 92.5 ms | 0.56 |
+| `seg = ((i, i + 1), (i * 2, 3)); seg[0][1] + seg[1][0] - seg[1][1]` | 232.5 ms | 57.3 ms | 0.25 |
+| `b = Body((i, i + 2), 3); (b.pos[0] + b.pos[1]) * b.mass` | 300.5 ms | 58.2 ms | 0.19 |
+| `p = [(i, 1), i, 2]; p[1] = p[1] + p[2]; p[0][0] + p[1]` | 252.6 ms | 49.1 ms | 0.19 |
+
+The repository's suite keeps identical register code (geomean 1.000 no-JIT
+release, 1.001 no-JIT PGO, 1.000 JIT PGO; in the PGO build `negation_float`
++2.7% and `simple` +4% with identical code, profile layout). A first version
+added a `LOAD_BOOL` form for the class guard: tiny as it was, it moved PGO
+benchmarks by +4% to +7% (`numeric_redundancy`, `loop_3`, `descriptors`); the
+guard now uses existing instructions only and `reg_run` is unchanged from
+phase 19b. Lowering a module of 3000 small functions (none versioned) is
+within 1-1.5% (noise about 1%).
+
+### Virtual classes (`hir_class.h`, `src/interpreter/regclass.c`)
+
+A class qualifies when constructing it runs nothing observable: a Python
+class (shape-backed instances) whose `__new__` is `object.__new__` and whose
+`__init__(self, a, b, ...)` (simple arguments) only stores its arguments or
+int/float/bool/None constants into attributes of self, each argument into at
+most one attribute, with no data descriptor for those names on the class or
+its bases, no native attribute hooks and no metaclass. Such a construction can
+be deferred, and redone later by calling the class with the fields' current
+values.
+
+The lowering is lazy (first call), so the globals exist: while lowering a
+function the VM resolves the callee's name (`LOAD_GLOBAL` or `LOAD_NONLOCAL`,
+in the function's closure, globals and builtins) and registers the class it
+finds (`PyHirClass__speculate`, at most 255). Its fields are analyzed once,
+from `__init__`'s source operations. A registered class has an id
+(`py_TypeInfo::virtual_id`) and a builtin `__vclass_<id>__` that is the class
+while it qualifies. Every change to the namespace of the class or a base
+(`pk_type_namespace_changed`, now out of line and cold) rechecks it; one that
+stops qualifying (a replaced `__init__`, a property added for a field) never
+qualifies again: its builtin becomes None and every frame is forced
+(`RegVM__force_all_frames`), so fast copies leave at their next resume guard.
+The compiler reaches the registry through hooks the VM installs
+(`PyHirClass__install`); the HIR on its own has no virtual classes.
+
+### Guards (`hir_version.c`)
+
+`version_ctors` finds `p = C(args)` in a loop body at a statement boundary
+whose arguments run no code, where C qualifies now and the body reads a field
+of p. The fast copy checks the class right before loading it: `LOAD_x C;
+OP_GUARD_CTOR id` (popping the copy; failing, it jumps to the same point of
+the generic copy), emitted as `LOAD_GLOBAL __vclass_<id>__; IS; JUMP_IF_FALSE`.
+In a loop that runs no code at all and does not store to C (the common case)
+one entry guard, between the tuple guards and the range guard, checks it once;
+the constructions' guards are then covered. SCCP proves each covered guard (a
+bit per entry guard, set on its fallthrough, cleared by any call or store to
+that global, joined by intersection; line events need not clear it: only a
+call can start tracing after the range guard), and a proven one emits
+nothing, not even the load of C. The walk (`version_walk`) treats a guarded
+construction as an allocation and its fields as derived values, so `total +=
+p.x + p.y` gets its numeric guard and no resume guard is needed after it.
+
+### SCCP and the planner
+
+SCCP marks the CALL of a guarded construction an allocation (no call effect)
+when nothing between the guard and the CALL may run code, and keeps an
+instance record per local: the facts of the arguments. `p.f` is then a pure
+projection with the argument's fact (or the constant's), `p.f = v` a heap
+write that updates it. Instances are mutable, so their records and banks
+follow the rules of lists, with one change for both: after a non-projection
+use (an escape such as `saved = p`) a record or bank stays valid until
+something may change the object (a call, or a heap write other than to a
+fresh object or a global), instead of being dropped at once. That is what
+lets `if c: saved = p` be followed by reads from registers.
+
+An instance's bank is the CALL's window: class, nil slot, arguments. The
+callee's load goes straight into bank register 0 (`PY_HIR_SCALAR_CLASS`), or
+is skipped when nothing materializes the binding. A materialization calls the
+class again (`LOAD_NIL; CALL bank` on the bank itself: calling a class never
+lends its window). `RegVM__force_frame` builds the object directly
+(`RegVM__class_build`, shape transitions in `__init__`'s order), since the
+class may have changed by then. A constant field reads its value (an int16 or
+a bool folds; others materialize); a store to one materializes first.
+
+### Nested tuples
+
+A tuple built for one component of a binding alone, in the same block (`((a,
+b), c)`, `[(i, 1), i]`, `Body((x, y), m)`), is flattened: its items take bank
+registers, its BUILD copies them there (`PY_HIR_SCALAR_INNER`), and
+`seg[i][j]` or `b.pos[j]` reads one. Anything else using `seg[i]`
+materializes the binding, inner tuples first. SCCP records follow the same
+shape: a header with outer and flat widths, 4 bits per component for a
+flattened tuple's width, then the flat facts; a projection of a flattened
+component yields an exact tuple and the subscript right after it the item's
+fact. `PyHirBanks::shape` and `RegFrameState::shape` describe the bank for
+the emitter and `RegVM__force_frame` (which builds inner tuples in rooted VM
+stack temporaries: objects may move while allocating).
+
+### Smaller changes
+
+* Bindings without a flag that never materialize keep only the components
+  something reads (`p = (i, i + 1); total += p[0]` copies one register).
+* The planner ignores the edges of branches SCCP folded (their blocks are not
+  emitted), so a dead block no longer forces a materialization.
+* SCCP publishes the clean blocks (`PyHirHoist::quiet`): there no line event
+  can happen, so the late passes drop the `MOVE r <- r` the register
+  allocator leaves and the `JUMP +1` that only anchored a line (phase 18's
+  "Next").
+* `is` results and bool constants count as derived values in the walk: a
+  branch on them calls nothing.
+* Fixed a phase 19b bug: SCCP's entry state left the third part of the local
+  facts and records uninitialized (stack garbage). A release build crashed
+  lowering a function with a versioned loop and a nested tuple after it
+  (`tests/hir_scalar_banks.py`, `binding_after_loop`).
+
+### Tests
+
+`tests/hir_virtual_instances.py`: sums, field stores and swaps, conditional
+escape and identity, the object after the loop, constant fields (read,
+stored), new and deleted attributes, methods, the object passed to a call,
+`locals()` and `exec` during the loop, exceptions in the arguments, nesting,
+`__init__` replaced and a property added by a call inside the loop, the global
+rebound to another class, classes that do not qualify, tracing started
+midway, and a class defined after the function. Attribute order is checked
+against an object the class built (TinyPy lists a shape's names from the last
+one). `tests/hir_nested_banks.py`: tuples of tuples (negative indices,
+escape, identity, after the loop), lists holding tuples (stores, a replaced
+inner tuple), out-of-range items, a binding read while it is rebuilt,
+`locals()`, `exec`, three-item inner tuples and instances with tuple
+arguments. Both agree with CPython (except TinyPy's `exec` rebinding the
+caller's locals). `tests_c/hir_range_version_trace_smoke.c` adds a native
+function that reads and rebinds a virtual instance of its caller.
+
+Removing the namespace hook, the instance construction in
+`RegVM__force_frame` or its nested tuples each makes a test fail. All pass
+under `TINYPY_GC_STRESS=1 TINYPY_GC_EVACUATE=all TINYPY_GC_YOUNG_COPY=all
+TINYPY_GC_VERIFY=1`. 203/203 in the no-JIT and JIT release and PGO builds;
+the debug build fails only `155_match_patterns.py` (also at HEAD). The HIR C
+unit tests and 13 C integration tests pass (`reglower_smoke.c` builds legacy
+code objects by hand that direct lowering no longer accepts; it failed before
+too).
+
+### Not covered
+
+* `-x` (`NEG`) always calls `__neg__` through `pk_callmagic`, and no VM flag
+  watches `int.__neg__`: an argument computed with it makes the construction
+  an ordinary call.
+* A loop with calls keeps a guard at each construction (four dispatches), and
+  a binding that reaches it virtual needs a flag (one more).
+* Inner lists, tuples nested two levels, instances inside tuples or other
+  instances, `__init__` with defaults or keyword arguments, and instances
+  carried over from before the loop are not virtual.
+* Module-level code (`vec.py`) and methods that build and return instances
+  (`__add__`) need inlining.

@@ -85,6 +85,8 @@ static int BinTree__cmp_cstr(void* lhs, void* rhs) {
 void VM__ctor(VM* self) {
     self->top_frame = NULL;
     self->reg_versioned = self->reg_versioned_ready = false;
+    self->hir_classes = NULL;
+    RegVM__classes_install();
 
     const static BinTreeConfig modules_config = {
         .f_cmp = BinTree__cmp_cstr,
@@ -352,6 +354,7 @@ void VM__dtor(VM* self) {
             c11_vector__push(ShapeArena*, &shape_arenas, ti->shape_arena);
         }
     }
+    RegVM__classes_destroy(self);
     // destroy all objects
     ManagedHeap__dtor(&self->heap);
     // clear frames

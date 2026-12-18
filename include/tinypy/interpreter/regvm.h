@@ -25,6 +25,14 @@ void RegVM__refresh_versioned(VM* self, py_Type type_namespace);
 void RegVM__force_frame(VM* self, py_Frame* frame);
 /* A global event invalidated fast copies (tracing, builtins, GC callback). */
 void RegVM__force_all_frames(VM* self);
+/* Virtual classes (hir_class.h, regclass.c): recheck those `type` is or
+ * derives from after its namespace changed; free the registry; build an
+ * instance as its __init__ would from its arguments. */
+void RegVM__class_changed(VM* self, py_Type type);
+void RegVM__classes_destroy(VM* self);
+void RegVM__classes_install(void);
+struct PyHirClass;
+void RegVM__class_build(const struct PyHirClass* c, const py_TValue* args, py_OutRef out);
 /* Experimental eager cache for parser-origin SSA. Failure leaves lazy compilation intact. */
 void RegVM__try_parser_code(FuncDecl* decl, const struct PyHirParser* seed);
 

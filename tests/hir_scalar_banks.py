@@ -380,3 +380,14 @@ gc.setup_debug_callback(lambda phase, info: calls.append(phase))
 assert escape_rarely(9) == 81 and saved == (8, 9)
 gc.setup_debug_callback(None)
 assert escape_rarely(9) == 81
+
+# A binding after the loop: SCCP's entry state must initialize every part of
+# the local facts and records (the third one once held stack garbage).
+def binding_after_loop(n):
+    total = 0
+    for i in range(n):
+        total += i
+    q = ((1, 2), (3, 4))
+    return total + q[0][1]
+
+assert binding_after_loop(3) == 5

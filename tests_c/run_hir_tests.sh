@@ -20,7 +20,7 @@ trap 'rm -rf "$OUT"' EXIT HUP INT TERM
     "$ROOT/src/compiler/arena.c" "$ROOT/src/compiler/hir_cfg.c" \
     "$ROOT/src/compiler/hir_ssa.c" "$ROOT/src/compiler/hir_opt.c" \
     "$ROOT/src/compiler/hir_parser.c" "$ROOT/src/compiler/hir_source.c" "$ROOT/src/common/vector.c" \
-    "$ROOT/src/compiler/hir_locals.c" "$ROOT/src/compiler/hir_gvn.c" "$ROOT/src/compiler/hir_ea.c" "$ROOT/src/compiler/hir_control.c" "$ROOT/src/compiler/hir_dominance.c" "$ROOT/tests_c/hir_ssa_smoke.c" -o "$OUT/hir_ssa_smoke"
+    "$ROOT/src/compiler/hir_locals.c" "$ROOT/src/compiler/hir_gvn.c" "$ROOT/src/compiler/hir_ea.c" "$ROOT/src/compiler/hir_control.c" "$ROOT/src/compiler/hir_dominance.c" "$ROOT/src/compiler/hir_class.c" "$ROOT/tests_c/hir_ssa_smoke.c" -o "$OUT/hir_ssa_smoke"
 "$OUT/hir_ssa_smoke"
 
 "$CC" $CFLAGS -I"$ROOT/include" \

@@ -18,6 +18,10 @@ typedef struct PyHirHoist {
     int32_t literal_ip;
     int32_t loop_start, loop_end; /* source interval, end exclusive */
     PyHirBanks banks;
+    /* [source op] in a block SCCP proved clean (hir_sccp.inc: after a range
+     * guard, no call since): no line event can happen there, so the late
+     * passes may drop instructions that only anchor one. NULL: none known. */
+    uint8_t* quiet;
 } PyHirHoist;
 
 bool PyHirGvn__candidate(const PyHirCfg* cfg);

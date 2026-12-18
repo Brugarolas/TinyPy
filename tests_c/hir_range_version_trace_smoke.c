@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static unsigned rewrites, tuples, peeks;
+static unsigned rewrites, tuples, peeks, instances;
 
 /* Scalar banks (hir_ea.c): once a call enabled tracing, `p` must be the real
  * tuple, materialized before the call. */
@@ -62,6 +62,25 @@ static bool peek(int argc, py_Ref argv) {
     return true;
 }
 
+/* peek_point(x): like peek, for the caller's p while it is a virtual
+ * instance of Point (hir_class.h): it must see the real object, with its
+ * class and fields, and when x == 2 it rebinds p to the global `other`. */
+static bool peek_point(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_Frame* frame = py_inspect_currentframe();
+    py_Ref p = Frame__getlocal_noproxy(frame, py_name("p"));
+    py_Ref i = Frame__getlocal_noproxy(frame, py_name("i"));
+    py_Ref point = py_getdict(py_getmodule("__main__"), py_name("Point"));
+    assert(p && i && point && py_isint(i) && p->type == py_totype(point));
+    py_Ref x = py_getdict(p, py_name("x"));
+    py_Ref y = py_getdict(p, py_name("y"));
+    assert(x && y && py_toint(x) == py_toint(i) && py_toint(y) == py_toint(i) + 1);
+    ++instances;
+    if(py_toint(py_arg(0)) == 2) *p = *py_getdict(py_getmodule("__main__"), py_name("other"));
+    py_newnone(py_retval());
+    return true;
+}
+
 /* enable(x): turns tracing on when x == 1. */
 static bool enable(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
@@ -81,6 +100,7 @@ int main(void) {
     py_initialize();
     py_bindfunc(py_getmodule("__main__"), "enable", enable);
     py_bindfunc(py_getmodule("__main__"), "peek", peek);
+    py_bindfunc(py_getmodule("__main__"), "peek_point", peek_point);
     /* k = 5 is a constant fact assigned after the call: once the call has
      * enabled tracing, the line event before line 6 may rebind it. */
     execute("def probe_range(n, base):\n"   /* line 1 */
@@ -134,6 +154,23 @@ int main(void) {
             "assert probe_peek(4) == 1 + 3 + 300 + 7\n"
             "assert probe_peek(2) == 1 + 3\n");
     assert(peeks == 6);
+
+    /* p is a virtual instance across the call; peek_point sees and rebinds it. */
+    execute("class Point:\n"
+            "    def __init__(self, x, y):\n"
+            "        self.x = x\n"
+            "        self.y = y\n"
+            "other = Point(100, 200)\n"
+            "def probe_point(n):\n"
+            "    t = 0\n"
+            "    for i in range(n):\n"
+            "        p = Point(i, i + 1)\n"
+            "        peek_point(i)\n"
+            "        t = t + p.x + p.y\n"
+            "    return t\n"
+            "assert probe_point(4) == 1 + 3 + 300 + 7\n"
+            "assert probe_point(2) == 1 + 3\n");
+    assert(instances == 6);
     py_finalize();
     puts("HIR range versioning trace: ok");
     return 0;

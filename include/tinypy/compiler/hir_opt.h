@@ -34,8 +34,10 @@ typedef enum PyHirRewriteKind {
     PY_HIR_SCALAR_START,   /* BUILD_TUPLE/BUILD_LIST: copy the components into the bank */
     PY_HIR_SCALAR_SKIP,    /* emits nothing: the binding's store, a projection's load and key */
     PY_HIR_SCALAR_PROJECT, /* LOAD_SUBSCR p[immediate]: the bank register */
-    PY_HIR_SCALAR_STORE,   /* STORE_SUBSCR p[immediate] = v: moves v into the bank */
-    PY_HIR_REWRITE_LAST = PY_HIR_SCALAR_STORE,
+    PY_HIR_SCALAR_STORE,   /* STORE_SUBSCR p[immediate] = v (STORE_ATTR p.f = v): moves v into the bank */
+    PY_HIR_SCALAR_CLASS,   /* the class a virtual construction calls: loaded into bank register 0 */
+    PY_HIR_SCALAR_INNER,   /* BUILD_TUPLE of a nested tuple: its items into the bank from register immediate */
+    PY_HIR_REWRITE_LAST = PY_HIR_SCALAR_INNER,
 } PyHirRewriteKind;
 
 typedef struct PyHirRewrite {
@@ -45,8 +47,9 @@ typedef struct PyHirRewrite {
 } PyHirRewrite;
 
 /*
- * Scalar banks (hir_ea.c, clean partial escape analysis): a tuple or list
- * bound to a local whose components live in the bank registers while the
+ * Scalar banks (hir_ea.c, clean partial escape analysis): a tuple, list or
+ * instance of a virtual class (hir_class.h) bound to a local whose
+ * components live in the bank registers while the
  * local's slot is not written. ops[ip] names the binding (PY_HIR_BANK_INDEX
  * bits) and says whether the bank must stay reserved across the operation
  * (PIN) and whether the binding is materialized into its slot just before
@@ -74,6 +77,14 @@ typedef struct PyHirBanks {
     uint8_t* ops;
     uint8_t count;
     uint8_t slot[PY_HIR_BANK_MAX], width[PY_HIR_BANK_MAX], list[PY_HIR_BANK_MAX];
+    /* An instance of a virtual class (hir_class.h: its id), else 0. Its bank
+     * is the CALL's window: the class, a nil slot, then the arguments. */
+    uint8_t cls[PY_HIR_BANK_MAX];
+    /* The START's operands (outer) and, 4 bits each, the width of a nested
+     * tuple flattened in place of one (0: a plain value): its items take
+     * that many bank registers. */
+    uint8_t outer[PY_HIR_BANK_MAX];
+    uint32_t shape[PY_HIR_BANK_MAX];
     uint8_t flagged;     /* bit j: binding j uses a flag register */
     bool state;          /* the function needs the state registers (X at least) */
     uint16_t state_base; /* X; flag j at state_base + 1 + j (set by the lowering) */

@@ -24,6 +24,9 @@ typedef struct py_TypeInfo {
 
     bool is_python;  // is it a python class? (not derived from c object)
     bool is_final;  // can it be subclassed?
+    /* While constructing its instances can be deferred (hir_class.h): its id
+     * in the VM's registry; else 0. */
+    uint8_t virtual_id;
 
     bool (*getattribute)(py_Ref self, py_Name name) PY_RAISE PY_RETURN;
     bool (*setattribute)(py_Ref self, py_Name name, py_Ref val) PY_RAISE;

@@ -71,7 +71,7 @@ static bool direct_supported(Opcode op) {
         case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE:
         case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP: case OP_FOR_ITER:
         case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH: case OP_GUARD_RANGE_LOOP:
-        case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME: case OP_GUARD_TUPLE_LOCAL:
+        case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME: case OP_GUARD_TUPLE_LOCAL: case OP_GUARD_CTOR:
         case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION:
         case OP_PUSH_EXCEPTION: case OP_EXCEPTION_MATCH: case OP_RE_RAISE:
         case OP_YIELD_VALUE: case OP_YIELD_RESUME: case OP_GET_AWAITABLE:
@@ -273,6 +273,16 @@ static const PyHirBanks* direct_banks(const HirDirect* d,unsigned* index,unsigne
        d->b->virtual_base+*width>d->b->temp_base || k->slot[*index]>=(unsigned)d->b->co->nlocals) return NULL;
     return k;
 }
+/* The bank register of operand i of a binding's START (nested tuples,
+ * PyHirBanks::shape, take one per item). */
+static unsigned direct_bank_offset(const PyHirBanks* k,unsigned index,unsigned i) {
+    unsigned off=0;
+    for(unsigned j=0;j<i;++j) {
+        const unsigned w=(k->shape[index]>>(4u*j))&15u;
+        off+=w?w:1u;
+    }
+    return off;
+}
 static const uint8_t* direct_param_mask(const HirDirect* d,int32_t k);
 static bool direct_terminator(HirDirect* d,int32_t k,const PyHirSsaOp* op,const PyHirValueId* ids,const uint16_t* regs) {
     RegBuilder* b=d->b;
@@ -396,6 +406,25 @@ static bool direct_terminator(HirDirect* d,int32_t k,const PyHirSsaOp* op,const 
                    !emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target)) return false;
             b->last_def_retargetable=false;
             return true;
+        }
+        case OP_GUARD_CTOR: {
+            /* The class about to be constructed (popped on both edges) is the
+             * virtual class `arg` (hir_class.h): its construction runs no code. */
+            /* `LOAD_GLOBAL __vclass_<id>__; IS`: the builtin is the class while
+             * it qualifies, else None (hir_class.h). */
+            uint16_t cls=regs[0],guard;
+            const unsigned id=PY_HIR_CTOR_ID(op->arg);
+            const py_Name name=id?PyHirClass__guard_name((uint8_t)id):NULL;
+            int index=-1;
+            for(int i=0;name && i<b->co->names.length && index<0;++i)
+                if(c11__getitem(py_Name,&b->co->names,i)==name) index=i;
+            if(!fall || (d->local_virtual_live && !direct_bank_pinned(d)) || d->virtual_live ||
+               fall->argument_count!=n || (n && memcmp(a,f,n*sizeof(*a))) || index<0 || index>0xffff ||
+               !direct_edge(d,a,n,NULL,&cls) || !alloc_temp(b,&guard)) return false;
+            b->out->no_jit=true;
+            return emit_def(b,RBC_ABX(RBC_LOAD_GLOBAL,guard,(uint16_t)index),guard,false) &&
+                emit_def(b,RBC_ABC(RBC_IS,guard,cls,guard),guard,false) &&
+                emit_patch(b,RBC_ASBX(RBC_JUMP_IF_FALSE,guard,0),target);
         }
         default: return false;
     }
@@ -537,8 +566,35 @@ static bool direct_bank_flush(HirDirect* d,uint8_t bank) {
         branch=b->out->code.length;
         if(!emit_raw(b,RBC_ASBX(RBC_JUMP_IF_TRUE,flag,0))) return false;
     }
-    if(!emit_def(b,RBC_ABC(k->list[index]?RBC_BUILD_LIST:RBC_BUILD_TUPLE,slot,b->virtual_base,width),slot,false) ||
-       (flag && !direct_set_bool(d,flag,true))) return false;
+    if(k->shape[index]) {
+        /* Nested tuples: the outer components in a window (each flattened
+         * tuple built from its items), then the binding from it. */
+        const unsigned outer=k->outer[index];
+        uint16_t win;
+        if(!outer || !alloc_range(b,(uint16_t)outer,&win) || !ensure_reg(b,(uint16_t)(win+outer-1u))) return false;
+        for(unsigned i=0;i<outer;++i) {
+            const unsigned off=direct_bank_offset(k,index,i),w=(k->shape[index]>>(4u*i))&15u;
+            const RegBytecode word=k->cls[index] && i==1 ? RBC_ABC(RBC_LOAD_NIL,win+i,0,0)
+                : w ? RBC_ABC(RBC_BUILD_TUPLE,win+i,b->virtual_base+off,w)
+                    : RBC_ABC(RBC_MOVE,win+i,b->virtual_base+off,0);
+            if(!emit_raw(b,word)) return false;
+        }
+        if(k->cls[index] ? !emit_raw(b,RBC_ABC(RBC_CALL,win,outer-2u,0)) ||
+                           !emit_def(b,RBC_ABC(RBC_MOVE,slot,win,0),slot,false)
+                         : !emit_def(b,RBC_ABC(k->list[index]?RBC_BUILD_LIST:RBC_BUILD_TUPLE,slot,win,outer),slot,false))
+            return false;
+        if(k->cls[index] && outer>b->out->max_call_window) b->out->max_call_window=(uint16_t)outer;
+    } else if(k->cls[index]) {
+        /* An instance: call its class again with the fields' current values
+         * (hir_class.h). The window is the bank: only calls of Python
+         * functions lend theirs (inplace_calls), and this one calls a class. */
+        if(width<2u || !emit_raw(b,RBC_ABC(RBC_LOAD_NIL,b->virtual_base+1u,0,0)) ||
+           !emit_raw(b,RBC_ABC(RBC_CALL,b->virtual_base,width-2u,0)) ||
+           !emit_def(b,RBC_ABC(RBC_MOVE,slot,b->virtual_base,0),slot,false)) return false;
+        if(width>b->out->max_call_window) b->out->max_call_window=(uint16_t)width;
+    } else if(!emit_def(b,RBC_ABC(k->list[index]?RBC_BUILD_LIST:RBC_BUILD_TUPLE,slot,b->virtual_base,width),slot,false))
+        return false;
+    if(flag && !direct_set_bool(d,flag,true)) return false;
     if(branch>=0) {
         const int32_t offset=b->out->code.length-branch;
         c11__getitem(RegBytecode,&b->out->code,branch)=RBC_ASBX(RBC_JUMP_IF_TRUE,flag,offset);
@@ -546,31 +602,50 @@ static bool direct_bank_flush(HirDirect* d,uint8_t bank) {
     b->last_def_retargetable=false;
     return true;
 }
-/* r.value: the components to copy (the others are overwritten unread). The
- * component computed by the previous instruction is written in place. */
+/* Copy operands into the bank: operand i (mask bit i) to register
+ * base + dst[i]. The one the previous instruction computed is written in place. */
+static bool direct_bank_copy(HirDirect* d,unsigned n,uint16_t mask,const uint16_t* regs,const uint8_t* dst);
+/* r.value: the components to copy (the others are overwritten unread, or a
+ * nested tuple's BUILD already placed them). */
 static bool direct_scalar_start(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r,const uint16_t* regs) {
-    RegBuilder* b=d->b;
     unsigned index,width;
-    if(!direct_banks(d,&index,&width) || op->operand_count!=width || d->virtual_live) return false;
+    if(!direct_banks(d,&index,&width) || d->virtual_live) return false;
+    const PyHirBanks* k=&d->hoist->banks;
+    if(op->operand_count!=k->outer[index] || op->operand_count>PY_HIR_EA_MAX_WIDTH) return false;
+    uint8_t dst[PY_HIR_EA_MAX_WIDTH];
+    for(unsigned i=0;i<op->operand_count;++i) dst[i]=(uint8_t)direct_bank_offset(k,index,i);
+    if(!direct_bank_copy(d,op->operand_count,r.value,regs,dst)) return false;
+    const uint16_t flag=direct_bank_flag(d,index);
+    if(flag && !direct_set_bool(d,flag,false)) return false;
+    d->b->last_def_retargetable=false;
+    return true;
+}
+static bool direct_bank_copy(HirDirect* d,unsigned count,uint16_t mask,const uint16_t* regs,const uint8_t* dst) {
+    RegBuilder* b=d->b;
+    unsigned width=0;
+    for(unsigned i=0;i<count;++i) if(dst[i]+1u>width) width=dst[i]+1u;
+    if(width>PY_HIR_EA_MAX_WIDTH) return false;
     uint16_t src[PY_HIR_EA_MAX_WIDTH];
     uint8_t copy[PY_HIR_EA_MAX_WIDTH];
     unsigned n=0;
-    for(unsigned i=0;i<width;++i) {
-        copy[i]=(r.value>>i)&1u;
-        src[i]=copy[i]?regs[i]:(uint16_t)(b->virtual_base+i);
+    for(unsigned i=0;i<width;++i) { copy[i]=0; src[i]=(uint16_t)(b->virtual_base+i); }
+    for(unsigned i=0;i<count;++i) {
+        if(!((mask>>i)&1u)) continue;
+        copy[dst[i]]=1;
+        src[dst[i]]=regs[i];
     }
     if(b->last_def_retargetable && b->last_def>=b->alloc_base && !d->refs[b->last_def]) {
         for(unsigned i=0;i<width;++i) {
-            const uint16_t dst=(uint16_t)(b->virtual_base+i);
-            if(!copy[i] || src[i]!=b->last_def || d->refs[dst]) continue;
+            const uint16_t reg=(uint16_t)(b->virtual_base+i);
+            if(!copy[i] || src[i]!=b->last_def || d->refs[reg]) continue;
             bool clash=false;
-            for(unsigned j=0;j<width;++j) clash|=j!=i && copy[j] && (src[j]==dst || src[j]==src[i]);
+            for(unsigned j=0;j<width;++j) clash|=j!=i && copy[j] && (src[j]==reg || src[j]==src[i]);
             if(clash) break;
             RegBytecode* inst=c11__at(RegBytecode,&b->out->code,b->last_def_code_index);
-            *inst=(*inst&~UINT32_C(0xff00))|((uint32_t)dst<<8);
-            b->last_def=dst;
-            src[i]=dst;
-            if(!ensure_reg(b,dst)) return false;
+            *inst=(*inst&~UINT32_C(0xff00))|((uint32_t)reg<<8);
+            b->last_def=reg;
+            src[i]=reg;
+            if(!ensure_reg(b,reg)) return false;
             break;
         }
     }
@@ -579,8 +654,6 @@ static bool direct_scalar_start(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r
         n+=copy[i];
     }
     if(n && !direct_parallel_copy(d,b->virtual_base,src,width,copy,NULL)) return false;
-    const uint16_t flag=direct_bank_flag(d,index);
-    if(flag && !direct_set_bool(d,flag,false)) return false;
     b->last_def_retargetable=false;
     return true;
 }
@@ -589,7 +662,8 @@ static bool direct_scalar_start(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r
 static bool direct_scalar_store(HirDirect* d,const PyHirSsaOp* op,PyHirRewrite r) {
     RegBuilder* b=d->b;
     unsigned index,width;
-    if(!direct_banks(d,&index,&width) || op->operand_count!=3 || r.immediate<0 || (unsigned)r.immediate>=width) return false;
+    if(!direct_banks(d,&index,&width) || op->operand_count!=(op->opcode==OP_STORE_ATTR?2u:3u) || r.immediate<0 ||
+       (unsigned)r.immediate>=width) return false;
     const PyHirValueId v=d->s->operands[op->operand_base];
     const uint16_t dst=(uint16_t)(b->virtual_base+(unsigned)r.immediate);
     uint16_t reg;
@@ -690,6 +764,18 @@ static bool direct_rewrite(HirDirect* d,int32_t k,const PyHirSsaOp* op,PyHirRewr
         default: return false;
     }
 }
+/* A constructor guard an entry guard covers, which SCCP proved (no effects):
+ * it and the load of its class emit nothing (hir_class.h). */
+static bool direct_covered_guard(const PyHirSsa* s,int32_t ip) {
+    const PyHirSsaOp* op=&s->ops[ip];
+    return s->cfg->range_guards && op->opcode==OP_GUARD_CTOR && (op->arg&PY_HIR_CTOR_COVERED) && op->effects==0 && op->operand_count==1;
+}
+static bool direct_covered_load(const PyHirSsa* s,int32_t ip) {
+    const PyHirSsaOp* op=&s->ops[ip];
+    return s->cfg->range_guards && (op->opcode==OP_LOAD_GLOBAL || op->opcode==OP_LOAD_NONLOCAL) && op->result_count==1 &&
+        ip+1<s->cfg->source->source_words.length && direct_covered_guard(s,ip+1) &&
+        s->operands[s->ops[ip+1].operand_base]==op->result_base;
+}
 static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
     RegBuilder* b=d->b; Opcode opcode=(Opcode)op->opcode;
     const PyHirValueId* ids=op->operand_count?d->s->operands+op->operand_base:NULL;
@@ -726,7 +812,41 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
     /* Neither emits a dispatch nor binds a value: keep the retargetable
      * definition for a following scalar store. */
     if(kind==PY_HIR_SCALAR_SKIP) return true;
+    /* Its only successor that runs is the next block: its fallthrough. */
+    if(direct_covered_load(d->s,b->source_ip)) return true;
+    if(direct_covered_guard(d->s,b->source_ip)) {
+        const PyHirSsaEdge* fall=NULL;
+        const PyHirBlock* block=&d->s->cfg->blocks[k];
+        for(unsigned e=0;e<block->successor_count;++e)
+            if(block->successors[e].kind==PY_HIR_EDGE_FALLTHROUGH) fall=&d->s->blocks[k].edges[e];
+        return fall && b->source_ip==block->end-1 && direct_copy_edge(d,k,(unsigned)(fall-d->s->blocks[k].edges));
+    }
     if(kind==PY_HIR_SCALAR_STORE) return direct_scalar_store(d,op,d->plan[b->source_ip]);
+    if(kind==PY_HIR_SCALAR_CLASS) {
+        /* A virtual construction's class, into bank register 0; the CALL
+         * (PY_HIR_SCALAR_START) does not read it as an operand. */
+        unsigned index,width;
+        const uint16_t dst=b->virtual_base;
+        if(!direct_banks(d,&index,&width) || !d->hoist->banks.cls[index] || op->result_count!=1 ||
+           (opcode!=OP_LOAD_GLOBAL && opcode!=OP_LOAD_NONLOCAL) || !direct_snapshot(d,dst)) return false;
+        return emit_def(b,RBC_ABX(opcode==OP_LOAD_GLOBAL?RBC_LOAD_GLOBAL:RBC_LOAD_NONLOCAL,dst,op->arg),dst,false);
+    }
+    if(kind==PY_HIR_SCALAR_INNER) {
+        /* A nested tuple's BUILD: its items into the bank from register immediate. */
+        const PyHirRewrite rs=d->plan[b->source_ip];
+        const unsigned offset=rs.value&15u,items=rs.value>>4;
+        unsigned index,width;
+        uint8_t dst[PY_HIR_EA_MAX_WIDTH];
+        if(!direct_banks(d,&index,&width) || !op->operand_count || op->operand_count!=rs.inputs ||
+           op->operand_count>PY_HIR_EA_MAX_WIDTH || offset+op->operand_count>width) return false;
+        for(unsigned i=0;i<op->operand_count;++i) {
+            r[i]=HIR_DEAD_REG;
+            if(((items>>i)&1u) && (!direct_read(d,ids[i],&r[i]) || !direct_consume(d,ids[i]))) return false;
+            dst[i]=(uint8_t)(offset+i);
+        }
+        d->guarded_local=true;
+        return direct_bank_copy(d,op->operand_count,(uint16_t)items,r,dst);
+    }
     if(kind==PY_HIR_SCALAR_START) {
         const PyHirRewrite rs=d->plan[b->source_ip];
         if(op->operand_count>PY_HIR_EA_MAX_WIDTH) return false;
@@ -958,6 +1078,7 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
         case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP: case OP_FOR_ITER:
         case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH: case OP_BEGIN_TRY: case OP_END_ASYNC_FOR:
         case OP_GUARD_RANGE_LOOP: case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME: case OP_GUARD_TUPLE_LOCAL:
+        case OP_GUARD_CTOR:
             return direct_terminator(d,k,op,ids,r);
         default: return false;
     }
@@ -1166,10 +1287,13 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
              * skipped), a scalar start only the components it copies. */
             if(plan && plan[ip].kind==PY_HIR_SCALAR_STORE &&
                (!s->ops[ip].operand_count || !direct_count(&d,s->operands[s->ops[ip].operand_base]))) return false;
+            if(plan && plan[ip].kind==PY_HIR_SCALAR_INNER)
+                for(unsigned j=0;j<s->ops[ip].operand_count && j<12;++j)
+                    if(((plan[ip].value>>(4u+j))&1u) && !direct_count(&d,s->operands[s->ops[ip].operand_base+j])) return false;
             if(plan && plan[ip].kind==PY_HIR_SCALAR_START)
                 for(unsigned j=0;j<s->ops[ip].operand_count && j<16;++j)
                     if(((plan[ip].value>>j)&1u) && !direct_count(&d,s->operands[s->ops[ip].operand_base+j])) return false;
-            if(!direct_real_inputs(&d,ip)) continue;
+            if(!direct_real_inputs(&d,ip) || direct_covered_guard(s,ip)) continue;
             const PyHirSsaOp* op=&s->ops[ip];
             for(unsigned j=0;j<op->operand_count;++j)
                 if(!direct_count(&d,s->operands[op->operand_base+j])) return false;

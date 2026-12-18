@@ -119,6 +119,9 @@ typedef struct VM {
      * list, tuple or object namespaces or the GC debug callback change, so
      * the loop guard reads one byte. */
     bool reg_versioned, reg_versioned_ready;
+    /* Classes whose instances fast copies may keep virtual (hir_class.h,
+     * regclass.c); NULL until a lowering registers one. */
+    struct PyHirClassTable* hir_classes;
 
     /* Auto-memoization (interpreter/memo.h): every table this VM created, and
      * the builtins a memoized function may call, as they were at startup. */

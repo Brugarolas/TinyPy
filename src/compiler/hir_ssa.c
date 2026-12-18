@@ -4,6 +4,7 @@
 #include "tinypy/compiler/arena.h"
 #include "tinypy/compiler/hir_locals.h"
 #include "tinypy/compiler/hir_control.h"
+#include "tinypy/compiler/hir_class.h"
 
 /* Bound structural memory independently of the optimizer. The same limits
  * apply to parser seeds, normal construction and independent verification. */
@@ -35,7 +36,7 @@ uint16_t PyHirSsa__effects(Opcode op) {
             return PY_HIR_EFFECT_ALLOCATE | PY_HIR_EFFECT_RAISE | PY_HIR_EFFECT_READ_HEAP | PY_HIR_EFFECT_WRITE_HEAP;
         case OP_JUMP_FORWARD: case OP_LOOP_BREAK: case OP_LOOP_CONTINUE: case OP_RETURN_VALUE:
         case OP_GUARD_RANGE_LOOP: case OP_GUARD_NUMERIC_LOCAL: case OP_GUARD_RESUME:
-        case OP_GUARD_TUPLE_LOCAL:
+        case OP_GUARD_TUPLE_LOCAL: case OP_GUARD_CTOR:
             return PY_HIR_EFFECT_CONTROL;
         case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE: case OP_JUMP_IF_TRUE_OR_POP:
         case OP_JUMP_IF_FALSE_OR_POP: case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH:
@@ -169,6 +170,34 @@ static bool transfer(Opcode op, const PyHirFlow* f, const PyHirSsaOp* node,
     }
     *out_depth = (unsigned)next;
     return true;
+}
+
+uint8_t PyHirSsa__ctor_site(const PyHirSsa* s, int32_t ip, int32_t* callee) {
+    const PyHirCfg* cfg = s->cfg;
+    const PyHirSsaOp* call = &s->ops[ip];
+    if(!call->present || call->opcode != OP_CALL || (call->arg >> 8) || call->result_count != 1 ||
+       call->operand_count != 2u + call->arg) return 0;
+    const PyHirValueId cls = s->operands[call->operand_base], nil = s->operands[call->operand_base + 1u];
+    /* The callee's load starts the CALL's block, right after the guard. */
+    for(int32_t j = ip - 1; j >= 2; --j) {
+        const PyHirSsaOp* op = &s->ops[j];
+        if(!op->present) return 0;
+        if(op->result_count == 1 && op->result_base == cls) {
+            const PyHirSsaOp* guard = &s->ops[j - 1];
+            const PyHirSsaOp* copy = &s->ops[j - 2];
+            if((op->opcode != OP_LOAD_GLOBAL && op->opcode != OP_LOAD_NONLOCAL) || !cfg->leader[j] ||
+               j + 1 >= ip || s->ops[j + 1].opcode != OP_LOAD_NULL || s->ops[j + 1].result_count != 1 ||
+               s->ops[j + 1].result_base != nil || !guard->present || guard->opcode != OP_GUARD_CTOR ||
+               !PY_HIR_CTOR_ID(guard->arg) || (guard->arg & PY_HIR_CTOR_ENTRY) || guard->operand_count != 1 ||
+               !copy->present || copy->opcode != op->opcode ||
+               copy->arg != op->arg || copy->result_count != 1 ||
+               s->operands[guard->operand_base] != copy->result_base) return 0;
+            *callee = j;
+            return PY_HIR_CTOR_ID(guard->arg);
+        }
+        if(cfg->leader[j]) return 0;
+    }
+    return 0;
 }
 
 bool PyHirSsa__advance(const PyHirSsa* s, int32_t ip, PyHirValueId* stack, unsigned* depth) {
@@ -380,7 +409,7 @@ static bool construct_with_cursor(PyHirSsa* s, FrontendArena* arena, bool verify
             /* Branches carry targets, not immediates; a numeric guard keeps its slot. */
             uint16_t semantic_arg = cursor_only(opcode) ||
                 (PyHirSource__is_branch(opcode) && opcode != OP_GUARD_NUMERIC_LOCAL &&
-                 opcode != OP_GUARD_TUPLE_LOCAL) ? 0 : shape.immediate;
+                 opcode != OP_GUARD_TUPLE_LOCAL && opcode != OP_GUARD_CTOR) ? 0 : shape.immediate;
             if(verify) {
                 if(!op->present || op->opcode != semantic_op || op->arg != semantic_arg || op->operand_count != req || op->operand_base != cursor ||
                    op->result_count != results || op->result_base != (results ? next+1 : 0) ||

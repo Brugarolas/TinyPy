@@ -11,6 +11,7 @@
 #include "tinypy/compiler/hir_parser.h"
 #include "tinypy/compiler/hir_opt.h"
 #include "tinypy/compiler/hir_ea.h"
+#include "tinypy/compiler/hir_class.h"
 #include "tinypy/compiler/hir_gvn.h"
 #include "tinypy/compiler/hir_regalloc.h"
 
@@ -1132,7 +1133,7 @@ static void shrink_vector(c11_vector* v) {
 }
 
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
-                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering);
+                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering, const uint8_t* quiet);
 
 #if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
 #if !PK_HIR_OPTIMIZE
@@ -1274,6 +1275,11 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
                         hoist->banks = banks;
                         hoist->banks.ops = bank_ops;
                     }
+                    if(ssa.traced && (hoist->quiet = FrontendArena__calloc(arena, n, 1)) != NULL)
+                        for(int32_t k = 0; k < cfg->block_count; ++k)
+                            if(!ssa.traced[k])
+                                memset(hoist->quiet + cfg->blocks[k].start, 1,
+                                       (size_t)(cfg->blocks[k].end - cfg->blocks[k].start));
                 }
             }
         }
@@ -1597,6 +1603,9 @@ static bool lower_impl(RegCode* out,
                 state->banks[j].bank = (uint8_t)b.virtual_base;
                 state->banks[j].width = hoist.banks.width[j];
                 state->banks[j].list = hoist.banks.list[j];
+                state->banks[j].cls = hoist.banks.cls[j];
+                state->banks[j].outer = hoist.banks.outer[j];
+                state->banks[j].shape = hoist.banks.shape[j];
                 state->banks[j].flag = ((hoist.banks.flagged >> j) & 1u) ? (uint8_t)(hoist.banks.state_base + 1u + j) : 0;
             }
             out->frame_state = state;
@@ -1839,8 +1848,14 @@ static bool lower_impl(RegCode* out,
         out->no_jit = out->no_jit || out->has_handlers || out->suspendable;
         /* Source-to-register maps, CFG and rewrite plans are no longer
          * needed. Do not overlap their lifetime with register allocation. */
+        uint8_t* quiet = NULL;
+#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+        if(direct_lowered && hoist.quiet && (quiet = py_malloc((size_t)co->source_words.length)) != NULL)
+            memcpy(quiet, hoist.quiet, (size_t)co->source_words.length);
+#endif
         FrontendArena__destroy(arena);
-        ok = prepare_runtime(out, co, error, arena, hir_rewritten, true);
+        ok = prepare_runtime(out, co, error, arena, hir_rewritten, true, quiet);
+        if(quiet) py_free(quiet);
     }
     if(!ok) {
         c11_vector__clear(&out->code);
@@ -2338,7 +2353,12 @@ static void invert_branches_over_jumps(RegCode* code, uint8_t* target) {
  * instruction can carry the same trace-line anchor. Leave virtual returns,
  * fused payloads and jumps crossing a source boundary alone. The existing
  * compactor rewrites all incoming branch offsets (including fused branches). */
-static void remove_fallthrough_jumps(RegCode* code, const CodeObject* co) {
+/* quiet[source op]: no line event can happen there (PyHirHoist::quiet). */
+static bool quiet_pc(const RegCode* code, const CodeObject* co, const uint8_t* quiet, int32_t pc) {
+    const int32_t ip = pc < code->source_ip.length ? ((const int32_t*)code->source_ip.data)[pc] : -1;
+    return quiet && ip >= 0 && ip < co->source_words.length && quiet[ip];
+}
+static void remove_fallthrough_jumps(RegCode* code, const CodeObject* co, const uint8_t* quiet) {
     if(!co->source_locations.data || !co->source_words.data || code->source_ip.length != code->code.length) return;
     RegBytecode* words = code->code.data;
     const int32_t* ips = code->source_ip.data;
@@ -2350,7 +2370,8 @@ static void remove_fallthrough_jumps(RegCode* code, const CodeObject* co) {
         if(next == RBC_NOP || next == RBC_SUPER_DATA) continue;
         int32_t a=ips[pc], b=ips[pc+1];
         if(a < 0 || b < 0 || a >= co->source_words.length || b >= co->source_words.length ||
-           b >= co->source_words.length || !PyHirSource__same_location(co, a, b) ||
+           b >= co->source_words.length ||
+           (!PyHirSource__same_location(co, a, b) && !(quiet_pc(code, co, quiet, pc) && quiet_pc(code, co, quiet, pc + 1))) ||
            (PyHirSource__header(co, b).opcode == OP_RETURN_VALUE && PyHirSource__header(co, b).immediate == BC_RETURN_VIRTUAL)) continue;
         words[pc] = RBC_ABC(RBC_NOP,0,0,0);
     }
@@ -2411,7 +2432,7 @@ static void compact_nops(RegCode* code, int32_t* map) {
  * keeps the instruction, leaving `MOVE r <- r`. Drop it when the following
  * instruction has the same source location, which then still raises the
  * line event on every path. Returns whether any instruction became a NOP. */
-static bool drop_self_moves(RegCode* code, const CodeObject* co) {
+static bool drop_self_moves(RegCode* code, const CodeObject* co, const uint8_t* quiet) {
     RegBytecode* words = (RegBytecode*)code->code.data;
     const int32_t* source = (const int32_t*)code->source_ip.data;
     bool changed = false;
@@ -2420,7 +2441,7 @@ static bool drop_self_moves(RegCode* code, const CodeObject* co) {
         if(RBC_OP(w) != RBC_MOVE || RBC_A(w) != RBC_B(w)) continue;
         const int32_t here = source[pc], next = source[pc + 1];
         if(here < 0 || next < 0 || here >= co->source_words.length || next >= co->source_words.length ||
-           !PyHirSource__same_location(co, here, next)) continue;
+           (!PyHirSource__same_location(co, here, next) && !(quiet && quiet[here]))) continue;
         words[pc] = RBC_ABC(RBC_NOP, 0, 0, 0);
         changed = true;
     }
@@ -2531,7 +2552,7 @@ void RegCode__reset_runtime(RegCode* code) {
 void RegCode__reset_profile(RegCode* code) { RegProfile__reset(code); }
 
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
-                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering) {
+                            FrontendArena* arena, bool hir_rewritten, bool fresh_lowering, const uint8_t* quiet) {
     if(code == NULL || co == NULL) {
         set_error(error, REG_LOWER_INVALID_BYTECODE, -1, "null register bytecode");
         return false;
@@ -2551,7 +2572,7 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
     optimize_superinstructions(code, (uint8_t*)scratch);
     invert_branches_over_jumps(code, (uint8_t*)scratch);
 #if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
-    if(hir_rewritten) remove_fallthrough_jumps(code, co);
+    if(hir_rewritten) remove_fallthrough_jumps(code, co, quiet);
 #else
     (void)hir_rewritten;
 #endif
@@ -2559,7 +2580,7 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
 #if PK_ENABLE_HIR && PK_HIR_REGALLOC
     if(fresh_lowering) {
         (void)PyHirRegAlloc__compact(code, co);
-        if(drop_self_moves(code, co)) compact_nops(code, scratch);
+        if(drop_self_moves(code, co, quiet)) compact_nops(code, scratch);
     }
 #else
     (void)fresh_lowering;
@@ -2590,7 +2611,7 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
 
 bool RegCode__prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error) {
     FrontendArena arena = {0};
-    bool ok = prepare_runtime(code, co, error, &arena, false, false);
+    bool ok = prepare_runtime(code, co, error, &arena, false, false, NULL);
     FrontendArena__destroy(&arena);
     return ok;
 }

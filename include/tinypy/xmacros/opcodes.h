@@ -149,5 +149,8 @@ OPCODE(GUARD_RANGE_LOOP)
 OPCODE(GUARD_NUMERIC_LOCAL)
 OPCODE(GUARD_RESUME)
 OPCODE(GUARD_TUPLE_LOCAL)
+/* Lowering only: pops a class about to be constructed and branches to the
+ * target unless it is the registered virtual class `immediate` (hir_class.h). */
+OPCODE(GUARD_CTOR)
 /**************************/
 #endif

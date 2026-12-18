@@ -24,10 +24,14 @@ PK_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
 
 /* After a write to a type's namespace: what `__new__`/`__init__` and the magic
  * methods resolve to may change, for this type and every subclass of it. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
 static void pk_type_namespace_changed(py_Ref type) {
     VM* vm = pk_current_vm;
     vm->type_version++;
     if(vm->reg_versioned_ready) RegVM__refresh_versioned(vm, py_totype(type));
+    if(vm->hir_classes) RegVM__class_changed(vm, py_totype(type));
 }
 
 PK_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {

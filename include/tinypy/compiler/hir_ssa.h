@@ -169,6 +169,13 @@ uint16_t PyHirSsa__effects(Opcode op);
  * block_count bytes and block_count worklist entries. */
 void PyHirSsa__reachable(const PyHirSsa* ssa, uint8_t* live, int32_t* work);
 
+/* Versioned range loops (hir_version.c): the CALL at `ip` constructs an
+ * instance of the class a GUARD_CTOR checked right before its callee's load,
+ * at `*callee` (`LOAD_x C; GUARD_CTOR id; LOAD_x C; LOAD_NULL; arguments;
+ * CALL`). Returns the class id (hir_class.h), else 0. Whether the arguments
+ * can run code is the caller's question. */
+uint8_t PyHirSsa__ctor_site(const PyHirSsa* s, int32_t ip, int32_t* callee);
+
 /* Replay a non-terminating operation on an operand-ID stack.
  * The caller supplies 256 entries and the exact incoming depth. */
 bool PyHirSsa__advance(const PyHirSsa* s, int32_t ip, PyHirValueId* stack, unsigned* depth);

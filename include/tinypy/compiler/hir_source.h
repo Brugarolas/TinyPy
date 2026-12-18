@@ -17,7 +17,7 @@ static inline bool PyHirSource__is_branch(Opcode op) {
     return (op >= OP_JUMP_FORWARD && op <= OP_LOOP_BREAK) ||
            op == OP_FOR_ITER || op == OP_FOR_ITER_YIELD_VALUE || op == OP_END_ASYNC_FOR ||
            op == OP_GUARD_RANGE_LOOP || op == OP_GUARD_NUMERIC_LOCAL || op == OP_GUARD_RESUME ||
-           op == OP_GUARD_TUPLE_LOCAL;
+           op == OP_GUARD_TUPLE_LOCAL || op == OP_GUARD_CTOR;
 }
 
 /* Semantic source header, independent of the legacy relative-jump pair.
@@ -46,7 +46,7 @@ static inline PyHirSourceHeader PyHirSource__header(const CodeObject* co, int32_
         return (PyHirSourceHeader){op, (uint16_t)(payload >> 16), (int32_t)(payload & UINT32_C(0xffff))};
     /* A tuple local guard: slot | (width - 1) << 8 above an 11-bit target
      * (versioned views stay below 2048 operations): PY_HIR_TUPLE_GUARD_PAYLOAD. */
-    if(op == OP_GUARD_TUPLE_LOCAL)
+    if(op == OP_GUARD_TUPLE_LOCAL || op == OP_GUARD_CTOR) /* a constructor guard: its class id */
         return (PyHirSourceHeader){op, (uint16_t)(payload >> 11), (int32_t)(payload & UINT32_C(0x7ff))};
     bool branch = PyHirSource__is_branch((Opcode)op);
     return (PyHirSourceHeader){op, branch ? 0 : (uint16_t)payload, branch ? (int32_t)payload : -1};

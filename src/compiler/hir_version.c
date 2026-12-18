@@ -1,6 +1,7 @@
 #include "tinypy/compiler/hir_version.h"
 #include "tinypy/compiler/hir_source.h"
 #include "tinypy/compiler/hir_ssa.h"
+#include "tinypy/compiler/hir_class.h"
 #include "tinypy/compiler/arena.h"
 
 #include <string.h>
@@ -90,23 +91,60 @@ static bool version_inert(uint16_t op) {
     }
 }
 
+/*
+ * Virtual constructions (hir_class.h): `p = C(a, b)` in the body, at a
+ * statement boundary, where the global C now holds a class whose instances
+ * can be kept virtual and the body reads a field of p. The fast copy checks
+ * the class right before loading it (OP_GUARD_CTOR); with arguments that run
+ * no code, the CALL is then an allocation and p's fields are its arguments.
+ */
+typedef struct VersionCtors {
+    uint8_t at_callee[VERSION_MAX_BODY]; /* [ip - h]: the class id of a construction whose callee is loaded there */
+    uint8_t at_call[VERSION_MAX_BODY];   /* [ip - h]: the same, at its CALL */
+    uint8_t local_class[64];             /* the class the body's constructions bind a local to */
+    uint64_t bound;                      /* locals the body binds to a construction */
+    /* A loop that runs no code checks its classes once, at entry: entry
+     * guard j checks class entry_id[j] (loaded like the callee at entry_load)
+     * for slot entry_slot[j], and covers the constructions of that class. */
+    bool quiet;
+    uint8_t entry_count;
+    uint8_t entry_id[PY_HIR_CTOR_SLOTS], entry_slot[PY_HIR_CTOR_SLOTS];
+    int32_t entry_load[PY_HIR_CTOR_SLOTS];
+} VersionCtors;
+
+/* The immediate of a construction guard for class `id` in a loop planned as c. */
+static uint16_t version_site_guard(const VersionCtors* c, uint8_t id) {
+    for(unsigned j = 0; j < c->entry_count; ++j)
+        if(c->entry_id[j] == id) return (uint16_t)(id | PY_HIR_CTOR_COVERED | (c->entry_slot[j] << 10));
+    return id;
+}
+
+/* The field of `cls` that `op` (LOAD_ATTR / STORE_ATTR) names, or -1. */
+static int version_field(const CodeObject* co, const PyHirClass* cls, const VersionOp* op) {
+    if(!cls || op->immediate >= co->names.length) return -1;
+    return PyHirClass__field(cls, c11__getitem(py_Name, &co->names, op->immediate));
+}
+
 /* calls, when given: [ip - h] the operation may run code. keep: calls forget
  * nothing (the loop gets resume guards after them, which keep the facts). */
 static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
                          uint64_t self, uint64_t guarded, uint64_t carried, uint64_t* dirty, uint64_t* used,
-                         uint8_t* calls, bool keep) {
+                         uint8_t* calls, bool keep, const VersionCtors* ctors) {
     enum { DEPTH = 64, NONE = 0xff };
-    /* Per operand: derived scalar, tuple/list of derived values, numeric
-     * literal, the local it was loaded from. */
-    uint8_t derived[DEPTH], aggregate[DEPTH], literal[DEPTH], source[DEPTH];
+    /* Per operand: derived scalar, tuple/list (or instance) of derived
+     * values, numeric literal, the local it was loaded from, an instance of a
+     * virtual class (its id). */
+    uint8_t derived[DEPTH], aggregate[DEPTH], literal[DEPTH], source[DEPTH], instance[DEPTH], nested[DEPTH];
     uint64_t deps[DEPTH], local_deps[64];
     int32_t depth = 0;
-    uint64_t known = self | guarded, aggregates = carried;
+    /* nesteds: aggregates with a tuple of derived values among their components. */
+    uint64_t known = self | guarded, aggregates = carried, instances = 0, nesteds = 0;
     bool profitable = false, falls = true;
     /* Forward jumps inside the body: the state at a target is the
      * intersection of the states that reach it (a call on one arm of an
      * `if` does not clobber the other arm). */
-    uint64_t at_known[VERSION_MAX_BODY], at_aggregates[VERSION_MAX_BODY];
+    uint64_t at_known[VERSION_MAX_BODY], at_aggregates[VERSION_MAX_BODY], at_instances[VERSION_MAX_BODY],
+             at_nesteds[VERSION_MAX_BODY];
     int32_t at_depth[VERSION_MAX_BODY];
     uint8_t at_set[VERSION_MAX_BODY];
     if(end - h > VERSION_MAX_BODY) return false;
@@ -121,16 +159,21 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
             if(falls) {
                 known &= at_known[ip - h];
                 aggregates &= at_aggregates[ip - h];
+                instances &= at_instances[ip - h];
+                nesteds &= at_nesteds[ip - h];
             } else {
                 known = at_known[ip - h];
                 aggregates = at_aggregates[ip - h];
+                instances = at_instances[ip - h];
+                nesteds = at_nesteds[ip - h];
                 depth = at_depth[ip - h];
             }
         }
         falls = flow.has_fallthrough;
-        uint8_t value = 0, agg = 0, lit = 0, from = NONE;
+        uint8_t value = 0, agg = 0, lit = 0, from = NONE, inst = 0, nest = 0;
         uint64_t value_deps = 0;
         bool may_call = !version_inert(op->opcode);
+        const uint8_t ctor = ctors ? ctors->at_call[ip - h] : 0;
         if(depth >= 1 && (op->opcode == OP_POP_JUMP_IF_FALSE || op->opcode == OP_POP_JUMP_IF_TRUE ||
                           op->opcode == OP_JUMP_IF_TRUE_OR_POP || op->opcode == OP_JUMP_IF_FALSE_OR_POP))
             may_call = !derived[depth - 1]; /* a compare of derived values: a bool */
@@ -139,6 +182,47 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
             agg = (aggregates >> op->immediate) & 1u;
             value_deps = local_deps[op->immediate];
             from = (uint8_t)op->immediate;
+            if((instances >> op->immediate) & 1u) inst = ctors->local_class[op->immediate];
+            nest = (nesteds >> op->immediate) & 1u;
+        } else if(ctor && depth >= (int32_t)(op->immediate & 255u) + 2) {
+            /* A guarded construction: an allocation of its arguments (tuples
+             * of derived values among them: nested). */
+            const int32_t argc = (int32_t)(op->immediate & 255u);
+            may_call = false;
+            inst = ctor;
+            agg = 1;
+            for(int32_t j = depth - argc; j < depth; ++j) {
+                agg &= derived[j] || (aggregate[j] && !nested[j]);
+                nest |= aggregate[j] && !derived[j];
+                value_deps |= deps[j];
+            }
+            nest &= agg;
+        } else if(op->opcode == OP_LOAD_ATTR && depth >= 1 && instance[depth - 1]) {
+            /* A field of a virtual instance: its argument, or a constant. */
+            const PyHirClass* cls = PyHirClass__get(instance[depth - 1]);
+            const int field = version_field(co, cls, op);
+            if(field >= 0) {
+                const PyHirClassField* f = &cls->fields[field];
+                may_call = false;
+                /* A bool constant counts as derived: branching on it calls nothing. */
+                value = f->component >= 0 ? aggregate[depth - 1]
+                                          : f->constant.type == tp_int || f->constant.type == tp_float ||
+                                            f->constant.type == tp_bool;
+                lit = f->component < 0 && value;
+                agg = f->component >= 0 && nested[depth - 1]; /* perhaps a nested tuple */
+                value_deps = deps[depth - 1];
+            }
+        } else if(op->opcode == OP_STORE_ATTR && depth >= 2 && instance[depth - 1]) {
+            const PyHirClass* cls = PyHirClass__get(instance[depth - 1]);
+            const int field = version_field(co, cls, op);
+            const uint8_t local = source[depth - 1];
+            may_call = field < 0 || cls->fields[field].component < 0;
+            if(local != NONE) {
+                if(may_call) instances &= ~(UINT64_C(1) << local);
+                if(may_call || !derived[depth - 2]) aggregates &= ~(UINT64_C(1) << local);
+            }
+        } else if(op->opcode == OP_IS_OP && depth >= 2) {
+            value = 1; /* a bool: branching on it calls nothing */
         } else if(numeric_literal(co, op)) {
             value = lit = 1;
         } else if(is_binary(op->opcode) && depth >= 2) {
@@ -154,23 +238,34 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
                   op->immediate <= PY_HIR_EA_MAX_WIDTH && depth >= (int32_t)op->immediate) {
             agg = 1;
             for(int32_t j = depth - (int32_t)op->immediate; j < depth; ++j) {
-                agg &= derived[j];
+                agg &= derived[j] || (aggregate[j] && !nested[j]);
+                nest |= aggregate[j] && !derived[j];
                 value_deps |= deps[j];
             }
+            nest &= agg;
         } else if(op->opcode == OP_LOAD_SUBSCR && depth >= 2) {
-            /* A constant index into a tuple/list of derived values (SCCP projects it). */
+            /* A constant index into a tuple/list of derived values (SCCP projects
+             * it); into a nested one, perhaps a tuple of derived values. */
             value = aggregate[depth - 2] && literal[depth - 1];
+            agg = nested[depth - 2] && literal[depth - 1];
             value_deps = deps[depth - 2];
             may_call = !value;
         } else if(op->opcode == OP_STORE_SUBSCR && depth >= 3) {
             const uint8_t local = source[depth - 2];
-            if(local != NONE && !(derived[depth - 3] && literal[depth - 1] && aggregate[depth - 2]))
+            if(local != NONE && !(derived[depth - 3] && literal[depth - 1] && aggregate[depth - 2])) {
                 aggregates &= ~(UINT64_C(1) << local);
+                nesteds &= ~(UINT64_C(1) << local);
+            }
             may_call = !(literal[depth - 1] && aggregate[depth - 2]);
         } else if(op->opcode == OP_STORE_FAST && op->immediate < 64) {
             const uint64_t bit = UINT64_C(1) << op->immediate;
             known &= ~bit;
             aggregates &= ~bit;
+            instances &= ~bit;
+            nesteds &= ~bit;
+            if(depth >= 1 && aggregate[depth - 1] && nested[depth - 1]) nesteds |= bit;
+            if(depth >= 1 && instance[depth - 1] && instance[depth - 1] == ctors->local_class[op->immediate])
+                instances |= bit;
             local_deps[op->immediate] = 0;
             if(depth >= 1 && derived[depth - 1]) {
                 known |= bit;
@@ -185,9 +280,11 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
         } else if(op->opcode == OP_DELETE_FAST && op->immediate < 64) {
             known &= ~(UINT64_C(1) << op->immediate);
             aggregates &= ~(UINT64_C(1) << op->immediate);
+            instances &= ~(UINT64_C(1) << op->immediate);
+            nesteds &= ~(UINT64_C(1) << op->immediate);
             *dirty |= UINT64_C(1) << op->immediate;
         } else if((op->opcode == OP_CALL || op->opcode == OP_CALL_VARGS) && !keep) {
-            known = aggregates = 0;
+            known = aggregates = instances = nesteds = 0;
         }
         if(calls) calls[ip - h] = may_call;
         if(flow.has_branch && op->target > ip && op->target < end) {
@@ -197,10 +294,14 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
                 at_set[t] = 1;
                 at_known[t] = known;
                 at_aggregates[t] = aggregates;
+                at_instances[t] = instances;
+                at_nesteds[t] = nesteds;
                 at_depth[t] = branch_depth < 0 ? 0 : branch_depth > DEPTH ? DEPTH : branch_depth;
             } else {
                 at_known[t] &= known;
                 at_aggregates[t] &= aggregates;
+                at_instances[t] &= instances;
+                at_nesteds[t] &= nesteds;
             }
         }
         /* Apply the operation's stack effect (fallthrough shape). */
@@ -213,6 +314,8 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
             aggregate[depth] = agg && one;
             literal[depth] = lit && one;
             source[depth] = one ? from : NONE;
+            instance[depth] = one ? inst : 0;
+            nested[depth] = nest && one;
             deps[depth] = one ? value_deps : 0;
         }
     }
@@ -220,7 +323,7 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
 }
 
 static bool version_resume(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
-                           const uint8_t* calls, uint8_t* resume);
+                           const uint8_t* calls, uint8_t* resume, uint64_t bound);
 
 /* What the entry of a versioned loop checks, and where its fast copy resumes. */
 typedef struct VersionPlan {
@@ -228,7 +331,99 @@ typedef struct VersionPlan {
     uint64_t carried;         /* tuple local guards: bindings carried into the loop */
     uint8_t width[64];        /* their widths */
     uint8_t resume[VERSION_MAX_BODY];
+    VersionCtors ctors;       /* constructor guards */
 } VersionPlan;
+
+/* The operand depth before each body operation (forward jumps carry theirs),
+ * or false if the walk fails. */
+static bool version_depths(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end, int32_t* depth_at) {
+    uint8_t at_set[VERSION_MAX_BODY];
+    int32_t at_depth[VERSION_MAX_BODY];
+    memset(at_set, 0, (size_t)(end - h));
+    int32_t depth = 0;
+    bool falls = true;
+    for(int32_t ip = h + 2; ip < end; ++ip) {
+        const VersionOp* op = &ops[ip];
+        PyHirFlow flow;
+        if(!version_flow(co, op, &flow)) return false;
+        if(at_set[ip - h] && !falls) depth = at_depth[ip - h];
+        depth_at[ip - h] = depth;
+        if(flow.has_branch && op->target > ip && op->target < end && !at_set[op->target - h]) {
+            at_set[op->target - h] = 1;
+            at_depth[op->target - h] = depth + flow.branch_effect;
+        }
+        depth += flow.has_fallthrough ? flow.fall_effect : flow.branch_effect;
+        if(depth < 0) depth = 0;
+        falls = flow.has_fallthrough;
+    }
+    return true;
+}
+
+/* The body's virtual constructions (VersionCtors), speculating on the
+ * classes their globals hold now (PyHirClass__speculate). */
+static void version_ctors(const CodeObject* co, const VersionOp* ops, const uint8_t* targeted,
+                          int32_t h, int32_t end, VersionCtors* c) {
+    memset(c, 0, sizeof(*c));
+    int32_t depth_at[VERSION_MAX_BODY];
+    if(!version_depths(co, ops, h, end, depth_at)) return;
+    uint64_t conflict = 0;
+    for(int32_t ip = h + 2; ip + 1 < end; ++ip) {
+        const VersionOp* call = &ops[ip];
+        if(call->opcode != OP_CALL || (call->immediate >> 8) || (call->immediate & 255u) > PY_HIR_CLASS_MAX_ARGS ||
+           ops[ip + 1].opcode != OP_STORE_FAST || ops[ip + 1].immediate >= 64) continue;
+        const int32_t callee = version_callee(co, ops, targeted, ip);
+        if(callee <= h + 1 || depth_at[callee - h] != 0 || ops[callee + 1].opcode != OP_LOAD_NULL ||
+           (ops[callee].opcode != OP_LOAD_GLOBAL && ops[callee].opcode != OP_LOAD_NONLOCAL)) continue;
+        const unsigned slot = ops[ip + 1].immediate;
+        const uint8_t id = PyHirClass__speculate(co, ops[callee].opcode, ops[callee].immediate, call->immediate & 255u);
+        /* The guard's builtin, in the persistent names (no view of co exists yet). */
+        const PyHirClass* cls = id && PyHirClass__guard_index((CodeObject*)co, id) >= 0 ? PyHirClass__get(id) : NULL;
+        bool read = false;
+        for(int32_t j = h + 2; cls && j + 1 < end && !read; ++j)
+            read = ops[j].opcode == OP_LOAD_FAST && ops[j].immediate == slot && ops[j + 1].opcode == OP_LOAD_ATTR &&
+                   version_field(co, cls, &ops[j + 1]) >= 0;
+        if(!read) continue;
+        const uint64_t bit = UINT64_C(1) << slot;
+        if((c->bound & bit) && c->local_class[slot] != id) conflict |= bit;
+        c->bound |= bit;
+        c->local_class[slot] = id;
+        c->at_callee[callee - h] = id;
+        c->at_call[ip - h] = id;
+    }
+    /* One class per local. */
+    for(int32_t ip = h + 2; conflict && ip + 1 < end; ++ip)
+        if(c->at_call[ip - h] && ((conflict >> ops[ip + 1].immediate) & 1u)) c->at_call[ip - h] = 0;
+    c->bound &= ~conflict;
+    /* version_ctors_check sets at_callee for the CALLs left. */
+    memset(c->at_callee, 0, sizeof(c->at_callee));
+}
+
+/* Drop the constructions whose arguments may run code (calls[], from the
+ * walk): between the guard and the CALL nothing may change the class. True
+ * if any was dropped. */
+static bool version_ctors_check(const CodeObject* co, const VersionOp* ops, const uint8_t* targeted,
+                                int32_t h, int32_t end, const uint8_t* calls, VersionCtors* c) {
+    bool dropped = false;
+    memset(c->at_callee, 0, sizeof(c->at_callee));
+    for(int32_t ip = h + 2; ip + 1 < end; ++ip) {
+        if(!c->at_call[ip - h]) continue;
+        const int32_t callee = version_callee(co, ops, targeted, ip);
+        bool quiet = callee > h + 1;
+        for(int32_t j = callee + 1; quiet && j < ip; ++j) quiet = !calls[j - h];
+        /* An outer loop's fast copy may have guarded it already. */
+        if(quiet) {
+            if(ops[callee - 1].opcode != OP_GUARD_CTOR) c->at_callee[callee - h] = c->at_call[ip - h];
+        } else {
+            c->at_call[ip - h] = 0;
+            dropped = true;
+        }
+    }
+    uint64_t bound = 0;
+    for(int32_t ip = h + 2; ip + 1 < end; ++ip)
+        if(c->at_call[ip - h]) bound |= UINT64_C(1) << ops[ip + 1].immediate;
+    c->bound = bound;
+    return dropped;
+}
 
 /*
  * A tuple carried over from before the loop: a local assigned before it,
@@ -263,7 +458,8 @@ static uint64_t version_carried(const CodeObject* co, const VersionOp* ops, int3
     return carried;
 }
 
-static bool version_plan(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end, VersionPlan* plan) {
+static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8_t* targeted, int32_t h, int32_t end,
+                         VersionPlan* plan) {
     const unsigned induction = ops[h + 1].immediate;
     if(induction >= 64) return false;
     const uint64_t self = UINT64_C(1) << induction;
@@ -280,33 +476,54 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, int32_t h, 
         else if(ops[ip].opcode == OP_DELETE_FAST) deleted |= bit;
     }
     plan->carried = version_carried(co, ops, h, end, before, plan->width) & ~self;
-    uint64_t guarded = loaded & ~self & ~deleted & ~(stored & ~before) & ~plan->carried;
-    /* A loop that binds a tuple or list to a local gets resume guards after
-     * its calls (version_resume): there calls forget no fact. */
-    bool keep = false;
-    for(int32_t ip = h + 2; ip + 1 < end && !keep; ++ip)
-        keep = (ops[ip].opcode == OP_BUILD_TUPLE || ops[ip].opcode == OP_BUILD_LIST) && ops[ip].immediate >= 1 &&
-               ops[ip].immediate <= PY_HIR_EA_MAX_WIDTH && ops[ip + 1].opcode == OP_STORE_FAST;
-    /* Greatest consistent set: drop guards the body assigns a non-derived
-     * value or that feed no derived operation; each round only shrinks it. */
+    const uint64_t candidates = loaded & ~self & ~deleted & ~(stored & ~before) & ~plan->carried;
+    VersionCtors* ctors = &plan->ctors;
+    version_ctors(co, ops, targeted, h, end, ctors);
+    /* Until the constructions left all have quiet arguments (each round drops one at least). */
     for(;;) {
-        uint64_t dirty, used;
-        const bool profitable = version_walk(co, ops, h, end, self, guarded, plan->carried, &dirty, &used, NULL, keep);
-        uint64_t next = guarded & ~dirty & used;
-        if(next == guarded) {
-            if(popcount64(guarded) <= VERSION_MAX_GUARDS) {
-                plan->guards = guarded;
-                if(!profitable) return false;
-                uint8_t calls[VERSION_MAX_BODY];
-                uint64_t ignored_dirty, ignored_used;
-                memset(calls, 0, sizeof(calls));
-                if(!version_walk(co, ops, h, end, self, guarded, plan->carried, &ignored_dirty, &ignored_used, calls, keep))
-                    return false;
-                return version_resume(co, ops, h, end, calls, plan->resume);
+        /* A loop that binds a tuple, list or instance to a local gets resume
+         * guards after its calls (version_resume): there calls forget no fact. */
+        bool keep = ctors->bound != 0;
+        for(int32_t ip = h + 2; ip + 1 < end && !keep; ++ip)
+            keep = (ops[ip].opcode == OP_BUILD_TUPLE || ops[ip].opcode == OP_BUILD_LIST) && ops[ip].immediate >= 1 &&
+                   ops[ip].immediate <= PY_HIR_EA_MAX_WIDTH && ops[ip + 1].opcode == OP_STORE_FAST;
+        /* Greatest consistent set: drop guards the body assigns a non-derived
+         * value or that feed no derived operation; each round only shrinks it. */
+        uint64_t guarded = candidates;
+        for(;;) {
+            uint64_t dirty, used;
+            const bool profitable = version_walk(co, ops, h, end, self, guarded, plan->carried, &dirty, &used, NULL,
+                                                 keep, ctors);
+            uint64_t next = guarded & ~dirty & used;
+            if(next == guarded) {
+                if(popcount64(guarded) <= VERSION_MAX_GUARDS) {
+                    plan->guards = guarded;
+                    if(!profitable) return false;
+                    break;
+                }
+                while(popcount64(next) > VERSION_MAX_GUARDS) next &= next - 1; /* keep the highest slots */
             }
-            while(popcount64(next) > VERSION_MAX_GUARDS) next &= next - 1; /* keep the highest slots */
+            guarded = next;
         }
-        guarded = next;
+        uint8_t calls[VERSION_MAX_BODY];
+        uint64_t ignored_dirty, ignored_used;
+        memset(calls, 0, sizeof(calls));
+        if(!version_walk(co, ops, h, end, self, guarded, plan->carried, &ignored_dirty, &ignored_used, calls, keep, ctors))
+            return false;
+        if(version_ctors_check(co, ops, targeted, h, end, calls, ctors)) continue;
+        /* Quiet: nothing in the body runs code or rebinds a class's global. */
+        ctors->quiet = ctors->bound != 0;
+        for(int32_t ip = h + 2; ip < end && ctors->quiet; ++ip) {
+            const VersionOp* op = &ops[ip];
+            ctors->quiet = !calls[ip - h] && op->opcode != OP_STORE_NAME && op->opcode != OP_DELETE_NAME;
+            if(op->opcode != OP_STORE_GLOBAL && op->opcode != OP_DELETE_GLOBAL) continue;
+            for(int32_t j = h + 2; j + 1 < end && ctors->quiet; ++j) {
+                if(!ctors->at_call[j - h]) continue;
+                const int32_t callee = version_callee(co, ops, targeted, j);
+                ctors->quiet = callee < 0 || ops[callee].immediate != op->immediate;
+            }
+        }
+        return version_resume(co, ops, h, end, calls, plan->resume, ctors->bound);
     }
 }
 
@@ -323,10 +540,10 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, int32_t h, 
  * (jumps to it land on the guard).
  */
 static bool version_resume(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
-                           const uint8_t* calls, uint8_t* resume) {
+                           const uint8_t* calls, uint8_t* resume, uint64_t bound) {
     const int32_t body = end - h;
     memset(resume, 0, (size_t)body);
-    uint64_t binds = 0;
+    uint64_t binds = bound; /* by constructions; at their guards (depth 0) too */
     for(int32_t ip = h + 2; ip + 1 < end; ++ip)
         if((ops[ip].opcode == OP_BUILD_TUPLE || ops[ip].opcode == OP_BUILD_LIST) && ops[ip].immediate >= 1 &&
            ops[ip].immediate <= PY_HIR_EA_MAX_WIDTH && ops[ip + 1].opcode == OP_STORE_FAST &&
@@ -393,7 +610,7 @@ static int32_t version_candidate(const CodeObject* co, const VersionOp* ops, int
     if(kind != OP_LOAD_GLOBAL && kind != OP_LOAD_NONLOCAL && kind != OP_LOAD_NAME) return -1;
     if(ops[callee].immediate >= co->names.length ||
        c11__getitem(py_Name, &co->names, ops[callee].immediate) != range) return -1;
-    if(!version_plan(co, ops, h, end, plan)) return -1;
+    if(!version_plan(co, ops, targeted, h, end, plan)) return -1;
     /* Nothing outside the loop may jump into it, not even to its header. */
     for(int32_t ip = 0; ip < count; ++ip) {
         if(ip >= h && ip < end) continue;
@@ -418,18 +635,21 @@ static void version_targets(const VersionOp* ops, int32_t count, uint8_t* target
 static VersionOp* version_loop(FrontendArena* arena, const VersionOp* ops, int32_t count,
                                int32_t h, int32_t end, const VersionPlan* plan, int32_t* added) {
     const uint8_t* resume = plan->resume;
-    const int32_t body = end - h, prefix = (int32_t)(popcount64(plan->guards) + popcount64(plan->carried)) + 1;
-    int32_t resumes = 0;
-    for(int32_t i = 0; i < body; ++i) resumes += resume[i] != 0;
-    const int32_t fast = h + prefix, fast_len = body + resumes, generic = fast + fast_len;
+    const uint8_t* ctor = plan->ctors.at_callee;
+    const int32_t body = end - h,
+                  prefix = (int32_t)(popcount64(plan->guards) + popcount64(plan->carried) + 2u * plan->ctors.entry_count) + 1;
+    int32_t inserted = 0;
+    for(int32_t i = 0; i < body; ++i) inserted += (resume[i] != 0) + 2 * (ctor[i] != 0);
+    const int32_t fast = h + prefix, fast_len = body + inserted, generic = fast + fast_len;
     VersionOp* out = FrontendArena__alloc(arena, (size_t)(count + prefix + fast_len) * sizeof(*out));
     if(!out) return NULL;
     /* Where a jump to body operation i lands in the fast copy (its resume
-     * guard, if any), and where the operation itself goes. */
+     * guard, then its constructor guard: a copy of the callee's load and
+     * OP_GUARD_CTOR), and where the operation itself goes. */
     int32_t land[VERSION_MAX_BODY], at_op[VERSION_MAX_BODY];
     for(int32_t i = 0, pos = fast; i < body; ++i) {
         land[i] = pos;
-        pos += resume[i] != 0;
+        pos += (resume[i] != 0) + 2 * (ctor[i] != 0);
         at_op[i] = pos++;
     }
 #define SHIFT(t) ((t) < h ? (t) : (t) + prefix + fast_len)
@@ -449,6 +669,13 @@ static VersionOp* version_loop(FrontendArena* arena, const VersionOp* ops, int32
         out[at++] = (VersionOp){OP_GUARD_TUPLE_LOCAL, (uint16_t)(slot | ((plan->width[slot] - 1u) << 8)), generic,
                                 ops[h].location, ops[h].origin, false};
     }
+    for(unsigned j = 0; j < plan->ctors.entry_count; ++j) {
+        const VersionOp* load = &ops[plan->ctors.entry_load[j]];
+        out[at++] = (VersionOp){load->opcode, load->immediate, -1, ops[h].location, ops[h].origin, false};
+        out[at++] = (VersionOp){OP_GUARD_CTOR,
+                                (uint16_t)(plan->ctors.entry_id[j] | PY_HIR_CTOR_ENTRY | (plan->ctors.entry_slot[j] << 10)),
+                                generic, ops[h].location, ops[h].origin, false};
+    }
     out[at] = (VersionOp){OP_GUARD_RANGE_LOOP, 0, generic, ops[h].location, ops[h].origin, false};
     for(int32_t i = 0; i < body; ++i) {
         const VersionOp* op = &ops[h + i];
@@ -462,6 +689,15 @@ static VersionOp* version_loop(FrontendArena* arena, const VersionOp* ops, int32
         g.generic = true;
         if(resume[i])
             out[land[i]] = (VersionOp){OP_GUARD_RESUME, 0, generic + i, op->location, op->origin, false};
+        if(ctor[i]) {
+            const int32_t at_guard = at_op[i] - 2;
+            out[at_guard] = (VersionOp){op->opcode, op->immediate, -1, op->location, op->origin, false};
+            out[at_guard + 1] = (VersionOp){OP_GUARD_CTOR, version_site_guard(&plan->ctors, ctor[i]), generic + i,
+                                            op->location, op->origin, false};
+        }
+        /* A construction an outer loop guarded: covered here if this loop checks its class. */
+        if(op->opcode == OP_GUARD_CTOR && !(op->immediate & PY_HIR_CTOR_ENTRY))
+            f.immediate = version_site_guard(&plan->ctors, PY_HIR_CTOR_ID(op->immediate));
         out[at_op[i]] = f;
         out[generic + i] = g;
     }
@@ -486,7 +722,8 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
     for(int32_t ip = 0; ip < n; ++ip) {
         const PyHirSourceHeader h = PyHirSource__header(co, ip);
         if(PyHirCfg__opaque_opcode((Opcode)h.opcode) || h.opcode == OP_GUARD_RANGE_LOOP ||
-           h.opcode == OP_GUARD_NUMERIC_LOCAL || h.opcode == OP_GUARD_RESUME || h.opcode == OP_GUARD_TUPLE_LOCAL)
+           h.opcode == OP_GUARD_NUMERIC_LOCAL || h.opcode == OP_GUARD_RESUME || h.opcode == OP_GUARD_TUPLE_LOCAL ||
+           h.opcode == OP_GUARD_CTOR)
             return false;
         any |= h.opcode == OP_FOR_ITER && ip > 0 && PyHirSource__header(co, ip - 1).opcode == OP_GET_ITER;
     }
@@ -505,13 +742,27 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
     }
     const py_Name range = py_name("range");
     int32_t count = n;
-    unsigned versions = 0;
+    unsigned versions = 0, class_slots = 0;
     version_targets(ops, count, targeted);
     for(int32_t h = 0; h < count && versions < VERSION_MAX_LOOPS; ++h) {
         VersionPlan plan;
         int32_t added = 0;
         const int32_t end = version_candidate(co, ops, count, targeted, h, range, &plan);
-        if(end < 0 || count + 3 + VERSION_MAX_GUARDS + 2 * (end - h) > VERSION_MAX_SOURCE) continue;
+        if(end < 0 || count + 3 + VERSION_MAX_GUARDS + 2 * PY_HIR_CTOR_SLOTS + 4 * (end - h) > VERSION_MAX_SOURCE)
+            continue;
+        /* A quiet loop's classes: one entry guard each, while slots last. */
+        plan.ctors.entry_count = 0;
+        for(int32_t ip = h + 2; plan.ctors.quiet && ip + 1 < end; ++ip) {
+            const uint8_t id = plan.ctors.at_call[ip - h];
+            if(!id) continue;
+            bool seen = false;
+            for(unsigned j = 0; j < plan.ctors.entry_count; ++j) seen |= plan.ctors.entry_id[j] == id;
+            if(seen || class_slots >= PY_HIR_CTOR_SLOTS) continue;
+            const unsigned j = plan.ctors.entry_count++;
+            plan.ctors.entry_id[j] = id;
+            plan.ctors.entry_slot[j] = (uint8_t)class_slots++;
+            plan.ctors.entry_load[j] = version_callee(co, ops, targeted, ip);
+        }
         VersionOp* next = version_loop(&arena, ops, count, h, end, &plan, &added);
         if(!next) break;
         ops = next;
@@ -538,7 +789,8 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
         const VersionOp* op = &ops[ip];
         const bool branch = PyHirSource__is_branch((Opcode)op->opcode);
         const uint32_t payload = op->opcode == OP_GUARD_NUMERIC_LOCAL ? PY_HIR_GUARD_PAYLOAD(op->target, op->immediate)
-                                 : op->opcode == OP_GUARD_TUPLE_LOCAL ? PY_HIR_TUPLE_GUARD_PAYLOAD(op->target, op->immediate)
+                                 : op->opcode == OP_GUARD_TUPLE_LOCAL || op->opcode == OP_GUARD_CTOR
+                                   ? PY_HIR_TUPLE_GUARD_PAYLOAD(op->target, op->immediate)
                                  : branch ? (uint32_t)op->target : op->immediate;
         words[ip] = (uint32_t)op->opcode | (payload << 8);
         origin[ip] = op->origin;

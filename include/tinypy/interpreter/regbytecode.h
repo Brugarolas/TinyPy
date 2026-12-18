@@ -539,6 +539,11 @@ typedef struct RegFrameState {
     uint8_t count;
     struct {
         uint8_t slot, bank, width, list, flag; /* flag 0: never virtual across a call */
+        uint8_t cls; /* an instance of this class (hir_class.h): bank = class, nil, arguments */
+        /* Nested tuples (PyHirBanks::shape): the outer components and, 4 bits
+         * each, the width of a tuple whose items stand for one in the bank. */
+        uint8_t outer;
+        uint32_t shape;
     } banks[4];
 } RegFrameState;
 

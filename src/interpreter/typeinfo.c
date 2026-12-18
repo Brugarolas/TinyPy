@@ -105,6 +105,7 @@ static void py_TypeInfo__common_init(py_Name name,
     if(!dtor && base) dtor = base_ti->dtor;
     self->is_python = is_python;
     self->is_final = is_final;
+    self->virtual_id = 0;
 
     self->getattribute = NULL;
     self->setattribute = NULL;
