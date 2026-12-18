@@ -1,5 +1,65 @@
 # TinyPy lightweight tracing-region JIT
 
+## SLJIT code generation, phases 0-2 (2026-12-18)
+
+Better use of what SLJIT already offers and fixes to the code the JIT emits,
+before adding new SLJIT operations (phase 3). Medians, production build
+(`--lto full --jit on --pgo auto`, arm64), baseline f007949:
+
+| Benchmark | Before (ms) | After (ms) | Ratio |
+| --- | ---: | ---: | ---: |
+| dict_iteration | 16.82 | 13.65 | 0.812 |
+| tuple_index | 5.40 | 4.43 | 0.821 |
+| inline_branches | 7.87 | 6.53 | 0.830 |
+| vec | 17.81 | 15.28 | 0.858 |
+| loop_2 | 8.78 | 7.56 | 0.861 |
+| sequence_iteration | 10.45 | 9.31 | 0.891 |
+| simple | 11.64 | 10.43 | 0.896 |
+| dict_lookup | 8.98 | 8.13 | 0.905 |
+| whole suite (geomean) | | | 0.959 |
+
+Micro-benchmarks (JIT, clang release): conditions 0.59, list indexing 0.75,
+constant multiply 0.88, constant `//`/`%` 0.88, guards 0.89. No-JIT PGO:
+geomean 0.998; `primes` 0.88 (its `and`/`or` conditions), and +5-8% on
+`numeric_redundancy`/`descriptors`, whose register code is identical (PGO
+layout, see the memory notes on dispatch perturbation).
+
+- **Fuel in a register.** The backedge budget lives in S2 (the entry PC is
+  only needed by the entry dispatch): `subs; b.eq` per backedge instead of a
+  load, subtract and store. Every return writes it back (`emit_native_return`).
+- **Conditions without booleans** (`compiler.c`, `Ctx__emit_cond`): `if`,
+  `while`, `elif`, ternaries and comprehension filters compile `and`, `or`
+  and `not` (through parentheses) to chains of conditional jumps, so each
+  comparison feeds its branch directly (fused compare-branch in the JIT,
+  `POP_JUMP_IF_*` in the interpreter). Operands are still evaluated once, in
+  order, their truth tested once (`tests/condition_chains.py`).
+- **Booleans by `cset`.** A comparison whose result is kept is materialized by
+  `sljit_emit_op_flags` (`emit_compare_flag`) instead of two branches.
+- **16-byte values indexed by `add ..., lsl #4`** (`emit_value_index`, through
+  `sljit_emit_op2_shift`; `lea` or `shl+add` on x86-64).
+- **Arithmetic that cannot overflow is unchecked** (`TINYJIT_INT_WRAPS`):
+  iterator indexes, dict entry addresses and a range's remaining count. The
+  range's current value keeps its check (RangeIterator clamps it).
+- **Constant `//` and `%`**: no INT64_MIN check (a constant divisor other than
+  -1 cannot overflow); the floor fix-up stays a predicted branch (a branchless
+  version adds three dependent operations and measured no better).
+- **List/tuple guards checked once per entry.** In a region that runs no
+  Python code, `ITEM_ADDR` no longer checks `type_version` per access (the
+  entry does, as for methods and dict probes), and a container the region
+  never writes (a local or a global) has its exact type checked by
+  `CHECK_TYPE` at every entry, side entries included
+  (`TINYJIT_ITEM_TYPE_CHECKED`/`TINYJIT_ITEM_VERSION_CHECKED`). Length and
+  storage are still read at every access (holes may resize the list).
+- `region_iter_target_dead` asks escape analysis whether an instruction reads
+  the loop target (`JitEa__reads`) instead of decoding operand fields.
+
+Already in place: power-of-two multiplies with overflow (`lsl` + compare
+back, f007949). Not done here: loops over attribute fields of objects
+(`jb_attr`) do not form regions, as a field load is region-capable only for a
+numeric consumer. Phase 3 (new SLJIT operations): `ccmp` chains for guards,
+`cinc`/`cneg`/`csneg`, `msub`, `tbz`/`tbnz`, `ubfx`/`sbfx`, and a high-half
+multiply for constant division (today `smulh` comes with an unused low half).
+
 ## Memory footprint (2026-12-17)
 
 Peak memory had grown past CPython and, on `primes.py`, past PyPy. Most of it

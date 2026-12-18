@@ -96,6 +96,9 @@ static int Ctx__s_size(Ctx*);          // size
 static void Ctx__s_pop(Ctx*);          // pop
 static Expr* Ctx__s_popx(Ctx*);        // pop move
 static void Ctx__s_emit_decorators(Ctx*, int count);
+static void Ctx__emit_cond(Ctx* ctx, Expr* e, bool jump_if, c11_vector* patches);
+static c11_vector Ctx__patches(void);
+static void Ctx__patch_jumps(Ctx* ctx, const c11_vector* patches);
 
 /* expr.c */
 typedef struct NameExpr {
@@ -595,11 +598,11 @@ void CompExpr__emit_(Expr* self_, Ctx* ctx) {
     // this error occurs in `vars` instead of this line, but...nevermind
     assert(ok);  // this should raise a SyntaxError, but we just assert it
     if(self->cond) {
-        vtemit_(self->cond, ctx);
-        int patch = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, BC_KEEPLINE);
+        c11_vector skip = Ctx__patches();
+        Ctx__emit_cond(ctx, self->cond, false, &skip);
         vtemit_(self->expr, ctx);
         Ctx__emit_(ctx, self->op1, BC_NOARG, BC_KEEPLINE);
-        Ctx__patch_jump(ctx, patch);
+        Ctx__patch_jumps(ctx, &skip);
     } else {
         vtemit_(self->expr, ctx);
         Ctx__emit_(ctx, self->op1, BC_NOARG, BC_KEEPLINE);
@@ -676,6 +679,52 @@ typedef struct GroupedExpr {
 void GroupedExpr__emit_(Expr* self_, Ctx* ctx) {
     GroupedExpr* self = (GroupedExpr*)self_;
     vtemit_(self->child, ctx);
+}
+
+/* Jumps to patch to one target (Ctx__emit_cond), in the frontend arena. */
+static c11_vector Ctx__patches(void) {
+    c11_vector patches;
+    c11_vector__ctor(&patches, sizeof(int));
+    return patches;
+}
+static void Ctx__patch_jumps(Ctx* ctx, const c11_vector* patches) {
+    for(int i = 0; i < patches->length; i++) Ctx__patch_jump(ctx, c11__getitem(int, patches, i));
+}
+
+/*
+ * A condition (if/elif, while, a ternary's test, a comprehension's filter):
+ * `and`, `or` and `not` become chains of conditional jumps, as in CPython,
+ * instead of a value (JUMP_IF_*_OR_POP keeps it on the stack) tested again
+ * afterwards. Control reaches the jumps appended to `patches` when `e` has
+ * truth `jump_if` and falls through otherwise; each operand's truth is still
+ * tested once, in order. Saves dispatches, and register code then compares
+ * and branches without a value in a stack slot.
+ */
+static void Ctx__emit_cond(Ctx* ctx, Expr* e, bool jump_if, c11_vector* patches) {
+    while(e->vt->emit_ == GroupedExpr__emit_) e = ((GroupedExpr*)e)->child;
+    if(e->vt->emit_ == UnaryExpr__emit_ && ((UnaryExpr*)e)->opcode == OP_UNARY_NOT) {
+        Ctx__emit_cond(ctx, ((UnaryExpr*)e)->child, !jump_if, patches);
+        return;
+    }
+    if(e->vt->emit_ == LogicBinaryExpr__emit_) {
+        LogicBinaryExpr* logic = (LogicBinaryExpr*)e;
+        const bool is_and = logic->opcode == OP_JUMP_IF_FALSE_OR_POP;
+        if(is_and != jump_if) {
+            /* `a and b` false (`a or b` true) when either operand is. */
+            Ctx__emit_cond(ctx, logic->lhs, jump_if, patches);
+            Ctx__emit_cond(ctx, logic->rhs, jump_if, patches);
+        } else {
+            /* `a and b` true only if a is; a false a falls through. */
+            c11_vector skip = Ctx__patches();
+            Ctx__emit_cond(ctx, logic->lhs, !jump_if, &skip);
+            Ctx__emit_cond(ctx, logic->rhs, jump_if, patches);
+            Ctx__patch_jumps(ctx, &skip);
+        }
+        return;
+    }
+    vtemit_(e, ctx);
+    const int patch = Ctx__emit_(ctx, jump_if ? OP_POP_JUMP_IF_TRUE : OP_POP_JUMP_IF_FALSE, BC_NOARG, e->line);
+    FrontendArena__push(int, ctx->arena, patches, patch);
 }
 
 bool GroupedExpr__emit_del(Expr* self_, Ctx* ctx) {
@@ -854,11 +903,11 @@ typedef struct TernaryExpr {
 
 void TernaryExpr__emit_(Expr* self_, Ctx* ctx) {
     TernaryExpr* self = (TernaryExpr*)self_;
-    vtemit_(self->cond, ctx);
-    int patch = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, self->cond->line);
+    c11_vector otherwise = Ctx__patches();
+    Ctx__emit_cond(ctx, self->cond, false, &otherwise);
     vtemit_(self->true_expr, ctx);
     int patch_2 = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, self->true_expr->line);
-    Ctx__patch_jump(ctx, patch);
+    Ctx__patch_jumps(ctx, &otherwise);
     vtemit_(self->false_expr, ctx);
     Ctx__patch_jump(ctx, patch_2);
 }
@@ -2099,22 +2148,22 @@ static Error* compile_block_body(Compiler* self) {
 static Error* compile_if_stmt(Compiler* self) {
     Error* err;
     check(EXPR(self));  // condition
-    Ctx__s_emit_top(ctx());
-    int patch = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, BC_NOARG, prev()->line);
+    c11_vector otherwise = Ctx__patches();
+    Ctx__emit_cond(ctx(), Ctx__s_popx(ctx()), false, &otherwise);
     err = compile_block_body(self);
     if(err) return err;
     if(match(TK_ELIF)) {
         int exit_patch = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, prev()->line);
-        Ctx__patch_jump(ctx(), patch);
+        Ctx__patch_jumps(ctx(), &otherwise);
         check(compile_if_stmt(self));
         Ctx__patch_jump(ctx(), exit_patch);
     } else if(match(TK_ELSE)) {
         int exit_patch = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, prev()->line);
-        Ctx__patch_jump(ctx(), patch);
+        Ctx__patch_jumps(ctx(), &otherwise);
         check(compile_block_body(self));
         Ctx__patch_jump(ctx(), exit_patch);
     } else {
-        Ctx__patch_jump(ctx(), patch);
+        Ctx__patch_jumps(ctx(), &otherwise);
     }
     return NULL;
 }
@@ -2407,11 +2456,11 @@ static Error* compile_while_loop(Compiler* self) {
     int block = Ctx__enter_block(ctx(), CodeBlockType_WHILE_LOOP);
     int block_start = c11__at(CodeBlock, &ctx()->co->blocks, block)->start;
     check(EXPR(self));  // condition
-    Ctx__s_emit_top(ctx());
-    int patch = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, BC_NOARG, prev()->line);
+    c11_vector done = Ctx__patches();
+    Ctx__emit_cond(ctx(), Ctx__s_popx(ctx()), false, &done);
     check(compile_block_body(self));
     Ctx__emit_jump(ctx(), block_start, BC_KEEPLINE);
-    Ctx__patch_jump(ctx(), patch);
+    Ctx__patch_jumps(ctx(), &done);
     Ctx__exit_block(ctx());
     // optional else clause
     if(match(TK_ELSE)) {

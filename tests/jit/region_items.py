@@ -114,3 +114,72 @@ acc = 0
 for i in range(5000):
     acc += values[i & 255]
 assert acc == sum(values) * 19 + sum(range(5000 - 19 * 256))
+
+
+# A container the region never writes has its type checked once per entry;
+# one written inside the loop is checked at every access, and changes made
+# by holes (calls, exec, class changes) are seen when the region re-enters.
+def swapped(n):
+    seq = list(range(256))
+    other = tuple(range(256))
+    total = 0
+    for i in range(n):
+        if i == n // 2:
+            seq = other
+        total += seq[i & 255]
+    return total
+
+
+rebound = list(range(256))
+
+
+def rebind_global(i):
+    global rebound
+    if i == 100:
+        rebound = 'x' * 256
+
+
+def global_rebound(n):
+    total = 0
+    for i in range(n):
+        rebind_global(i)
+        v = rebound[i & 255]
+        total += v if type(v) is int else 1
+    return total
+
+
+def exec_rebinds():
+    x = 0
+    exec('x = 1')  # TinyPy's exec rebinds the caller's locals, CPython's does not
+    return x == 1
+
+
+def exec_rebound(n):
+    seq = list(range(256))
+    total = 0
+    for i in range(n):
+        if i == 50:
+            exec('seq = tuple(range(0, 512, 2))')
+        total += seq[i & 255]
+    return total
+
+
+class Bump:
+    pass
+
+
+def version_changes(seq, n):
+    total = 0
+    for i in range(n):
+        if i % 64 == 0:
+            Bump.x = i  # a new type_version
+        total += seq[i & 255]
+    return total
+
+
+for _ in range(20):
+    assert swapped(1024) == 4 * sum(range(256))
+    rebound = list(range(256))
+    assert global_rebound(256) == sum(range(100)) + 156
+    assert exec_rebound(256) == sum(range(50)) + (sum(range(100, 512, 2)) if exec_rebinds() else sum(range(50, 256)))
+    assert version_changes(values, 1024) == 4 * sum(range(256))

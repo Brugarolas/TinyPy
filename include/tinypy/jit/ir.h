@@ -282,8 +282,9 @@ typedef enum JitOpcode {
     /* list/tuple[int] in an active native region. ITEM_ADDR: the address of
      * the item the operand (an index, negative from the end) selects in the
      * container in register aux (0x100 | k: global slot k), which must be
-     * exactly of type imm.u32 at the compile-time type_version; exits when out
-     * of range. ITEM_LOAD: the item at the operand address as imm.u32 (tp_int,
+     * exactly of type imm.u32 & 0xFFFF at the compile-time type_version (bits
+     * 16/17: the type/the version was checked on entry into the region
+     * instead); exits when out of range. ITEM_LOAD: the item at the operand address as imm.u32 (tp_int,
      * or tp_float also taking ints), exiting on other types; imm 0 copies the
      * whole value into register aux instead (no result). With imm bit 16 the
      * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value. */
