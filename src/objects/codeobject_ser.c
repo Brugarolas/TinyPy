@@ -177,7 +177,7 @@ static bool CodeObject__deserialize(c11_deserializer* d, const char* filename, S
     if(embedded_src != NULL) {
         c11__rtassert(filename == NULL);
         src = embedded_src;
-        PK_INCREF(src);
+        TINYPY_INCREF(src);
     } else {
         c11__rtassert(filename != NULL);
         src = SourceData__rcnew(NULL, filename, EXEC_MODE, false);
@@ -189,7 +189,7 @@ static bool CodeObject__deserialize(c11_deserializer* d, const char* filename, S
 
     // Initialize the CodeObject
     CodeObject__ctor(&co, src, name_sv);
-    PK_DECREF(src);  // CodeObject__ctor increments ref count
+    TINYPY_DECREF(src);  // CodeObject__ctor increments ref count
     // Clear the default root block that CodeObject__ctor adds
     c11_vector__clear(&co.blocks);
 

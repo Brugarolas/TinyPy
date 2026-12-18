@@ -37,7 +37,7 @@ case organization, random streams, and fingerprints were designed anew.
 From the repository root:
 
 ```sh
-cmake -S . -B build -DPK_BUILD_MATH_TESTS=ON -DPK_ENABLE_DETERMINISM=ON
+cmake -S . -B build -DTINYPY_BUILD_MATH_TESTS=ON -DTINYPY_ENABLE_DETERMINISM=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 

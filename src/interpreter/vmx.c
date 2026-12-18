@@ -2,7 +2,7 @@
 #include "tinypy/interpreter/shape.h"
 #include <assert.h>
 
-bool pk_wrapper__self(int argc, py_Ref argv) {
+bool tinypy_wrapper__self(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_assign(py_retval(), argv);
     return true;
@@ -16,7 +16,7 @@ int py_replinput(char* buf, int max_size) {
     printf(">>> ");
 
     while(true) {
-        int c = pk_current_vm->callbacks.getchr();
+        int c = tinypy_current_vm->callbacks.getchr();
         if(c == EOF) return -1;
 
         if(c == '\n') {
@@ -52,7 +52,7 @@ int py_replinput(char* buf, int max_size) {
 
 py_Ref py_name2ref(py_Name name) {
     assert(name != NULL);
-    CachedNames* d = &pk_current_vm->cached_names;
+    CachedNames* d = &tinypy_current_vm->cached_names;
     py_Ref res = CachedNames__try_get(d, name);
     if(res != NULL) return res;
     // not found, create a new one
@@ -62,12 +62,12 @@ py_Ref py_name2ref(py_Name name) {
 }
 
 void PyObject__dtor(PyObject* self) {
-    py_Dtor dtor = c11__getitem(TypePointer, &pk_current_vm->types, self->type).dtor;
+    py_Dtor dtor = c11__getitem(TypePointer, &tinypy_current_vm->types, self->type).dtor;
     if(dtor) dtor(PyObject__userdata(self));
-    if(self->slots == PK_OBJ_DICT_SLOTS) {
+    if(self->slots == TINYPY_OBJ_DICT_SLOTS) {
         NameDict* dict = PyObject__dict(self);
         NameDict__dtor(dict);
-    } else if(self->slots == PK_OBJ_SHAPED_SLOTS) {
+    } else if(self->slots == TINYPY_OBJ_SHAPED_SLOTS) {
         ShapeStorage__delete(ShapeObject__storage(self));
     }
 }
@@ -75,7 +75,7 @@ void PyObject__dtor(PyObject* self) {
 ManagedHeapSwpetInfo* ManagedHeapSwpetInfo__new() {
     ManagedHeapSwpetInfo* self = py_malloc(sizeof(ManagedHeapSwpetInfo));
     memset(self, 0, sizeof(ManagedHeapSwpetInfo));
-    self->types_length = pk_current_vm->types.length;
+    self->types_length = tinypy_current_vm->types.length;
     self->small_types = py_malloc(sizeof(int) * self->types_length);
     self->large_types = py_malloc(sizeof(int) * self->types_length);
     for(int i = 0; i < self->types_length; i++) {

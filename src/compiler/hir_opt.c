@@ -17,7 +17,7 @@ static bool literal(const CodeObject* co, PyHirSourceHeader bc) {
     }
 }
 
-#if !PK_ENABLE_WATCHDOG && (PK_HIR_FRAME_DSE || PK_HIR_LOCAL_PROPAGATION)
+#if !TINYPY_ENABLE_WATCHDOG && (TINYPY_HIR_FRAME_DSE || TINYPY_HIR_LOCAL_PROPAGATION)
 static bool scalar_literal(const CodeObject* co, PyHirSourceHeader bc) {
     if(!literal(co, bc)) return false;
     if(bc.opcode == OP_LOAD_CONST) {
@@ -47,7 +47,7 @@ static bool shuffle(Opcode op) {
 }
 
 /* A replayable store is an adjacent scalar literal and its sole consumer. */
-#if !PK_ENABLE_WATCHDOG && (PK_HIR_FRAME_DSE || PK_HIR_LOCAL_PROPAGATION)
+#if !TINYPY_ENABLE_WATCHDOG && (TINYPY_HIR_FRAME_DSE || TINYPY_HIR_LOCAL_PROPAGATION)
 static bool scalar_store(const PyHirCfg* cfg,int32_t ip) {
     const CodeObject* co=cfg->source;
     if(ip<1 || cfg->leader[ip] || co->nlocals<=0 || co->nlocals>64 ||
@@ -60,7 +60,7 @@ static bool scalar_store(const PyHirCfg* cfg,int32_t ip) {
 
 enum { LOCAL_CAND_DSE=1, LOCAL_CAND_PROP=2 };
 static unsigned local_candidates(const PyHirCfg* cfg) {
-#if !PK_ENABLE_WATCHDOG && (PK_HIR_FRAME_DSE || PK_HIR_LOCAL_PROPAGATION)
+#if !TINYPY_ENABLE_WATCHDOG && (TINYPY_HIR_FRAME_DSE || TINYPY_HIR_LOCAL_PROPAGATION)
     const CodeObject* co=cfg->source;
     if(co->nlocals<=0 || co->nlocals>64 || !co->source_locations.data) return false;
     uint64_t stores=0, literals=0, repeated=0, tests=0;
@@ -75,14 +75,14 @@ static unsigned local_candidates(const PyHirCfg* cfg) {
         } else if(h.opcode==OP_LOAD_FAST && ip+1<co->source_words.length &&
                   PyHirSource__header(co,ip+1).opcode==OP_UNARY_NOT) tests |= bit;
     }
-    return (PK_HIR_FRAME_DSE && PK_HIR_DIRECT_LOWER && (literals&repeated) ? LOCAL_CAND_DSE : 0u) |
-           (PK_HIR_LOCAL_PROPAGATION && PK_HIR_LOCAL_SSA && (literals&tests) ? LOCAL_CAND_PROP : 0u);
+    return (TINYPY_HIR_FRAME_DSE && TINYPY_HIR_DIRECT_LOWER && (literals&repeated) ? LOCAL_CAND_DSE : 0u) |
+           (TINYPY_HIR_LOCAL_PROPAGATION && TINYPY_HIR_LOCAL_SSA && (literals&tests) ? LOCAL_CAND_PROP : 0u);
 #else
     (void)cfg; return false;
 #endif
 }
 
-#if PK_HIR_FRAME_DSE && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_FRAME_DSE && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
 static void plan_dead_stores(const PyHirSsa* s, uint8_t* dead) {
     const PyHirCfg* cfg=s->cfg;
     FrontendArena tmp={.minimum_capacity=1024};
@@ -110,7 +110,7 @@ static void plan_dead_stores(const PyHirSsa* s, uint8_t* dead) {
 }
 #endif
 
-#if PK_HIR_LOCAL_PROPAGATION && PK_HIR_LOCAL_SSA && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LOCAL_PROPAGATION && TINYPY_HIR_LOCAL_SSA && !TINYPY_ENABLE_WATCHDOG
 /* Fast-path must analysis. Facts never enter SCCP: guarded NOT retains
  * the original physical local for the interpreter's tracing slow path. */
 typedef struct LocalTruth { uint64_t yes,no; } LocalTruth;
@@ -200,14 +200,14 @@ bool PyHirOpt__candidate(const PyHirCfg* cfg) {
     /* A versioned range loop: SCCP knows its induction value is an int. */
     if(cfg->range_guards) return true;
 
-#if PK_HIR_GLOBAL_EA
+#if TINYPY_HIR_GLOBAL_EA
     if(PyHirEa__candidate(cfg)) return true;
 #endif
     if(PyHirGvn__candidate(cfg) || PyHirLicm__candidate(cfg) || local_candidates(cfg)) return true;
     for(int32_t ip=0; ip<co->source_words.length; ++ip) {
         if(cfg->depth[ip] == PY_HIR_DEPTH_UNKNOWN) continue;
         Opcode op = (Opcode)PyHirSource__header(co, ip).opcode;
-#if PK_HIR_LOCAL_SSA
+#if TINYPY_HIR_LOCAL_SSA
         if(op == OP_LOAD_FAST && ip+1 < co->source_words.length && same_line(co,ip,ip+1) &&
            PyHirSource__header(co, ip+1).opcode == OP_UNARY_NOT) {
             for(int32_t p=ip-1; p>0 && ip-p<=8 && same_line(co,p,ip); --p) {
@@ -283,9 +283,9 @@ static void mark_inputs(const PyHirSsa* s, const PyHirSsaOp* op,
 
 bool PyHirOpt__plan(const PyHirSsa* s, FrontendArena* scratch,
                     PyHirRewrite* plan, uint8_t* live_blocks, uint8_t* live_params) {
-    if(s->opaque_control && (!PK_HIR_SPECIAL_SCCP || !PK_HIR_OPTIMIZE || !s->control)) return false;
+    if(s->opaque_control && (!TINYPY_HIR_SPECIAL_SCCP || !TINYPY_HIR_OPTIMIZE || !s->control)) return false;
     const PyHirCfg* cfg = s->cfg;
-#if PK_HIR_VERIFY
+#if TINYPY_HIR_VERIFY
     if(s->opaque_control) {
         /* Re-check availability on the expanded program-point graph before
          * any optimization consumes exceptional/resumption state. The
@@ -314,7 +314,7 @@ bool PyHirOpt__plan(const PyHirSsa* s, FrontendArena* scratch,
     if(!used || !eligible || !blocks || !work || !head || !next || !owner) return false;
     PyHirSsa__reachable(s, live_blocks, blocks);
     uint8_t* dead=NULL;
-#if PK_HIR_FRAME_DSE && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_FRAME_DSE && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
     if(!s->opaque_control && (local_candidates(cfg)&LOCAL_CAND_DSE)) {
         dead=FrontendArena__calloc(scratch,n,1);
         if(dead) plan_dead_stores(s,dead);
@@ -409,7 +409,7 @@ bool PyHirOpt__plan(const PyHirSsa* s, FrontendArena* scratch,
     for(size_t ip=0; ip<n; ++ip) {
         if(eligible[ip] && !used[s->ops[ip].result_base]) plan[ip].kind = PY_HIR_DROP_VALUE;
     }
-#if PK_HIR_LOCAL_SSA
+#if TINYPY_HIR_LOCAL_SSA
     /* Local bindings are observable and can be changed even by a reentrant
      * trace callback on the same line. Do not feed their facts into SCCP or
      * prune CFG edges. Only specialize a single NOT, with an explicit slow-
@@ -431,7 +431,7 @@ bool PyHirOpt__plan(const PyHirSsa* s, FrontendArena* scratch,
         }
     }
 #endif
-#if PK_HIR_LOCAL_PROPAGATION && PK_HIR_LOCAL_SSA && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LOCAL_PROPAGATION && TINYPY_HIR_LOCAL_SSA && !TINYPY_ENABLE_WATCHDOG
     if(!s->opaque_control) propagate_locals(s,scratch,plan,live_blocks);
 #endif
     if(np) memcpy(live_params,used+1,np);

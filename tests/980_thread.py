@@ -1,6 +1,6 @@
 from tinypy import configmacros
 
-if configmacros['PK_ENABLE_THREADS'] == 1:
+if configmacros['TINYPY_ENABLE_THREADS'] == 1:
     from tinypy import ComputeThread
 else:
     print('threads is not enabled, skipping test...')

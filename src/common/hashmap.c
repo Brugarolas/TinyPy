@@ -500,7 +500,7 @@ uint64_t hashmap_xxhash3(const void *data, size_t len, uint64_t seed0,
 {
     // Preserve the established seeded XXH3 API: seed1 was always ignored.
     (void)seed1;
-    return pk_hash_bytes_seed(data, len, seed0);
+    return tinypy_hash_bytes_seed(data, len, seed0);
 }
 
 uint64_t hashmap_sip(const void *data, size_t len, uint64_t seed0,
@@ -626,7 +626,7 @@ static void all(void) {
     rand_alloc_fail = true;
 
     // The old names are aliases for the same vendored XXH3 implementation.
-    uint64_t expected = pk_hash_bytes_seed("hello", 5, 1);
+    uint64_t expected = tinypy_hash_bytes_seed("hello", 5, 1);
     assert(hashmap_sip("hello", 5, 1, 2) == expected);
     assert(hashmap_murmur("hello", 5, 1, 2) == expected);
     assert(hashmap_xxhash3("hello", 5, 1, 2) == expected);

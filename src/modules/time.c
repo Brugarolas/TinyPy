@@ -109,7 +109,7 @@ static bool time_sleep(int argc, py_Ref argv) {
     while(true) {
         int64_t now = time_monotonic_ns();
         if(now >= end) break;
-#if PK_ENABLE_THREADS
+#if TINYPY_ENABLE_THREADS
         c11_thrd__yield();
 #endif
     }
@@ -147,7 +147,7 @@ DEF_STRUCT_TIME__PROPERTY(tm_isdst, tm->tm_isdst)
 
 #undef DEF_STRUCT_TIME__PROPERTY
 
-void pk__add_module_time() {
+void tinypy__add_module_time() {
     py_Ref mod = py_newmodule("time");
 
     py_Type tp_struct_time = py_newtype("struct_time", tp_object, mod, NULL);

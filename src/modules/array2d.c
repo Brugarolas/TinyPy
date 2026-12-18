@@ -198,11 +198,11 @@ static bool array2d_like_render_with_color(int argc, py_Ref argv) {
                 curr_bg = new_bg;
                 if(curr_fg.u32 != 0) {
                     c11_color32_premult(&curr_fg);
-                    pk_sprintf(&buf, "\x1b[38;2;%d;%d;%dm", curr_fg.r, curr_fg.g, curr_fg.b);
+                    tinypy_sprintf(&buf, "\x1b[38;2;%d;%d;%dm", curr_fg.r, curr_fg.g, curr_fg.b);
                 }
                 if(curr_bg.u32 != 0) {
                     c11_color32_premult(&curr_bg);
-                    pk_sprintf(&buf, "\x1b[48;2;%d;%d;%dm", curr_bg.r, curr_bg.g, curr_bg.b);
+                    tinypy_sprintf(&buf, "\x1b[48;2;%d;%d;%dm", curr_bg.r, curr_bg.g, curr_bg.b);
                 }
             }
 
@@ -391,7 +391,7 @@ static bool array2d_like__invert__(int argc, py_Ref argv) {
                 py_Ref p_out = c11_array2d__get(res, i, j);
                 py_newbool(p_out, !py_tobool(item));
             } else {
-                if(!pk_callmagic(__invert__, 1, item)) return false;
+                if(!tinypy_callmagic(__invert__, 1, item)) return false;
                 c11_array2d__set(res, i, j, py_retval());
             }
         }
@@ -459,8 +459,8 @@ static bool array2d_like__repr__(int argc, py_Ref argv) {
 #define HANDLE_SLICE()                                                                             \
     int start_col, stop_col, step_col;                                                             \
     int start_row, stop_row, step_row;                                                             \
-    if(!pk__parse_int_slice(x, self->n_cols, &start_col, &stop_col, &step_col)) return false;      \
-    if(!pk__parse_int_slice(y, self->n_rows, &start_row, &stop_row, &step_row)) return false;      \
+    if(!tinypy__parse_int_slice(x, self->n_cols, &start_col, &stop_col, &step_col)) return false;      \
+    if(!tinypy__parse_int_slice(y, self->n_rows, &start_row, &stop_row, &step_row)) return false;      \
     if(step_col != 1 || step_row != 1) return ValueError("slice step must be 1");                  \
     int slice_width = stop_col - start_col;                                                        \
     int slice_height = stop_row - start_row;
@@ -890,7 +890,7 @@ static void register_array2d_like(py_Ref mod) {
     }
 }
 
-PK_DEFINE_NEXT_WRAPPER(array2d_like_iterator)
+TINYPY_DEFINE_NEXT_WRAPPER(array2d_like_iterator)
 
 int array2d_like_iterator__iternext(py_Ref self_) {
     c11_array2d_like_iterator* self = py_touserdata(self_);
@@ -915,7 +915,7 @@ int array2d_like_iterator__iternext(py_Ref self_) {
 static void register_array2d_like_iterator(py_Ref mod) {
     py_Type type = py_newtype("array2d_like_iterator", tp_object, mod, NULL);
     assert(type == tp_array2d_like_iterator);
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, array2d_like_iterator__next__);
 }
 
@@ -1307,12 +1307,12 @@ void c11_chunked_array2d__dtor(c11_chunked_array2d* self) {
 
 void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack) {
     c11_chunked_array2d* self = ud;
-    pk__mark_value(&self->default_T);
+    tinypy__mark_value(&self->default_T);
     int chunk_numel = self->chunk_size * self->chunk_size + 1;
     for(int i = 0; i < self->chunks.length; i++) {
         py_TValue* data = c11__getitem(c11_chunked_array2d_chunks_KV, &self->chunks, i).value;
         for(int j = 0; j < chunk_numel; j++) {
-            pk__mark_value(data + j);
+            tinypy__mark_value(data + j);
         }
     }
 }
@@ -1411,7 +1411,7 @@ static void register_chunked_array2d(py_Ref mod) {
     py_bindmethod(type, "view_chunks", chunked_array2d_view_chunks);
 }
 
-void pk__add_module_array2d() {
+void tinypy__add_module_array2d() {
     py_GlobalRef mod = py_newmodule("array2d");
 
     register_array2d_like(mod);

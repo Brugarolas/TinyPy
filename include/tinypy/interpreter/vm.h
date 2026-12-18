@@ -93,7 +93,7 @@ typedef struct VM {
     TraceInfo trace_info;
     WatchdogInfo watchdog_info;
     LineProfiler line_profiler;
-    py_TValue vectorcall_buffer[PK_MAX_CO_VARNAMES];
+    py_TValue vectorcall_buffer[TINYPY_MAX_CO_VARNAMES];
 
     /* Optional synchronous RegVM/JIT callbacks; neither pointer is owned by VM. */
     const struct RegJitHooks* regjit_hooks;
@@ -135,26 +135,26 @@ typedef struct VM {
  * built-in modules (the exported functions remain, e.g. (py_push)(...)). Each
  * is a TLS load plus a pointer update instead of a cross-unit call.
  */
-#ifndef PK_NO_INLINE_STACK_OPS
-static inline py_Ref pk__peek(int i) { return pk_current_vm->stack.sp + i; }
-static inline void pk__push(py_Ref src) {
-    VM* vm = pk_current_vm;
+#ifndef TINYPY_NO_INLINE_STACK_OPS
+static inline py_Ref tinypy__peek(int i) { return tinypy_current_vm->stack.sp + i; }
+static inline void tinypy__push(py_Ref src) {
+    VM* vm = tinypy_current_vm;
     *vm->stack.sp++ = *src;
 }
-static inline py_Ref pk__pushtmp(void) { return pk_current_vm->stack.sp++; }
-static inline void pk__pushnil(void) { py_newnil(pk_current_vm->stack.sp++); }
-static inline void pk__pushnone(void) { py_newnone(pk_current_vm->stack.sp++); }
-static inline void pk__pop(void) { pk_current_vm->stack.sp--; }
-static inline void pk__shrink(int n) { pk_current_vm->stack.sp -= n; }
-static inline py_Ref pk__retval(void) { return &pk_current_vm->last_retval; }
-#define py_peek(i) pk__peek(i)
-#define py_push(src) pk__push(src)
-#define py_pushtmp() pk__pushtmp()
-#define py_pushnil() pk__pushnil()
-#define py_pushnone() pk__pushnone()
-#define py_pop() pk__pop()
-#define py_shrink(n) pk__shrink(n)
-#define py_retval() pk__retval()
+static inline py_Ref tinypy__pushtmp(void) { return tinypy_current_vm->stack.sp++; }
+static inline void tinypy__pushnil(void) { py_newnil(tinypy_current_vm->stack.sp++); }
+static inline void tinypy__pushnone(void) { py_newnone(tinypy_current_vm->stack.sp++); }
+static inline void tinypy__pop(void) { tinypy_current_vm->stack.sp--; }
+static inline void tinypy__shrink(int n) { tinypy_current_vm->stack.sp -= n; }
+static inline py_Ref tinypy__retval(void) { return &tinypy_current_vm->last_retval; }
+#define py_peek(i) tinypy__peek(i)
+#define py_push(src) tinypy__push(src)
+#define py_pushtmp() tinypy__pushtmp()
+#define py_pushnil() tinypy__pushnil()
+#define py_pushnone() tinypy__pushnone()
+#define py_pop() tinypy__pop()
+#define py_shrink(n) tinypy__shrink(n)
+#define py_retval() tinypy__retval()
 #endif
 
 void VM__ctor(VM* self);
@@ -185,18 +185,18 @@ static inline void VM__pop_frame(VM* self) {
     self->recursion_depth--;
 }
 
-bool pk__parse_int_slice(py_Ref slice,
+bool tinypy__parse_int_slice(py_Ref slice,
                          int length,
                          int* restrict start,
                          int* restrict stop,
                          int* restrict step);
-bool pk__normalize_index(int* index, int length);
+bool tinypy__normalize_index(int* index, int length);
 
-bool pk__object_new(int argc, py_Ref argv);
+bool tinypy__object_new(int argc, py_Ref argv);
 
-bool pk_wrapper__self(int argc, py_Ref argv);
+bool tinypy_wrapper__self(int argc, py_Ref argv);
 
-const char* pk_op2str(py_Name op);
+const char* tinypy_op2str(py_Name op);
 
 typedef enum FrameResult {
     RES_ERROR = 0,
@@ -210,57 +210,57 @@ FrameResult VM__run_top_frame(VM* self);
 /* Call [callable, self-or-nil, args..., kwargs...] on the value stack to completion. */
 FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc);
 
-const char* pk_opname(Opcode op);
+const char* tinypy_opname(Opcode op);
 
-int pk_arrayview(py_Ref self, py_TValue** p);
-bool pk_wrapper__arrayequal(py_Type type, int argc, py_Ref argv);
-bool pk_arraycontains(py_Ref self, py_Ref val);
+int tinypy_arrayview(py_Ref self, py_TValue** p);
+bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv);
+bool tinypy_arraycontains(py_Ref self, py_Ref val);
 
-bool pk_loadmethod(py_StackRef self, py_Name name);
-bool pk_callmagic(py_Name name, int argc, py_Ref argv);
+bool tinypy_loadmethod(py_StackRef self, py_Name name);
+bool tinypy_callmagic(py_Name name, int argc, py_Ref argv);
 
-bool pk_exec(CodeObject* co, py_Ref module);
-bool pk_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals);
+bool tinypy_exec(CodeObject* co, py_Ref module);
+bool tinypy_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals);
 
 /// Assumes [a, b] are on the stack, performs a binary op.
 /// The result is stored in `self->last_retval`.
 /// The stack remains unchanged.
-bool pk_stack_binaryop(VM* self, py_Name op, py_Name rop);
+bool tinypy_stack_binaryop(VM* self, py_Name op, py_Name rop);
 
-bool pk_format_object(VM* self, py_Ref val, c11_sv spec);
+bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec);
 
 // type registration
-void pk_object__register();
-void pk_number__register();
-py_Type pk_str__register();
-py_Type pk_str_iterator__register();
-py_Type pk_bytes__register();
-py_Type pk_bytes_iterator__register();
-py_Type pk_dict__register();
-py_Type pk_dict_items__register();
-py_Type pk_list__register();
-py_Type pk_tuple__register();
-py_Type pk_list_iterator__register();
-py_Type pk_tuple_iterator__register();
-py_Type pk_slice__register();
-py_Type pk_function__register();
-py_Type pk_nativefunc__register();
-py_Type pk_boundmethod__register();
-py_Type pk_range__register();
-py_Type pk_range_iterator__register();
-py_Type pk_module__register();
-py_Type pk_BaseException__register();
-py_Type pk_Exception__register();
-py_Type pk_StopIteration__register();
-py_Type pk_super__register();
-py_Type pk_property__register();
-py_Type pk_staticmethod__register();
-py_Type pk_classmethod__register();
-py_Type pk_generator__register();
-py_Type pk_namedict__register();
-py_Type pk_code__register();
+void tinypy_object__register();
+void tinypy_number__register();
+py_Type tinypy_str__register();
+py_Type tinypy_str_iterator__register();
+py_Type tinypy_bytes__register();
+py_Type tinypy_bytes_iterator__register();
+py_Type tinypy_dict__register();
+py_Type tinypy_dict_items__register();
+py_Type tinypy_list__register();
+py_Type tinypy_tuple__register();
+py_Type tinypy_list_iterator__register();
+py_Type tinypy_tuple_iterator__register();
+py_Type tinypy_slice__register();
+py_Type tinypy_function__register();
+py_Type tinypy_nativefunc__register();
+py_Type tinypy_boundmethod__register();
+py_Type tinypy_range__register();
+py_Type tinypy_range_iterator__register();
+py_Type tinypy_module__register();
+py_Type tinypy_BaseException__register();
+py_Type tinypy_Exception__register();
+py_Type tinypy_StopIteration__register();
+py_Type tinypy_super__register();
+py_Type tinypy_property__register();
+py_Type tinypy_staticmethod__register();
+py_Type tinypy_classmethod__register();
+py_Type tinypy_generator__register();
+py_Type tinypy_namedict__register();
+py_Type tinypy_code__register();
 
-py_GlobalRef pk_builtins__register();
+py_GlobalRef tinypy_builtins__register();
 
 /* mappingproxy */
-void pk_mappingproxy__namedict(py_Ref out, py_Ref object);
+void tinypy_mappingproxy__namedict(py_Ref out, py_Ref object);

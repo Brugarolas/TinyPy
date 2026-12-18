@@ -77,8 +77,8 @@ void tinypy_sljit_free(void* ptr, void* allocator_data) {
     if(allocator_data == NULL) free(ptr);
 }
 
-#if !defined(PK_ENABLE_JIT) || !PK_ENABLE_JIT
-#error "native.c must be compiled only when PK_ENABLE_JIT=1"
+#if !defined(TINYPY_ENABLE_JIT) || !TINYPY_ENABLE_JIT
+#error "native.c must be compiled only when TINYPY_ENABLE_JIT=1"
 #endif
 
 #if UINTPTR_MAX != UINT64_MAX
@@ -796,7 +796,7 @@ static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) 
         if(type == tp_float) return TINYJIT_SITE_FLOAT_ISLAND;
     }
     if(profile_float_inputs(code, pc, op, numeric_types) &&
-       ((op != RBC_FLOORDIV && op != RBC_MOD) || pk_number_divmod_native(op == RBC_MOD)))
+       ((op != RBC_FLOORDIV && op != RBC_MOD) || tinypy_number_divmod_native(op == RBC_MOD)))
         return TINYJIT_SITE_FLOAT_ISLAND;
     if(op == RBC_TRUEDIV) return TINYJIT_SITE_HELPER;
     if(op == RBC_LOAD_SUBSCR || op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_SUBSCR_BRANCH ||
@@ -2453,9 +2453,9 @@ static py_Type region_neg_type(const RegCode* code, int pc) {
         return 0;
     const py_Type type = (py_Type)(pair & 0xFFFFu);
     if(type != tp_int && type != tp_float) return 0;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(type), __neg__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(type), __neg__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (type == tp_int ? pk_int__neg__ : pk_float__neg__))
+       method->_cfunc != (type == tp_int ? tinypy_int__neg__ : tinypy_float__neg__))
         return 0;
     return type;
 }
@@ -2580,9 +2580,9 @@ static const RegInlineCache* region_site_cache(const RegCode* code, int pc) {
  * function `init`, compiled with a construction plan valid for `type`.
  */
 static bool region_constructible(py_Type type, FuncDecl* init, unsigned argc) {
-    VM* vm = pk_current_vm;
-    py_TypeInfo* ti = pk_typeinfo(type);
-    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    VM* vm = tinypy_current_vm;
+    py_TypeInfo* ti = tinypy_typeinfo(type);
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(ti->cached_init.type != tp_function || argc > TINYJIT_REGION_MAX_ARGS) return false;
     Function* fn = py_touserdata(&ti->cached_init);
     RegCode* rc = fn->decl->regcode;
@@ -2616,9 +2616,9 @@ static py_Type region_item_type(const RegCode* code, int pc) {
         return 0;
     const py_Type container = (py_Type)(pair & 0xFFFFu), key = (py_Type)(pair >> 16);
     if(key != tp_int || (container != tp_list && container != tp_tuple)) return 0;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(container), __getitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(container), __getitem__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (container == tp_list ? pk_list__getitem__ : pk_tuple__getitem__))
+       method->_cfunc != (container == tp_list ? tinypy_list__getitem__ : tinypy_tuple__getitem__))
         return 0;
     return container;
 }
@@ -2638,9 +2638,9 @@ static int region_dict_site(const RegCode* code, int pc, bool contains) {
         return DICT_KEY_NONE;
     const py_Type container = (py_Type)(pair & 0xFFFFu), key = (py_Type)(pair >> 16);
     if(container != tp_dict || (key != tp_int && key != tp_str)) return DICT_KEY_NONE;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), contains ? __contains__ : __getitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_dict), contains ? __contains__ : __getitem__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (contains ? pk_dict__contains__ : pk_dict__getitem__))
+       method->_cfunc != (contains ? tinypy_dict__contains__ : tinypy_dict__getitem__))
         return DICT_KEY_NONE;
     return key == tp_int ? DICT_KEY_INT : DICT_KEY_STR;
 }
@@ -2648,7 +2648,7 @@ static int region_dict_site(const RegCode* code, int pc, bool contains) {
 static bool region_field_site(const RegCode* code, int pc, TinyRegionField* field) {
     const RegInlineCache* cache = region_site_cache(code, pc);
     if(cache == NULL || cache->kind != REG_IC_KIND_ATTR || cache->variant != REG_ATTR_CACHE_SHAPE_SLOT ||
-       cache->version0 != pk_current_vm->type_version || cache->guard0 == 0 || cache->index0 > UINT16_MAX)
+       cache->version0 != tinypy_current_vm->type_version || cache->guard0 == 0 || cache->index0 > UINT16_MAX)
         return false;
     *field = (TinyRegionField){cache->type, (uint16_t)cache->index0, (Shape*)cache->guard0, cache->version0};
     return true;
@@ -2819,8 +2819,8 @@ static bool region_dunder_plan(const RegCode* code, const uint8_t* kind, const J
        RegProfile__type_pair_confidence_16(&site->types, &pair) < 0xC000u)
         return false;
     const py_Type left = (py_Type)(pair & 0xFFFFu);
-    if(left == tp_int || left == tp_float || left == tp_bool || !pk_typeinfo(left)->is_python) return false;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(left), name);
+    if(left == tp_int || left == tp_float || left == tp_bool || !tinypy_typeinfo(left)->is_python) return false;
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(left), name);
     if(method == NULL || method->type != tp_function) return false;
     const Function* fn = py_touserdata((py_Ref)method);
     memset(plan, 0, sizeof(*plan));
@@ -2876,7 +2876,7 @@ static bool region_call_plan(const RegCode* code, const CodeObject* source, cons
     if(cache->variant == REG_CALL_CACHE_CONSTRUCT) {
         /* A global class: its instance built from the arguments (no callee code). */
         const py_TValue* callable = NULL;
-        if(method || cache->argc != argc || cache->version0 != pk_current_vm->type_version ||
+        if(method || cache->argc != argc || cache->version0 != tinypy_current_vm->type_version ||
            region_global_dict(code, source, plan->start, &callable) == NULL || callable->type != tp_type ||
            py_totype((py_Ref)callable) != cache->type)
             return false;
@@ -2891,7 +2891,7 @@ static bool region_call_plan(const RegCode* code, const CodeObject* source, cons
     if(method) {
         const RegInlineCache* bound = region_site_cache(code, plan->start);
         if(bound == NULL || bound->kind != REG_IC_KIND_METHOD || bound->variant != REG_METHOD_CACHE_BIND_SELF ||
-           bound->version0 != pk_current_vm->type_version || bound->slot == NULL)
+           bound->version0 != tinypy_current_vm->type_version || bound->slot == NULL)
             return false;
         callable = bound->slot;
         plan->kind = CALL_METHOD;
@@ -2959,7 +2959,7 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
         if(region_global_dict(code, source, pc, &value) == NULL) return false;
         /* An instance of a Python class: inlined operators and fields use it (a
          * virtual object carried in the global stays virtual). */
-        if(value->type > tp_bool && !py_isnil(value) && pk_typeinfo(value->type)->is_python) return true;
+        if(value->type > tp_bool && !py_isnil(value) && tinypy_typeinfo(value->type)->is_python) return true;
         if(region_call_from_start(code, source, kind, ea, pc, &plan)) return true;
         /* A list or tuple the next use indexes inline (a copy the region never writes). */
         if(value->type == tp_list || value->type == tp_tuple) {
@@ -3905,7 +3905,7 @@ static int region_vplan(RegionBuild* rb, py_Type type, const JitEaVirtual* cplan
     TinyVirtualPlan* plan = &data->vplans[data->vplan_count];
     plan->type = type;
     plan->nfields = cplan->field_count;
-    ShapeArena* arena = pk_type_shape_arena(type);
+    ShapeArena* arena = tinypy_type_shape_arena(type);
     if(arena == NULL) return -1;
     Shape* shape = ShapeArena__root(arena);
     for(int i = 0; i < cplan->field_count; i++) {
@@ -3947,9 +3947,9 @@ static const TinyVirtualPlan* region_seq_of(const RegionBuild* rb, const RegionR
  * __getitem__/__setitem__: checked now, and by type_version when it runs
  * (once per entry when the region runs no Python code, else here). */
 static bool region_seq_access(RegionBuild* rb, py_Type type, bool store, int pc) {
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(type), store ? __setitem__ : __getitem__);
-    const py_CFunction native = type == tp_list ? (store ? pk_list__setitem__ : pk_list__getitem__)
-                                                : (store ? NULL : pk_tuple__getitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(type), store ? __setitem__ : __getitem__);
+    const py_CFunction native = type == tp_list ? (store ? tinypy_list__setitem__ : tinypy_list__getitem__)
+                                                : (store ? NULL : tinypy_tuple__getitem__);
     if(native == NULL || method == NULL || method->type != tp_nativefunc || method->_cfunc != native) return false;
     if(rb->no_python) rb->entry_version = true;
     else region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, region_state(rb, rb->st, pc));
@@ -4040,7 +4040,7 @@ static uint8_t region_value_type(RegionBuild* rb, JitValueId value) {
  */
 static bool region_construct_virtual(RegionBuild* rb, py_Type type, unsigned argc, unsigned dst,
                                      const JitValueId* values, int pc) {
-    py_TypeInfo* ti = pk_typeinfo(type);
+    py_TypeInfo* ti = tinypy_typeinfo(type);
     if(rb->vrec_count == TINYJIT_REGION_MAX_VIRTUALS || ti->cached_init.type != tp_function) return false;
     const Function* init = py_touserdata(&ti->cached_init);
     const RegCode* rc = init->decl->regcode;
@@ -4541,7 +4541,7 @@ static bool callee_walk(RegionBuild* rb, RegionCallPlan* plan, CalleeVal* v, int
                 const RegInlineCache* cache = region_site_cache(code, p);
                 if(cache == NULL || cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_CONSTRUCT ||
                    cache->argc != argc || cache->type != plan->klass ||
-                   cache->version0 != pk_current_vm->type_version || cache->guard1 == 0 ||
+                   cache->version0 != tinypy_current_vm->type_version || cache->guard1 == 0 ||
                    !region_constructible(plan->klass, (FuncDecl*)cache->guard1, argc))
                     return false;
                 plan->init = (FuncDecl*)cache->guard1;
@@ -6305,7 +6305,7 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
                     v.field[i] = type == RT_FLOAT ? jit_builder_const_f64(rb->builder, 0.0) : rb->dummy;
                     continue;
                 }
-                const TinyRegionField field = {plan->type, plan->slots[i], plan->shape, pk_current_vm->type_version};
+                const TinyRegionField field = {plan->type, plan->slots[i], plan->shape, tinypy_current_vm->type_version};
                 const int index = region_field_index(rb, &field);
                 if(index < 0) {
                     rb->overflow = true;
@@ -6422,7 +6422,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     for(unsigned reg = 0; reg < TINYJIT_REGION_STATE; reg++) {
         if(rb->vcarry[reg] == 0) continue;
         int index = -1;
-        py_TypeInfo* ti = pk_typeinfo(rb->vcarry_type[reg]);
+        py_TypeInfo* ti = tinypy_typeinfo(rb->vcarry_type[reg]);
         if(rb->vcarry_type[reg] == tp_list || rb->vcarry_type[reg] == tp_tuple) {
             index = region_seq_plan(rb, rb->vcarry_type[reg], rb->vcarry_count[reg]);
         } else if(ti->cached_init.type == tp_function) {
@@ -7829,7 +7829,7 @@ static bool emit_region_float_divmod(TinyJitEmitter* out, const JitLirFunction* 
     struct sljit_compiler* c = out->compiler;
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
                                         SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                        SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+                                        SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
     sljit_emit_fset64(c, SLJIT_FR0, 0.0);
     emit_guard_exit(out, sljit_emit_fcmp(c, SLJIT_ORDERED_EQUAL, rhs, rhsw, SLJIT_FR0, 0), pc);
     sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR0, 0, lhs, lhsw);
@@ -7857,7 +7857,7 @@ static bool region_hold_decl(TinyJitEmitter* out, FuncDecl* decl) {
     for(uint32_t i = 0; i < target->inlined_count; i++)
         if(target->inlined[i] == decl) return true;
     if(target->inlined_count >= TINYJIT_MAX_INLINED) return false;
-    PK_INCREF(decl);
+    TINYPY_INCREF(decl);
     target->inlined[target->inlined_count++] = decl;
     return true;
 }
@@ -7935,7 +7935,7 @@ static bool emit_region_global_slot(TinyJitEmitter* out, const TinyJitIsland* is
         fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_type);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), value + (sljit_sw)offsetof(py_TValue, _obj));
         fails[nfails++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM,
-                                         (sljit_sw)(uintptr_t)pk_typeinfo(global->klass)->self._obj);
+                                         (sljit_sw)(uintptr_t)tinypy_typeinfo(global->klass)->self._obj);
     }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1),
                    RUN_FIELD(global_slots) + (sljit_sw)(k * sizeof(NameDict_KV*)), SLJIT_R0, 0);
@@ -7975,7 +7975,7 @@ static bool emit_region_inline_check(TinyJitEmitter* out, const JitLirInst* inst
                    (sljit_sw)((out->code->nregs + 2 + inst->imm.u32) * sizeof(py_TValue)));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)),
                     pc);
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                         offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc);
 #endif
@@ -8040,7 +8040,7 @@ static bool emit_region_load_field(TinyJitEmitter* out, const TinyJitIsland* isl
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _obj));
     if(!checked)
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
-                                            (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+                                            (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
     if(!checked)
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape),
@@ -8109,7 +8109,7 @@ static void SLJIT_FUNC tinyjit_region_materialize(TinyJitRun* run, sljit_sw pack
         else run->frame->locals[target] = object;
         return;
     }
-    py_newobject(&object, plan->type, PK_OBJ_SHAPED_SLOTS, 0);
+    py_newobject(&object, plan->type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     ShapeStorage* storage = ShapeObject__storage(object._obj);
     if(storage != NULL && storage->capacity >= plan->nfields) {
         storage->shape = plan->shape;
@@ -8267,7 +8267,7 @@ static bool emit_region_check_method(TinyJitEmitter* out, const TinyJitIsland* i
     struct sljit_jump* no_namespace = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
                                                      (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, 0);
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
-                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     /* The site's cache must still describe this type and version for its shape to apply. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(caches));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)index * (sljit_sw)sizeof(RegInlineCache));
@@ -8343,7 +8343,7 @@ static bool emit_region_load_slot(TinyJitEmitter* out, const JitLirFunction* lir
 /*
  * STORE_SLOT: rebind global slot k (kinds of emit_value_write(), or 3: copy
  * register imm >> 8). The module namespace is rescanned by the collector
- * (PK_GC_RESCAN), so its slots need no write barrier.
+ * (TINYPY_GC_RESCAN), so its slots need no write barrier.
  */
 static bool emit_region_store_slot(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
     struct sljit_compiler* c = out->compiler;
@@ -8538,7 +8538,7 @@ static bool emit_region_item_addr(TinyJitEmitter* out, const JitLirFunction* lir
     /* The builtin __getitem__ was checked at this version (region_item_type). */
     if(!(inst->imm.u32 & TINYJIT_ITEM_VERSION_CHECKED))
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                            SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+                                            SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, index, indexw);
     emit_receiver_load(c, SLJIT_MOV, reg, offsetof(py_TValue, _obj));
     const sljit_sw ud = (sljit_sw)offsetof(PyObject, flex);
@@ -8568,13 +8568,13 @@ static sljit_sw SLJIT_FUNC tinyjit_dict_find_int(sljit_sw dict, sljit_sw key) {
     py_TValue k;
     py_newint(&k, (py_i64)key);
     DictEntry* entry;
-    if(!pk_dict_lookup_primitive((py_Ref)dict, &k, &entry)) return -1;
+    if(!tinypy_dict_lookup_primitive((py_Ref)dict, &k, &entry)) return -1;
     return (sljit_sw)(uintptr_t)entry;
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_dict_find_value(sljit_sw dict, sljit_sw key) {
     DictEntry* entry;
-    if(!pk_dict_lookup_primitive((py_Ref)dict, (py_Ref)key, &entry)) return -1;
+    if(!tinypy_dict_lookup_primitive((py_Ref)dict, (py_Ref)key, &entry)) return -1;
     return (sljit_sw)(uintptr_t)entry;
 }
 
@@ -8839,11 +8839,11 @@ static bool emit_mir_inline_guard(TinyJitEmitter* out, const TinyJitIsland* isla
                        sizeof(py_TValue));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                        SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)), pc);
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                        offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc);
 #endif
-    PK_INCREF(decl);
+    TINYPY_INCREF(decl);
     target->inlined[target->inlined_count++] = decl;
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
@@ -9118,7 +9118,7 @@ static const JitLirInst* emit_input_chain(TinyJitEmitter* out, const JitLirFunct
         sljit_sw expected;
         if(inst->aux2 == TINYJIT_VERSION_CHECK) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version));
-            expected = (sljit_sw)pk_current_vm->type_version;
+            expected = (sljit_sw)tinypy_current_vm->type_version;
         } else {
             sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                            field_offset(inst->aux, offsetof(py_TValue, type)));
@@ -9287,7 +9287,7 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             if(inst->aux2 == TINYJIT_VERSION_CHECK) {
                 /* Canonical methods were checked at this type_version (compile time). */
                 emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                                    SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+                                                    SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
                 goto instruction_done;
             }
             if(inst->aux2 == TINYJIT_RAW_WORD0 || inst->aux2 == TINYJIT_RAW_WORD1) {
@@ -9842,12 +9842,12 @@ static void emit_load_value(struct sljit_compiler* c, unsigned dst, sljit_s32 sr
  * `tmp`; `obj` is preserved.
  */
 static void emit_write_barrier(struct sljit_compiler* c, sljit_s32 obj, sljit_s32 tmp) {
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     const sljit_sw marks = (sljit_sw)offsetof(PyObject, gc_marked);
     sljit_emit_op1(c, SLJIT_MOV_U8, tmp, 0, SLJIT_MEM1(obj), marks);
-    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, tmp, 0, SLJIT_IMM, PK_GC_UNLOGGED);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, tmp, 0, SLJIT_IMM, TINYPY_GC_UNLOGGED);
     struct sljit_jump* clean = sljit_emit_jump(c, SLJIT_ZERO);
-    sljit_emit_op2(c, SLJIT_AND, tmp, 0, tmp, 0, SLJIT_IMM, (sljit_sw)(uint8_t)~PK_GC_UNLOGGED);
+    sljit_emit_op2(c, SLJIT_AND, tmp, 0, tmp, 0, SLJIT_IMM, (sljit_sw)(uint8_t)~TINYPY_GC_UNLOGGED);
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(obj), marks, tmp, 0);
     sljit_emit_op1(c, SLJIT_MOV, tmp, 0, SLJIT_MEM0(), (sljit_sw)&heap->rs_cursor);
     struct sljit_jump* full = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, tmp, 0, SLJIT_MEM0(),
@@ -10000,7 +10000,7 @@ static void emit_shape_guard(TinyJitEmitter* out, int pc, unsigned reg) {
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, slots));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
-                                 SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+                                 SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, flex));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
@@ -10038,7 +10038,7 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
 static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc, bool store) {
     const RegInlineCache* outer = c11__at(RegInlineCache, &out->code->inline_caches,
                                          site_cache_index(out->code, pc));
-    const uint64_t version = pk_current_vm->type_version;
+    const uint64_t version = tinypy_current_vm->type_version;
     if(outer->version0 != version) return false;
     py_Ref method = (py_Ref)outer->guard1;
     if(method == NULL || method->type != tp_function) return false;
@@ -10084,7 +10084,7 @@ static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc,
        RBC_BX(words[field_pc]) >= decl->code.names.length) return false;
     const py_Name name = c11__getitem(py_Name, &decl->code.names, RBC_BX(words[field_pc]));
     if(!inline_shape_slot_valid(field->type, field->guard0, name, (int)field->index0) ||
-       (store && pk_typeinfo(field->type)->setattribute != NULL)) return false;
+       (store && tinypy_typeinfo(field->type)->setattribute != NULL)) return false;
     if(!store && outer->variant == REG_ATTR_CACHE_DESCRIPTOR) {
         const py_Name public_name = c11__getitem(py_Name, &out->target->source->names, RBC_BX(inst));
         if(Shape__lookup((const Shape*)field->guard0, public_name) >= 0) return false;
@@ -10099,7 +10099,7 @@ static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc,
     /* Preserve call safepoints, tracing, watchdogs and recursion/stack limits. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), offsetof(VM, trace_info.func), SLJIT_IMM, 0), pc);
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), offsetof(VM, watchdog_info.max_reset_time),
                               SLJIT_IMM, 0), pc);
 #endif
@@ -10118,7 +10118,7 @@ static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc,
     ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, _obj)));
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, slots));
-    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, flex));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), offsetof(ShapeStorage, shape),
                               SLJIT_IMM, (sljit_sw)field->guard0), pc);
@@ -10222,7 +10222,7 @@ static void emit_load_method(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_jump* no_namespace = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL,
                                                      SLJIT_R2, 0, SLJIT_IMM, 0);
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
-                                SLJIT_IMM, PK_OBJ_SHAPED_SLOTS), pc);
+                                SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, flex));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
@@ -10278,7 +10278,7 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
     values[0] = (Value){F_ARGUMENT, 0};
     values[1] = (Value){F_ARGUMENT, 1};
     TinyFactoryPlan plan = {0};
-    plan.version = pk_current_vm->type_version;
+    plan.version = tinypy_current_vm->type_version;
     for(int pc = 0; pc < code->code.length; pc++) {
         RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         RegOpcode op = RBC_OP(inst);
@@ -10361,7 +10361,7 @@ static Function* factory_operator(py_Type type, RegOpcode op) {
         case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: name = __sub__; break;
         default: return NULL;
     }
-    py_Ref method = pk_tpfindmagic(pk_typeinfo(type), name);
+    py_Ref method = tinypy_tpfindmagic(tinypy_typeinfo(type), name);
     if(method == NULL || method->type != tp_function) return NULL;
     Function* fn = py_touserdata(method);
     RegCode* code = fn->decl->regcode;
@@ -10391,7 +10391,7 @@ static bool factory_accepts_virtual(const RegCode* code, int pc,
     Function* fn = factory_operator(lhs, RBC_OP(c11__getitem(RegBytecode, &code->code, pc)));
     if(fn == NULL) return false;
     const TinyFactoryPlan* plan = ((TinyJitCode*)fn->decl->regcode->jit_code)->factory;
-    if(plan->version != pk_current_vm->type_version) return false;
+    if(plan->version != tinypy_current_vm->type_version) return false;
     for(unsigned i = 0; i < plan->field_count; i++) {
         const TinyFactoryField* field = &plan->fields[i];
         if((mask & (1u << field->argument)) && factory_virtual_field(v, field) < 0) return false;
@@ -10406,8 +10406,8 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
         return false;
     py_Ref binding = NameDict__try_get(PyObject__dict(fn->globals._obj), plan->global);
     if(binding == NULL || binding->type != tp_type || py_totype(binding) != plan->type) return false;
-    py_TypeInfo* ti = pk_typeinfo(plan->type);
-    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    py_TypeInfo* ti = tinypy_typeinfo(plan->type);
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(ti->cached_init.type != tp_function) return false;
     Function* init = py_touserdata(&ti->cached_init);
     RegCode* init_code = init->decl->regcode;
@@ -10425,7 +10425,7 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
             fields[i] = save[slot];
         } else {
             py_Ref arg = args + field->argument;
-            if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != PK_OBJ_SHAPED_SLOTS)
+            if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
                 return false;
             ShapeStorage* storage = *(ShapeStorage**)arg->_obj->flex;
             if(storage == NULL || storage->shape != field->shape ||
@@ -10468,12 +10468,12 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
  * Skip vectorcall/RegVM dispatch setup; retain a complete rooted Python frame
  * for arbitrary bodies, exceptions and deopts. Pure numeric factories can
  * finish before creating that frame because their guarded prefix has no effects. */
-static PK_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args) {
+static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args) {
     /* py_call may receive C locals: let its normal path root them before a GC
      * safepoint. Declining here must neither allocate nor execute Python. */
     if(callable->type != tp_function || argc < 0 || vm->trace_info.func != NULL ||
        (vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
        ) return -1;
@@ -11495,9 +11495,9 @@ static void inline_store_value(TinyInlineCtx* x, const TinyIv* v, sljit_s32 base
  * Canonical item methods are checked here and guarded by type_version. */
 static bool inline_list_item(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* list, const TinyIv* index,
                              bool store) {
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_list), store ? __setitem__ : __getitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_list), store ? __setitem__ : __getitem__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (store ? pk_list__setitem__ : pk_list__getitem__))
+       method->_cfunc != (store ? tinypy_list__setitem__ : tinypy_list__getitem__))
         return inline_reject(x, "list item methods were replaced");
     if(!iv_is_boxed(list)) return inline_reject(x, "subscript of an unboxed value");
     sljit_s32 s;
@@ -11556,10 +11556,10 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
     if(type == 0 || shape == 0 || slot < 0 || type == tp_type || type == tp_super) return false;
     const Shape* s = (const Shape*)shape;
     if(slot >= s->slot_count || Shape__lookup(s, name) != slot) return false;
-    py_TypeInfo* ti = pk_typeinfo(type);
+    py_TypeInfo* ti = tinypy_typeinfo(type);
     if(ti == NULL || ti->getattribute != NULL) return false;
-    py_Ref cls_var = pk_tpfindname(ti, name);
-    return !pk_is_data_descriptor(cls_var); /* data descriptors win */
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
+    return !tinypy_is_data_descriptor(cls_var); /* data descriptors win */
 }
 
 /* Candidate type and shape of an instance when its site cache says nothing:
@@ -11602,7 +11602,7 @@ static bool inline_guard_shape(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
         iv_mem(x, object, offsetof(py_TValue, _obj), &m, &mw);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, slots));
-        slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, PK_OBJ_SHAPED_SLOTS);
+        slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
     }
     if(!inline_guard(x, env, slots)) return false;
     if(c != NULL) {
@@ -11734,9 +11734,9 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
     if(type == 0 || shape == 0 || slot < 0 || type == tp_type || type == tp_super ||
        slot >= ((const Shape*)shape)->slot_count || Shape__lookup((const Shape*)shape, name) != slot)
         return inline_reject(x, "no valid instance slot for the attribute write");
-    py_TypeInfo* ti = pk_typeinfo(type);
-    py_Ref cls_var = ti != NULL ? pk_tpfindname(ti, name) : NULL;
-    if(ti == NULL || ti->setattribute != NULL || pk_is_data_descriptor(cls_var))
+    py_TypeInfo* ti = tinypy_typeinfo(type);
+    py_Ref cls_var = ti != NULL ? tinypy_tpfindname(ti, name) : NULL;
+    if(ti == NULL || ti->setattribute != NULL || tinypy_is_data_descriptor(cls_var))
         return inline_reject(x, "attribute writes are customized");
     if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     if(env->effects) {
@@ -11795,8 +11795,8 @@ static bool inline_load_method(TinyInlineCtx* x, TinyInlineEnv* env, int pc, Reg
     }
     if(type == 0 || shape == 0 || type == tp_type || type == tp_super)
         return inline_reject(x, "method receiver is not a known instance");
-    py_TypeInfo* ti = pk_typeinfo(type);
-    py_Ref method = ti != NULL && ti->getattribute == NULL ? pk_tpfindname(ti, name) : NULL;
+    py_TypeInfo* ti = tinypy_typeinfo(type);
+    py_Ref method = ti != NULL && ti->getattribute == NULL ? tinypy_tpfindname(ti, name) : NULL;
     if(method == NULL || method->type != tp_function || Shape__lookup((const Shape*)shape, name) >= 0)
         return inline_reject(x, "method is not a plain Python function");
     if(((Function*)py_touserdata(method))->cfunc != NULL) return inline_reject(x, "native method");
@@ -11861,14 +11861,14 @@ static bool inline_module_guard(TinyInlineCtx* x, TinyInlineEnv* env) {
 /* Which builtin a value of the builtins module is, if the JIT knows it. */
 static int inline_builtin_kind(const py_TValue* value) {
     if(value->type == tp_nativefunc) {
-        if(value->_cfunc == pk_builtins_len) return BUILTIN_LEN;
-        if(value->_cfunc == pk_builtins_abs) return BUILTIN_ABS;
+        if(value->_cfunc == tinypy_builtins_len) return BUILTIN_LEN;
+        if(value->_cfunc == tinypy_builtins_abs) return BUILTIN_ABS;
         return -1;
     }
     if(value->type == tp_function) {
         const Function* fn = py_touserdata((py_Ref)value);
-        if(fn->cfunc == pk_builtins_min) return BUILTIN_MIN;
-        if(fn->cfunc == pk_builtins_max) return BUILTIN_MAX;
+        if(fn->cfunc == tinypy_builtins_min) return BUILTIN_MIN;
+        if(fn->cfunc == tinypy_builtins_max) return BUILTIN_MAX;
         return -1;
     }
     if(value->type == tp_type && py_totype((py_Ref)value) == tp_range) return BUILTIN_RANGE;
@@ -11922,7 +11922,7 @@ static bool inline_globals_guard(TinyInlineCtx* x, TinyInlineEnv* env, const Nam
  * compile time. */
 static bool inline_load_builtin(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, py_Name name,
                                 const RegInlineCache* site) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     const py_TValue* module = vm->builtins;
     if(module == NULL || !module->is_ptr || module->_obj == NULL || module->_obj->slots != -1)
         return inline_reject(x, "no builtins module");
@@ -12014,9 +12014,9 @@ static bool inline_neg(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const T
                           (iv_is_boxed(v) && env->known[v->id] == tp_float);
     if(!floating && !(v->kind == IV_I64 || v->kind == IV_CONST_INT || iv_is_boxed(v)))
         return inline_reject(x, "negation of a non-number");
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(floating ? tp_float : tp_int), __neg__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(floating ? tp_float : tp_int), __neg__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (floating ? pk_float__neg__ : pk_int__neg__))
+       method->_cfunc != (floating ? tinypy_float__neg__ : tinypy_int__neg__))
         return inline_reject(x, "__neg__ was replaced");
     if(v->kind == IV_CONST_INT && v->k.i != INT64_MIN) return iv_const(x, env, IV_CONST_INT, -v->k.i, 0, &env->regs[a]);
     if(v->kind == IV_CONST_FLOAT) return iv_const(x, env, IV_CONST_FLOAT, 0, -v->k.f, &env->regs[a]);
@@ -12186,13 +12186,13 @@ static int iv_number_type(const TinyInlineEnv* env, const TinyIv* v) {
 }
 
 static bool inline_canonical(py_Type type, py_Name name, py_CFunction fn) {
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(type), name);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(type), name);
     return method != NULL && method->type == tp_nativefunc && method->_cfunc == fn;
 }
 
 /* abs(v) of a known int or float (canonical __abs__, guarded by type_version). */
 static bool inline_abs(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const TinyIv* v, py_Type type) {
-    if(!inline_canonical(type, __abs__, type == tp_int ? pk_int__abs__ : pk_float__abs__))
+    if(!inline_canonical(type, __abs__, type == tp_int ? tinypy_int__abs__ : tinypy_float__abs__))
         return inline_reject(x, "__abs__ was replaced");
     if(v->kind == IV_CONST_INT && v->k.i != INT64_MIN)
         return iv_const(x, env, IV_CONST_INT, v->k.i < 0 ? -v->k.i : v->k.i, 0, &env->regs[a]);
@@ -12290,7 +12290,7 @@ static bool inline_minmax(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, cons
 /* len() of an exact list or tuple (canonical __len__, guarded by type_version). */
 static bool inline_len(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const TinyIv* v) {
     if(!iv_is_boxed(v)) return inline_reject(x, "len() of an unboxed value");
-    if(!inline_canonical(tp_list, __len__, pk_list__len__) || !inline_canonical(tp_tuple, __len__, pk_tuple__len__))
+    if(!inline_canonical(tp_list, __len__, tinypy_list__len__) || !inline_canonical(tp_tuple, __len__, tinypy_tuple__len__))
         return inline_reject(x, "__len__ was replaced");
     const py_Type type = env->known[v->id];
     if(type != 0 && type != tp_list && type != tp_tuple) return inline_reject(x, "len() of an unsupported type");
@@ -12362,9 +12362,9 @@ static bool inline_add_object(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIn
  * non-zero step: a symbolic object, only ever iterated. */
 static bool inline_range(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a, const TinyIv* args, unsigned argc) {
     if(argc < 1 || argc > 3) return inline_reject(x, "range() arity");
-    py_ItemRef init = pk_tpfindmagic(pk_typeinfo(tp_range), __init__);
-    if(!inline_canonical(tp_range, __new__, pk_range__new__) || !inline_canonical(tp_range, __iter__, pk_range__iter__) ||
-       init != pk_tpfindmagic(pk_typeinfo(tp_object), __init__))
+    py_ItemRef init = tinypy_tpfindmagic(tinypy_typeinfo(tp_range), __init__);
+    if(!inline_canonical(tp_range, __new__, tinypy_range__new__) || !inline_canonical(tp_range, __iter__, tinypy_range__iter__) ||
+       init != tinypy_tpfindmagic(tinypy_typeinfo(tp_object), __init__))
         return inline_reject(x, "range was customized");
     TinyInlineObject object;
     memset(&object, 0, sizeof(object));
@@ -12451,7 +12451,7 @@ static int inline_get_iter(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth,
     if(type == 0)
         return inline_split_type(x, env, depth, src, pc, tp_list, tp_tuple) ? INLINE_WALKED : INLINE_FAIL;
     if(type != tp_list && type != tp_tuple) return inline_reject(x, "iteration over an unsupported type");
-    if(!inline_canonical(type, __iter__, type == tp_list ? pk_list__iter__ : pk_tuple__iter__))
+    if(!inline_canonical(type, __iter__, type == tp_list ? tinypy_list__iter__ : tinypy_tuple__iter__))
         return inline_reject(x, "__iter__ was replaced");
     for(unsigned i = 0; i < env->store_count; i++)
         if(env->stores[i].kind == STORE_LIST) return inline_reject(x, "iteration may see a pending list write");
@@ -12711,7 +12711,7 @@ static int64_t inline_loop_trips(const RegCode* rc, int header, int end) {
          * trip sample, keep its existing native loop instead of expanding a
          * potentially unbounded loop into the inliner's stack temporaries. */
         const bool early_loop = rc->function_jit_state == REG_JIT_COMPILED &&
-                                rc->function_entries == 1 && total >= PK_JIT_LOOP_THRESHOLD;
+                                rc->function_entries == 1 && total >= TINYPY_JIT_LOOP_THRESHOLD;
         return early_loop || total >= 4u * TINYJIT_INLINE_MAX_TRIPS ? INT64_MAX : -1;
     }
     return (int64_t)(total / exits);
@@ -12951,7 +12951,7 @@ static sljit_sw SLJIT_FUNC tinyjit_resume_inlined(TinyJitRun* run, py_TValue* va
         } else {
             /* The slot holds the sequence: iterate it like GET_ITER, then skip ahead. */
             const bool list = pending[k].kind == OBJ_LIST_ITER;
-            if(!(list ? pk_list__iter__ : pk_tuple__iter__)(1, slot)) {
+            if(!(list ? tinypy_list__iter__ : tinypy_tuple__iter__)(1, slot)) {
                 vm->stack.sp = p0;
                 return 0;
             }
@@ -13455,15 +13455,15 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
        RegProfile__call_confidence_16(&site->calls, &identity) < 0xC000u) return false;
     py_CFunction builtin = NULL;
     FuncDecl* decl = NULL;
-    if(argc == 1 && identity == (uintptr_t)pk_builtins_abs &&
-       inline_canonical(tp_int, __abs__, pk_int__abs__) &&
-       inline_canonical(tp_float, __abs__, pk_float__abs__)) {
-        builtin = pk_builtins_abs;
+    if(argc == 1 && identity == (uintptr_t)tinypy_builtins_abs &&
+       inline_canonical(tp_int, __abs__, tinypy_int__abs__) &&
+       inline_canonical(tp_float, __abs__, tinypy_float__abs__)) {
+        builtin = tinypy_builtins_abs;
     } else if(argc == 2) {
         const char* names[] = {"min", "max"};
-        const py_CFunction functions[] = {pk_builtins_min, pk_builtins_max};
+        const py_CFunction functions[] = {tinypy_builtins_min, tinypy_builtins_max};
         for(unsigned k = 0; k < 2; k++) {
-            py_ItemRef value = py_getdict(pk_current_vm->builtins, py_name(names[k]));
+            py_ItemRef value = py_getdict(tinypy_current_vm->builtins, py_name(names[k]));
             if(value == NULL || value->type != tp_function || (uintptr_t)value->_obj != identity) continue;
             const Function* fn = py_touserdata((py_Ref)value);
             if(fn->cfunc != functions[k]) continue;
@@ -13474,7 +13474,7 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
     }
     if(builtin == NULL || (decl != NULL && !region_hold_decl(out, decl))) return false;
 
-    const bool absolute = builtin == pk_builtins_abs, maximum = builtin == pk_builtins_max;
+    const bool absolute = builtin == tinypy_builtins_abs, maximum = builtin == tinypy_builtins_max;
     struct sljit_compiler* c = out->compiler;
     TinyJumpList fails = {.arena = out->arena};
     bool ok = true;
@@ -13505,7 +13505,7 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
                                                SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
     if(absolute) {
         ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
-                             offsetof(VM, type_version), SLJIT_IMM, (sljit_sw)pk_current_vm->type_version));
+                             offsetof(VM, type_version), SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version));
     }
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, type)));
     if(!absolute) {
@@ -13605,7 +13605,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     x.dst = a;
     x.base = a + (bound ? 1u : 2u);
     x.stack_base = out->inline_stack_base;
-    x.version = pk_current_vm->type_version;
+    x.version = tinypy_current_vm->type_version;
     x.code = target;
     if(bound) inline_receiver_hint(out, pc, a, &x);
     TinyInlineEnv* env = NULL;
@@ -13671,7 +13671,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
                            sizeof(py_TValue));
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                                       SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
         ok &= jump_list_push(&x.fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                                       offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0));
 #endif
@@ -13705,10 +13705,10 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
         out->failed = true;
         return true;
     }
-    PK_INCREF(decl);
+    TINYPY_INCREF(decl);
     target->inlined[target->inlined_count++] = decl;
     for(uint32_t i = 0; i < x.nested_count && target->inlined_count < TINYJIT_MAX_INLINED; i++) {
-        PK_INCREF(x.nested[i]);
+        TINYPY_INCREF(x.nested[i]);
         target->inlined[target->inlined_count++] = x.nested[i];
     }
     jit_trace(decl, "inlined at caller pc=%d (%u instructions expanded, %u nested callees)", pc,
@@ -13951,7 +13951,7 @@ static void emit_dict_iter_step(TinyJitEmitter* out, RegBytecode inst, int pc, b
 static void release_inlined(TinyJitCode* code) {
     uint32_t count = code->inlined_count;
     code->inlined_count = 0;
-    for(uint32_t i = 0; i < count; i++) PK_DECREF(code->inlined[i]);
+    for(uint32_t i = 0; i < count; i++) TINYPY_DECREF(code->inlined[i]);
 }
 
 /*
@@ -13984,12 +13984,12 @@ static void emit_helper_call(TinyJitEmitter* out, int pc) {
 static void emit_neg(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const unsigned dst = RBC_A(inst), src = RBC_B(inst);
-    py_ItemRef int_method = pk_tpfindmagic(pk_typeinfo(tp_int), __neg__);
-    py_ItemRef float_method = pk_tpfindmagic(pk_typeinfo(tp_float), __neg__);
+    py_ItemRef int_method = tinypy_tpfindmagic(tinypy_typeinfo(tp_int), __neg__);
+    py_ItemRef float_method = tinypy_tpfindmagic(tinypy_typeinfo(tp_float), __neg__);
     const bool native_int = int_method != NULL && int_method->type == tp_nativefunc &&
-                            int_method->_cfunc == pk_int__neg__;
+                            int_method->_cfunc == tinypy_int__neg__;
     const bool native_float = float_method != NULL && float_method->type == tp_nativefunc &&
-                              float_method->_cfunc == pk_float__neg__;
+                              float_method->_cfunc == tinypy_float__neg__;
     if(!native_int && !native_float) {
         emit_helper_call(out, pc);
         return;
@@ -14000,7 +14000,7 @@ static void emit_neg(TinyJitEmitter* out, RegBytecode inst, int pc) {
     int done_count = 0;
     fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                        RUN_FIELD(type_version), SLJIT_IMM,
-                                       (sljit_sw)pk_current_vm->type_version);
+                                       (sljit_sw)tinypy_current_vm->type_version);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(src, offsetof(py_TValue, type)));
     if(native_int) {
@@ -14209,14 +14209,14 @@ static double SLJIT_FUNC tinyjit_float_mod(double a, double b) {
 static void emit_float_divmod(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const bool modulo = RBC_OP(inst) == RBC_MOD;
-    if(!pk_number_divmod_native(modulo)) {
+    if(!tinypy_number_divmod_native(modulo)) {
         remember_target(out, sljit_emit_jump(c, SLJIT_JUMP), pc, TINYJIT_TARGET_SLOW);
         return;
     }
     py_Type types[2];
     if(!profile_float_inputs(out->code, pc, RBC_OP(inst), types)) { out->failed = true; return; }
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                               SLJIT_IMM, (sljit_sw)pk_current_vm->type_version), pc);
+                               SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
     /* Exact profiled types also prevent int/int from silently producing float. */
     for(int i = 0; i < 2; i++) {
         unsigned reg = i == 0 ? RBC_B(inst) : RBC_C(inst);
@@ -14244,15 +14244,15 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const bool store = RBC_OP(inst) == RBC_STORE_SUBSCR;
     const unsigned a = RBC_A(inst), b = RBC_B(inst), index = RBC_C(inst);
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_list), store ? __setitem__ : __getitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_list), store ? __setitem__ : __getitem__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (store ? pk_list__setitem__ : pk_list__getitem__)) {
+       method->_cfunc != (store ? tinypy_list__setitem__ : tinypy_list__getitem__)) {
         remember_target(out, sljit_emit_jump(c, SLJIT_JUMP), pc, TINYJIT_TARGET_SLOW);
         return;
     }
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                RUN_FIELD(type_version), SLJIT_IMM,
-                               (sljit_sw)pk_current_vm->type_version), pc);
+                               (sljit_sw)tinypy_current_vm->type_version), pc);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(b, offsetof(py_TValue, type)));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_list), pc);
@@ -14291,7 +14291,7 @@ static sljit_sw SLJIT_FUNC tinyjit_dict_lookup(TinyJitRun* run, sljit_sw word) {
     const RegBytecode inst = (RegBytecode)word;
     py_TValue* R = run->frame->locals;
     DictEntry* entry;
-    if(!pk_dict_lookup_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &entry)) return 0;
+    if(!tinypy_dict_lookup_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &entry)) return 0;
     if(RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
        RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH) {
         if(entry == NULL) return 0; /* Preserve __missing__ and KeyError. */
@@ -14407,17 +14407,17 @@ static sljit_sw SLJIT_FUNC tinyjit_dict_mutate(TinyJitRun* run, sljit_sw word) {
     const RegBytecode inst = (RegBytecode)word;
     py_TValue* R = run->frame->locals;
     if(RBC_OP(inst) == RBC_STORE_SUBSCR)
-        return pk_dict_setitem_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &R[RBC_A(inst)]);
-    return pk_dict_delitem_primitive(&R[RBC_A(inst)], &R[RBC_B(inst)]);
+        return tinypy_dict_setitem_primitive(&R[RBC_B(inst)], &R[RBC_C(inst)], &R[RBC_A(inst)]);
+    return tinypy_dict_delitem_primitive(&R[RBC_A(inst)], &R[RBC_B(inst)]);
 }
 
 static void emit_dict_mutate(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const bool store = RBC_OP(inst) == RBC_STORE_SUBSCR;
     const unsigned object = store ? RBC_B(inst) : RBC_A(inst);
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), store ? __setitem__ : __delitem__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_dict), store ? __setitem__ : __delitem__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (store ? pk_dict__setitem__ : pk_dict__delitem__)) {
+       method->_cfunc != (store ? tinypy_dict__setitem__ : tinypy_dict__delitem__)) {
         emit_helper_call(out, pc);
         return;
     }
@@ -14426,7 +14426,7 @@ static void emit_dict_mutate(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(object, offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, inst);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_dict_mutate));
@@ -14448,9 +14448,9 @@ static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const bool load = RBC_OP(inst) == RBC_LOAD_SUBSCR || RBC_OP(inst) == RBC_LOAD_SUBSCR_OP ||
                       RBC_OP(inst) == RBC_LOAD_SUBSCR_BRANCH;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_dict), load ? __getitem__ : __contains__);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_dict), load ? __getitem__ : __contains__);
     if(method == NULL || method->type != tp_nativefunc ||
-       method->_cfunc != (load ? pk_dict__getitem__ : pk_dict__contains__)) {
+       method->_cfunc != (load ? tinypy_dict__getitem__ : tinypy_dict__contains__)) {
         emit_helper_call(out, pc);
         return;
     }
@@ -14459,7 +14459,7 @@ static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(RBC_B(inst), offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)inst);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
@@ -14482,8 +14482,8 @@ static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
  * additional tuple checks. Tuple elements are rooted in the original frame. */
 static void emit_tuple_load(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(tp_tuple), __getitem__);
-    if(method == NULL || method->type != tp_nativefunc || method->_cfunc != pk_tuple__getitem__) {
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_tuple), __getitem__);
+    if(method == NULL || method->type != tp_nativefunc || method->_cfunc != tinypy_tuple__getitem__) {
         emit_dict_lookup(out, inst, pc);
         return;
     }
@@ -14492,7 +14492,7 @@ static void emit_tuple_load(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(RBC_B(inst), offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_tuple);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)pk_current_vm->type_version);
+                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_C(inst), offsetof(py_TValue, type)));
     fail[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
@@ -14561,7 +14561,7 @@ static void materialize_virtual(TinyJitRun* run, int index) {
              * order: re-running __init__ (or setattr) would observe class
              * changes made since the allocation.
              */
-            py_newobject(&R[first], v->type, PK_OBJ_SHAPED_SLOTS, 0);
+            py_newobject(&R[first], v->type, TINYPY_OBJ_SHAPED_SLOTS, 0);
             for(int i = 0; i < v->field_count; i++) py_setdict(&R[first], v->fields[i].name, &save[i]);
             break;
     }
@@ -14590,7 +14590,7 @@ static sljit_sw SLJIT_FUNC tinyjit_virtual_factory(TinyJitRun* run, sljit_sw pc)
     run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, pc);
     if(vm->trace_info.func != NULL ||
        (vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
        ) goto fallback;
@@ -14744,11 +14744,11 @@ static void emit_virtual_build(TinyJitEmitter* out, int index, int pc) {
                        (v->init_decl->regcode->nregs + 2) * sizeof(py_TValue));
         remember(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0,
                                      SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)), pc, true);
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
         remember(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
                                     offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc, true);
 #endif
-        const py_TypeInfo* ti = pk_typeinfo(v->type);
+        const py_TypeInfo* ti = tinypy_typeinfo(v->type);
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0),
                        field_offset(a, offsetof(py_TValue, type)));
         remember(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_type), pc, true);
@@ -14836,7 +14836,7 @@ static void emit_virtual_use(TinyJitEmitter* out, const JitEaSite* site, RegByte
              * mutation restores the object before calling the live method. */
             to_materialize[nmaterialize++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
                 SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version), SLJIT_IMM,
-                (sljit_sw)pk_current_vm->type_version);
+                (sljit_sw)tinypy_current_vm->type_version);
         }
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vsave));
         switch(site->action) {
@@ -15557,7 +15557,7 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
        out.fixes == NULL || out.compiler == NULL) goto failure;
     for(int pc = 0; ea.live != NULL && pc < out.code_length; pc++) out.materialize[pc] = ea.live[pc];
     for(int i = 0; i < ea.virtual_count; i++) {
-        result->validated[i] = pk_current_vm->type_version; /* checked by the analysis */
+        result->validated[i] = tinypy_current_vm->type_version; /* checked by the analysis */
     }
 
     /*
@@ -15957,12 +15957,12 @@ static bool native_enter_loop(VM* vm, py_Frame* frame, RegCode* code,
 
 static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
     if(vm->trace_info.func != NULL || vm->recursion_depth + 1 >= vm->max_recursion_depth
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
        ) return false;
-    py_TypeInfo* ti = pk_typeinfo(type);
-    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    py_TypeInfo* ti = tinypy_typeinfo(type);
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(ti->cached_init.type != tp_function) return false;
     Function* init = py_touserdata(&ti->cached_init);
     RegCode* rc = init->decl->regcode;
@@ -15977,14 +15977,14 @@ static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
         code->constructor_shape = NULL;
         plan->type = type;
         if(!JitEa__object_valid(plan)) return false;
-        ShapeArena* arena = pk_type_shape_arena(type);
+        ShapeArena* arena = tinypy_type_shape_arena(type);
         Shape* shape = ShapeArena__root(arena);
         for(int i = 0; i < plan->field_count; i++)
             shape = ShapeArena__transition(arena, shape, plan->fields[i].name);
         code->constructor_shape = shape;
         code->constructor_version = vm->type_version;
     }
-    py_newobject(&vm->last_retval, type, PK_OBJ_SHAPED_SLOTS, 0);
+    py_newobject(&vm->last_retval, type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     ShapeStorage* storage = ShapeObject__storage(vm->last_retval._obj);
     if(storage->capacity >= plan->field_count) {
         storage->shape = code->constructor_shape;

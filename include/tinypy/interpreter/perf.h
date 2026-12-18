@@ -6,33 +6,33 @@
  * stable across workloads.
  */
 #if defined(__GNUC__) || defined(__clang__)
-    #define PK_REGVM_HOT __attribute__((hot))
-    #define PK_REGVM_COLD __attribute__((cold, noinline))
-    #define PK_REGVM_NOINLINE __attribute__((noinline))
-    #define PK_REGVM_ALIGN64 __attribute__((aligned(64)))
-    #define PK_REGVM_LIKELY(x) __builtin_expect(!!(x), 1)
-    #define PK_REGVM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+    #define TINYPY_REGVM_HOT __attribute__((hot))
+    #define TINYPY_REGVM_COLD __attribute__((cold, noinline))
+    #define TINYPY_REGVM_NOINLINE __attribute__((noinline))
+    #define TINYPY_REGVM_ALIGN64 __attribute__((aligned(64)))
+    #define TINYPY_REGVM_LIKELY(x) __builtin_expect(!!(x), 1)
+    #define TINYPY_REGVM_UNLIKELY(x) __builtin_expect(!!(x), 0)
     #if defined(__clang__)
-        #define PK_REGVM_ASSUME(x) __builtin_assume(x)
+        #define TINYPY_REGVM_ASSUME(x) __builtin_assume(x)
     #else
-        #define PK_REGVM_ASSUME(x) do { if(!(x)) __builtin_unreachable(); } while(0)
+        #define TINYPY_REGVM_ASSUME(x) do { if(!(x)) __builtin_unreachable(); } while(0)
     #endif
 #elif defined(_MSC_VER)
-    #define PK_REGVM_HOT
-    #define PK_REGVM_COLD __declspec(noinline)
-    #define PK_REGVM_NOINLINE __declspec(noinline)
-    #define PK_REGVM_ALIGN64
-    #define PK_REGVM_LIKELY(x) (!!(x))
-    #define PK_REGVM_UNLIKELY(x) (!!(x))
-    #define PK_REGVM_ASSUME(x) __assume(x)
+    #define TINYPY_REGVM_HOT
+    #define TINYPY_REGVM_COLD __declspec(noinline)
+    #define TINYPY_REGVM_NOINLINE __declspec(noinline)
+    #define TINYPY_REGVM_ALIGN64
+    #define TINYPY_REGVM_LIKELY(x) (!!(x))
+    #define TINYPY_REGVM_UNLIKELY(x) (!!(x))
+    #define TINYPY_REGVM_ASSUME(x) __assume(x)
 #else
-    #define PK_REGVM_HOT
-    #define PK_REGVM_COLD
-    #define PK_REGVM_NOINLINE
-    #define PK_REGVM_ALIGN64
-    #define PK_REGVM_LIKELY(x) (!!(x))
-    #define PK_REGVM_UNLIKELY(x) (!!(x))
-    #define PK_REGVM_ASSUME(x) ((void)0)
+    #define TINYPY_REGVM_HOT
+    #define TINYPY_REGVM_COLD
+    #define TINYPY_REGVM_NOINLINE
+    #define TINYPY_REGVM_ALIGN64
+    #define TINYPY_REGVM_LIKELY(x) (!!(x))
+    #define TINYPY_REGVM_UNLIKELY(x) (!!(x))
+    #define TINYPY_REGVM_ASSUME(x) ((void)0)
 #endif
 
 /*
@@ -41,7 +41,7 @@
  *
  *  - Switch (default): REG_DISPATCH_NEXT() is a plain `break` back to the
  *    central switch, which GCC/Clang/MSVC lower to one jump table.
- *  - Threaded (-DPK_REGVM_DISPATCH_THREADED=1, GCC/Clang only):
+ *  - Threaded (-DTINYPY_REGVM_DISPATCH_THREADED=1, GCC/Clang only):
  *    REG_DISPATCH_NEXT() decodes the next instruction and jumps through a label
  *    table, replicating the indirect branch per handler. Opcodes missing from
  *    the table fall back to the switch.
@@ -53,9 +53,9 @@
  * and defeats GCC's profile-driven block layout. Re-measure before enabling it
  * with another compiler or CPU.
  */
-#ifndef PK_REGVM_DISPATCH_THREADED
-    #define PK_REGVM_DISPATCH_THREADED 0
+#ifndef TINYPY_REGVM_DISPATCH_THREADED
+    #define TINYPY_REGVM_DISPATCH_THREADED 0
 #endif
-#if PK_REGVM_DISPATCH_THREADED && !(defined(__GNUC__) || defined(__clang__))
-    #error "PK_REGVM_DISPATCH_THREADED requires labels-as-values (GCC or Clang)"
+#if TINYPY_REGVM_DISPATCH_THREADED && !(defined(__GNUC__) || defined(__clang__))
+    #error "TINYPY_REGVM_DISPATCH_THREADED requires labels-as-values (GCC or Clang)"
 #endif

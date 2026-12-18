@@ -33,9 +33,9 @@ bool RegJit__request_function(VM* vm, FuncDecl* decl, RegCode* code) {
        vm->regjit_hooks->compile == NULL)
         return false;
     if(code->function_jit_state != (uint8_t)REG_JIT_COLD ||
-       code->function_hotness < PK_JIT_FUNCTION_THRESHOLD)
+       code->function_hotness < TINYPY_JIT_FUNCTION_THRESHOLD)
         return code->function_jit_state == (uint8_t)REG_JIT_COMPILED;
-    if(code->function_hotness < PK_JIT_FUNCTION_THRESHOLD + PK_MEMO_JIT_DEFER && Memo__defers_jit(code))
+    if(code->function_hotness < TINYPY_JIT_FUNCTION_THRESHOLD + TINYPY_MEMO_JIT_DEFER && Memo__defers_jit(code))
         return false;
 
     RegJitCompileRequest request;
@@ -57,9 +57,9 @@ bool RegJit__request_loop(VM* vm, FuncDecl* decl, RegCode* code, RegLoopProfile*
     if(vm == NULL || decl == NULL || code == NULL || loop == NULL || vm->regjit_hooks == NULL ||
        vm->regjit_hooks->compile == NULL)
         return false;
-    if(loop->state != REG_JIT_COLD || loop->hotness < PK_JIT_LOOP_THRESHOLD)
+    if(loop->state != REG_JIT_COLD || loop->hotness < TINYPY_JIT_LOOP_THRESHOLD)
         return loop->state == REG_JIT_COMPILED;
-    if(loop->hotness < PK_JIT_LOOP_THRESHOLD + PK_MEMO_JIT_DEFER && Memo__defers_jit(code))
+    if(loop->hotness < TINYPY_JIT_LOOP_THRESHOLD + TINYPY_MEMO_JIT_DEFER && Memo__defers_jit(code))
         return false;
 
     RegJitCompileRequest request;

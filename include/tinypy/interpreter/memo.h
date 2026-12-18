@@ -22,13 +22,13 @@
  * Calls are looked up only when every argument is None/bool/int/float, and
  * only None/bool/int/float results are kept, so a table never holds GC
  * references. Keys are hashed with XXH3. A table stops accepting new entries
- * at PK_MEMO_MAX_ENTRIES (existing entries keep answering). Any write to a
+ * at TINYPY_MEMO_MAX_ENTRIES (existing entries keep answering). Any write to a
  * type's namespace (type_version) clears every entry.
  *
  * Memoization is on from the first call. A table is switched off for good only
  * when 2048 calls (with or without cacheable arguments) produced no hit at all.
  * Until a table has its first hit, the JIT postpones compiling the functions
- * that call it (bounded by PK_MEMO_JIT_DEFER), because it cannot inline a
+ * that call it (bounded by TINYPY_MEMO_JIT_DEFER), because it cannot inline a
  * callee that is memoized when the caller is compiled, and does not recompile
  * the caller later.
  *
@@ -44,7 +44,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define PK_MEMO_MAX_ENTRIES 65536
+#define TINYPY_MEMO_MAX_ENTRIES 65536
 
 enum {
     MEMO_OFF = 0,     /* calls never consult a table */
@@ -69,7 +69,7 @@ typedef struct MemoCall {
     uint32_t epoch;
 } MemoCall;
 
-extern bool pk_memo_enabled;
+extern bool tinypy_memo_enabled;
 
 struct PyHirSourceOp;
 /* Classify a newly parsed function before its source HIR is discarded. */
@@ -104,7 +104,7 @@ bool Memo__guards_calls(const FuncDecl* decl);
  * targets is memoized but not yet shown to pay off: compiled now, the caller
  * could never inline that function if its table is switched off later.
  */
-#define PK_MEMO_JIT_DEFER 2048u
+#define TINYPY_MEMO_JIT_DEFER 2048u
 bool Memo__defers_jit(const struct RegCode* code);
 
 /* Statistics for TINYPY_MEMO_STATS=1, printed at VM shutdown. */

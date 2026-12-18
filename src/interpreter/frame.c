@@ -26,7 +26,7 @@ void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) {
 }
 
 NameDict* FastLocals__to_namedict(py_TValue* locals, const CodeObject* co) {
-    NameDict* dict = NameDict__new(PK_INST_ATTR_LOAD_FACTOR);
+    NameDict* dict = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
     c11__foreach(c11_smallmap_n2d_KV, &co->varnames_inv, entry) {
         py_Ref val = &locals[entry->value];
         if(!py_isnil(val)) NameDict__set(dict, entry->key, val);
@@ -65,7 +65,7 @@ py_Frame* Frame__new(const CodeObject* co,
                      py_Ref globals,
                      py_Ref locals,
                      bool is_locals_special) {
-    py_Frame* self = FixedMemoryPool__alloc(&pk_current_vm->pool_frame);
+    py_Frame* self = FixedMemoryPool__alloc(&tinypy_current_vm->pool_frame);
     Frame__init(self,
                 co,
                 p0,
@@ -80,7 +80,7 @@ py_Frame* Frame__new(const CodeObject* co,
 void Frame__delete(py_Frame* self) {
     c11_vector__dtor(&self->exc_stack);
     if(self->storage_kind == FRAME_STORAGE_POOL) {
-        FixedMemoryPool__dealloc(&pk_current_vm->pool_frame, self);
+        FixedMemoryPool__dealloc(&tinypy_current_vm->pool_frame, self);
     }
 }
 
@@ -113,10 +113,10 @@ FrameExcInfo* Frame__top_exc_info(py_Frame* self) {
 }
 
 void Frame__gc_mark(py_Frame* self, c11_vector* p_stack) {
-    pk__mark_value(self->globals);
-    if(self->is_locals_special) pk__mark_value(self->locals);
+    tinypy__mark_value(self->globals);
+    if(self->is_locals_special) tinypy__mark_value(self->locals);
     CodeObject__gc_mark(self->co, p_stack);
-    c11__foreach(FrameExcInfo, &self->exc_stack, info) { pk__mark_value(&info->exc); }
+    c11__foreach(FrameExcInfo, &self->exc_stack, info) { tinypy__mark_value(&info->exc); }
 }
 
 int Frame__lineno(const py_Frame* self) {
@@ -168,7 +168,7 @@ int Frame__delglobal(py_Frame* self, py_Name name) {
 py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name) {
     assert(!self->is_locals_special);
     /* The caller may read or write the slot: no binding of it stays virtual. */
-    RegVM__force_frame(pk_current_vm, self);
+    RegVM__force_frame(tinypy_current_vm, self);
     int index = c11_smallmap_n2d__get(&self->co->varnames_inv, name, -1);
     if(index == -1) return NULL;
     return &self->locals[index];

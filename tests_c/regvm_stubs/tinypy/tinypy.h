@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#define PK_INLINE inline
-#define PK_ENABLE_WATCHDOG 0
+#define TINYPY_INLINE inline
+#define TINYPY_ENABLE_WATCHDOG 0
 #define PY_RAISE
 #define PY_RETURN
 #define PY_MAYBENULL

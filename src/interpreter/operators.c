@@ -8,7 +8,7 @@
 #include <string.h>
 
 /* Operator helpers shared by the register VM, the C-API and builtins. */
-const char* pk_op2str(py_Name op) {
+const char* tinypy_op2str(py_Name op) {
     if(__eq__ == op) return "==";
     if(__ne__ == op) return "!=";
     if(__lt__ == op) return "<";
@@ -33,7 +33,7 @@ const char* pk_op2str(py_Name op) {
     return py_name2str(op);
 }
 
-bool pk_stack_binaryop(VM* self, py_Name op, py_Name rop) {
+bool tinypy_stack_binaryop(VM* self, py_Name op, py_Name rop) {
     // [a, b]
     py_Ref magic = py_tpfindmagic((self->stack.sp - 2)->type, op);
     if(magic) {
@@ -68,12 +68,12 @@ bool pk_stack_binaryop(VM* self, py_Name op, py_Name rop) {
     py_Type lhs_t = rop ? (self->stack.sp - 1)->type : (self->stack.sp - 2)->type;
     py_Type rhs_t = rop ? (self->stack.sp - 2)->type : (self->stack.sp - 1)->type;
     return TypeError("unsupported operand type(s) for '%s': '%t' and '%t'",
-                     pk_op2str(op),
+                     tinypy_op2str(op),
                      lhs_t,
                      rhs_t);
 }
 
-bool pk_format_object(VM* self, py_Ref val, c11_sv spec) {
+bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec) {
     // format TOS via `spec` inplace
     // spec: '!r:.2f', ':.2f', '.2f'
     if(spec.size == 0) return py_str(val);

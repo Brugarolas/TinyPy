@@ -6,7 +6,7 @@
  * pool identities and effect-free operations on stable operands are interned.
  * In particular, LOAD_FAST can be a live frame alias in RegVM, so it must not
  * be equated with another load, even if the local SSA version matches. */
-#if (PK_HIR_GVN || PK_HIR_LICM) && !PK_ENABLE_WATCHDOG
+#if (TINYPY_HIR_GVN || TINYPY_HIR_LICM) && !TINYPY_ENABLE_WATCHDOG
 static bool literal(const CodeObject* co, PyHirSourceHeader bc) {
     switch((Opcode)bc.opcode) {
         case OP_LOAD_CONST: return bc.immediate < co->consts.length && co->consts.data;
@@ -53,7 +53,7 @@ static NumberKey literal_key(const CodeObject* co, PyHirSourceHeader bc) {
 }
 #endif
 
-#if PK_HIR_GVN && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_GVN && !TINYPY_ENABLE_WATCHDOG
 static bool pure_operator(Opcode op) {
     return op == OP_IS_OP || op == OP_UNARY_NOT || op == OP_UNARY_INVERT;
 }
@@ -122,7 +122,7 @@ static PyHirValueId number_op(const PyHirSsa* s, const PyHirSsaOp* op,
 #endif
 
 bool PyHirGvn__candidate(const PyHirCfg* cfg) {
-#if PK_HIR_GVN && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_GVN && !TINYPY_ENABLE_WATCHDOG
     const CodeObject* co=cfg->source;
     if(cfg->range_guards) return true; /* SSA is built anyway; arithmetic may be pure */
 
@@ -150,7 +150,7 @@ bool PyHirGvn__candidate(const PyHirCfg* cfg) {
 
 void PyHirGvn__plan(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* plan,
                     const uint8_t* live_blocks, const uint8_t* live_params) {
-#if PK_HIR_GVN && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_GVN && !TINYPY_ENABLE_WATCHDOG
     if(s->opaque_control || !PyHirGvn__candidate(s->cfg)) return;
     const PyHirCfg* cfg=s->cfg;
     const CodeObject* co=cfg->source;
@@ -236,7 +236,7 @@ void PyHirGvn__plan(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* pla
 #endif
 }
 
-#if PK_HIR_LICM && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LICM && !TINYPY_ENABLE_WATCHDOG
 static bool invariant_literal(const CodeObject* co, PyHirSourceHeader bc) {
     if(bc.opcode==OP_LOAD_SMALL_INT) return (int16_t)bc.immediate<INT8_MIN || (int16_t)bc.immediate>INT8_MAX;
     if(bc.opcode!=OP_LOAD_CONST || !literal(co,bc)) return false;
@@ -253,7 +253,7 @@ static bool literal_use(const CodeObject* co, int32_t ip, int32_t end) {
 #endif
 
 bool PyHirLicm__candidate(const PyHirCfg* cfg) {
-#if PK_HIR_LICM && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LICM && !TINYPY_ENABLE_WATCHDOG
     bool loop=false, repeated=false; NumberKey recent[8]; unsigned count=0,cursor=0;
     for(int32_t b=0;b<cfg->block_count && !loop;++b) {
         const PyHirBlock* block=&cfg->blocks[b];
@@ -278,7 +278,7 @@ bool PyHirLicm__candidate(const PyHirCfg* cfg) {
 
 bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan, const uint8_t* live_blocks, PyHirHoist* out) {
     *out=(PyHirHoist){.insertion_ip=-1,.literal_ip=-1};
-#if PK_HIR_LICM && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LICM && !TINYPY_ENABLE_WATCHDOG
     if(s->opaque_control || !PyHirLicm__candidate(s->cfg)) return false;
     const PyHirCfg* cfg=s->cfg; const CodeObject* co=cfg->source;
     unsigned attempts=0;

@@ -4,7 +4,7 @@
  * Immix space (Blackburn & McKinley, "Immix: a mark-region garbage collector
  * with space efficiency, fast collection, and mutator performance", 2008).
  *
- * Objects up to PK_IMMIX_MAX_OBJECT bytes are bump-allocated into the free
+ * Objects up to TINYPY_IMMIX_MAX_OBJECT bytes are bump-allocated into the free
  * lines ("holes") of 32 KB blocks. Marking records live lines in each block's
  * line table (immix_layout.h, object.h); sweeping only reads those tables, so
  * the cost of a collection does not depend on how many objects died. Blocks
@@ -65,7 +65,7 @@ void ImmixSpace__dtor(ImmixSpace* self);
 
 void* ImmixSpace__alloc_slow(ImmixSpace* self, size_t size);
 
-/* `size` is a multiple of 8, at most PK_IMMIX_MAX_OBJECT. Never fails. */
+/* `size` is a multiple of 8, at most TINYPY_IMMIX_MAX_OBJECT. Never fails. */
 static inline void* ImmixSpace__alloc(ImmixSpace* self, size_t size) {
     char* cursor = self->small.cursor;
     if((size_t)(self->small.limit - cursor) >= size) {

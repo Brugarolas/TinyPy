@@ -32,9 +32,9 @@ int main(void) {
         assert(a.data == b.data && a.size == b.size);
         assert(a.size == (int)strlen(strings[i]));
         assert(memcmp(a.data, strings[i], (size_t)a.size) == 0);
-        assert(pk_tostr(value) == (pk_tostr)(value));
+        assert(tinypy_tostr(value) == (tinypy_tostr)(value));
     }
-    const int slots[] = {0, 3, PK_OBJ_DICT_SLOTS, PK_OBJ_SHAPED_SLOTS};
+    const int slots[] = {0, 3, TINYPY_OBJ_DICT_SLOTS, TINYPY_OBJ_SHAPED_SLOTS};
     for(size_t i = 0; i < sizeof(slots) / sizeof(*slots); i++) {
         void* data = py_newobject(value, tp_object, slots[i], sizeof(uint64_t));
         assert(data == py_touserdata(value));

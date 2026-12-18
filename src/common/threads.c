@@ -2,9 +2,9 @@
 #include "tinypy/common/utils.h"
 #include <stdarg.h>
 
-#if PK_ENABLE_THREADS
+#if TINYPY_ENABLE_THREADS
 
-#if PK_USE_PTHREADS
+#if TINYPY_USE_PTHREADS
 
 bool c11_thrd__create(c11_thrd_t* thrd, c11_thrd_func_t func, void* arg) {
     int res = pthread_create(thrd, NULL, func, arg);
@@ -226,4 +226,4 @@ void c11_thrdpool__join(c11_thrdpool *pool) {
 #undef c11_thrdpool_debug_log
 #endif
 
-#endif  // PK_ENABLE_THREADS
+#endif  // TINYPY_ENABLE_THREADS

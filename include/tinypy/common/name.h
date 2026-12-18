@@ -7,8 +7,8 @@
 extern "C" {
 #endif
 
-void pk_names_initialize();
-void pk_names_finalize();
+void tinypy_names_initialize();
+void tinypy_names_finalize();
 
 #define MAGIC_METHOD(x) extern py_Name x;
 #include "tinypy/xmacros/magics.h"
@@ -28,11 +28,11 @@ const char* py_name2str(py_Name index);
  * implementation are not required to expose internal storage: the fallback
  * below hashes the stable interned-name pointer cheaply.
  */
-#if PK_ENABLE_CUSTOM_SNAME == 0
-uint64_t pk_name_hash(py_Name index);
+#if TINYPY_ENABLE_CUSTOM_SNAME == 0
+uint64_t tinypy_name_hash(py_Name index);
 #else
-static inline uint64_t pk_name_hash(py_Name index) {
-    return pk_hash_uint64((uint64_t)(uintptr_t)index);
+static inline uint64_t tinypy_name_hash(py_Name index) {
+    return tinypy_hash_uint64((uint64_t)(uintptr_t)index);
 }
 #endif
 

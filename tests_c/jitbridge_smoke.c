@@ -87,7 +87,7 @@ int main(void) {
     runtime.loop_index = REG_PROFILE_NONE;
     c11_vector__push(RegRuntimeSite, &code.runtime_sites, runtime);
 
-    code.function_hotness = PK_JIT_FUNCTION_THRESHOLD;
+    code.function_hotness = TINYPY_JIT_FUNCTION_THRESHOLD;
     assert(RegJit__request_function(&vm, &decl, &code));
     assert(code.function_jit_state == REG_JIT_COMPILED);
 
@@ -99,7 +99,7 @@ int main(void) {
 
     RegLoopProfile* loop = RegProfile__loop_backedge(&code, 0, 0, 7);
     assert(loop != NULL);
-    loop->hotness = PK_JIT_LOOP_THRESHOLD;
+    loop->hotness = TINYPY_JIT_LOOP_THRESHOLD;
     assert(RegJit__request_loop(&vm, &decl, &code, loop));
     assert(loop->state == REG_JIT_COMPILED);
     assert(RegJit__enter_loop(&vm, &frame, &code, 0, &exit));

@@ -3,11 +3,11 @@
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/regvm.h"
 
-PK_INLINE py_Ref py_getreg(int i) { return pk_current_vm->reg + i; }
+TINYPY_INLINE py_Ref py_getreg(int i) { return tinypy_current_vm->reg + i; }
 
-PK_INLINE void py_setreg(int i, py_Ref val) { pk_current_vm->reg[i] = *val; }
+TINYPY_INLINE void py_setreg(int i, py_Ref val) { tinypy_current_vm->reg[i] = *val; }
 
-PK_INLINE py_Ref(py_retval)() { return &pk_current_vm->last_retval; }
+TINYPY_INLINE py_Ref(py_retval)() { return &tinypy_current_vm->last_retval; }
 
 /*
  * Instance namespaces come in two representations: a NameDict (types, modules
@@ -15,10 +15,10 @@ PK_INLINE py_Ref(py_retval)() { return &pk_current_vm->last_retval; }
  * classes, see shape.h). Every accessor below handles both.
  */
 
-PK_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
+TINYPY_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) return ShapeStorage__try_get(ShapeObject__storage(obj), name);
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) return ShapeStorage__try_get(ShapeObject__storage(obj), name);
     return NameDict__try_get(PyObject__dict(obj), name);
 }
 
@@ -27,37 +27,37 @@ PK_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline, cold))
 #endif
-static void pk_type_namespace_changed(py_Ref type) {
-    VM* vm = pk_current_vm;
+static void tinypy_type_namespace_changed(py_Ref type) {
+    VM* vm = tinypy_current_vm;
     vm->type_version++;
     if(vm->reg_versioned_ready) RegVM__refresh_versioned(vm, py_totype(type));
     if(vm->hir_classes) RegVM__class_changed(vm, py_totype(type));
 }
 
-PK_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
+TINYPY_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
-        ShapeStorage__set(pk_type_shape_arena(obj->type), ShapeObject__storage_ref(obj), name, val);
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
+        ShapeStorage__set(tinypy_type_shape_arena(obj->type), ShapeObject__storage_ref(obj), name, val);
         return;
     }
     NameDict__set(PyObject__dict(obj), name, val);
-    if(self->type == tp_type) pk_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self);
 }
 
 bool py_deldict(py_Ref self, py_Name name) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) return ShapeStorage__del(ShapeObject__storage(obj), name);
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) return ShapeStorage__del(ShapeObject__storage(obj), name);
     const bool found = NameDict__del(PyObject__dict(obj), name);
-    if(self->type == tp_type) pk_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self);
     return found;
 }
 
 py_ItemRef py_emplacedict(py_Ref self, py_Name name) {
     py_setdict(self, name, py_NIL());
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
         /* try_get hides nil slots, so address the freshly created slot directly. */
         ShapeStorage* storage = ShapeObject__storage(obj);
         int slot = Shape__lookup(ShapeStorage__shape(storage), name);
@@ -69,7 +69,7 @@ py_ItemRef py_emplacedict(py_Ref self, py_Name name) {
 bool py_applydict(py_Ref self, bool (*f)(py_Name, py_Ref, void*), void* ctx) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) return ShapeStorage__apply(ShapeObject__storage(obj), f, ctx);
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) return ShapeStorage__apply(ShapeObject__storage(obj), f, ctx);
     NameDict* dict = PyObject__dict(obj);
     for(int i = 0; i < dict->capacity; i++) {
         NameDict_KV* kv = &dict->items[i];
@@ -83,13 +83,13 @@ bool py_applydict(py_Ref self, bool (*f)(py_Name, py_Ref, void*), void* ctx) {
 void py_cleardict(py_Ref self) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
         ShapeStorage__clear(ShapeObject__storage(obj));
         return;
     }
     NameDict* dict = PyObject__dict(obj);
     NameDict__clear(dict);
-    if(self->type == tp_type) pk_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self);
 }
 
 py_Ref py_getslot(py_Ref self, int i) {
@@ -105,8 +105,8 @@ void py_setslot(py_Ref self, int i, py_Ref val) {
     PyObject__slots(self->_obj)[i] = *val;
 }
 
-py_Ref py_getbuiltin(py_Name name) { return py_getdict(pk_current_vm->builtins, name); }
+py_Ref py_getbuiltin(py_Name name) { return py_getdict(tinypy_current_vm->builtins, name); }
 
-py_Ref py_getglobal(py_Name name) { return py_getdict(pk_current_vm->main, name); }
+py_Ref py_getglobal(py_Name name) { return py_getdict(tinypy_current_vm->main, name); }
 
-void py_setglobal(py_Name name, py_Ref val) { py_setdict(pk_current_vm->main, name, val); }
+void py_setglobal(py_Name name, py_Ref val) { py_setdict(tinypy_current_vm->main, name, val); }

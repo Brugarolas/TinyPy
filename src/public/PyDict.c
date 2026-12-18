@@ -30,7 +30,7 @@ static const uint16_t Dict__empty_indices[Dict__INITIAL_CAPACITY] = {
 #define Dict__LARGE_CAPACITY (UINT32_C(1) << 18)
 #define Dict__MAX_RESERVE_CAPACITY (UINT32_C(1) << 21)
 
-static PK_INLINE unsigned Dict__log2(uint32_t pow2) {
+static TINYPY_INLINE unsigned Dict__log2(uint32_t pow2) {
 #if defined(__GNUC__) || defined(__clang__)
     return (unsigned)__builtin_ctz(pow2);
 #else
@@ -40,7 +40,7 @@ static PK_INLINE unsigned Dict__log2(uint32_t pow2) {
 #endif
 }
 
-static PK_INLINE uint32_t Dict__slot(uint64_t hash, uint32_t mask) {
+static TINYPY_INLINE uint32_t Dict__slot(uint64_t hash, uint32_t mask) {
     hash ^= hash >> 32;
     hash ^= hash >> Dict__log2(mask + 1);
     return (uint32_t)hash & mask;
@@ -115,7 +115,7 @@ static void Dict__set_index(Dict* self, uint32_t index, uint32_t value) {
 
 /* Two strings are equal (pointer and length: no c11_sv aggregates, whose
  * by-value passing stalls store forwarding in hot probes). */
-static PK_INLINE bool Dict__str_equal(const c11_string* entry, const char* data, int size) {
+static TINYPY_INLINE bool Dict__str_equal(const c11_string* entry, const char* data, int size) {
     return entry->size == size && memcmp(entry->data, data, (size_t)size) == 0;
 }
 // Dict__probe won't raise exception for string keys
@@ -126,7 +126,7 @@ static bool Dict__probe(Dict* self,
                         DictEntry** p_entry,
                         bool primitive_only) {
     const bool key_str = py_isstr(key);
-    const c11_string* key_text = key_str ? pk_tostr(key) : NULL;
+    const c11_string* key_text = key_str ? tinypy_tostr(key) : NULL;
     if(key->type == tp_int) {
         // fast path: `int.__hash__` is the identity, so skip the generic dispatch
         *p_hash = (uint64_t)key->_i64;
@@ -160,7 +160,7 @@ static bool Dict__probe(Dict* self,
                     return true;
                 }
             } else if(key_str && py_isstr(&entry->key)) {
-                if(Dict__str_equal(pk_tostr(&entry->key), key_text->data, key_text->size)) {
+                if(Dict__str_equal(tinypy_tostr(&entry->key), key_text->data, key_text->size)) {
                     *p_idx = idx;
                     *p_entry = entry;
                     return true;
@@ -192,13 +192,13 @@ static bool Dict__try_get(Dict* self, py_TValue* key, DictEntry** out) {
 }
 
 
-bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
+bool tinypy_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
     uint64_t hash;
     const char* data = NULL;
     int size = 0;
     if(key->type == tp_int) hash = (uint64_t)key->_i64;
     else if(key->type == tp_str) {
-        const c11_string* str = pk_tostr(key);
+        const c11_string* str = tinypy_tostr(key);
         data = str->data;
         size = str->size;
         hash = c11__hash_bytes(data, size);
@@ -217,7 +217,7 @@ bool pk_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
          * Do not call __eq__ here: the ordinary lookup owns all Python effects. */
         if(entry->key.type != key->type) return false;
         const bool equal = key->type == tp_int ? entry->key._i64 == key->_i64
-                                               : Dict__str_equal(pk_tostr(&entry->key), data, size);
+                                               : Dict__str_equal(tinypy_tostr(&entry->key), data, size);
         if(equal) { *out = entry; return true; }
     }
 }
@@ -359,7 +359,7 @@ static int Dict__pop(Dict* self, py_Ref key) {
     return 1;
 }
 
-bool pk_dict_setitem_primitive(py_Ref object, py_Ref key, py_Ref value) {
+bool tinypy_dict_setitem_primitive(py_Ref object, py_Ref key, py_Ref value) {
     Dict* self = py_touserdata(object);
     uint64_t hash;
     uint32_t idx;
@@ -369,7 +369,7 @@ bool pk_dict_setitem_primitive(py_Ref object, py_Ref key, py_Ref value) {
     return true;
 }
 
-bool pk_dict_delitem_primitive(py_Ref object, py_Ref key) {
+bool tinypy_dict_delitem_primitive(py_Ref object, py_Ref key) {
     Dict* self = py_touserdata(object);
     uint64_t hash;
     uint32_t idx;
@@ -411,7 +411,7 @@ static bool dict__new__(int argc, py_Ref argv) {
     return true;
 }
 
-void pk_dict_reserve(py_Ref object, int count) {
+void tinypy_dict_reserve(py_Ref object, int count) {
     Dict* self = py_touserdata(object);
     if(count <= 0 || self->length != 0 || self->entries.length != 0) return;
     c11_vector__reserve(&self->entries, count); /* at least four, as every vector */
@@ -437,7 +437,7 @@ static bool dict__init__(int argc, py_Ref argv) {
     }
     assert(argc == 2);
     py_TValue* p;
-    int length = pk_arrayview(py_arg(1), &p);
+    int length = tinypy_arrayview(py_arg(1), &p);
     if(length == -1) { return TypeError("dict.__init__() expects a list or tuple"); }
 
     Dict* self = py_touserdata(argv);
@@ -454,7 +454,7 @@ static bool dict__init__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_dict__getitem__(int argc, py_Ref argv) {
+bool tinypy_dict__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     DictEntry* entry;
@@ -469,7 +469,7 @@ bool pk_dict__getitem__(int argc, py_Ref argv) {
     return KeyError(py_arg(1));
 }
 
-bool pk_dict__setitem__(int argc, py_Ref argv) {
+bool tinypy_dict__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     Dict* self = py_touserdata(argv);
     bool ok = Dict__set(argv->_obj, self, py_arg(1), py_arg(2));
@@ -477,7 +477,7 @@ bool pk_dict__setitem__(int argc, py_Ref argv) {
     return ok;
 }
 
-bool pk_dict__delitem__(int argc, py_Ref argv) {
+bool tinypy_dict__delitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     int res = Dict__pop(self, py_arg(1));
@@ -489,7 +489,7 @@ bool pk_dict__delitem__(int argc, py_Ref argv) {
     return false;
 }
 
-bool pk_dict__contains__(int argc, py_Ref argv) {
+bool tinypy_dict__contains__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(argv);
     DictEntry* entry;
@@ -687,15 +687,15 @@ static bool dict_items(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_dict__register() {
-    py_Type type = pk_newtype("dict", tp_object, NULL, (void (*)(void*))Dict__dtor, false, false);
+py_Type tinypy_dict__register() {
+    py_Type type = tinypy_newtype("dict", tp_object, NULL, (void (*)(void*))Dict__dtor, false, false);
 
     py_bindmagic(type, __new__, dict__new__);
     py_bindmagic(type, __init__, dict__init__);
-    py_bindmagic(type, __getitem__, pk_dict__getitem__);
-    py_bindmagic(type, __setitem__, pk_dict__setitem__);
-    py_bindmagic(type, __delitem__, pk_dict__delitem__);
-    py_bindmagic(type, __contains__, pk_dict__contains__);
+    py_bindmagic(type, __getitem__, tinypy_dict__getitem__);
+    py_bindmagic(type, __setitem__, tinypy_dict__setitem__);
+    py_bindmagic(type, __delitem__, tinypy_dict__delitem__);
+    py_bindmagic(type, __contains__, tinypy_dict__contains__);
     py_bindmagic(type, __len__, dict__len__);
     py_bindmagic(type, __repr__, dict__repr__);
     py_bindmagic(type, __eq__, dict__eq__);
@@ -717,7 +717,7 @@ py_Type pk_dict__register() {
 }
 
 //////////////////////////
-PK_DEFINE_NEXT_WRAPPER(dict_items)
+TINYPY_DEFINE_NEXT_WRAPPER(dict_items)
 
 int dict_items__iternext(py_Ref self) {
     DictIterator* iter = py_touserdata(self);
@@ -769,9 +769,9 @@ bool dict_items__len__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_dict_items__register() {
-    py_Type type = pk_newtype("dict_iterator", tp_object, NULL, NULL, false, true);
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+py_Type tinypy_dict_items__register() {
+    py_Type type = tinypy_newtype("dict_iterator", tp_object, NULL, NULL, false, true);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, dict_items__next__);
     py_bindmagic(type, __len__, dict_items__len__);
     return type;

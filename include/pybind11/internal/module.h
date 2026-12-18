@@ -57,7 +57,7 @@ using module = module_;
 
 #define PYBIND11_MODULE(name, variable)                                                            \
     static void _pkbind_register_##name(::pkbind::module_& variable);                              \
-    extern "C" PK_EXPORT bool py_module_initialize() {                                             \
+    extern "C" TINYPY_EXPORT bool py_module_initialize() {                                             \
         auto m = ::pkbind::module_::create(#name);                                                 \
         _pkbind_register_##name(m);                                                                \
         py_assign(py_retval(), m.ptr());                                                           \

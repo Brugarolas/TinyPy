@@ -281,7 +281,7 @@ bool PyHirControl__build(PyHirControl* out, FrontendArena* arena, const PyHirSsa
     if(!arena || !s || !s->cfg || !s->ops) return false;
     const PyHirCfg* cfg=s->cfg;
     size_t n=(size_t)cfg->source->source_words.length, nb=(size_t)cfg->block_count;
-    if(!n || n>PK_HIR_DIRECT_MAX_OPS || !nb || nb>n+1 || cfg->source->nlocals<0 || cfg->source->nlocals>UINT16_MAX) return false;
+    if(!n || n>TINYPY_HIR_DIRECT_MAX_OPS || !nb || nb>n+1 || cfg->source->nlocals<0 || cfg->source->nlocals>UINT16_MAX) return false;
     PyHirControl c={0};
     c.ops=FrontendArena__calloc(arena,n,sizeof(*c.ops));
     c.entry=FrontendArena__alloc(arena,nb*sizeof(*c.entry));
@@ -312,7 +312,7 @@ bool PyHirControl__build(PyHirControl* out, FrontendArena* arena, const PyHirSsa
         c.resume_operand_count+=saved;
     }
     c.resume_operands=FrontendArena__alloc(arena,((size_t)c.resume_operand_count+1u)*sizeof(*c.resume_operands));
-    if(!c.resume_operands || !snapshot_replay(&c,s,false) || (PK_HIR_VERIFY && !PyHirControl__verify(&c,s))) return false;
+    if(!c.resume_operands || !snapshot_replay(&c,s,false) || (TINYPY_HIR_VERIFY && !PyHirControl__verify(&c,s))) return false;
     *out=c;
     return true;
 }

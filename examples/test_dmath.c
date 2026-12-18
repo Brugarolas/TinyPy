@@ -89,7 +89,7 @@ const static uint64_t sign_bit = UINT64_C(0x8000000000000000);
 static int failures;
 
 static void evaluate(const Function* f, uint64_t a, uint64_t b, uint64_t out[2]) {
-    double x = pk_dmath_from_bits(a), y = pk_dmath_from_bits(b), z = 0, aux = 0;
+    double x = tinypy_dmath_from_bits(a), y = tinypy_dmath_from_bits(b), z = 0, aux = 0;
     out[1] = 0;
     switch(f->op) {
         case T_isfinite: out[0] = dmath_isfinite(x); return;
@@ -124,8 +124,8 @@ static void evaluate(const Function* f, uint64_t a, uint64_t b, uint64_t out[2])
         case T_atan: z = dmath_atan(x); break;
         case T_atan2: z = dmath_atan2(x, y); break;
     }
-    out[0] = pk_dmath_bits(z);
-    out[1] = pk_dmath_bits(aux);
+    out[0] = tinypy_dmath_bits(z);
+    out[1] = tinypy_dmath_bits(aux);
 }
 
 static void mismatch(const Function* f,
@@ -294,10 +294,10 @@ static void invariants(const Function* f, uint64_t a, uint64_t b, const uint64_t
             mismatch(f, "sweep", "commutativity", a, b, out[0], reverse[0]);
     }
     if(f->op == T_sincos) {
-        expected = pk_dmath_bits(dmath_sin(pk_dmath_from_bits(a)));
+        expected = tinypy_dmath_bits(dmath_sin(tinypy_dmath_from_bits(a)));
         if(!accurate(out[0], expected, 0))
             mismatch(f, "sweep", "separate sine", a, b, out[0], expected);
-        expected = pk_dmath_bits(dmath_cos(pk_dmath_from_bits(a)));
+        expected = tinypy_dmath_bits(dmath_cos(tinypy_dmath_from_bits(a)));
         if(!accurate(out[1], expected, 0))
             mismatch(f, "sweep", "separate cosine", a, b, out[1], expected);
     }
@@ -306,8 +306,8 @@ static void invariants(const Function* f, uint64_t a, uint64_t b, const uint64_t
             mismatch(f, "sweep", "remainder range/sign", a, b, out[0], a & sign_bit);
     }
     if(f->op == T_modf && ax < infinity_bits) {
-        double fraction = pk_dmath_from_bits(out[0]), integral = pk_dmath_from_bits(out[1]);
-        expected = pk_dmath_bits(fraction + integral);
+        double fraction = tinypy_dmath_from_bits(out[0]), integral = tinypy_dmath_from_bits(out[1]);
+        expected = tinypy_dmath_bits(fraction + integral);
         if(expected != a) mismatch(f, "sweep", "recomposition", a, b, expected, a);
         if((out[0] & magnitude_mask) >= UINT64_C(0x3ff0000000000000) || ((out[0] ^ a) & sign_bit) ||
            ((out[1] ^ a) & sign_bit))
@@ -336,11 +336,11 @@ static uint64_t sweep(const Function* f) {
             if(f->op == T_exp10) bounded *= 0.25;
             if(f->op == T_pow) {
                 a = UINT64_C(0x3ff0000000000000) + (a & 4095);
-                b = pk_dmath_bits(bounded * 0x1p40);
+                b = tinypy_dmath_bits(bounded * 0x1p40);
             } else
-                a = pk_dmath_bits(bounded);
+                a = tinypy_dmath_bits(bounded);
         } else if(f->op == T_asin || f->op == T_acos) {
-            a = pk_dmath_bits((double)(a >> 11) * 0x1p-52 - 1.0);
+            a = tinypy_dmath_bits((double)(a >> 11) * 0x1p-52 - 1.0);
         } else if(f->op >= T_log && f->op <= T_log_base) {
             a &= magnitude_mask;
             b &= magnitude_mask;
@@ -411,10 +411,10 @@ int main(int argc, char** argv) {
         fputs("dmath requires nearest-even\n", stderr);
         return 1;
     }
-    volatile double tiny = pk_dmath_from_bits(3);
-    volatile double normal = pk_dmath_from_bits(UINT64_C(0x0010000000000000));
-    if(pk_dmath_bits(tiny + tiny) != 6 ||
-       pk_dmath_bits(normal * 0.25) != UINT64_C(0x0004000000000000)) {
+    volatile double tiny = tinypy_dmath_from_bits(3);
+    volatile double normal = tinypy_dmath_from_bits(UINT64_C(0x0010000000000000));
+    if(tinypy_dmath_bits(tiny + tiny) != 6 ||
+       tinypy_dmath_bits(normal * 0.25) != UINT64_C(0x0004000000000000)) {
         fputs("dmath requires gradual underflow (FTZ/DAZ disabled)\n", stderr);
         return 1;
     }

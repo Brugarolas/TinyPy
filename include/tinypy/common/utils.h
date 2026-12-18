@@ -5,13 +5,13 @@
 #include <assert.h>
 #include "tinypy/tinypy.h"
 
-#define PK_REGION(name) 1
+#define TINYPY_REGION(name) 1
 
-#define PK_SLICE_LOOP(i, start, stop, step)                                                        \
+#define TINYPY_SLICE_LOOP(i, start, stop, step)                                                        \
     for(int i = start; step > 0 ? i < stop : i > stop; i += step)
 
 // global constants
-#define PK_HEX_TABLE "0123456789abcdef"
+#define TINYPY_HEX_TABLE "0123456789abcdef"
 
 #ifdef _MSC_VER
 #define c11__unreachable() __assume(0)
@@ -40,8 +40,8 @@ typedef struct RefCounted {
     void (*dtor)(void*);
 } RefCounted;
 
-#define PK_INCREF(obj) (obj)->rc.count++
-#define PK_DECREF(obj)                                                                             \
+#define TINYPY_INCREF(obj) (obj)->rc.count++
+#define TINYPY_DECREF(obj)                                                                             \
     do {                                                                                           \
         if(--(obj)->rc.count == 0) {                                                               \
             (obj)->rc.dtor(obj);                                                                   \

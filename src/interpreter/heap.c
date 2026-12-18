@@ -39,8 +39,8 @@ static int decode_size_8b(uint8_t byte) {
  * Return the lazily created shape arena owned by the given Python type.
  * VM__dtor() releases these arenas after all heap objects are destroyed.
  */
-ShapeArena* pk_type_shape_arena(py_Type type) {
-    py_TypeInfo* typeinfo = pk_typeinfo(type);
+ShapeArena* tinypy_type_shape_arena(py_Type type) {
+    py_TypeInfo* typeinfo = tinypy_typeinfo(type);
     ShapeArena* arena = typeinfo->shape_arena;
     if(arena == NULL) {
         arena = ShapeArena__new();
@@ -69,7 +69,7 @@ static int gc_young_copy_mode = 1;
  * lists would grow without bound between collections.
  */
 static void gc_external_growth(size_t bytes) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(vm == NULL || vm->heap.gc_collecting) return;
     vm->heap.gc_counter += bytes;
 }
@@ -211,14 +211,14 @@ static void ManagedHeap__fire_debug_callback_stop(ManagedHeap* self,
     int64_t swpet_ms = (out_info->swpet_end_ns - out_info->mark_end_ns) / NANOS_PER_MS;
 
     c11_sbuf__write_cstr(&buf, DIVIDER);
-    pk_sprintf(&buf, "start:        %f\n", out_info->start_ns / 1e9);
-    pk_sprintf(&buf, "mark_ms:      %i\n", (py_i64)mark_ms);
-    pk_sprintf(&buf, "swpet_ms:     %i\n", (py_i64)swpet_ms);
-    pk_sprintf(&buf, "total_ms:     %i\n", (py_i64)(mark_ms + swpet_ms));
+    tinypy_sprintf(&buf, "start:        %f\n", out_info->start_ns / 1e9);
+    tinypy_sprintf(&buf, "mark_ms:      %i\n", (py_i64)mark_ms);
+    tinypy_sprintf(&buf, "swpet_ms:     %i\n", (py_i64)swpet_ms);
+    tinypy_sprintf(&buf, "total_ms:     %i\n", (py_i64)(mark_ms + swpet_ms));
     c11_sbuf__write_cstr(&buf, DIVIDER);
-    pk_sprintf(&buf, "types_length: %d\n", out_info->types_length);
-    pk_sprintf(&buf, "small_freed:  %d\n", out_info->small_freed);
-    pk_sprintf(&buf, "large_freed:  %d\n", out_info->large_freed);
+    tinypy_sprintf(&buf, "types_length: %d\n", out_info->types_length);
+    tinypy_sprintf(&buf, "small_freed:  %d\n", out_info->small_freed);
+    tinypy_sprintf(&buf, "large_freed:  %d\n", out_info->large_freed);
     c11_sbuf__write_cstr(&buf, DIVIDER);
 
     if(out_info->small_freed != 0 || out_info->large_freed != 0) {
@@ -240,12 +240,12 @@ static void ManagedHeap__fire_debug_callback_stop(ManagedHeap* self,
         c11_sbuf__write_cstr(&buf, DIVIDER);
     }
 
-    pk_sprintf(&buf, "auto_thres.before:        %d\n", out_info->auto_thres.before);
-    pk_sprintf(&buf, "auto_thres.after:         %d\n", out_info->auto_thres.after);
-    pk_sprintf(&buf, "auto_thres.upper:         %d\n", out_info->auto_thres.upper);
-    pk_sprintf(&buf, "auto_thres.lower:         %d\n", out_info->auto_thres.lower);
-    pk_sprintf(&buf, "auto_thres.avg_freed:     %d\n", out_info->auto_thres.avg_freed);
-    pk_sprintf(&buf, "auto_thres.free_ratio:    %f\n", out_info->auto_thres.free_ratio);
+    tinypy_sprintf(&buf, "auto_thres.before:        %d\n", out_info->auto_thres.before);
+    tinypy_sprintf(&buf, "auto_thres.after:         %d\n", out_info->auto_thres.after);
+    tinypy_sprintf(&buf, "auto_thres.upper:         %d\n", out_info->auto_thres.upper);
+    tinypy_sprintf(&buf, "auto_thres.lower:         %d\n", out_info->auto_thres.lower);
+    tinypy_sprintf(&buf, "auto_thres.avg_freed:     %d\n", out_info->auto_thres.avg_freed);
+    tinypy_sprintf(&buf, "auto_thres.free_ratio:    %f\n", out_info->auto_thres.free_ratio);
     c11_sbuf__write_cstr(&buf, DIVIDER);
 
     py_push(&self->debug_callback);
@@ -260,8 +260,8 @@ static void ManagedHeap__fire_debug_callback_stop(ManagedHeap* self,
     }
 }
 
-#ifndef PK_GC_MAX_PACED_THRESHOLD
-#define PK_GC_MAX_PACED_THRESHOLD (256 << 20) /* bytes */
+#ifndef TINYPY_GC_MAX_PACED_THRESHOLD
+#define TINYPY_GC_MAX_PACED_THRESHOLD (256 << 20) /* bytes */
 #endif
 
 /* TINYPY_GC_STATS=1: time spent marking/sweeping, reported at VM shutdown. */
@@ -362,9 +362,9 @@ static int sweep_large_objects(ManagedHeap* self, int* out_types) {
 /* ------------------------------------------------------------------------- */
 /* Remembered set                                                             */
 
-void pk__gc_remember(PyObject* obj) {
-    ManagedHeap* heap = &pk_current_vm->heap;
-    obj->gc_marked &= (uint8_t)~PK_GC_UNLOGGED;
+void tinypy__gc_remember(PyObject* obj) {
+    ManagedHeap* heap = &tinypy_current_vm->heap;
+    obj->gc_marked &= (uint8_t)~TINYPY_GC_UNLOGGED;
     if(heap->rs_cursor == heap->rs_limit) {
         const size_t length = (size_t)(heap->rs_limit - heap->rs_data);
         PyObject** data = py_realloc(heap->rs_data, length * 2 * sizeof(PyObject*));
@@ -423,7 +423,7 @@ static bool gc_visited_insert(GcVisited* set, uintptr_t p) {
 /* ------------------------------------------------------------------------- */
 /* Evacuation                                                                 */
 
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
 #include "tinypy/common/threads.h"
 
 /* A GC worker thread's marker and copy allocators. */
@@ -438,11 +438,11 @@ typedef struct GcWorker {
 #endif
 
 static bool gc_evacuable_bits(const PyObject* obj, py_Type type, uint8_t bits) {
-    if(bits & (PK_GC_PINNED | PK_GC_LARGE | PK_GC_RESCAN)) return false;
-    const c11_vector* types = &pk_current_vm->types;
+    if(bits & (TINYPY_GC_PINNED | TINYPY_GC_LARGE | TINYPY_GC_RESCAN)) return false;
+    const c11_vector* types = &tinypy_current_vm->types;
     if(type >= types->length || !c11__at(TypePointer, types, type)->gc_movable) return false;
     /* Young: allocated since the last collection (mark state 0). */
-    const bool young = (bits & PK_GC_MARK_MASK) == 0;
+    const bool young = (bits & TINYPY_GC_MARK_MASK) == 0;
     return ImmixSpace__can_evacuate(obj, (size_t)obj->size_8b << 3, young);
 }
 
@@ -450,10 +450,10 @@ static bool gc_evacuable(const PyObject* obj) { return gc_evacuable_bits(obj, ob
 
 /* A copy of `obj` (of type `type`, header bits `bits`) outside the candidates. */
 static PyObject* gc_copy(PyObject* obj, py_Type type, uint8_t bits, PkGcMarker* marker) {
-    ImmixSpace* immix = &pk_current_vm->heap.immix;
+    ImmixSpace* immix = &tinypy_current_vm->heap.immix;
     ImmixAllocator* evac = &immix->evac;
     ImmixAllocator* medium = &immix->evac_medium;
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
     if(marker->worker != NULL) {
         GcWorker* worker = marker->worker;
         evac = &worker->evac;
@@ -464,13 +464,13 @@ static PyObject* gc_copy(PyObject* obj, py_Type type, uint8_t bits, PkGcMarker* 
     PyObject* copy = ImmixSpace__alloc_evac(immix, evac, medium, size);
     memcpy(copy, obj, size);
     copy->type = type;
-    if(copy->slots == PK_OBJ_SHAPED_SLOTS) {
+    if(copy->slots == TINYPY_OBJ_SHAPED_SLOTS) {
         /* An inline shape storage lives inside the object: follow it. */
         ShapeStorage* storage = *(ShapeStorage**)obj->flex;
         if((char*)storage == obj->flex + sizeof(void*))
             *(ShapeStorage**)copy->flex = (ShapeStorage*)(copy->flex + sizeof(void*));
     }
-    if((bits & PK_GC_MARK_MASK) == 0) marker->young_copied++;
+    if((bits & TINYPY_GC_MARK_MASK) == 0) marker->young_copied++;
     marker->evacuated++;
     marker->evacuated_bytes += size;
     return copy;
@@ -479,24 +479,24 @@ static PyObject* gc_copy(PyObject* obj, py_Type type, uint8_t bits, PkGcMarker* 
 /* Copy `obj` out of its candidate block and leave a forwarding address. */
 static PyObject* gc_evacuate(PyObject* obj, PkGcMarker* marker) {
     PyObject* copy = gc_copy(obj, obj->type, obj->gc_marked, marker);
-    obj->type = PK_GC_FORWARDED_TYPE;
+    obj->type = TINYPY_GC_FORWARDED_TYPE;
     *(PyObject**)obj->flex = copy;
     return copy;
 }
 
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
 /*
  * Parallel evacuation. Marking stays plain stores (two markers may both mark
  * and trace an object: idempotent), but only one may move it. The first four
  * bytes of the header (type, size, mark bits) are claimed as one word: the
- * mover swaps the type for PK_GC_BUSY_TYPE, copies, writes the forwarding
+ * mover swaps the type for TINYPY_GC_BUSY_TYPE, copies, writes the forwarding
  * address and only then publishes type 0 (forwarded); a marker that finds an
  * object busy waits for its forwarding address. Whether an object may move
  * depends only on state that is fixed during marking, so every marker treats
  * a given object the same way.
  */
 typedef uint32_t __attribute__((may_alias)) gc_header_word;
-#define PK_GC_BUSY_TYPE ((py_Type)-1)
+#define TINYPY_GC_BUSY_TYPE ((py_Type)-1)
 #define GC_WORD_TYPE(w) ((py_Type)(int16_t)(uint16_t)((w) & 0xffffu))
 #define GC_WORD_BITS(w) ((uint8_t)((w) >> 24))
 _Static_assert(offsetof(PyObject, type) == 0 && offsetof(PyObject, size_8b) == 2 &&
@@ -512,14 +512,14 @@ static inline void gc_cpu_relax(void) {
 /* PyObject__gc_mark_lines, for lines other markers may write at once (the
  * same epoch: only the store itself must not tear). */
 static size_t gc_mark_lines_shared(const PyObject* obj, uint8_t bits, uint8_t epoch) {
-    if(bits & PK_GC_LARGE) return 0;
+    if(bits & TINYPY_GC_LARGE) return 0;
     const uintptr_t addr = (uintptr_t)obj;
-    const uintptr_t block = addr & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1);
+    const uintptr_t block = addr & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1);
     uint8_t* lines = (uint8_t*)block;
     const uintptr_t offset = addr - block;
     const uintptr_t size = (uintptr_t)obj->size_8b << 3;
-    uintptr_t line = offset >> PK_IMMIX_LINE_BITS;
-    const uintptr_t last = (offset + size - 1) >> PK_IMMIX_LINE_BITS;
+    uintptr_t line = offset >> TINYPY_IMMIX_LINE_BITS;
+    const uintptr_t last = (offset + size - 1) >> TINYPY_IMMIX_LINE_BITS;
     /* Neighbours share the table's cache line: write only when it changes. */
     do {
         if(__atomic_load_n(&lines[line], __ATOMIC_RELAXED) != epoch)
@@ -535,30 +535,30 @@ static void gc_parallel_mark_value(py_Ref val, PkGcMarker* marker) {
     uint8_t bits;
     for(;;) {
         const py_Type type = GC_WORD_TYPE(w);
-        if(type == PK_GC_FORWARDED_TYPE) {
+        if(type == TINYPY_GC_FORWARDED_TYPE) {
             val->_obj = PyObject__forwardee(obj); /* marked and queued by its mover */
             return;
         }
-        if(type == PK_GC_BUSY_TYPE) {
+        if(type == TINYPY_GC_BUSY_TYPE) {
             gc_cpu_relax();
             w = __atomic_load_n(word, __ATOMIC_ACQUIRE);
             continue;
         }
         bits = GC_WORD_BITS(w);
-        if((bits & PK_GC_MARK_MASK) == marker->mark_state) return;
-        const uint8_t unlogged = (bits & PK_GC_RESCAN) ? 0 : PK_GC_UNLOGGED;
-        const uint8_t marked = (uint8_t)((bits & ~PK_GC_MARK_MASK) | marker->mark_state | unlogged);
+        if((bits & TINYPY_GC_MARK_MASK) == marker->mark_state) return;
+        const uint8_t unlogged = (bits & TINYPY_GC_RESCAN) ? 0 : TINYPY_GC_UNLOGGED;
+        const uint8_t marked = (uint8_t)((bits & ~TINYPY_GC_MARK_MASK) | marker->mark_state | unlogged);
         if(!gc_evacuable_bits(obj, type, bits)) {
             /* Stays: mark it as a serial pass would. */
             __atomic_store_n(&obj->gc_marked, marked, __ATOMIC_RELAXED);
             break;
         }
-        const uint32_t busy = (w & 0xffff0000u) | (uint16_t)PK_GC_BUSY_TYPE;
+        const uint32_t busy = (w & 0xffff0000u) | (uint16_t)TINYPY_GC_BUSY_TYPE;
         if(!__atomic_compare_exchange_n(word, &w, busy, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) continue;
         PyObject* copy = gc_copy(obj, type, bits, marker);
         copy->gc_marked = marked;
         *(PyObject**)obj->flex = copy;
-        __atomic_store_n(word, (busy & 0xffff0000u) | (uint16_t)PK_GC_FORWARDED_TYPE, __ATOMIC_RELEASE);
+        __atomic_store_n(word, (busy & 0xffff0000u) | (uint16_t)TINYPY_GC_FORWARDED_TYPE, __ATOMIC_RELEASE);
         val->_obj = copy;
         obj = copy;
         break;
@@ -566,29 +566,29 @@ static void gc_parallel_mark_value(py_Ref val, PkGcMarker* marker) {
     /* Marked by this marker. */
     marker->marked_bytes += gc_mark_lines_shared(obj, bits, marker->line_epoch);
     marker->marked++;
-    if(bits & PK_GC_RESCAN) c11_vector__push(PyObject*, &marker->rescan, obj);
+    if(bits & TINYPY_GC_RESCAN) c11_vector__push(PyObject*, &marker->rescan, obj);
     if(!PyObject__gc_has_children(obj)) return;
-    if(!(bits & PK_GC_UNTRACKED)) {
+    if(!(bits & TINYPY_GC_UNTRACKED)) {
         c11_vector__push(PyObject*, &marker->stack, obj);
-    } else if(marker->special & PK_GC_SPECIAL_EVACUATE) {
+    } else if(marker->special & TINYPY_GC_SPECIAL_EVACUATE) {
         c11_vector__push(PyObject*, &marker->untracked, obj);
     }
 }
 #endif
 
-void pk__gc_mark_value_special(py_Ref val, PkGcMarker* marker) {
+void tinypy__gc_mark_value_special(py_Ref val, PkGcMarker* marker) {
     PyObject* obj = val->_obj;
-#if PK_GC_PARALLEL
-    if(marker->special & PK_GC_SPECIAL_PARALLEL) {
+#if TINYPY_GC_PARALLEL
+    if(marker->special & TINYPY_GC_SPECIAL_PARALLEL) {
         gc_parallel_mark_value(val, marker);
         return;
     }
 #endif
-    if(marker->special == PK_GC_SPECIAL_FIXUP) {
+    if(marker->special == TINYPY_GC_SPECIAL_FIXUP) {
         if(PyObject__is_forwarded(obj)) val->_obj = PyObject__forwardee(obj);
         return;
     }
-    if(marker->special & PK_GC_SPECIAL_VISITS) {
+    if(marker->special & TINYPY_GC_SPECIAL_VISITS) {
         if(PyObject__is_forwarded(obj)) {
             const PyObject* parent = marker->scanning;
             fprintf(stderr,
@@ -597,12 +597,12 @@ void pk__gc_mark_value_special(py_Ref val, PkGcMarker* marker) {
                     parent ? py_tpname(parent->type) : "a root", (void*)parent);
             c11__abort("GC verification failed");
         }
-        if(pk__gc_visit_special(obj, marker) && !(obj->gc_marked & PK_GC_UNTRACKED) &&
+        if(tinypy__gc_visit_special(obj, marker) && !(obj->gc_marked & TINYPY_GC_UNTRACKED) &&
            PyObject__gc_has_children(obj))
             c11_vector__push(PyObject*, &marker->stack, obj);
         return;
     }
-    if(marker->special & PK_GC_SPECIAL_EVACUATE) {
+    if(marker->special & TINYPY_GC_SPECIAL_EVACUATE) {
         if(PyObject__is_forwarded(obj)) {
             val->_obj = PyObject__forwardee(obj); /* already marked and queued */
             return;
@@ -613,19 +613,19 @@ void pk__gc_mark_value_special(py_Ref val, PkGcMarker* marker) {
         }
     }
     if(!PyObject__gc_mark_plain(obj, marker)) return;
-    if(marker->special & PK_GC_SPECIAL_COUNT) marker->census[obj->type]++;
+    if(marker->special & TINYPY_GC_SPECIAL_COUNT) marker->census[obj->type]++;
     if(!PyObject__gc_has_children(obj)) return;
-    if(!(obj->gc_marked & PK_GC_UNTRACKED)) {
+    if(!(obj->gc_marked & TINYPY_GC_UNTRACKED)) {
         c11_vector__push(PyObject*, &marker->stack, obj);
-    } else if(marker->special & PK_GC_SPECIAL_EVACUATE) {
+    } else if(marker->special & TINYPY_GC_SPECIAL_EVACUATE) {
         /* Not traced, but its references may point to objects that move. */
         c11_vector__push(PyObject*, &marker->untracked, obj);
     }
 }
 
-bool pk__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
+bool tinypy__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
     if(!gc_visited_insert(marker->visited, (uintptr_t)obj)) return false;
-    if(marker->special == PK_GC_SPECIAL_CENSUS) {
+    if(marker->special == TINYPY_GC_SPECIAL_CENSUS) {
         marker->census[obj->type]++;
     } else if(!PyObject__gc_is_marked(obj, marker->mark_state)) {
         /* A reachable object the collection did not mark: it is about to be
@@ -637,7 +637,7 @@ bool pk__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
                 "(referenced from %s %p%s)\n",
                 py_tpname(obj->type), (void*)obj, parent ? py_tpname(parent->type) : "a root",
                 (void*)parent,
-                parent && (parent->gc_marked & PK_GC_RESCAN) ? ", rescanned type" : "");
+                parent && (parent->gc_marked & TINYPY_GC_RESCAN) ? ", rescanned type" : "");
         c11__abort("GC verification failed");
     }
     return true;
@@ -665,22 +665,22 @@ static void gc_special_traversal(ManagedHeap* self, uint8_t mode, int* census) {
 /* ------------------------------------------------------------------------- */
 /* Parallel marking                                                           */
 
-bool pk__gc_parallel_eager;
+bool tinypy__gc_parallel_eager;
 
 /* Values traced by the previous pass of a kind (minor, major) above which the
  * next one starts parallel. */
-#ifndef PK_GC_PARALLEL_HINT_WORK
-#define PK_GC_PARALLEL_HINT_WORK (256u * 1024u)
+#ifndef TINYPY_GC_PARALLEL_HINT_WORK
+#define TINYPY_GC_PARALLEL_HINT_WORK (256u * 1024u)
 #endif
 
-#ifndef PK_GC_DEFAULT_THREADS
-#define PK_GC_DEFAULT_THREADS 8
+#ifndef TINYPY_GC_DEFAULT_THREADS
+#define TINYPY_GC_DEFAULT_THREADS 8
 #endif
-#define PK_GC_MAX_THREADS 64
+#define TINYPY_GC_MAX_THREADS 64
 
 /* TINYPY_GC_THREADS=N: markers per collection, the collecting thread
  * included (1: always serial). Default: the processors, at most
- * PK_GC_DEFAULT_THREADS. */
+ * TINYPY_GC_DEFAULT_THREADS. */
 static int gc_threads_setting;
 
 static int gc_thread_count(void) {
@@ -689,15 +689,15 @@ static int gc_thread_count(void) {
         int n = env != NULL ? atoi(env) : 0;
         if(n <= 0) {
             n = c11_cpu_count();
-            if(n > PK_GC_DEFAULT_THREADS) n = PK_GC_DEFAULT_THREADS;
+            if(n > TINYPY_GC_DEFAULT_THREADS) n = TINYPY_GC_DEFAULT_THREADS;
         }
-        if(n > PK_GC_MAX_THREADS) n = PK_GC_MAX_THREADS;
+        if(n > TINYPY_GC_MAX_THREADS) n = TINYPY_GC_MAX_THREADS;
         gc_threads_setting = n < 1 ? 1 : n;
     }
     return gc_threads_setting;
 }
 
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
 /* Work handed between markers: objects to trace (seeds, in a minor
  * collection, are counted apart), or a range of a container's references. */
 #define GC_PACKET_ITEMS 128
@@ -757,7 +757,7 @@ static c11_thrd_retval_t gc_worker_main(void* arg) {
         marker->line_epoch = gc_par.setup.line_epoch;
         marker->special = gc_par.setup.special;
         c11_mutex__unlock(&gc_par.mutex);
-        pk_current_vm = vm; /* type tables, heap */
+        tinypy_current_vm = vm; /* type tables, heap */
         marker->marked = 0;
         marker->marked_bytes = 0;
         marker->external_bytes = 0;
@@ -767,7 +767,7 @@ static c11_thrd_retval_t gc_worker_main(void* arg) {
         marker->young_copied = 0;
         marker->seeds = 0;
         gc_parallel_loop(marker);
-        pk_current_vm = NULL;
+        tinypy_current_vm = NULL;
         c11_mutex__lock(&gc_par.mutex);
         /* The pass is over (done): no other worker joins it any more. */
         if(++gc_par.finished == gc_par.markers - 1) c11_cond__signal(&gc_par.finished_cond);
@@ -843,7 +843,7 @@ static GcPacket* gc_take(void) {
         }
         if(gc_par.done) break;
         /* Eager mode (testing) waits for every worker, so they really interleave. */
-        const bool all_joined = !pk__gc_parallel_eager || gc_par.markers == gc_par.workers + 1;
+        const bool all_joined = !tinypy__gc_parallel_eager || gc_par.markers == gc_par.workers + 1;
         if(++gc_par.idle == gc_par.markers && all_joined) {
             gc_par.done = true;
             c11_cond__broadcast(&gc_par.work_cond);
@@ -858,7 +858,7 @@ static GcPacket* gc_take(void) {
     return packet;
 }
 
-void pk__gc_share(PkGcMarker* marker) {
+void tinypy__gc_share(PkGcMarker* marker) {
     if(__atomic_load_n(&gc_par.waiting, __ATOMIC_RELAXED) == 0) return;
     c11_vector* stack = &marker->stack;
     const int length = stack->length;
@@ -886,7 +886,7 @@ void pk__gc_share(PkGcMarker* marker) {
     c11_mutex__unlock(&gc_par.mutex);
 }
 
-void pk__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end) {
+void tinypy__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end) {
     (void)marker;
     c11_mutex__lock(&gc_par.mutex);
     GcPacket* packet = gc_packet_new_locked();
@@ -902,19 +902,19 @@ void pk__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int sta
 
 static void gc_parallel_loop(PkGcMarker* marker) {
     for(;;) {
-        pk__gc_drain(marker);
+        tinypy__gc_drain(marker);
         GcPacket* packet = gc_take();
         if(packet == NULL) return;
         if(packet->kind == GC_PACKET_RANGE) {
             PkGcRange range = packet->range;
             gc_packet_free(packet);
             /* Halve it, offering the upper halves, down to a chunk. */
-            while(range.end - range.start > 2 * PK_GC_RANGE_CHUNK) {
+            while(range.end - range.start > 2 * TINYPY_GC_RANGE_CHUNK) {
                 const int mid = range.start + (range.end - range.start) / 2;
-                pk__gc_publish_range(marker, range.owner, range.kind, mid, range.end);
+                tinypy__gc_publish_range(marker, range.owner, range.kind, mid, range.end);
                 range.end = mid;
             }
-            pk__gc_scan_range(marker, &range);
+            tinypy__gc_scan_range(marker, &range);
         } else {
             c11_vector__reserve(&marker->stack, packet->count);
             memcpy(marker->stack.data, packet->items, (size_t)packet->count * sizeof(PyObject*));
@@ -925,10 +925,10 @@ static void gc_parallel_loop(PkGcMarker* marker) {
     }
 }
 
-bool pk__gc_parallel_ready(const PkGcMarker* marker) {
-    if(marker->parallel || (marker->special & ~PK_GC_SPECIAL_EVACUATE) != 0) return false;
+bool tinypy__gc_parallel_ready(const PkGcMarker* marker) {
+    if(marker->parallel || (marker->special & ~TINYPY_GC_SPECIAL_EVACUATE) != 0) return false;
     if(gc_thread_count() < 2) return false;
-    const VM* vm = pk_current_vm;
+    const VM* vm = tinypy_current_vm;
     if(marker != &vm->heap.marker || !vm->heap.gc_collecting) return false;
     return __atomic_load_n(&gc_par_state, __ATOMIC_RELAXED) >= 0 &&
            __atomic_load_n(&gc_par.busy, __ATOMIC_RELAXED) == 0;
@@ -942,15 +942,15 @@ static void gc_append(c11_vector* to, c11_vector* from) {
     from->length = 0;
 }
 
-void pk__gc_go_parallel(PkGcMarker* marker) {
-    VM* vm = pk_current_vm;
+void tinypy__gc_go_parallel(PkGcMarker* marker) {
+    VM* vm = tinypy_current_vm;
     ManagedHeap* heap = &vm->heap;
     if(!gc_par_start()) return; /* no workers: the caller traces on alone */
     int free_workers = 0;
     if(!__atomic_compare_exchange_n(&gc_par.busy, &free_workers, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;
     marker->parallel = true;
-    if(marker->special & PK_GC_SPECIAL_EVACUATE) marker->special |= PK_GC_SPECIAL_PARALLEL;
+    if(marker->special & TINYPY_GC_SPECIAL_EVACUATE) marker->special |= TINYPY_GC_SPECIAL_PARALLEL;
     heap->immix.shared = true;
     c11_mutex__lock(&gc_par.mutex);
     gc_par.setup.mark_state = marker->mark_state;
@@ -1000,7 +1000,7 @@ void pk__gc_go_parallel(PkGcMarker* marker) {
         memset(&worker->evac, 0, sizeof(worker->evac));
         memset(&worker->evac_medium, 0, sizeof(worker->evac_medium));
     }
-    marker->special &= (uint8_t)~PK_GC_SPECIAL_PARALLEL;
+    marker->special &= (uint8_t)~TINYPY_GC_SPECIAL_PARALLEL;
     marker->parallel = false;
     heap->immix.shared = false;
     heap->total_parallel_marks++;
@@ -1011,19 +1011,19 @@ static int gc_parallel_workers(void) {
     return __atomic_load_n(&gc_par_state, __ATOMIC_ACQUIRE) == 1 ? gc_par.workers : 0;
 }
 #else
-void pk__gc_share(PkGcMarker* marker) { (void)marker; }
+void tinypy__gc_share(PkGcMarker* marker) { (void)marker; }
 
-void pk__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end) {
+void tinypy__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end) {
     PkGcRange range = {owner, kind, start, end};
-    pk__gc_scan_range(marker, &range);
+    tinypy__gc_scan_range(marker, &range);
 }
 
-bool pk__gc_parallel_ready(const PkGcMarker* marker) {
+bool tinypy__gc_parallel_ready(const PkGcMarker* marker) {
     (void)marker;
     return false;
 }
 
-void pk__gc_go_parallel(PkGcMarker* marker) { (void)marker; }
+void tinypy__gc_go_parallel(PkGcMarker* marker) { (void)marker; }
 
 static int gc_parallel_workers(void) { return 0; }
 #endif
@@ -1038,7 +1038,7 @@ static int gc_parallel_workers(void) { return 0; }
  * move, so every stack word and callee-saved register that points into a
  * candidate block pins its line. False when the stack is unknown.
  */
-static PK_REGVM_NOINLINE bool gc_pin_native_roots(ManagedHeap* self) {
+static TINYPY_REGVM_NOINLINE bool gc_pin_native_roots(ManagedHeap* self) {
     void* top;
     if(!c11_thread_stack_top(&top)) return false;
     jmp_buf registers; /* setjmp spills the callee-saved registers here */
@@ -1068,7 +1068,7 @@ static void gc_debug_read_env(void) {
     gc_stress_threshold = stress != NULL ? atoi(stress) : 0;
     if(gc_stress_threshold < 0) gc_stress_threshold = 0;
     const char* parallel = getenv("TINYPY_GC_PARALLEL");
-    pk__gc_parallel_eager = parallel != NULL && strcmp(parallel, "eager") == 0;
+    tinypy__gc_parallel_eager = parallel != NULL && strcmp(parallel, "eager") == 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1081,10 +1081,10 @@ static void gc_debug_read_env(void) {
  */
 static size_t next_threshold(const ManagedHeap* self) {
     if(gc_stress_threshold > 0) return (size_t)gc_stress_threshold * 64u;
-    size_t next = PK_GC_YOUNG_BYTES;
+    size_t next = TINYPY_GC_YOUNG_BYTES;
     const size_t paced = (size_t)self->marker.rescan.length * 4096u;
     if(next < paced) next = paced;
-    if(next > (size_t)PK_GC_MAX_PACED_THRESHOLD) next = (size_t)PK_GC_MAX_PACED_THRESHOLD;
+    if(next > (size_t)TINYPY_GC_MAX_PACED_THRESHOLD) next = (size_t)TINYPY_GC_MAX_PACED_THRESHOLD;
     return next;
 }
 
@@ -1100,20 +1100,20 @@ int ManagedHeap__threshold_allocations(const ManagedHeap* self) {
  * and the survivors end up dense, in tracing order. It pays while few survive;
  * when most of what was allocated survives, copying it only costs.
  */
-#ifndef PK_GC_YOUNG_COPY_SURVIVAL
-#define PK_GC_YOUNG_COPY_SURVIVAL 256 /* per 1024 bytes allocated */
+#ifndef TINYPY_GC_YOUNG_COPY_SURVIVAL
+#define TINYPY_GC_YOUNG_COPY_SURVIVAL 256 /* per 1024 bytes allocated */
 #endif
 
 static bool young_copy_wanted(const ManagedHeap* self) {
     if(gc_young_copy_mode == 2) return true;
-    return gc_young_copy_mode == 1 && self->last_young_survival < PK_GC_YOUNG_COPY_SURVIVAL;
+    return gc_young_copy_mode == 1 && self->last_young_survival < TINYPY_GC_YOUNG_COPY_SURVIVAL;
 }
 
 /* Minor seeds: old objects that may point to young ones. An untracked one is
  * not traced, but evacuation must redirect its references. */
 static void seed_old_object(PkGcMarker* marker, PyObject* obj, bool evacuating) {
     if(!PyObject__gc_has_children(obj)) return;
-    if(!(obj->gc_marked & PK_GC_UNTRACKED)) c11_vector__push(PyObject*, &marker->stack, obj);
+    if(!(obj->gc_marked & TINYPY_GC_UNTRACKED)) c11_vector__push(PyObject*, &marker->stack, obj);
     else if(evacuating) c11_vector__push(PyObject*, &marker->untracked, obj);
 }
 
@@ -1180,7 +1180,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         if(young_copy_wanted(self)) candidates += ImmixSpace__select_young(&self->immix);
         if(candidates > 0) {
             gc_pin_native_roots(self);
-            marker->special |= PK_GC_SPECIAL_EVACUATE;
+            marker->special |= TINYPY_GC_SPECIAL_EVACUATE;
             evacuating = true;
         }
     }
@@ -1189,7 +1189,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
          * Start from the old objects that may point to young ones. */
         for(PyObject** p = self->rs_data; p < self->rs_cursor; p++) {
             PyObject* obj = *p;
-            obj->gc_marked |= PK_GC_UNLOGGED; /* traced now: log it again on its next store */
+            obj->gc_marked |= TINYPY_GC_UNLOGGED; /* traced now: log it again on its next store */
             seed_old_object(marker, obj, evacuating);
         }
         self->rs_cursor = self->rs_data;
@@ -1200,21 +1200,21 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
     }
     int* census_now = NULL;
     if(self->census_alloc != NULL) {
-        census_resize(self, pk_current_vm->types.length);
+        census_resize(self, tinypy_current_vm->types.length);
         census_now = py_malloc((size_t)self->census_length * sizeof(int));
         if(census_now == NULL) c11__abort("out of memory");
         memset(census_now, 0, (size_t)self->census_length * sizeof(int));
-        marker->special |= PK_GC_SPECIAL_COUNT;
+        marker->special |= TINYPY_GC_SPECIAL_COUNT;
         marker->census = census_now;
     }
     /* A pass as big as the last one of its kind is worth all the markers at once. */
-    marker->parallel_hint = (major ? self->last_major_work : self->last_minor_work) >= PK_GC_PARALLEL_HINT_WORK;
+    marker->parallel_hint = (major ? self->last_major_work : self->last_minor_work) >= TINYPY_GC_PARALLEL_HINT_WORK;
     ManagedHeap__mark(self);
     marker->parallel_hint = false;
     const size_t commit1 = gc_trace_enabled ? c11_process_commit_bytes() : 0;
     if(evacuating && marker->untracked.length > 0) {
         /* Redirect the references held by untracked objects to moved copies. */
-        marker->special = PK_GC_SPECIAL_FIXUP;
+        marker->special = TINYPY_GC_SPECIAL_FIXUP;
         for(int i = 0; i < marker->untracked.length; i++)
             c11_vector__push(PyObject*, &marker->stack, c11__getitem(PyObject*, &marker->untracked, i));
         const size_t work = self->last_mark_work;
@@ -1231,7 +1231,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
     if(major) self->last_major_work = self->last_mark_work;
     else self->last_minor_work = self->last_mark_work;
     /* TINYPY_GC_VERIFY=1: every reachable object must have been marked. */
-    if(gc_verify_enabled && (!major || evacuating)) gc_special_traversal(self, PK_GC_SPECIAL_VERIFY, NULL);
+    if(gc_verify_enabled && (!major || evacuating)) gc_special_traversal(self, TINYPY_GC_SPECIAL_VERIFY, NULL);
     if(out_info) out_info->mark_end_ns = time_ns();
     const int64_t stats_t1 = gc_stats_enabled ? time_ns() : 0;
 
@@ -1247,7 +1247,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
      * bytes allowed before the next collection. */
     const double total = (double)immix_allocated + (double)other_allocated;
     const double next_immix = total > 0 ? (double)self->gc_threshold * (double)immix_allocated / total : 0.0;
-    const double expected = next_immix / (double)PK_IMMIX_BLOCK_SIZE;
+    const double expected = next_immix / (double)TINYPY_IMMIX_BLOCK_SIZE;
     const int keep_blocks = expected > (double)INT_MAX ? INT_MAX : (int)expected + 1;
     if(major) ImmixSpace__sweep(&self->immix, keep_blocks);
     else ImmixSpace__sweep_minor(&self->immix);
@@ -1283,7 +1283,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         self->promoted_bytes_since_major += marker->marked_bytes + large_promoted + marker->external_bytes;
         /* A cycle that allocated little in Immix (large objects mostly) says
          * nothing about young survival: keep the previous estimate. */
-        if(immix_allocated >= (size_t)PK_GC_YOUNG_BYTES / 8) {
+        if(immix_allocated >= (size_t)TINYPY_GC_YOUNG_BYTES / 8) {
             const size_t survival = marker->marked_bytes * 1024u / immix_allocated;
             self->last_young_survival = survival > 1024u ? 1024u : (unsigned)survival;
         }
@@ -1347,8 +1347,8 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         /* Thresholds in bytes; the ratio is of this cycle's allocations. */
         out_info->auto_thres.before = before > (size_t)INT_MAX ? INT_MAX : (int)before;
         out_info->auto_thres.after = self->gc_threshold > (size_t)INT_MAX ? INT_MAX : (int)self->gc_threshold;
-        out_info->auto_thres.lower = PK_GC_YOUNG_BYTES;
-        out_info->auto_thres.upper = PK_GC_MAX_PACED_THRESHOLD;
+        out_info->auto_thres.lower = TINYPY_GC_YOUNG_BYTES;
+        out_info->auto_thres.upper = TINYPY_GC_MAX_PACED_THRESHOLD;
         out_info->auto_thres.avg_freed = avg;
         out_info->auto_thres.free_ratio = allocated > 0 ? (float)freed / (float)allocated : 0.0f;
         ManagedHeap__fire_debug_callback_stop(self, out_info);
@@ -1370,7 +1370,7 @@ int ManagedHeap__collect_hint(ManagedHeap* self) {
      * the heap): pace by the values traced too. */
     const size_t traced = self->last_major_work * sizeof(py_TValue) * self->major_growth;
     if(budget < traced) budget = traced;
-    if(budget < (size_t)PK_GC_YOUNG_BYTES * 4) budget = (size_t)PK_GC_YOUNG_BYTES * 4;
+    if(budget < (size_t)TINYPY_GC_YOUNG_BYTES * 4) budget = (size_t)TINYPY_GC_YOUNG_BYTES * 4;
     const bool major = self->promoted_bytes_since_major >= budget || gc_evacuate_mode == 2;
     return ManagedHeap__run_collection(self, major, true);
 }
@@ -1389,16 +1389,16 @@ int ManagedHeap__collect_minor(ManagedHeap* self) {
  * happens where it would have.
  */
 static void census_start(ManagedHeap* self) {
-    census_resize(self, pk_current_vm->types.length);
+    census_resize(self, tinypy_current_vm->types.length);
     memset(self->census_live, 0, (size_t)self->census_length * sizeof(int));
     memset(self->census_alloc, 0, (size_t)self->census_length * sizeof(int));
     self->gc_collecting = true;
-    gc_special_traversal(self, PK_GC_SPECIAL_CENSUS, self->census_live);
+    gc_special_traversal(self, TINYPY_GC_SPECIAL_CENSUS, self->census_live);
     self->gc_collecting = false;
 }
 
 /* Types whose every reference store is barriered (audited); the others keep
- * PK_GC_RESCAN. Must run before Python classes are created (they inherit). */
+ * TINYPY_GC_RESCAN. Must run before Python classes are created (they inherit). */
 void ManagedHeap__init_barriered_types(void) {
     static const py_Type types[] = {
         tp_object, tp_int, tp_float, tp_bool, tp_str, tp_str_iterator, tp_list, tp_tuple,
@@ -1407,7 +1407,7 @@ void ManagedHeap__init_barriered_types(void) {
         tp_dict, tp_dict_iterator, tp_property, tp_star_wrapper, tp_staticmethod, tp_classmethod,
         tp_NoneType, tp_NotImplementedType, tp_ellipsis,
     };
-    c11_vector* all = &pk_current_vm->types;
+    c11_vector* all = &tinypy_current_vm->types;
     for(size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         if(types[i] < all->length) c11__at(TypePointer, all, types[i])->gc_barriered = true;
     }
@@ -1425,7 +1425,7 @@ void ManagedHeap__init_barriered_types(void) {
 }
 
 static void register_finalizer(ManagedHeap* self, PyObject* obj) {
-    obj->gc_marked |= PK_GC_FINALIZE;
+    obj->gc_marked |= TINYPY_GC_FINALIZE;
     c11_vector__push(PyObject*, &self->young_finalizers, obj);
 }
 
@@ -1441,36 +1441,36 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback) {
         self->debug_callback = *callback;
     }
     /* Python code at GC safepoints keeps versioned loops in their generic copy. */
-    if(pk_current_vm && &pk_current_vm->heap == self) RegVM__refresh_versioned(pk_current_vm, 0);
+    if(tinypy_current_vm && &tinypy_current_vm->heap == self) RegVM__refresh_versioned(tinypy_current_vm, 0);
 }
 
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj) {
-    if(obj->gc_marked & (PK_GC_FINALIZE | PK_GC_LARGE)) return;
+    if(obj->gc_marked & (TINYPY_GC_FINALIZE | TINYPY_GC_LARGE)) return;
     register_finalizer(self, obj);
 }
 
 PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int udsize) {
-    assert(slots >= 0 || slots == -1 || slots == PK_OBJ_SHAPED_SLOTS);
+    assert(slots >= 0 || slots == -1 || slots == TINYPY_OBJ_SHAPED_SLOTS);
     // Header + slots/shapes/dict + native userdata.
     size_t size;
     ShapeArena* arena = NULL;
     uint16_t inline_capacity = 0;
-    if(slots == PK_OBJ_SHAPED_SLOTS) {
+    if(slots == TINYPY_OBJ_SHAPED_SLOTS) {
         /* Sized for its type's attributes (shape.h); shaped objects have no userdata. */
         assert(udsize == 0);
-        arena = pk_type_shape_arena(type);
+        arena = tinypy_type_shape_arena(type);
         inline_capacity = ShapeArena__inline_capacity(arena);
         size = sizeof(PyObject) + sizeof(void*) + sizeof(ShapeStorage) +
                (size_t)inline_capacity * sizeof(py_TValue);
     } else {
-        size = sizeof(PyObject) + PK_OBJ_SLOTS_SIZE(slots) + (size_t)udsize;
+        size = sizeof(PyObject) + TINYPY_OBJ_SLOTS_SIZE(slots) + (size_t)udsize;
     }
     /* At least 16 bytes: an evacuated copy leaves its forwarding address after the header. */
     size_t rounded = (size + 7u) & ~(size_t)7u;
     if(rounded < 16u) rounded = 16u;
     PyObject* obj;
     size_t charged = rounded; /* bytes toward the next collection */
-    if(rounded <= PK_IMMIX_MAX_OBJECT) {
+    if(rounded <= TINYPY_IMMIX_MAX_OBJECT) {
         obj = ImmixSpace__alloc(&self->immix, rounded);
         self->immix_bytes_since_gc += rounded;
         obj->size_8b = (uint8_t)(rounded >> 3);
@@ -1480,7 +1480,7 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
         if(obj == NULL) c11__abort("out of memory");
         int quantized_size;
         obj->size_8b = encode_size_8b((int)size, &quantized_size);
-        obj->gc_marked = PK_GC_LARGE;
+        obj->gc_marked = TINYPY_GC_LARGE;
         self->large_total_size += quantized_size;
         c11_vector__push(PyObject*, &self->large_objects, obj);
     }
@@ -1493,8 +1493,8 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
     if(slots >= 0) {
         memset(obj->flex, 0, slots * sizeof(py_TValue));
     } else if(slots == -1) {
-        float load_factor = (type == tp_type || type == tp_module) ? PK_TYPE_ATTR_LOAD_FACTOR
-                                                                   : PK_INST_ATTR_LOAD_FACTOR;
+        float load_factor = (type == tp_type || type == tp_module) ? TINYPY_TYPE_ATTR_LOAD_FACTOR
+                                                                   : TINYPY_INST_ATTR_LOAD_FACTOR;
         NameDict__ctor((void*)obj->flex, load_factor);
     } else {
         *(ShapeStorage**)obj->flex = ShapeStorage__init_inline(
@@ -1507,17 +1507,17 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
      * always NULL for newly created type objects.
      */
     if(type == tp_type && udsize >= (int)sizeof(py_TypeInfo)) {
-        memset(obj->flex + PK_OBJ_SLOTS_SIZE(slots), 0, (size_t)udsize);
+        memset(obj->flex + TINYPY_OBJ_SLOTS_SIZE(slots), 0, (size_t)udsize);
     }
 
     /* A type's own object may be created before its TypePointer exists (bootstrap). */
-    const c11_vector* types = &pk_current_vm->types;
+    const c11_vector* types = &tinypy_current_vm->types;
     const TypePointer* tp = type < types->length ? c11__at(TypePointer, types, type) : NULL;
     /* Namespace dicts are written everywhere without barriers: rescanned. */
-    if(slots == PK_OBJ_DICT_SLOTS || tp == NULL || !tp->gc_barriered) obj->gc_marked |= PK_GC_RESCAN;
+    if(slots == TINYPY_OBJ_DICT_SLOTS || tp == NULL || !tp->gc_barriered) obj->gc_marked |= TINYPY_GC_RESCAN;
     /* Native resources: run PyObject__dtor when it dies. Large objects are
      * finalized by their own sweep. */
-    if(!(obj->gc_marked & PK_GC_LARGE) && (slots == PK_OBJ_DICT_SLOTS || (tp != NULL && tp->dtor != NULL)))
+    if(!(obj->gc_marked & TINYPY_GC_LARGE) && (slots == TINYPY_OBJ_DICT_SLOTS || (tp != NULL && tp->dtor != NULL)))
         register_finalizer(self, obj);
 
     if(self->census_alloc != NULL) census_count_alloc(self, type);

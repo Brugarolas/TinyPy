@@ -76,7 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('--disabled', action='store_true',
-                        help='Expect the baseline build with PK_ENABLE_HIR=0')
+                        help='Expect the baseline build with TINYPY_ENABLE_HIR=0')
     parser.add_argument('--no-compact-frames', action='store_true',
                         help='Expect the previous frame layout, with HIR scalarization still enabled')
     args = parser.parse_args()

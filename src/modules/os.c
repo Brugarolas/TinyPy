@@ -3,7 +3,7 @@
 #include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/vm.h"
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
 
 #include <errno.h>
 
@@ -58,7 +58,7 @@ static bool os_getcwd(int argc, py_Ref argv) {
 static bool os_system(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
-#if PK_IS_DESKTOP_PLATFORM
+#if TINYPY_IS_DESKTOP_PLATFORM
     const char* cmd = py_tostr(py_arg(0));
     int code = system(cmd);
     py_newint(py_retval(), code);
@@ -89,7 +89,7 @@ static bool os_path_exists(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_os() {
+void tinypy__add_module_os() {
     py_Ref mod = py_newmodule("os");
     py_bindfunc(mod, "chdir", os_chdir);
     py_bindfunc(mod, "getcwd", os_getcwd);
@@ -234,7 +234,7 @@ static bool io_FileIO_flush(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_io() {
+void tinypy__add_module_io() {
     py_Ref mod = py_newmodule("io");
     py_Type FileIO = py_newtype("FileIO", tp_object, mod, NULL);
     py_tpsetfinal(FileIO);
@@ -253,14 +253,14 @@ void pk__add_module_io() {
     py_newint(py_emplacedict(mod, py_name("SEEK_CUR")), SEEK_CUR);
     py_newint(py_emplacedict(mod, py_name("SEEK_END")), SEEK_END);
 
-    py_setdict(pk_current_vm->builtins, py_name("open"), py_tpobject(FileIO));
+    py_setdict(tinypy_current_vm->builtins, py_name("open"), py_tpobject(FileIO));
 }
 
 #else
 
-void pk__add_module_os() {}
+void tinypy__add_module_os() {}
 
-void pk__add_module_io() {}
+void tinypy__add_module_io() {}
 
 #endif
 
@@ -268,22 +268,22 @@ static bool sys_setrecursionlimit(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_int);
     int limit = py_toint(py_arg(0));
-    if(limit <= pk_current_vm->recursion_depth) return ValueError("the limit is too low");
-    pk_current_vm->max_recursion_depth = limit;
+    if(limit <= tinypy_current_vm->recursion_depth) return ValueError("the limit is too low");
+    tinypy_current_vm->max_recursion_depth = limit;
     py_newnone(py_retval());
     return true;
 }
 
 static bool sys_getrecursionlimit(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    py_newint(py_retval(), pk_current_vm->max_recursion_depth);
+    py_newint(py_retval(), tinypy_current_vm->max_recursion_depth);
     return true;
 }
 
-void pk__add_module_sys() {
+void tinypy__add_module_sys() {
     py_Ref mod = py_newmodule("sys");
     py_newstr(py_emplacedict(mod, py_name("platform")), PY_SYS_PLATFORM_STRING);
-    py_newstr(py_emplacedict(mod, py_name("version")), PK_VERSION);
+    py_newstr(py_emplacedict(mod, py_name("version")), TINYPY_VERSION);
     py_newlist(py_emplacedict(mod, py_name("argv")));
     /* Empty when embedded, as in CPython; py_sys_setargv fills it in. */
     py_newstr(py_emplacedict(mod, py_name("executable")), "");

@@ -59,19 +59,19 @@ py_Ref py_getdict(py_Ref self, py_Name name) {
     return index >= 0 ? &dict->items[index].value : NULL;
 }
 
-py_TypeInfo* pk_typeinfo(py_Type type) {
+py_TypeInfo* tinypy_typeinfo(py_Type type) {
     assert(type >= 0 && type < (py_Type)(sizeof(g_typeinfo) / sizeof(g_typeinfo[0])));
     return &g_typeinfo[type];
 }
 
-py_ItemRef pk_tpfindname(py_TypeInfo* ti, py_Name name) {
+py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name) {
     if(ti == &g_typeinfo[tp_list] && name == g_class_name && g_class_slot.type != tp_nil) {
         return &g_class_slot;
     }
     return NULL;
 }
 
-py_ItemRef pk_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) { return pk_tpfindname(ti, name); }
+py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) { return tinypy_tpfindname(ti, name); }
 
 py_Ref py_getslot(py_Ref self, int index) {
     (void)index;

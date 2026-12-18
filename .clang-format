@@ -80,4 +80,4 @@ QualifierOrder: ["constexpr", "const", "inline", "static", "type"]
 SortIncludes: Never
 IncludeBlocks: Merge
 
-WhitespaceSensitiveMacros: ["PK_PROTECTED", "LUA_PROTECTED"]
+WhitespaceSensitiveMacros: ["TINYPY_PROTECTED", "LUA_PROTECTED"]

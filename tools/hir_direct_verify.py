@@ -21,8 +21,8 @@ def run(executable, script, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
-    parser.add_argument('--disabled', action='store_true', help='Expect PK_HIR_DIRECT_LOWER=0')
-    parser.add_argument('--diagnostics', action='store_true', help='Require PK_HIR_DIRECT_DIAGNOSTICS=1 markers')
+    parser.add_argument('--disabled', action='store_true', help='Expect TINYPY_HIR_DIRECT_LOWER=0')
+    parser.add_argument('--diagnostics', action='store_true', help='Require TINYPY_HIR_DIRECT_DIAGNOSTICS=1 markers')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     executable = args.executable.resolve(strict=True)

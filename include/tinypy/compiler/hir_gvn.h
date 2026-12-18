@@ -2,13 +2,13 @@
 
 #include "tinypy/compiler/hir_opt.h"
 
-#ifndef PK_HIR_GVN
-#define PK_HIR_GVN 1
+#ifndef TINYPY_HIR_GVN
+#define TINYPY_HIR_GVN 1
 #endif
 /* Keep constants inside native loop regions by default: the JIT uses their
  * immediate values for specialization. Interpreter-only builds can hoist. */
-#ifndef PK_HIR_LICM
-#define PK_HIR_LICM (!PK_ENABLE_JIT)
+#ifndef TINYPY_HIR_LICM
+#define TINYPY_HIR_LICM (!TINYPY_ENABLE_JIT)
 #endif
 
 /* Side information of a lowering plan beyond the per-operation rewrites:

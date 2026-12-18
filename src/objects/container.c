@@ -5,6 +5,6 @@
 #define K py_Name
 #define V py_TValue
 #define NAME CachedNames
-#define hash(key) pk_name_hash(key)
+#define hash(key) tinypy_name_hash(key)
 #include "tinypy/xmacros/fixedhash.h"
 #undef FIXEDHASH_T__SOURCE

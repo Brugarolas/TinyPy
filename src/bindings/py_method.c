@@ -13,8 +13,8 @@ static bool staticmethod__new__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_staticmethod__register() {
-    py_Type type = pk_newtype("staticmethod", tp_object, NULL, NULL, false, true);
+py_Type tinypy_staticmethod__register() {
+    py_Type type = tinypy_newtype("staticmethod", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, staticmethod__new__);
     return type;
@@ -28,8 +28,8 @@ static bool classmethod__new__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_classmethod__register() {
-    py_Type type = pk_newtype("classmethod", tp_object, NULL, NULL, false, true);
+py_Type tinypy_classmethod__register() {
+    py_Type type = tinypy_newtype("classmethod", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, classmethod__new__);
     return type;
@@ -74,8 +74,8 @@ static bool boundmethod__ne__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_boundmethod__register() {
-    py_Type type = pk_newtype("boundmethod", tp_object, NULL, NULL, false, true);
+py_Type tinypy_boundmethod__register() {
+    py_Type type = tinypy_newtype("boundmethod", tp_object, NULL, NULL, false, true);
     py_bindproperty(type, "__self__", boundmethod__self__, NULL);
     py_bindproperty(type, "__func__", boundmethod__func__, NULL);
     py_bindmagic(type, __eq__, boundmethod__eq__);

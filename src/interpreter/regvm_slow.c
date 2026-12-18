@@ -10,7 +10,7 @@
 
 #include <assert.h>
 
-PK_CEVAL_COLD bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs) {
+TINYPY_CEVAL_COLD bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs) {
     bool ok;
     switch(op) {
         case RBC_ADD: ok = py_binaryadd(lhs, rhs); break;
@@ -39,19 +39,19 @@ PK_CEVAL_COLD bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_R
     return true;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_contains(py_Ref out, py_Ref container, py_Ref needle, bool invert) {
+TINYPY_CEVAL_COLD bool RegVM__slow_contains(py_Ref out, py_Ref container, py_Ref needle, bool invert) {
     py_Ref magic = py_tpfindmagic(container->type, __contains__);
     if(magic == NULL) return TypeError("'%t' type does not support '__contains__'", container->type);
 
     py_TValue args[2] = {*container, *needle};
     if(!py_call(magic, 2, args)) return false;
-    int truth = pk_ceval_bool(py_retval());
+    int truth = tinypy_ceval_bool(py_retval());
     if(truth < 0) return false;
     py_newbool(out, invert ? !truth : truth);
     return true;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_build_imag(VM* self, py_Ref out, py_Ref value) {
+TINYPY_CEVAL_COLD bool RegVM__slow_build_imag(VM* self, py_Ref out, py_Ref value) {
     py_Ref f = py_getdict(self->builtins, py_name("complex"));
     assert(f != NULL);
     py_TValue args[2];
@@ -62,7 +62,7 @@ PK_CEVAL_COLD bool RegVM__slow_build_imag(VM* self, py_Ref out, py_Ref value) {
     return true;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref begin, uint8_t count) {
+TINYPY_CEVAL_COLD bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref begin, uint8_t count) {
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
     for(uint8_t i = 0; i < count; i++) {
@@ -93,7 +93,7 @@ static bool unpack_iterable(py_Ref src, py_Ref out, int limit) {
     return status >= 0;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t expected) {
+TINYPY_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t expected) {
     py_TValue* p;
     int length;
     switch(src->type) {
@@ -158,7 +158,7 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8_t e
     return true;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix, uint8_t suffix) {
+TINYPY_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix, uint8_t suffix) {
     /* Keep the source alive when the destination overlaps it; iterator calls
      * and GC may move it before the outputs are committed. */
     py_push(src);
@@ -171,12 +171,12 @@ PK_CEVAL_COLD bool RegVM__slow_unpack_ex(py_Ref src, py_Ref dst, uint8_t prefix,
     py_Ref rest = py_pushtmp();
     if(ok) {
         py_TValue* p;
-        int length = pk_arrayview(items, &p);
+        int length = tinypy_arrayview(items, &p);
         int exceed = length - prefix - suffix;
         if(exceed < 0) ok = ValueError("not enough values to unpack");
         else {
             py_newlistn(rest, exceed);
-            pk_arrayview(items, &p);
+            tinypy_arrayview(items, &p);
             for(int i = 0; i < exceed; i++) py_list_setitem(rest, i, p + prefix + i);
             for(int i = 0; i < prefix; i++) dst[i] = p[i];
             dst[prefix] = *rest;
@@ -203,23 +203,23 @@ static bool pattern_snapshot_entry(py_Ref key, py_Ref value, void* context) {
 
 static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
     const int kind = (int)py_toint(py_tuple_getitem(pattern, 0));
-    if(kind == PK_PATTERN_WILDCARD) return 1;
-    if(kind == PK_PATTERN_SINGLETON) return py_isidentical(subject, py_tuple_getitem(pattern, 1));
-    if(kind == PK_PATTERN_VALUE) {
+    if(kind == TINYPY_PATTERN_WILDCARD) return 1;
+    if(kind == TINYPY_PATTERN_SINGLETON) return py_isidentical(subject, py_tuple_getitem(pattern, 1));
+    if(kind == TINYPY_PATTERN_VALUE) {
         if(!py_eq(subject, py_tuple_getitem(pattern, 1))) return -1;
         return py_bool(py_retval());
     }
     const int index = (int)py_toint(py_tuple_getitem(pattern, 1));
-    if(kind == PK_PATTERN_CAPTURE) {
+    if(kind == TINYPY_PATTERN_CAPTURE) {
         py_list_setitem(captures, index, subject);
         return 1;
     }
-    if(kind == PK_PATTERN_AS) {
+    if(kind == TINYPY_PATTERN_AS) {
         int result = match_pattern(subject, py_tuple_getitem(pattern, 2), captures);
         if(result == 1) py_list_setitem(captures, index, subject);
         return result;
     }
-    if(kind == PK_PATTERN_SEQUENCE) {
+    if(kind == TINYPY_PATTERN_SEQUENCE) {
         /* Iterators and text are not structural sequences. Assignment
          * unpacking, unlike matching, accepts arbitrary iterables. */
         if(!py_isinstance(subject, tp_list) && !py_isinstance(subject, tp_tuple) &&
@@ -253,7 +253,7 @@ static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
         py_shrink(count > 0 ? count : 1);
         return result;
     }
-    assert(kind == PK_PATTERN_MAPPING);
+    assert(kind == TINYPY_PATTERN_MAPPING);
     if(!py_isinstance(subject, tp_dict)) return 0;
     const int count = (py_tuple_len(pattern) - 2) / 2;
     if(py_dict_len(subject) < count) return 0;
@@ -308,7 +308,7 @@ static int match_pattern(py_Ref subject, py_Ref pattern, py_Ref captures) {
     return result;
 }
 
-PK_CEVAL_COLD bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_Ref out) {
+TINYPY_CEVAL_COLD bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_Ref out) {
     py_push(subject);
     py_push(recipe);
     py_Ref captures = py_pushtmp();
@@ -325,7 +325,7 @@ PK_CEVAL_COLD bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_R
     return result >= 0;
 }
 
-PK_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
+TINYPY_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
     self->curr_function = NULL;
     /*
      * The class being defined lives in a register of the frame running its
@@ -337,7 +337,7 @@ PK_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
     return RES_ERROR;
 }
 
-PK_CEVAL_COLD FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip) {
+TINYPY_CEVAL_COLD FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip) {
     frame->ip = source_ip;
     assert(!py_isnil(&self->unhandled_exc));
     py_BaseException__stpush(frame,

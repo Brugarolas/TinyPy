@@ -56,16 +56,16 @@ void* (py_touserdata)(py_Ref self) {
     return PyObject__userdata(self->_obj);
 }
 
-const char* py_tostr(py_Ref self) { return pk_tostr(self)->data; }
+const char* py_tostr(py_Ref self) { return tinypy_tostr(self)->data; }
 
 const char* py_tostrn(py_Ref self, int* size) {
-    c11_string* ud = pk_tostr(self);
+    c11_string* ud = tinypy_tostr(self);
     *size = ud->size;
     return ud->data;
 }
 
 c11_sv (py_tosv)(py_Ref self) {
-    c11_string* ud = pk_tostr(self);
+    c11_string* ud = tinypy_tostr(self);
     return c11_string__sv(ud);
 }
 

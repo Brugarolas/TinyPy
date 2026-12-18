@@ -1,5 +1,5 @@
 # Non-speculative scalar truth, merge facts, and dead control flow.
-# Run with and without the JIT and with PK_HIR_GLOBAL_SSA=0.
+# Run with and without the JIT and with TINYPY_HIR_GLOBAL_SSA=0.
 
 def hir_not_literal():
     return not 0

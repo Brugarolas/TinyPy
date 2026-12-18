@@ -62,33 +62,33 @@ c11_vec2i py_tovec2i(py_Ref self) {
 
 /* vec3 and vec3i take 12 bytes: from `extra` (offset 4) to the end of the
  * value, so they stay unboxed in a 16-byte py_TValue. */
-#define PK_VEC3_AT(self) ((char*)(self) + offsetof(py_TValue, extra))
+#define TINYPY_VEC3_AT(self) ((char*)(self) + offsetof(py_TValue, extra))
 _Static_assert(offsetof(py_TValue, extra) + sizeof(c11_vec3) == sizeof(py_TValue), "vec3 layout");
 _Static_assert(offsetof(py_TValue, extra) + sizeof(c11_vec3i) == sizeof(py_TValue), "vec3i layout");
 
 void py_newvec3(py_OutRef out, c11_vec3 v) {
     out->type = tp_vec3;
     out->is_ptr = false;
-    memcpy(PK_VEC3_AT(out), &v, sizeof(v));
+    memcpy(TINYPY_VEC3_AT(out), &v, sizeof(v));
 }
 
 c11_vec3 py_tovec3(py_Ref self) {
     assert(self->type == tp_vec3);
     c11_vec3 v;
-    memcpy(&v, PK_VEC3_AT(self), sizeof(v));
+    memcpy(&v, TINYPY_VEC3_AT(self), sizeof(v));
     return v;
 }
 
 void py_newvec3i(py_OutRef out, c11_vec3i v) {
     out->type = tp_vec3i;
     out->is_ptr = false;
-    memcpy(PK_VEC3_AT(out), &v, sizeof(v));
+    memcpy(TINYPY_VEC3_AT(out), &v, sizeof(v));
 }
 
 c11_vec3i py_tovec3i(py_Ref self) {
     assert(self->type == tp_vec3i);
     c11_vec3i v;
-    memcpy(&v, PK_VEC3_AT(self), sizeof(v));
+    memcpy(&v, TINYPY_VEC3_AT(self), sizeof(v));
     return v;
 }
 
@@ -379,7 +379,7 @@ static bool vec2i__hash__(int argc, py_Ref argv) {
     XXH32_canonical_t parts[2];
     XXH32_canonicalFromHash(&parts[0], (uint32_t)v.x);
     XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
-    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
+    py_newint(py_retval(), (py_i64)tinypy_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
@@ -390,7 +390,7 @@ static bool vec3i__hash__(int argc, py_Ref argv) {
     XXH32_canonicalFromHash(&parts[0], (uint32_t)v.x);
     XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
     XXH32_canonicalFromHash(&parts[2], (uint32_t)v.z);
-    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
+    py_newint(py_retval(), (py_i64)tinypy_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
@@ -402,7 +402,7 @@ static bool vec4i__hash__(int argc, py_Ref argv) {
     XXH32_canonicalFromHash(&parts[1], (uint32_t)v.y);
     XXH32_canonicalFromHash(&parts[2], (uint32_t)v.z);
     XXH32_canonicalFromHash(&parts[3], (uint32_t)v.w);
-    py_newint(py_retval(), (py_i64)pk_hash_bytes(parts, sizeof(parts)));
+    py_newint(py_retval(), (py_i64)tinypy_hash_bytes(parts, sizeof(parts)));
     return true;
 }
 
@@ -1117,7 +1117,7 @@ static bool color32__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_color32 color = py_tocolor32(argv);
     const unsigned char bytes[] = {color.r, color.g, color.b, color.a};
-    py_newint(py_retval(), (py_i64)pk_hash_bytes(bytes, sizeof(bytes)));
+    py_newint(py_retval(), (py_i64)tinypy_hash_bytes(bytes, sizeof(bytes)));
     return true;
 }
 
@@ -1129,7 +1129,7 @@ static bool color32_ansi_fg(int argc, py_Ref argv) {
     c11_sv text = py_tosv(&argv[1]);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    pk_sprintf(&buf, "\x1b[38;2;%d;%d;%dm%v\x1b[0m", color.r, color.g, color.b, text);
+    tinypy_sprintf(&buf, "\x1b[38;2;%d;%d;%dm%v\x1b[0m", color.r, color.g, color.b, text);
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
@@ -1142,7 +1142,7 @@ static bool color32_ansi_bg(int argc, py_Ref argv) {
     c11_sv text = py_tosv(&argv[1]);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    pk_sprintf(&buf, "\x1b[48;2;%d;%d;%dm%v\x1b[0m", color.r, color.g, color.b, text);
+    tinypy_sprintf(&buf, "\x1b[48;2;%d;%d;%dm%v\x1b[0m", color.r, color.g, color.b, text);
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
@@ -1196,16 +1196,16 @@ static bool color32_alpha_blend_STATIC(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_vmath() {
+void tinypy__add_module_vmath() {
     py_Ref mod = py_newmodule("vmath");
 
-    py_Type vec2 = pk_newtype("vec2", tp_object, mod, NULL, false, true);
-    py_Type vec3 = pk_newtype("vec3", tp_object, mod, NULL, false, true);
-    py_Type vec2i = pk_newtype("vec2i", tp_object, mod, NULL, false, true);
-    py_Type vec3i = pk_newtype("vec3i", tp_object, mod, NULL, false, true);
-    py_Type vec4i = pk_newtype("vec4i", tp_object, mod, NULL, false, true);
-    py_Type mat3x3 = pk_newtype("mat3x3", tp_object, mod, NULL, false, true);
-    py_Type color32 = pk_newtype("color32", tp_object, mod, NULL, false, true);
+    py_Type vec2 = tinypy_newtype("vec2", tp_object, mod, NULL, false, true);
+    py_Type vec3 = tinypy_newtype("vec3", tp_object, mod, NULL, false, true);
+    py_Type vec2i = tinypy_newtype("vec2i", tp_object, mod, NULL, false, true);
+    py_Type vec3i = tinypy_newtype("vec3i", tp_object, mod, NULL, false, true);
+    py_Type vec4i = tinypy_newtype("vec4i", tp_object, mod, NULL, false, true);
+    py_Type mat3x3 = tinypy_newtype("mat3x3", tp_object, mod, NULL, false, true);
+    py_Type color32 = tinypy_newtype("color32", tp_object, mod, NULL, false, true);
 
     py_setdict(mod, py_name("vec2"), py_tpobject(vec2));
     py_setdict(mod, py_name("vec3"), py_tpobject(vec3));

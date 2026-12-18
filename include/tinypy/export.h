@@ -4,16 +4,16 @@
 
 #if defined(_WIN32) || defined(_WIN64)
     #ifdef PY_DYNAMIC_MODULE
-        #define PK_API __declspec(dllimport)
+        #define TINYPY_API __declspec(dllimport)
     #else
-        #define PK_API __declspec(dllexport)
+        #define TINYPY_API __declspec(dllexport)
     #endif
-    #define PK_EXPORT __declspec(dllexport)
+    #define TINYPY_EXPORT __declspec(dllexport)
     #define PY_SYS_PLATFORM     0
     #define PY_SYS_PLATFORM_STRING "win32"
 #elif __EMSCRIPTEN__
-    #define PK_API
-    #define PK_EXPORT
+    #define TINYPY_API
+    #define TINYPY_EXPORT
     #define PY_SYS_PLATFORM     1
     #define PY_SYS_PLATFORM_STRING "emscripten"
 #elif __APPLE__
@@ -32,44 +32,44 @@
     #else
     #   error "Unknown Apple platform"
     #endif
-    #define PK_API __attribute__((visibility("default")))
-    #define PK_EXPORT __attribute__((visibility("default")))
+    #define TINYPY_API __attribute__((visibility("default")))
+    #define TINYPY_EXPORT __attribute__((visibility("default")))
 #elif __ANDROID__
-    #define PK_API __attribute__((visibility("default")))
-    #define PK_EXPORT __attribute__((visibility("default")))
+    #define TINYPY_API __attribute__((visibility("default")))
+    #define TINYPY_EXPORT __attribute__((visibility("default")))
     #define PY_SYS_PLATFORM     4
     #define PY_SYS_PLATFORM_STRING "android"
 #elif __linux__
-    #define PK_API __attribute__((visibility("default")))
-    #define PK_EXPORT __attribute__((visibility("default")))
+    #define TINYPY_API __attribute__((visibility("default")))
+    #define TINYPY_EXPORT __attribute__((visibility("default")))
     #define PY_SYS_PLATFORM     5
     #define PY_SYS_PLATFORM_STRING "linux"
 #else
-    #define PK_API
+    #define TINYPY_API
     #define PY_SYS_PLATFORM     6
     #define PY_SYS_PLATFORM_STRING "unknown"
 #endif
 
 #if PY_SYS_PLATFORM == 0 || PY_SYS_PLATFORM == 3 || PY_SYS_PLATFORM == 5
-    #define PK_IS_DESKTOP_PLATFORM 1
+    #define TINYPY_IS_DESKTOP_PLATFORM 1
 #else
-    #define PK_IS_DESKTOP_PLATFORM 0
+    #define TINYPY_IS_DESKTOP_PLATFORM 0
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
-    #define PK_DEPRECATED __attribute__((deprecated))
+    #define TINYPY_DEPRECATED __attribute__((deprecated))
 #else
-    #define PK_DEPRECATED
+    #define TINYPY_DEPRECATED
 #endif
 
 #ifdef NDEBUG
     #if defined(__GNUC__)
-        #define PK_INLINE __attribute__((always_inline)) inline
+        #define TINYPY_INLINE __attribute__((always_inline)) inline
     #elif defined(_MSC_VER) && !defined(__clang__)
-        #define PK_INLINE __forceinline
+        #define TINYPY_INLINE __forceinline
     #else
-        #define PK_INLINE inline
+        #define TINYPY_INLINE inline
     #endif
 #else
-    #define PK_INLINE
+    #define TINYPY_INLINE
 #endif

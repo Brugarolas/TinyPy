@@ -212,7 +212,7 @@ DEF_EASE(InOutBounce)
 
 #undef DEF_EASE
 
-void pk__add_module_easing() {
+void tinypy__add_module_easing() {
     py_GlobalRef mod = py_newmodule("easing");
 
     py_bindfunc(mod, "Linear", easing_Linear);

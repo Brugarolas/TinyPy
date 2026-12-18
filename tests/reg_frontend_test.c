@@ -4,7 +4,7 @@
 #include "tinypy/jit/regalloc.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/compiler/arena.h"
-#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
 #include "tinypy/jit/sljitConfigPre.h"
 #endif
 #include "tinypy/objects/codeobject.h"
@@ -134,7 +134,7 @@ static void test_frontend_arena(void) {
     unsigned char* zeroed = FrontendArena__calloc(&arena, 128, 1);
     CHECK(zeroed != NULL);
     for(int i = 0; i < 128; i++) CHECK(zeroed[i] == 0);
-#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
     void* scratch = tinypy_sljit_alloc(32, &arena);
     CHECK(scratch != NULL);
     tinypy_sljit_free(scratch, &arena);

@@ -4,7 +4,7 @@
 #include "tinypy/interpreter/vm.h"
 #include <stdbool.h>
 
-void pk_mappingproxy__namedict(py_Ref out, py_Ref object) {
+void tinypy_mappingproxy__namedict(py_Ref out, py_Ref object) {
     py_newobject(out, tp_namedict, 1, 0);
     assert(object->is_ptr && PyObject__has_namespace(object->_obj));
     py_setslot(out, 0, object);
@@ -88,8 +88,8 @@ static bool namedict_clear(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_namedict__register() {
-    py_Type type = pk_newtype("namedict", tp_object, NULL, NULL, false, true);
+py_Type tinypy_namedict__register() {
+    py_Type type = tinypy_newtype("namedict", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __getitem__, namedict__getitem__);
     py_bindmagic(type, __setitem__, namedict__setitem__);

@@ -208,10 +208,10 @@ time ratios 0.960; `loop_4` 0.62, `comprehension_build` 0.78, `primes` 0.84).
   `Node` with two attributes takes 64 bytes instead of 128.
 - **Small dicts.** The first index table has 8 slots (16 bytes) instead of 16
   (it holds three keys); entries keep the vector minimum of four. Dict literals
-  size entries and indices once for their keys (`pk_dict_reserve`).
+  size entries and indices once for their keys (`tinypy_dict_reserve`).
 - **16-byte `py_TValue`** (was 24): an 8-byte header and an 8-byte payload.
   Lists, tuples, dict entries (56 -> 40 bytes), instance slots and frames shrink
-  by a third. Inline strings now hold up to 7 bytes (`PK_INLINE_STR_MAX`, was
+  by a third. Inline strings now hold up to 7 bytes (`TINYPY_INLINE_STR_MAX`, was
   15); longer strings are heap objects. `vec3`/`vec3i` (12 bytes) live from
   `extra` (offset 4) to the end of the value; `vec4i` (16 bytes) is a heap
   object. `py_newtrivial` takes at most 8 bytes. The JIT addressed values through
@@ -805,8 +805,8 @@ the ordinary entry. Native recursion is additionally capped at 128 activations;
 recursive computation, with no memoization. `TINYPY_JIT_STATS=1` includes
 `scalar_returns` to confirm that this entry actually ran.
 
-- **When**: a function is compiled after `PK_JIT_FUNCTION_THRESHOLD` calls or when one of its loops takes
-  `PK_JIT_LOOP_THRESHOLD` backedges (`regprofile.h`, both 10). Native entry happens at PC 0 or at a loop header.
+- **When**: a function is compiled after `TINYPY_JIT_FUNCTION_THRESHOLD` calls or when one of its loops takes
+  `TINYPY_JIT_LOOP_THRESHOLD` backedges (`regprofile.h`, both 10). Native entry happens at PC 0 or at a loop header.
 - **State**: native code works in place on the frame's RegVM registers (`py_TValue*` in `S0`). Numeric islands
   and regions defer register writes while nothing can observe them; every guard carries a resume state whose
   out-of-line stub performs the pending writes, so a guard failure still resumes the interpreter at the failing
@@ -977,7 +977,7 @@ Reproduce the comparison with `tools/benchmark_compare.py --repeat 21` and
   `dict.__contains__`/`__getitem__` are still the builtin ones (checked again by `type_version`:
   `entry_version` on entry, or inline).
 - **`DICT_FIND`.**
-  - A leaf call to `pk_dict_lookup_primitive` (`tinyjit_dict_find_int`/`_value`) after an exact-type
+  - A leaf call to `tinypy_dict_lookup_primitive` (`tinyjit_dict_find_int`/`_value`) after an exact-type
     guard. It returns the `DictEntry*` or 0.
   - A probe that would need Python (a user key with an equal hash) exits.
   - It has CALL+RAISE effects, so its resume state survives the call in S3/S4.
@@ -1230,14 +1230,14 @@ The `dict_0` slowdown was not a single bad commit. The string-key dictionary pat
 expensive:
 
 - **Store-forwarding stall.**
-  - `Dict__probe` and `pk_dict_lookup_primitive` built a 16-byte `c11_sv` and passed it by value to
+  - `Dict__probe` and `tinypy_dict_lookup_primitive` built a 16-byte `c11_sv` and passed it by value to
     `c11_sv__hash`.
   - The Windows x64 ABI passes such a struct through memory: two 8-byte stores, then reloads.
   - Now they hash from a pointer and length (`c11__hash_bytes`) and compare strings with
     `Dict__str_equal` (size, then `memcmp`).
 - **Hash dispatch.**
   - Strings of 240 bytes or fewer now hash with an inlined XXH3 in `str.c` (`XXH_INLINE_ALL`); longer
-    ones keep the SIMD dispatch (`pk_hash_bytes`).
+    ones keep the SIMD dispatch (`tinypy_hash_bytes`).
   - XXH3's short-input paths use no SIMD, so both give the same bits.
   - `tests/hash_test.c` now asserts `c11__hash_bytes` matches the reference for every size and
     alignment it covers.
@@ -1251,7 +1251,7 @@ Side finding: `float_divmod` was 1.45x slower than CPython.
 
 - **Interpreter fast path.** `RBC_FLOORDIV`/`RBC_MOD` with a float operand (int/float mixes included)
   and a non-zero divisor now call `cpy312__float_divmod` directly (`reg_float_divmod`).
-  - Guarded by `REG_BUILTIN_FLOAT_FLOORDIV`/`REG_BUILTIN_FLOAT_MOD`, which are `pk_number_divmod_native`:
+  - Guarded by `REG_BUILTIN_FLOAT_FLOORDIV`/`REG_BUILTIN_FLOAT_MOD`, which are `tinypy_number_divmod_native`:
     the int, float and reflected dunders must all be the native ones.
   - The operand types are read before the store, because A may alias B or C.
 - **`dmath_fmod`** was musl's bitwise loop: one bit per iteration behind a data-dependent branch.
@@ -1366,7 +1366,7 @@ Step 2b of the plan to beat PyPy. It extends the call windows of 2a to object co
     entry like an inlined function.
 - **Dunder operators.** An arithmetic op or comparison whose left operand is profiled as an instance of
   a Python class with that method in Python is inlined as a window of one instruction.
-  - TinyPy dispatches on the left operand only (`pk_stack_binaryop`), so `CHECK_TYPE` on it plus the
+  - TinyPy dispatches on the left operand only (`tinypy_stack_binaryop`), so `CHECK_TYPE` on it plus the
     `type_version` check settle which method runs.
   - Bodies never return `NotImplemented`.
   - In a compare-branch, the result feeds the branch directly.
@@ -1476,7 +1476,7 @@ through the shared inline caches: `for i in range(n): pass` cost ~50 instruction
 - Three MIR ops (`ir.h`), expanded by `native.c` like `ITER_NEXT`: `GLOBAL_SLOT` resolves the slot of one
   name, `LOAD_SLOT` reads an int/float payload under a type guard, `STORE_SLOT` rebinds the slot (typed
   int/bool/float store, or a copy of a register only in memory). No write barrier: module namespaces are
-  `PK_GC_RESCAN`, and they are never evacuated.
+  `TINYPY_GC_RESCAN`, and they are never evacuated.
 - Slot pointers live in `TinyJitRun::global_slots` (up to 16 per region) and are resolved on *every* entry
   into the region (preheader and each side entry): code outside the region (holes, the interpreter) may
   rehash or shrink the namespace, but nothing inside a region can, since rebinding never moves a slot.
@@ -1551,16 +1551,16 @@ for their code.
 
 ## Parallel marking and evacuation, phase 5a (2026-12-11)
 
-- GC worker threads (`heap.c`, `PK_GC_PARALLEL`: threads enabled and GCC/Clang atomics; elsewhere serial),
+- GC worker threads (`heap.c`, `TINYPY_GC_PARALLEL`: threads enabled and GCC/Clang atomics; elsewhere serial),
   shared by every VM of the process (a collection that finds them busy traces alone), started on the first
   parallel pass. `TINYPY_GC_THREADS=N` markers including the collecting thread (1: serial; default: the
   processors, at most 8).
 - When to go parallel: the collecting thread traces alone (objects of a small pass are hot in its cache,
   cold in the workers'; primes' minors got 2.5x slower in parallel) and continues in parallel when the last
-  pass of the same kind traced 256K values (`PK_GC_PARALLEL_HINT_WORK`, right after the roots), after 128K
+  pass of the same kind traced 256K values (`TINYPY_GC_PARALLEL_HINT_WORK`, right after the roots), after 128K
   values with 64 objects still queued, or at a container with more than 256K references. Workers join as
   they wake up; nobody waits for one still asleep (`gc_par.markers` counts those that joined).
-- Work distribution: each marker drains its own stack (`pk__gc_drain`, vm.c); when others are idle it gives
+- Work distribution: each marker drains its own stack (`tinypy__gc_drain`, vm.c); when others are idle it gives
   them packets of up to 128 objects from its top (minor seeds travel as seed packets, so external-buffer
   accounting stays exact). Containers above two chunks (2048 references) are scanned one chunk at a time:
   the rest is offered as a range packet (list items, dict entries, slots) that takers halve.
@@ -1570,12 +1570,12 @@ for their code.
   serial one, and 2 threads were slower than 1. Line marks are written only when they change (neighbouring
   markers share the table's cache line), which also helped the serial pass.
 - Evacuation needs a claim: the first header word (type, size, mark bits) is swapped to
-  `PK_GC_BUSY_TYPE`, the object copied, the forwarding address written, then type 0 published; markers that
+  `TINYPY_GC_BUSY_TYPE`, the object copied, the forwarding address written, then type 0 published; markers that
   meet a busy object wait for the forwarding address. Each marker copies with its own allocators; taking a
   block from the shared lists takes a spinlock (`ImmixSpace::shared`). Whether an object may move depends
   only on state fixed during marking, so every marker treats it the same way.
 - `TINYPY_GC_PARALLEL=eager` (testing): every pass with work goes parallel and waits for all workers.
-  `gc.stats()['parallel_marks']`, `tinypy.configmacros['PK_GC_PARALLEL']`. `tests/721_gc_parallel.py`
+  `gc.stats()['parallel_marks']`, `tinypy.configmacros['TINYPY_GC_PARALLEL']`. `tests/721_gc_parallel.py`
   re-runs itself with 4 threads, eager, verified, moving everything or every young survivor; a forwarded
   reference left unupdated in the parallel path made it fail. Suite passes in all three builds normally,
   eager, and eager under EVACUATE=all / YOUNG_COPY=all with VERIFY and STRESS (716 times out there as
@@ -1596,11 +1596,11 @@ Mark time with 1/2/4/8 threads: gc_live_heap 44.5/27.1/19.4/13.3 ms, a shuffled 
   the dead among them keep it from being free until a major. Remembered or rescanned old objects that are
   untracked join the fixup pass. Memo dependencies follow forwarding addresses.
 - Copying only pays while few survive: it is on while the young survival of the last representative minor
-  (at least `PK_GC_YOUNG_BYTES / 8` of Immix allocation) is below 25% (`PK_GC_YOUNG_COPY_SURVIVAL`), and
+  (at least `TINYPY_GC_YOUNG_BYTES / 8` of Immix allocation) is below 25% (`TINYPY_GC_YOUNG_COPY_SURVIVAL`), and
   starts off (startup builds long-lived data; `ldtk_json` copied 110k objects that all survived). vec copies
   its one survivor per minor; primes (88% survival) stops after measuring.
 - Byte pacing: `gc_counter`/`gc_threshold` are bytes (`size_t`; native code compares machine words). A minor
-  every `PK_GC_YOUNG_BYTES` (2 MB, replaces `PK_GC_MIN_THRESHOLD`) or `rescan * 4 KB`; large objects count
+  every `TINYPY_GC_YOUNG_BYTES` (2 MB, replaces `TINYPY_GC_MIN_THRESHOLD`) or `rescan * 4 KB`; large objects count
   their size. A major when the bytes promoted since the last one reach the live bytes it left times
   `major_growth` (1..4: doubles while automatic majors find under 25% old garbage, back to 1 above 50%), or
   the values it traced times 16 bytes, or 8 MB.
@@ -1610,7 +1610,7 @@ Mark time with 1/2/4/8 threads: gc_live_heap 44.5/27.1/19.4/13.3 ms, a shuffled 
   the promoted and live bytes. A loop building 16 MB temporary lists went from 8988 MB peak commit and zero
   collections to 226 MB (and 1.45x faster: fewer page faults); `tests/720_gc_external.py` fails on phase 3.
 - Mark prefetch: list items, object slots and dict entries prefetch the object header 32 items ahead
-  (`PK_GC_PREFETCH_DISTANCE`). Measured on mark time: distance 8 -6%, 16 -12%, 32 -28% (gc_live_heap), 64 no
+  (`TINYPY_GC_PREFETCH_DISTANCE`). Measured on mark time: distance 8 -6%, 16 -12%, 32 -28% (gc_live_heap), 64 no
   better; a shuffled 1M-object heap -7%. Prefetching the block's line-table entry as well did not help.
 - `TINYPY_GC_STRESS=N` now collects every N * 64 bytes; `gc.stats()['threshold']` is the allocation count
   that surely reaches the threshold (bytes / 16); new keys `evacuated_objects`, `young_copied`.
@@ -1632,7 +1632,7 @@ Major collections may move objects out of sparse blocks (opportunistic defragmen
   most half full, sparsest first, when their holes are at least 10% of the heap; budget up to a quarter of
   the heap per collection (copies go to free blocks, growing if needed; each candidate frees at least twice
   what its copies take).
-- Marking goes through references (`pk__mark_value` -> `pk__gc_mark_value`): an unmarked, evacuable object
+- Marking goes through references (`tinypy__mark_value` -> `tinypy__gc_mark_value`): an unmarked, evacuable object
   in a candidate block is copied (`gc_evacuate`, which also fixes an inline shape storage's self pointer),
   its old copy becomes type 0 plus the forwarding address, and the reference is updated; later references
   follow the forwarding address. Iterators recompute their raw pointers into the container they hold in
@@ -1642,7 +1642,7 @@ Major collections may move objects out of sparse blocks (opportunistic defragmen
 - Movable (`TypePointer::gc_movable`, Python classes inherit it): instances, list, tuple, dict, slice,
   range, boundmethod, star_wrapper and the list/tuple/dict/range iterators. Never moved: str/bytes (raw
   `char*` everywhere in C), functions, types, modules, code (inline caches and native code embed their
-  addresses), rescanned and large objects, and `PK_GC_PINNED` objects: `hash()`/`id()` taken, or in
+  addresses), rescanned and large objects, and `TINYPY_GC_PINNED` objects: `hash()`/`id()` taken, or in
   pickle's address-keyed memo. Code constants are int/float/str only, so native code never embeds a movable
   object.
 - Conservative native roots: before marking, every word of the C stack (from a `setjmp` register spill up
@@ -1673,8 +1673,8 @@ They start from the roots, the remembered set and the rescan list, mark and prom
 sweep only the blocks the allocators took since the last collection (`ImmixSpace__sweep_minor`). Major
 collections advance the state and epoch as before. No nursery space: young objects fill free lines.
 
-- Write barrier (`object.h`): a marked object of a barriered type gets `PK_GC_UNLOGGED`; the first
-  reference store clears it and appends the object to the remembered set (`pk__gc_remember`). Scalar
+- Write barrier (`object.h`): a marked object of a barriered type gets `TINYPY_GC_UNLOGGED`; the first
+  reference store clears it and appends the object to the remembered set (`tinypy__gc_remember`). Scalar
   stores skip it (`PyObject__write_barrier_value`), so numeric arrays are never logged. Barriers: `py_setslot`,
   list mutators (`PyList.c`), `Dict__set` (after probing, which may run Python and collect),
   `ShapeStorage__set`, the interpreter's list-store and attribute-store fast paths, and native code:
@@ -1682,7 +1682,7 @@ collections advance the state and epoch as before. No nursery space: young objec
   inliner's attribute/list stores. JIT barriers are inline (no call, two registers); a full buffer sets
   `rs_overflow` and the next collection becomes major.
 - Types without audited barriers (`TypePointer::gc_barriered` false: dict-slotted objects such as modules
-  and types, generators, exceptions, native module types) get `PK_GC_RESCAN`: old ones join
+  and types, generators, exceptions, native module types) get `TINYPY_GC_RESCAN`: old ones join
   `marker.rescan` and every minor traces them again. Python classes inherit the flag from their base;
   `ManagedHeap__init_barriered_types` lists the audited core types.
 - Pacing: a minor after `max(20000, 64 * rescanned)` allocations; a major once objects promoted since the
@@ -1711,7 +1711,7 @@ free blocks as the last cycle consumed (without that hysteresis `vec` re-faulted
 
 - Header: `size_8b` is the exact size in 8-byte units; `gc_marked` holds a 2-bit mark state (1..3,
   cycling, new objects 0) so marks are never cleared, plus UNTRACKED, LARGE and FINALIZE bits.
-- Marking (`object.h`): `pk__mark_value` sets the state and the line marks (byte epoch per line, at the
+- Marking (`object.h`): `tinypy__mark_value` sets the state and the line marks (byte epoch per line, at the
   start of the block). The state and epoch travel in `PkGcMarker`, whose first member is the mark stack
   every marking function already receives.
 - Sweep: only the line tables (live lines normalized, dead ones reset to 0) and the finalizer lists. Dead
@@ -1755,7 +1755,7 @@ from the first call and is switched off for good only after 2048 calls (cacheabl
 
 Calls reach the table from `VM__vectorcall` and the simple-call cache (`reg_call_simple_prepare`). Once a
 table got a cacheable call (`Memo__guards_calls`) the JIT does not inline the function or call it natively
-(`native_call`); it never builds the scalar tier of a memoized function; its body is still compiled. Compile requests of callers wait (up to `PK_MEMO_JIT_DEFER` extra
+(`native_call`); it never builds the scalar tier of a memoized function; its body is still compiled. Compile requests of callers wait (up to `TINYPY_MEMO_JIT_DEFER` extra
 hotness) while a cached callee's table is undecided, so a table switched off later does not leave its
 callers compiled without inlining. `TINYPY_MEMO=0` disables it; `TINYPY_MEMO_STATS=1` prints each table.
 Tests: `tests/jit/auto_memo.py`. Benchmarks (same binary, memo off vs on, work time): `fib.py` 50.9 -> 0.03 ms,
@@ -1765,7 +1765,7 @@ never hits, its caller waits 2048 calls for the JIT); everything else within noi
 
 ## Object shapes
 
-Instances of Python classes store their attributes in shape-backed storage (`PK_OBJ_SHAPED_SLOTS`,
+Instances of Python classes store their attributes in shape-backed storage (`TINYPY_OBJ_SHAPED_SLOTS`,
 `shape.h`): an immutable per-type transition tree maps names to slots, and the object holds a pointer to a
 growable `ShapeStorage`. Types, modules and other namespaces keep `NameDict`. Every namespace accessor
 (`py_getdict`/`py_setdict`/`py_deldict`/`py_applydict`/`py_cleardict`, `__dict__`, pickle, json, GC) handles
@@ -1784,7 +1784,7 @@ bun run build/tinypy.build.ts --release --pgo generate|use ...      # manual PGO
 `--pgo-train` trains on the test suite, the benchmarks and `tools/pgo_workload.py`, and refuses to build if no
 profile was recorded. Measured on GCC 16 / x86-64 (interpreter only): LTO is a consistent 3-8% win; PGO on top
 is mixed (1-4% better on loops, 6-7% worse on call-heavy code), so it is opt-in. Threaded dispatch
-(`PK_REGVM_DISPATCH_THREADED=1`) shares the single handler body but measured slower than the switch and is off
+(`TINYPY_REGVM_DISPATCH_THREADED=1`) shares the single handler body but measured slower than the switch and is off
 (see `perf.h`).
 
 Diagnostics:
@@ -2217,7 +2217,7 @@ included) on a `--relwithdebinfo` build with frame pointers:
   inline and write the item straight into its register. Before, each step called an
   out-of-line `*__iternext` that went through the thread-local `py_retval()`: 55% of
   `sequence_iteration`.
-- **Integer `%`, `//` and numeric `/`** have their own handlers (`pk_int_mod`/`pk_int_floordiv`,
+- **Integer `%`, `//` and numeric `/`** have their own handlers (`tinypy_int_mod`/`tinypy_int_floordiv`,
   one hardware division plus a sign fix-up, are now inline and shared with the C-API).
   `cpy312__int_mod` alone was 28% of `simple`. `INT64_MIN // -1` keeps its old wrapped result
   instead of trapping.
@@ -2303,7 +2303,7 @@ The stack interpreter (`ceval.c`) is gone. The compiler still emits stack byteco
 the serialized `.pyc` format and the lowering input), but the only engine executing it is
 the register VM: every Python function, generator, coroutine, async generator, module body,
 class body and `exec`/`eval` frame is lowered to register bytecode and run by `reg_run()`.
-The `--interpreter` build option and `PK_ENABLE_REGVM` were removed, as were the frames the
+The `--interpreter` build option and `TINYPY_ENABLE_REGVM` were removed, as were the frames the
 stack interpreter used for its in-loop calls (`FrameStack`, `Frame__new_stack`, `RES_CALL`,
 the `opcall` argument of `VM__vectorcall`).
 
@@ -2344,7 +2344,7 @@ New tests: `281_exception_handlers`, `263_large_code`, `442_star_call_large`,
 `511_generator_frames`, `530_async_await`, `531_async_generators`, `532_async_statements`,
 `672_exec_frames` and `911_line_tracing`; all except the TinyPy-specific `911` also pass on
 CPython. All 135 scripts pass with release JIT, debug JIT and release without JIT; the
-RegVM-to-MIR test passes. The watchdog was checked with a `-DPK_ENABLE_WATCHDOG=1` build.
+RegVM-to-MIR test passes. The watchdog was checked with a `-DTINYPY_ENABLE_WATCHDOG=1` build.
 
 Performance against the previous commit (`a854de7`), Windows x64, MinGW, mimalloc, all 34
 benchmarks, median wall time of 7 runs including startup: release JIT geomean -0.2%, release
@@ -2644,7 +2644,7 @@ The baseline is the completed round 4, committed as `e6e98d5`, saved before this
   namespace growth/deletion, user-defined operators and exception behavior.
 - **Internal C accessors.** Scalar reads, userdata offsets and string views are inline in internal
   headers. The opaque public header and exported functions remain available, including function
-  pointers. `PK_NO_INLINE_ACCESSORS` selects the exported path for internal consumers when needed.
+  pointers. `TINYPY_NO_INLINE_ACCESSORS` selects the exported path for internal consumers when needed.
   This also benefits the interpreters without JIT; it does not change object layouts or GC policy.
 - **GC native-payload dispatch.** After scanning a pure Python instance's fields, the marker skips
   native-payload dispatch and base-type traversal. Python subclasses of C types retain native tracing
@@ -2660,7 +2660,7 @@ does not repair unrelated Python-compatibility differences.
 Validation: all 120 Python scripts pass with release JIT, debug JIT, release RegVM without JIT and
 release stack interpreter. The five new scripts also pass on CPython (builtin monkeypatch tests are
 conditional). The RegVM-to-MIR C test passes. `tests_c/value_accessors.c` compiles with
-`-std=c11 -O2 -Wall -Wextra -Werror` and passes both with and without `PK_NO_INLINE_ACCESSORS`, comparing
+`-std=c11 -O2 -Wall -Wextra -Werror` and passes both with and without `TINYPY_NO_INLINE_ACCESSORS`, comparing
 the exported ABI against internal reads for scalars, short/heap strings and every object-slot layout.
 
 ### Round 5 measurements

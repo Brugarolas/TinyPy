@@ -15,7 +15,7 @@ typedef struct AwaitDriver {
     bool claims; /* native await/asend owns the suspension; explicit wrappers do not */
 } AwaitDriver;
 
-void pk_newgenerator(py_Ref out, py_Frame* frame, py_TValue* begin, py_TValue* end) {
+void tinypy_newgenerator(py_Ref out, py_Frame* frame, py_TValue* begin, py_TValue* end) {
     FuncType kind = ((Function*)py_touserdata(begin))->decl->type;
     py_Type type = kind == FuncType_COROUTINE ? tp_coroutine :
                    kind == FuncType_ASYNC_GENERATOR ? tp_async_generator : tp_generator;
@@ -40,7 +40,7 @@ void Generator__dtor(Generator* ud) {
 static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
     Generator* ud = py_touserdata(self);
     py_StackRef p0 = py_peek(0);
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(ud->state == 3) {
         if(throwing) py_clearexc(NULL);
         py_exception(self->type == tp_generator ? tp_ValueError : tp_RuntimeError,
@@ -62,7 +62,7 @@ static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
     }
     py_Ref backup = py_getslot(self, 0);
     int length = py_list_len(backup);
-    if(vm->stack.end - vm->stack.sp < length + PK_MAX_CO_VARNAMES) {
+    if(vm->stack.end - vm->stack.sp < length + TINYPY_MAX_CO_VARNAMES) {
         if(throwing) py_clearexc(NULL);
         py_exception(tp_RecursionError, "maximum stack depth exceeded");
         return -1;
@@ -137,11 +137,11 @@ static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
 }
 
 int generator__iternext(py_Ref self) { return generator_resume(self, py_None(), false); }
-PK_DEFINE_NEXT_WRAPPER(generator)
+TINYPY_DEFINE_NEXT_WRAPPER(generator)
 
 static bool resume_result(int result) {
     if(result < 0) return false;
-    return result ? true : pk__raise_stopiteration();
+    return result ? true : tinypy__raise_stopiteration();
 }
 
 static bool generator_send(int argc, py_Ref argv) {
@@ -248,7 +248,7 @@ static bool driver_resume(py_Ref self, py_Ref value, bool throwing) {
             if(gen->state == 0 || gen->state == 2) {
                 driver->state = 2;
                 if(!generator_close(1, source)) return false;
-                return pk__raise_stopiteration();
+                return tinypy__raise_stopiteration();
             }
             py_exception(tp_GeneratorExit, "");
             throwing = true;
@@ -271,13 +271,13 @@ static bool driver_resume(py_Ref self, py_Ref value, bool throwing) {
            (!py_matchexc(tp_GeneratorExit) && !py_matchexc(tp_StopAsyncIteration))) return false;
         py_clearexc(NULL);
         py_newnone(py_retval());
-        return pk__raise_stopiteration();
+        return tinypy__raise_stopiteration();
     }
     if(asyncgen && driver->operation == 2 && result == 1)
         return RuntimeError("async generator ignored GeneratorExit");
     if(asyncgen && driver->operation != 2 && result == 0)
         return py_exception(tp_StopAsyncIteration, "");
-    return pk__raise_stopiteration();
+    return tinypy__raise_stopiteration();
 }
 
 static bool driver_next(int argc, py_Ref argv) {
@@ -306,7 +306,7 @@ static bool driver_close(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_getawaitable(py_Ref value) {
+bool tinypy_getawaitable(py_Ref value) {
     if(value->type == tp_coroutine) {
         coroutine_await(1, value);
         ((AwaitDriver*)py_touserdata(py_retval()))->claims = true;
@@ -321,12 +321,12 @@ bool pk_getawaitable(py_Ref value) {
     return true;
 }
 
-int pk_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing) {
+int tinypy_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing) {
     if(!throwing && py_isnone(sent)) return py_next(iterator);
     py_StackRef base = py_peek(0);
     bool ok;
     if(throwing) {
-        py_push(&pk_current_vm->unhandled_exc);
+        py_push(&tinypy_current_vm->unhandled_exc);
         py_clearexc(NULL);
         bool closing = py_isinstance(base, tp_GeneratorExit);
         if(!py_getattr(iterator, py_name(closing ? "close" : "throw"))) {
@@ -334,7 +334,7 @@ int pk_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing) {
                 py_clearexc(NULL);
                 py_raise(base);
             }
-            pk_current_vm->stack.sp = base;
+            tinypy_current_vm->stack.sp = base;
             return -1;
         }
         ok = py_call(py_retval(), closing ? 0 : 1, base);
@@ -342,7 +342,7 @@ int pk_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing) {
     } else {
         ok = py_getattr(iterator, py_name("send")) && py_call(py_retval(), 1, sent);
     }
-    pk_current_vm->stack.sp = base;
+    tinypy_current_vm->stack.sp = base;
     if(ok) return 1;
     if(!py_matchexc(tp_StopIteration)) return -1;
     BaseException* exception = py_touserdata(py_retval());
@@ -359,38 +359,38 @@ static void bind_resume_methods(py_Type type) {
     py_bindmethod(type, "close", generator_close);
 }
 
-py_Type pk_generator__register() {
-    py_Type type = pk_newtype("generator", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+py_Type tinypy_generator__register() {
+    py_Type type = tinypy_newtype("generator", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, generator__next__);
     bind_resume_methods(type);
     return type;
 }
 
-py_Type pk_coroutine__register(void) {
-    py_Type type = pk_newtype("coroutine", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
+py_Type tinypy_coroutine__register(void) {
+    py_Type type = tinypy_newtype("coroutine", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
     py_bindmagic(type, __await__, coroutine_await);
     bind_resume_methods(type);
     return type;
 }
 
 static void bind_driver_methods(py_Type type) {
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, driver_next);
     py_bindmethod(type, "send", driver_send);
     py_bindmethod(type, "throw", driver_throw);
     py_bindmethod(type, "close", driver_close);
 }
 
-py_Type pk_coroutine_wrapper__register(void) {
-    py_Type type = pk_newtype("coroutine_wrapper", tp_object, NULL, NULL, false, true);
+py_Type tinypy_coroutine_wrapper__register(void) {
+    py_Type type = tinypy_newtype("coroutine_wrapper", tp_object, NULL, NULL, false, true);
     bind_driver_methods(type);
     return type;
 }
 
-py_Type pk_async_generator__register(void) {
-    py_Type type = pk_newtype("async_generator", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
-    py_bindmagic(type, __aiter__, pk_wrapper__self);
+py_Type tinypy_async_generator__register(void) {
+    py_Type type = tinypy_newtype("async_generator", tp_object, NULL, (py_Dtor)Generator__dtor, false, true);
+    py_bindmagic(type, __aiter__, tinypy_wrapper__self);
     py_bindmagic(type, __anext__, async_generator_next);
     py_bindmethod(type, "asend", async_generator_send);
     py_bindmethod(type, "athrow", async_generator_throw);
@@ -398,9 +398,9 @@ py_Type pk_async_generator__register(void) {
     return type;
 }
 
-py_Type pk_async_generator_asend__register(void) {
-    py_Type type = pk_newtype("async_generator_asend", tp_object, NULL, NULL, false, true);
-    py_bindmagic(type, __await__, pk_wrapper__self);
+py_Type tinypy_async_generator_asend__register(void) {
+    py_Type type = tinypy_newtype("async_generator_asend", tp_object, NULL, NULL, false, true);
+    py_bindmagic(type, __await__, tinypy_wrapper__self);
     bind_driver_methods(type);
     return type;
 }

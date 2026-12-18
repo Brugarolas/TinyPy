@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('--disabled', action='store_true',
-                        help='Expect PK_HIR_OPTIMIZE=0 (phase 3 behavior)')
+                        help='Expect TINYPY_HIR_OPTIMIZE=0 (phase 3 behavior)')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()

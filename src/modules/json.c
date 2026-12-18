@@ -24,7 +24,7 @@ static bool json_dumps(int argc, py_Ref argv) {
     return py_json_dumps(argv, indent);
 }
 
-void pk__add_module_json() {
+void tinypy__add_module_json() {
     py_Ref mod = py_newmodule("json");
 
     py_setdict(mod, py_name("null"), py_None());
@@ -457,7 +457,7 @@ static bool json__parse_value(JsonParser* ps, py_OutRef out) {
 }
 
 bool py_json_loads(const char* source) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     py_StackRef saved_sp = vm->stack.sp;
     JsonParser ps = {source, source + strlen(source), 0};
     py_StackRef result = py_pushtmp();

@@ -83,7 +83,7 @@ void SourceData__snapshot(const struct SourceData* self,
                           int lineno,
                           const char* cursor,
                           const char* name) {
-    pk_sprintf(ss, "  File \"%s\", line %d", self->filename->data, lineno);
+    tinypy_sprintf(ss, "  File \"%s\", line %d", self->filename->data, lineno);
 
     if(name && *name) {
         c11_sbuf__write_cstr(ss, ", in ");

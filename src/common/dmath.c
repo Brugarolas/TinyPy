@@ -20,16 +20,16 @@ union Float64Bits {
 // and other targets use a software sqrt which is also correctly rounded (same bits, but slow).
 double dmath_sqrt(double x) {
     if(x < 0) return DMATH_NAN;
-// PK_DMATH_SOFT_SQRT exercises the fallback on hardware-sqrt hosts in tests.
-#if !defined(PK_DMATH_SOFT_SQRT) && \
+// TINYPY_DMATH_SOFT_SQRT exercises the fallback on hardware-sqrt hosts in tests.
+#if !defined(TINYPY_DMATH_SOFT_SQRT) && \
     (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
     // x86 with sse2: sqrtsd
     __m128d v = _mm_set_sd(x);
     return _mm_cvtsd_f64(_mm_sqrt_sd(v, v));
-#elif !defined(PK_DMATH_SOFT_SQRT) && (defined(__aarch64__) || defined(_M_ARM64))
+#elif !defined(TINYPY_DMATH_SOFT_SQRT) && (defined(__aarch64__) || defined(_M_ARM64))
     // aarch64: fsqrt
     return vget_lane_f64(vsqrt_f64(vdup_n_f64(x)), 0);
-#elif !defined(PK_DMATH_SOFT_SQRT) && defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8)
+#elif !defined(TINYPY_DMATH_SOFT_SQRT) && defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8)
     // arm32 with a double precision vfp: vsqrt
     // (`__builtin_sqrt` is not used because it may call libm to set errno)
     register double d0 __asm__("d0") = x;
@@ -223,13 +223,13 @@ double dmath_modf(double x, double* iptr) {
 double dmath_fmin(double x, double y) {
     if(dmath_isnan(x)) return y;
     if(dmath_isnan(y)) return x;
-    if(x == y) return (pk_dmath_bits(x) >> 63) ? x : y;
+    if(x == y) return (tinypy_dmath_bits(x) >> 63) ? x : y;
     return (x < y) ? x : y;
 }
 
 double dmath_fmax(double x, double y) {
     if(dmath_isnan(x)) return y;
     if(dmath_isnan(y)) return x;
-    if(x == y) return (pk_dmath_bits(x) >> 63) ? y : x;
+    if(x == y) return (tinypy_dmath_bits(x) >> 63) ? y : x;
     return (x > y) ? x : y;
 }

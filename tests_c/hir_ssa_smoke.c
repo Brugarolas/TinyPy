@@ -159,7 +159,7 @@ static void suspension(void) {
     assert(!PyHirControl__edge_value(s.control,&s,1,true,2,&state));
     assert(!PyHirControl__edge_count(s.control,&s,1,false));
     PyHirRewrite plan[3]; uint8_t live[4], params[4];
-#if PK_HIR_SPECIAL_SCCP && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_SPECIAL_SCCP && TINYPY_HIR_OPTIMIZE
     assert(PyHirOpt__plan(&s,&arena,plan,live,params));
 #else
     assert(!PyHirOpt__plan(&s,&arena,plan,live,params));
@@ -167,7 +167,7 @@ static void suspension(void) {
     FrontendArena__destroy(&arena);
 }
 
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
 static void sccp_pruned_merge(void) {
     Bytecode code[] = {
         OP(LOAD_TRUE,0), OP(POP_JUMP_IF_FALSE,3), OP(LOAD_SMALL_INT,1),
@@ -227,7 +227,7 @@ static void dse_source_boundaries(void) {
         if(different) ex[2].lineno=ex[3].lineno=ex[4].lineno=ex[5].lineno=1;
         assert(PyHirCfg__build(&cfg,&arena,&co,0,&error) && PyHirSsa__build(&s,&arena,&cfg));
         assert(PyHirOpt__plan(&s,&arena,plan,live,params));
-#if !PK_ENABLE_WATCHDOG && PK_HIR_FRAME_DSE && PK_HIR_DIRECT_LOWER
+#if !TINYPY_ENABLE_WATCHDOG && TINYPY_HIR_FRAME_DSE && TINYPY_HIR_DIRECT_LOWER
         /* Both cases now have a trace replay record when lowered. */
         assert(plan[0].kind==PY_HIR_DROP_VALUE && plan[1].kind==PY_HIR_DROP_STORE);
 #else
@@ -241,7 +241,7 @@ static void dse_source_boundaries(void) {
 
 #endif
 
-#if PK_HIR_LOCAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_LOCAL_SSA && TINYPY_HIR_OPTIMIZE
 static void local_versions(void) {
     Bytecode code[] = {OP(LOAD_SMALL_INT,1),OP(STORE_FAST,0),OP(LOAD_FAST,0),
                        OP(UNARY_NOT,0),OP(RETURN_VALUE,0)};
@@ -299,7 +299,7 @@ static void local_edge_versions(void) {
 }
 #endif
 
-#if PK_HIR_GLOBAL_EA && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_GLOBAL_EA && TINYPY_HIR_OPTIMIZE
 static void global_escape(void) {
     Bytecode code[] = {OP(LOAD_FAST,0),OP(POP_JUMP_IF_FALSE,5),
                        OP(LOAD_SMALL_INT,1),OP(LOAD_SMALL_INT,2),OP(BUILD_TUPLE,2),OP(JUMP_FORWARD,4),
@@ -328,7 +328,7 @@ static void global_escape(void) {
 }
 #endif
 
-#if PK_HIR_GVN && PK_HIR_OPTIMIZE && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_GVN && TINYPY_HIR_OPTIMIZE && !TINYPY_ENABLE_WATCHDOG
 static void common_expression(void) {
     Bytecode code[]={OP(LOAD_CONST,0),OP(LOAD_CONST,0),OP(IS_OP,0),
                      OP(LOAD_CONST,0),OP(LOAD_CONST,0),OP(IS_OP,0),
@@ -387,7 +387,7 @@ static void split_fact_storage(void) {
     assert(s.fact_meta && s.fact_integers);
     PyHirFact f = PyHirSsa__fact(&s, s.ops[0].result_base);
     assert(f.integer_known && f.integer == INT64_MIN);
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
     f = PyHirSsa__fact(&s, s.ops[1].result_base);
     assert(f.integer_known && f.integer == INT64_MAX);
 #endif
@@ -415,7 +415,7 @@ static void wide_structural_operation(void) {
 }
 
 static void deep_structural_cursor(void) {
-#if PK_HIR_DIRECT_MAX_OPS >= 4096
+#if TINYPY_HIR_DIRECT_MAX_OPS >= 4096
     const int depth=2048, n=2*depth;
     Bytecode* code=malloc((size_t)n*sizeof(*code)); assert(code);
     for(int i=0;i<depth;++i) code[i]=(Bytecode)OP(LOAD_FAST,0);
@@ -437,7 +437,7 @@ static void deep_structural_cursor(void) {
 /* Exercise source and value IDs beyond uint16_t, plus a resume operand
  * vector larger than the old independent 65536-entry control limit. */
 static void large_structural_graph(void) {
-#if PK_HIR_DIRECT_MAX_OPS >= 200000
+#if TINYPY_HIR_DIRECT_MAX_OPS >= 200000
     const int repetitions = 24000;
     const Bytecode sequence[] = {OP(LOAD_FAST,0), OP(LOAD_SMALL_INT,1),
                                  OP(BINARY_ADD,0), OP(STORE_FAST,0)};
@@ -666,11 +666,11 @@ static void exceptional_dominance(void) {
     assert(PyHirControl__edge_value(s.control,&s,2,false,2,&v));
     assert(v.kind==PY_HIR_STATE_CANONICAL && v.canonical_origin==s.ops[0].result_base && v.target_ip==6);
     assert(v.target_operand!=v.canonical_origin);
-#if PK_HIR_SPECIAL_SCCP && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_SPECIAL_SCCP && TINYPY_HIR_OPTIMIZE
     PyHirFact incoming=PyHirSsa__fact(&s,v.target_operand);
     assert(incoming.defined && !incoming.exact && !incoming.integer_known);
 #endif
-#if PK_HIR_LOCAL_SSA
+#if TINYPY_HIR_LOCAL_SSA
     for(int32_t b=0;b<cfg.block_count;++b) {
         for(unsigned e=0;e<cfg.blocks[b].successor_count;++e) {
             if(cfg.blocks[b].successors[e].kind!=PY_HIR_EDGE_HANDLER_ENTRY) continue;
@@ -702,7 +702,7 @@ static void resumption_dominance(void) {
     assert(PyHirDom__dominates(&d,PyHirDom__before(2),PyHirDom__before(3)));
     PyHirStateValue v;
     assert(PyHirControl__edge_value(s.control,&s,2,true,0,&v));
-#if PK_HIR_LOCAL_SSA
+#if TINYPY_HIR_LOCAL_SSA
     assert(s.locals && v.target_local && v.target_local==s.locals->ops[3].before);
     assert(PyHirLocals__definition(s.locals,v.target_local)->kind==PY_HIR_LOCAL_OPAQUE);
 #endif
@@ -725,7 +725,7 @@ static void payload_bindings(void) {
     FrontendArena__destroy(&arena);
 }
 
-#if PK_HIR_SPECIAL_SCCP && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_SPECIAL_SCCP && TINYPY_HIR_OPTIMIZE
 static void special_sccp(void) {
     /* The retained literal crosses a suspension. Saved operands keep their
      * SSA identity (the suspended frame cannot change them), so its exact
@@ -779,7 +779,7 @@ static void frame_observability(void) {
     PyHirCfg cfg; PyHirCfgError error; PyHirSsa s; PyHirDominance d; PyHirFrameLiveness l;
     assert(PyHirCfg__build(&cfg,&arena,&co,0,&error) && PyHirSsa__build(&s,&arena,&cfg));
     assert(PyHirDom__build(&d,&arena,&s) && PyHirFrameLiveness__build(&l,&arena,&s,&d));
-#if !PK_ENABLE_WATCHDOG
+#if !TINYPY_ENABLE_WATCHDOG
     assert(!(l.live[PyHirDom__completed(1)]&1u));
 #endif
     assert(l.live[PyHirDom__completed(3)]&1u);
@@ -816,20 +816,20 @@ static void random_dominance(void) {
 
 int main(void) {
     diamond_dominance(); exceptional_dominance(); resumption_dominance(); frame_observability(); random_dominance(); payload_bindings();
-#if PK_HIR_SPECIAL_SCCP && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_SPECIAL_SCCP && TINYPY_HIR_OPTIMIZE
     special_sccp();
 #endif
     split_fact_storage(); wide_structural_operation(); deep_structural_cursor(); large_structural_graph(); packed_source_storage(); parser_source_projection(); diamond(); structural_graph(); chained_comparison(); loop(); shuffles_and_effects(); dead_branch(); suspension(); saved_operands();
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
     sccp_pruned_merge(); sccp_loop_widening(); sccp_short_circuit(); dse_source_boundaries();
 #endif
-#if PK_HIR_LOCAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_LOCAL_SSA && TINYPY_HIR_OPTIMIZE
     local_versions(); local_edge_versions();
 #endif
-#if PK_HIR_GLOBAL_EA && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_GLOBAL_EA && TINYPY_HIR_OPTIMIZE
     global_escape();
 #endif
-#if PK_HIR_GVN && PK_HIR_OPTIMIZE && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_GVN && TINYPY_HIR_OPTIMIZE && !TINYPY_ENABLE_WATCHDOG
     common_expression();
 #endif
     FrontendArena__trim_cache(); puts("HIR SSA smoke tests: ok"); return 0;

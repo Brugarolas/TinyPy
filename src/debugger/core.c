@@ -3,7 +3,7 @@
 #include "tinypy/tinypy.h"
 #include <ctype.h>
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
 
 #include "tinypy/debugger/core.h"
 
@@ -239,7 +239,7 @@ void c11_debugger_normal_frames(c11_sbuf* buffer) {
         const char* filename = py_Frame_sourceloc(now_frame, &line);
         const char* basename = get_basename(filename);
         const char* modname = now_frame->co->name->data;
-        pk_sprintf(
+        tinypy_sprintf(
             buffer,
             "{\"id\": %d, \"name\": %Q, \"line\": %d, \"column\": 1, \"source\": {\"name\": %Q, \"path\": %Q}}",
             idx,
@@ -251,7 +251,7 @@ void c11_debugger_normal_frames(c11_sbuf* buffer) {
         now_frame = now_frame->f_back;
         idx++;
     }
-    pk_sprintf(buffer, "], \"totalFrames\": %d}", idx);
+    tinypy_sprintf(buffer, "], \"totalFrames\": %d}", idx);
 }
 
 void c11_debugger_exception_frames(c11_sbuf* buffer) {
@@ -263,7 +263,7 @@ void c11_debugger_exception_frames(c11_sbuf* buffer) {
         const char* filename = it->src->filename->data;
         const char* basename = get_basename(filename);
         const char* modname = it->name == NULL ? basename : it->name->data;
-        pk_sprintf(
+        tinypy_sprintf(
             buffer,
             "{\"id\": %d, \"name\": %Q, \"line\": %d, \"column\": 1, \"source\": {\"name\": %Q, \"path\": %Q}}",
             idx,
@@ -273,7 +273,7 @@ void c11_debugger_exception_frames(c11_sbuf* buffer) {
             sv_from_cstr(filename));
         idx++;
     }
-    pk_sprintf(buffer, "], \"totalFrames\": %d}", idx);
+    tinypy_sprintf(buffer, "], \"totalFrames\": %d}", idx);
 }
 
 void c11_debugger_frames(c11_sbuf* buffer) {
@@ -314,13 +314,13 @@ void c11_debugger_scopes(int frameid, c11_sbuf* buffer) {
         "[{\"name\": \"locals\", \"variablesReference\": %d, \"expensive\": false}, "
         "{\"name\": \"globals\", \"variablesReference\": %d, \"expensive\": true}]";
     if(result != NULL) {
-        pk_sprintf(buffer, scopes_fmt, result->locals_ref, result->globals_ref);
+        tinypy_sprintf(buffer, scopes_fmt, result->locals_ref, result->globals_ref);
     } else {
         c11_debugger_scope_index new_record = debugger.isexceptionmode
                                                   ? append_new_exception_scope(frameid)
                                                   : append_new_scope(frameid);
         c11_smallmap_d2index__set(&debugger.scopes_query_cache, frameid, new_record);
-        pk_sprintf(buffer, scopes_fmt, new_record.locals_ref, new_record.globals_ref);
+        tinypy_sprintf(buffer, scopes_fmt, new_record.locals_ref, new_record.globals_ref);
     }
     c11_sbuf__write_char(buffer, '}');
 }
@@ -397,4 +397,4 @@ bool c11_debugger_unfold_var(int var_id, c11_sbuf* buffer) {
 
 #undef python_vars
 
-#endif  // PK_ENABLE_OS
+#endif  // TINYPY_ENABLE_OS

@@ -4,26 +4,26 @@
 #include <assert.h>
 #include <string.h>
 
-_Static_assert((PK_MAGIC_CACHE_SIZE & (PK_MAGIC_CACHE_SIZE - 1)) == 0,
-               "PK_MAGIC_CACHE_SIZE must be a power of two");
+_Static_assert((TINYPY_MAGIC_CACHE_SIZE & (TINYPY_MAGIC_CACHE_SIZE - 1)) == 0,
+               "TINYPY_MAGIC_CACHE_SIZE must be a power of two");
 
-static inline size_t pk_magic_cache_index(py_Name name) {
+static inline size_t tinypy_magic_cache_index(py_Name name) {
     uintptr_t x = (uintptr_t)name;
     x >>= 3;
     x ^= x >> 11;
-    return (size_t)x & (PK_MAGIC_CACHE_SIZE - 1);
+    return (size_t)x & (TINYPY_MAGIC_CACHE_SIZE - 1);
 }
 
-void pk_tpresolvemagics(py_TypeInfo* ti) {
-    py_Ref f = pk_tpfindname(ti, __new__);
+void tinypy_tpresolvemagics(py_TypeInfo* ti) {
+    py_Ref f = tinypy_tpfindname(ti, __new__);
     assert(f != NULL);  // `object.__new__` is always reachable
     ti->cached_new = *f;
-    py_Ref g = pk_tpfindname(ti, __init__);
+    py_Ref g = tinypy_tpfindname(ti, __init__);
     ti->cached_init = g ? *g : *py_NIL();
-    ti->magics_version = pk_current_vm->type_version;
+    ti->magics_version = tinypy_current_vm->type_version;
 }
 
-py_ItemRef pk_tpfindname(py_TypeInfo* ti, py_Name name) {
+py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name) {
     assert(ti != NULL);
     do {
         py_Ref res = py_getdict(&ti->self, name);
@@ -33,51 +33,51 @@ py_ItemRef pk_tpfindname(py_TypeInfo* ti, py_Name name) {
     return NULL;
 }
 
-py_ItemRef pk_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
+py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
     assert(ti != NULL);
     assert(name != NULL);
 
-    VM* vm = pk_current_vm;
-    py_MagicCacheEntry* entry = &ti->magic_cache[pk_magic_cache_index(name)];
+    VM* vm = tinypy_current_vm;
+    py_MagicCacheEntry* entry = &ti->magic_cache[tinypy_magic_cache_index(name)];
     uint64_t version = vm->type_version;
 
     if(entry->name == name && entry->version == version) {
         return entry->value;
     }
 
-    py_ItemRef value = pk_tpfindname(ti, name);
+    py_ItemRef value = tinypy_tpfindname(ti, name);
     entry->name = name;
     entry->value = value;
     entry->version = version;
     return value;
 }
 
-py_TypeInfo* pk_descrtype(py_Ref descriptor) {
-    py_TypeInfo* ti = pk_typeinfo(descriptor->type);
-    if(ti->descriptor_version != pk_current_vm->type_version) {
-        ti->descr_get = pk_tpfindname(ti, __get__);
-        ti->descr_set = pk_tpfindname(ti, __set__);
-        ti->descr_delete = pk_tpfindname(ti, __delete__);
-        ti->descriptor_version = pk_current_vm->type_version;
+py_TypeInfo* tinypy_descrtype(py_Ref descriptor) {
+    py_TypeInfo* ti = tinypy_typeinfo(descriptor->type);
+    if(ti->descriptor_version != tinypy_current_vm->type_version) {
+        ti->descr_get = tinypy_tpfindname(ti, __get__);
+        ti->descr_set = tinypy_tpfindname(ti, __set__);
+        ti->descr_delete = tinypy_tpfindname(ti, __delete__);
+        ti->descriptor_version = tinypy_current_vm->type_version;
     }
     return ti;
 }
 
-bool pk_is_data_descriptor(py_Ref descriptor) {
+bool tinypy_is_data_descriptor(py_Ref descriptor) {
     if(descriptor == NULL) return false;
     if(descriptor->type == tp_property) return true;
-    py_TypeInfo* ti = pk_descrtype(descriptor);
+    py_TypeInfo* ti = tinypy_descrtype(descriptor);
     return ti->descr_set != NULL || ti->descr_delete != NULL;
 }
 
-PK_INLINE py_TypeInfo* pk_typeinfo(py_Type type) {
+TINYPY_INLINE py_TypeInfo* tinypy_typeinfo(py_Type type) {
 #ifndef NDEBUG
-    int length = pk_current_vm->types.length;
+    int length = tinypy_current_vm->types.length;
     if(type <= 0 || type >= length) {
         c11__abort("type index %d is out of bounds (0, %d)", type, length);
     }
 #endif
-    return c11__getitem(TypePointer, &pk_current_vm->types, type).ti;
+    return c11__getitem(TypePointer, &tinypy_current_vm->types, type).ti;
 }
 
 static void py_TypeInfo__common_init(py_Name name,
@@ -89,7 +89,7 @@ static void py_TypeInfo__common_init(py_Name name,
                                      bool is_final,
                                      py_TypeInfo* self,
                                      py_TValue* typeobject) {
-    py_TypeInfo* base_ti = base ? pk_typeinfo(base) : NULL;
+    py_TypeInfo* base_ti = base ? tinypy_typeinfo(base) : NULL;
     if(base_ti && base_ti->is_final) {
         c11__abort("type '%s' is not an acceptable base type", py_name2str(base_ti->name));
     }
@@ -123,13 +123,13 @@ static void py_TypeInfo__common_init(py_Name name,
     self->on_end_subclass = NULL;
 }
 
-py_Type pk_newtype(const char* name,
+py_Type tinypy_newtype(const char* name,
                    py_Type base,
                    const py_GlobalRef module,
                    void (*dtor)(void*),
                    bool is_python,
                    bool is_final) {
-    py_Type index = pk_current_vm->types.length;
+    py_Type index = tinypy_current_vm->types.length;
     py_TypeInfo* self = py_newobject(py_retval(), tp_type, -1, sizeof(py_TypeInfo));
     py_TypeInfo__common_init(py_name(name),
                              base,
@@ -140,19 +140,19 @@ py_Type pk_newtype(const char* name,
                              is_final,
                              self,
                              py_retval());
-    TypePointer* pointer = c11_vector__emplace(&pk_current_vm->types);
+    TypePointer* pointer = c11_vector__emplace(&tinypy_current_vm->types);
     pointer->ti = self;
     pointer->dtor = self->dtor;
     /* Native types are rescanned unless audited (VM__ctor); Python classes add
      * only shape-backed attributes, which are barriered. */
     pointer->gc_barriered = is_python && base != 0 &&
-                            c11__getitem(TypePointer, &pk_current_vm->types, base).gc_barriered;
+                            c11__getitem(TypePointer, &tinypy_current_vm->types, base).gc_barriered;
     pointer->gc_movable = is_python && base != 0 &&
-                          c11__getitem(TypePointer, &pk_current_vm->types, base).gc_movable;
+                          c11__getitem(TypePointer, &tinypy_current_vm->types, base).gc_movable;
     return index;
 }
 
-py_Type pk_newtypewithmode(py_Name name,
+py_Type tinypy_newtypewithmode(py_Name name,
                            py_Type base,
                            const py_GlobalRef module,
                            void (*dtor)(void*),
@@ -178,16 +178,16 @@ py_Type pk_newtypewithmode(py_Name name,
                                      is_final,
                                      self,
                                      &self->self);
-            TypePointer* pointer = c11__at(TypePointer, &pk_current_vm->types, index);
+            TypePointer* pointer = c11__at(TypePointer, &tinypy_current_vm->types, index);
             pointer->ti = self;
             pointer->dtor = self->dtor;
             pointer->gc_barriered = is_python && base != 0 &&
-                                    c11__getitem(TypePointer, &pk_current_vm->types, base).gc_barriered;
+                                    c11__getitem(TypePointer, &tinypy_current_vm->types, base).gc_barriered;
             pointer->gc_movable = is_python && base != 0 &&
-                                  c11__getitem(TypePointer, &pk_current_vm->types, base).gc_movable;
+                                  c11__getitem(TypePointer, &tinypy_current_vm->types, base).gc_movable;
             return index;
         }
     }
 
-    return pk_newtype(py_name2str(name), base, module, dtor, is_python, is_final);
+    return tinypy_newtype(py_name2str(name), base, module, dtor, is_python, is_final);
 }

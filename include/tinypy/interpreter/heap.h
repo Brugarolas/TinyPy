@@ -7,7 +7,7 @@
 /*
  * Mark-region heap (Immix, immix.h) plus a large object space.
  *
- * Objects up to PK_IMMIX_MAX_OBJECT bytes live in Immix blocks; larger ones are
+ * Objects up to TINYPY_IMMIX_MAX_OBJECT bytes live in Immix blocks; larger ones are
  * malloc'd individually (`large_objects`). Dead Immix objects are never
  * visited: reclaiming them only means their lines are free again. Objects that
  * own native resources (a type destructor, a NameDict, or a shape storage that
@@ -147,28 +147,28 @@ void ManagedHeap__mark(ManagedHeap* self);
  */
 typedef struct PkGcRange {
     PyObject* owner;
-    int kind; /* PK_GC_RANGE_* */
+    int kind; /* TINYPY_GC_RANGE_* */
     int start, end;
 } PkGcRange;
-#define PK_GC_RANGE_SLOTS 0 /* owner's slots */
-#define PK_GC_RANGE_LIST 1  /* items of a list */
-#define PK_GC_RANGE_DICT 2  /* entries of a dict */
+#define TINYPY_GC_RANGE_SLOTS 0 /* owner's slots */
+#define TINYPY_GC_RANGE_LIST 1  /* items of a list */
+#define TINYPY_GC_RANGE_DICT 2  /* entries of a dict */
 /* References scanned before the rest of a container is offered to others. */
-#define PK_GC_RANGE_CHUNK 2048
+#define TINYPY_GC_RANGE_CHUNK 2048
 
 /* Trace everything reachable from the marker's stack (vm.c). */
-void pk__gc_drain(PkGcMarker* marker);
+void tinypy__gc_drain(PkGcMarker* marker);
 /* Trace the references in a range of a container (vm.c). */
-void pk__gc_scan_range(PkGcMarker* marker, const PkGcRange* range);
+void tinypy__gc_scan_range(PkGcMarker* marker, const PkGcRange* range);
 /* Offer the range to other markers (parallel marking only). */
-void pk__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end);
+void tinypy__gc_publish_range(PkGcMarker* marker, PyObject* owner, int kind, int start, int end);
 /* Parallel marking: give part of the stack to idle markers, if any wait. */
-void pk__gc_share(PkGcMarker* marker);
+void tinypy__gc_share(PkGcMarker* marker);
 /* Serial marking: whether this pass should continue in parallel now. */
-bool pk__gc_parallel_ready(const PkGcMarker* marker);
+bool tinypy__gc_parallel_ready(const PkGcMarker* marker);
 /* Continue this pass in parallel; returns when everything is traced. */
-void pk__gc_go_parallel(PkGcMarker* marker);
+void tinypy__gc_go_parallel(PkGcMarker* marker);
 /* TINYPY_GC_PARALLEL=eager (testing): every pass with work goes parallel. */
-extern bool pk__gc_parallel_eager;
+extern bool tinypy__gc_parallel_eager;
 /* Mark the audited core types as barriered (VM__ctor, before Python classes). */
 void ManagedHeap__init_barriered_types(void);

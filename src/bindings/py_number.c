@@ -53,14 +53,14 @@ DEF_NUM_BINARY_OP(__le__, <=, py_newbool, py_newbool)
 DEF_NUM_BINARY_OP(__gt__, >, py_newbool, py_newbool)
 DEF_NUM_BINARY_OP(__ge__, >=, py_newbool, py_newbool)
 
-bool pk_int__neg__(int argc, py_Ref argv) {
+bool tinypy_int__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 val = py_toint(&argv[0]);
     py_newint(py_retval(), -val);
     return true;
 }
 
-bool pk_float__neg__(int argc, py_Ref argv) {
+bool tinypy_float__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
     py_newfloat(py_retval(), -val);
@@ -131,12 +131,12 @@ static bool number__pow__(int argc, py_Ref argv) {
 
 py_i64 cpy312__int_floordiv(py_i64 a, py_i64 b) {
     assert(b != 0);
-    return pk_int_floordiv(a, b);
+    return tinypy_int_floordiv(a, b);
 }
 
 py_i64 cpy312__int_mod(py_i64 a, py_i64 b) {
     assert(b != 0);
-    return pk_int_mod(a, b);
+    return tinypy_int_mod(a, b);
 }
 
 // https://github.com/python/cpython/blob/3.11/Objects/floatobject.c#L677
@@ -263,10 +263,10 @@ static bool float__rmod__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_number_divmod_native(bool modulo) {
-    py_ItemRef integer = pk_tpfindmagic(pk_typeinfo(tp_int), modulo ? __mod__ : __floordiv__);
-    py_ItemRef direct = pk_tpfindmagic(pk_typeinfo(tp_float), modulo ? __mod__ : __floordiv__);
-    py_ItemRef reflected = pk_tpfindmagic(pk_typeinfo(tp_float), modulo ? __rmod__ : __rfloordiv__);
+bool tinypy_number_divmod_native(bool modulo) {
+    py_ItemRef integer = tinypy_tpfindmagic(tinypy_typeinfo(tp_int), modulo ? __mod__ : __floordiv__);
+    py_ItemRef direct = tinypy_tpfindmagic(tinypy_typeinfo(tp_float), modulo ? __mod__ : __floordiv__);
+    py_ItemRef reflected = tinypy_tpfindmagic(tinypy_typeinfo(tp_float), modulo ? __rmod__ : __rfloordiv__);
     return integer != NULL && integer->type == tp_nativefunc &&
            integer->_cfunc == (modulo ? int__mod__ : int__floordiv__) &&
            direct != NULL && direct->type == tp_nativefunc &&
@@ -382,14 +382,14 @@ static bool float__hash__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_int__abs__(int argc, py_Ref argv) {
+bool tinypy_int__abs__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 val = py_toint(&argv[0]);
     py_newint(py_retval(), val < 0 ? -val : val);
     return true;
 }
 
-bool pk_float__abs__(int argc, py_Ref argv) {
+bool tinypy_float__abs__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
     py_newfloat(py_retval(), dmath_fabs(val));
@@ -632,7 +632,7 @@ static bool bool__mul__(int argc, py_Ref argv) {
     return true;
 }
 
-void pk_number__register() {
+void tinypy_number__register() {
     /****** tp_int & tp_float ******/
     py_bindmagic(tp_int, __add__, int__add__);
     py_bindmagic(tp_float, __add__, float__add__);
@@ -655,8 +655,8 @@ void pk_number__register() {
     py_bindmagic(tp_float, __ge__, float__ge__);
 
     // __neg__
-    py_bindmagic(tp_int, __neg__, pk_int__neg__);
-    py_bindmagic(tp_float, __neg__, pk_float__neg__);
+    py_bindmagic(tp_int, __neg__, tinypy_int__neg__);
+    py_bindmagic(tp_float, __neg__, tinypy_float__neg__);
 
     // __repr__
     py_bindmagic(tp_int, __repr__, int__repr__);
@@ -667,8 +667,8 @@ void pk_number__register() {
     py_bindmagic(tp_float, __hash__, float__hash__);
 
     // __abs__
-    py_bindmagic(tp_int, __abs__, pk_int__abs__);
-    py_bindmagic(tp_float, __abs__, pk_float__abs__);
+    py_bindmagic(tp_int, __abs__, tinypy_int__abs__);
+    py_bindmagic(tp_float, __abs__, tinypy_float__abs__);
 
     // __new__
     py_bindmagic(tp_int, __new__, int__new__);

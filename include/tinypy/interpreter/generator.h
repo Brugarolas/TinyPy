@@ -17,12 +17,12 @@ typedef struct Generator{
     int32_t resume_pc; /* register-bytecode pc to resume at */
 } Generator;
 
-void pk_newgenerator(py_Ref out, py_Frame* frame, py_TValue* begin, py_TValue* end);
+void tinypy_newgenerator(py_Ref out, py_Frame* frame, py_TValue* begin, py_TValue* end);
 
 void Generator__dtor(Generator* ud);
-py_Type pk_coroutine__register(void);
-py_Type pk_coroutine_wrapper__register(void);
-py_Type pk_async_generator__register(void);
-py_Type pk_async_generator_asend__register(void);
-bool pk_getawaitable(py_Ref value);
-int pk_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing);
+py_Type tinypy_coroutine__register(void);
+py_Type tinypy_coroutine_wrapper__register(void);
+py_Type tinypy_async_generator__register(void);
+py_Type tinypy_async_generator_asend__register(void);
+bool tinypy_getawaitable(py_Ref value);
+int tinypy_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing);

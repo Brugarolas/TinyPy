@@ -276,7 +276,7 @@ static bool Random_choice(int argc, py_Ref argv) {
         py_newstrv(py_retval(), ch);
     } else {
         py_TValue* p;
-        int length = pk_arrayview(py_arg(1), &p);
+        int length = tinypy_arrayview(py_arg(1), &p);
         if(length == -1) return TypeError("choice(): argument must be a list, tuple or str");
         if(length == 0) return IndexError("cannot choose from an empty sequence");
         int index = mt19937__randint(ud, 0, length - 1);
@@ -288,7 +288,7 @@ static bool Random_choice(int argc, py_Ref argv) {
 static bool Random_choices(int argc, py_Ref argv) {
     mt19937* ud = py_touserdata(py_arg(0));
     py_TValue* p;
-    int length = pk_arrayview(py_arg(1), &p);
+    int length = tinypy_arrayview(py_arg(1), &p);
     if(length == -1) return TypeError("choices(): argument must be a list or tuple");
     if(length == 0) return IndexError("cannot choose from an empty sequence");
     py_Ref weights = py_arg(2);
@@ -301,7 +301,7 @@ static bool Random_choices(int argc, py_Ref argv) {
             cum_weights[i] = i + 1;
     } else {
         py_TValue* w;
-        int wlen = pk_arrayview(weights, &w);
+        int wlen = tinypy_arrayview(weights, &w);
         if(wlen == -1) {
             py_free(cum_weights);
             return TypeError("choices(): weights must be a list or tuple");
@@ -343,7 +343,7 @@ static bool Random_choices(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_random() {
+void tinypy__add_module_random() {
     py_Ref mod = py_newmodule("random");
     py_Type type = py_newtype("Random", tp_object, mod, NULL);
 

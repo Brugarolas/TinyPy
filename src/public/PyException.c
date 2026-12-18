@@ -32,7 +32,7 @@ void py_BaseException__stpush(py_Frame* frame,
     // walks them unconditionally; nil them out before anything below can allocate
     py_newnil(&frame_dump->locals);
     py_newnil(&frame_dump->globals);
-    PK_INCREF(src);
+    TINYPY_INCREF(src);
     frame_dump->src = src;
     frame_dump->lineno = lineno;
     frame_dump->name = func_name ? c11_string__new(func_name) : NULL;
@@ -51,7 +51,7 @@ void py_BaseException__stpush(py_Frame* frame,
 static void BaseException__dtor(void* ud) {
     BaseException* self = (BaseException*)ud;
     c11__foreach(BaseExceptionFrame, &self->stacktrace, it) {
-        PK_DECREF(it->src);
+        TINYPY_DECREF(it->src);
         if(it->name) c11_string__delete(it->name);
     }
     c11_vector__dtor(&self->stacktrace);
@@ -83,7 +83,7 @@ static bool _py_BaseException__repr__(int argc, py_Ref argv) {
     BaseException* ud = py_touserdata(argv);
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
-    pk_sprintf(&ss, "%t(", argv->type);
+    tinypy_sprintf(&ss, "%t(", argv->type);
     py_Ref args = &ud->args;
     if(!py_isnil(args)) {
         if(!py_repr(args)) return false;
@@ -137,8 +137,8 @@ static bool StopIteration_value(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_BaseException__register() {
-    py_Type type = pk_newtype("BaseException", tp_object, NULL, BaseException__dtor, false, false);
+py_Type tinypy_BaseException__register() {
+    py_Type type = tinypy_newtype("BaseException", tp_object, NULL, BaseException__dtor, false, false);
 
     py_bindmagic(type, __new__, _py_BaseException__new__);
     py_bindmagic(type, __init__, _py_BaseException__init__);
@@ -148,13 +148,13 @@ py_Type pk_BaseException__register() {
     return type;
 }
 
-py_Type pk_Exception__register() {
-    py_Type type = pk_newtype("Exception", tp_BaseException, NULL, NULL, false, false);
+py_Type tinypy_Exception__register() {
+    py_Type type = tinypy_newtype("Exception", tp_BaseException, NULL, NULL, false, false);
     return type;
 }
 
-py_Type pk_StopIteration__register() {
-    py_Type type = pk_newtype("StopIteration", tp_Exception, NULL, NULL, false, false);
+py_Type tinypy_StopIteration__register() {
+    py_Type type = tinypy_newtype("StopIteration", tp_Exception, NULL, NULL, false, false);
     py_bindproperty(type, "value", StopIteration_value, NULL);
     return type;
 }
@@ -185,7 +185,7 @@ static void c11_sbuf__write_exc(c11_sbuf* self, py_Ref exc) {
 }
 
 char* safe_stringify_exception(py_Ref exc) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
 
     const char* message = "<exception str() failed>";
 
@@ -210,12 +210,12 @@ char* safe_stringify_exception(py_Ref exc) {
 
 //////////////////////////////////////////////////
 bool py_checkexc() {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     return !py_isnil(&vm->unhandled_exc);
 }
 
 bool py_matchexc(py_Type type) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(py_isnil(&vm->unhandled_exc)) return false;
     bool ok = py_issubclass(vm->unhandled_exc.type, type);
     if(ok) vm->last_retval = vm->unhandled_exc;
@@ -223,7 +223,7 @@ bool py_matchexc(py_Type type) {
 }
 
 void py_clearexc(py_StackRef p0) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     py_newnil(&vm->unhandled_exc);
     if(p0) {
         c11__rtassert(p0 >= vm->stack.begin && p0 <= vm->stack.sp);
@@ -234,13 +234,13 @@ void py_clearexc(py_StackRef p0) {
 void py_printexc() {
     char* msg = py_formatexc();
     if(!msg) return;
-    pk_current_vm->callbacks.print(msg);
-    pk_current_vm->callbacks.print("\n");
+    tinypy_current_vm->callbacks.print(msg);
+    tinypy_current_vm->callbacks.print("\n");
     py_free(msg);
 }
 
 char* py_formatexc() {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(py_isnil(&vm->unhandled_exc)) return NULL;
     char* res = formatexc_internal(&vm->unhandled_exc);
     if(py_debugger_status() == 1) py_debugger_exceptionbreakpoint(&vm->unhandled_exc);
@@ -277,7 +277,7 @@ char* formatexc_internal(py_Ref exc) {
 bool py_exception(py_Type type, const char* fmt, ...) {
 #ifndef NDEBUG
     if(py_checkexc()) {
-        const char* name = py_tpname(pk_current_vm->unhandled_exc.type);
+        const char* name = py_tpname(tinypy_current_vm->unhandled_exc.type);
         c11__abort("py_exception(): `%s` was already set!", name);
     }
 #endif
@@ -286,7 +286,7 @@ bool py_exception(py_Type type, const char* fmt, ...) {
     c11_sbuf__ctor(&buf);
     va_list args;
     va_start(args, fmt);
-    pk_vsprintf(&buf, fmt, args);
+    tinypy_vsprintf(&buf, fmt, args);
     va_end(args);
 
     py_Ref message = py_pushtmp();
@@ -301,7 +301,7 @@ bool py_exception(py_Type type, const char* fmt, ...) {
 
 bool py_raise(py_Ref exc) {
     assert(py_isinstance(exc, tp_BaseException));
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(vm->top_frame) {
         FrameExcInfo* info = Frame__top_exc_info(vm->top_frame);
         if(info && !py_isnil(&info->exc)) {
@@ -326,7 +326,7 @@ bool StopIteration() {
     return py_raise(py_retval());
 }
 
-bool pk__raise_stopiteration() {
+bool tinypy__raise_stopiteration() {
     if(py_isnil(py_retval())) return StopIteration();
     // carry the value, e.g. `StopIteration(<generator return value>)`
     if(!py_tpcall(tp_StopIteration, 1, py_retval())) return false;

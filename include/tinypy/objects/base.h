@@ -7,14 +7,14 @@
 
 typedef struct PyObject PyObject;
 typedef struct VM VM;
-extern PK_THREAD_LOCAL VM* pk_current_vm;
+extern TINYPY_THREAD_LOCAL VM* tinypy_current_vm;
 
 /*
  * 16 bytes: an 8-byte header (type, is_ptr, `extra`) and an 8-byte payload.
  * Lists, tuples, dict entries, instance slots and frames are arrays of these,
  * so the size dominates the memory of most programs. Wider payloads use the
  * bytes from `extra` on: inline strings (str.h: size in `extra`, up to
- * PK_INLINE_STR_MAX bytes from offset 8) and vec3/vec3i (12 bytes from
+ * TINYPY_INLINE_STR_MAX bytes from offset 8) and vec3/vec3i (12 bytes from
  * offset 4, vmath.c). vec4i is a heap object.
  */
 typedef struct py_TValue {
@@ -38,26 +38,26 @@ typedef struct py_TValue {
 
 /* The longest string kept inside a py_TValue: its c11_string (int size, then
  * the bytes and a NUL) starts at `extra`. */
-#define PK_INLINE_STR_MAX ((int)(16 - 4 - sizeof(int) - 1))
+#define TINYPY_INLINE_STR_MAX ((int)(16 - 4 - sizeof(int) - 1))
 
 /* Internal translation units know TValue's layout. Keep the opaque public
  * C-API functions available, including when their addresses are taken. */
-#ifndef PK_NO_INLINE_ACCESSORS
-static inline py_i64 pk__inline_toint(py_Ref self) {
+#ifndef TINYPY_NO_INLINE_ACCESSORS
+static inline py_i64 tinypy__inline_toint(py_Ref self) {
     assert(self->type == tp_int);
     return self->_i64;
 }
-static inline double pk__inline_tofloat(py_Ref self) {
+static inline double tinypy__inline_tofloat(py_Ref self) {
     assert(self->type == tp_float);
     return self->_f64;
 }
-static inline bool pk__inline_tobool(py_Ref self) {
+static inline bool tinypy__inline_tobool(py_Ref self) {
     assert(self->type == tp_bool);
     return self->_bool;
 }
-#define py_toint(self) pk__inline_toint((self))
-#define py_tofloat(self) pk__inline_tofloat((self))
-#define py_tobool(self) pk__inline_tobool((self))
+#define py_toint(self) tinypy__inline_toint((self))
+#define py_tofloat(self) tinypy__inline_tofloat((self))
+#define py_tobool(self) tinypy__inline_tobool((self))
 #endif
 
 /*
@@ -67,30 +67,30 @@ static inline bool pk__inline_tobool(py_Ref self) {
  * forwarding from narrower stores. The exported functions stay available as
  * (py_newint)(...) etc.
  */
-#if !defined(PK_NO_INLINE_VALUES) && !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-static inline void pk__scalar_header(py_TValue* out, py_Type type) {
+#if !defined(TINYPY_NO_INLINE_VALUES) && !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+static inline void tinypy__scalar_header(py_TValue* out, py_Type type) {
     uint64_t word = (uint16_t)type;
     memcpy(out, &word, sizeof(word));
 }
-static inline void pk__inline_newint(py_TValue* out, int64_t val) {
-    pk__scalar_header(out, tp_int);
+static inline void tinypy__inline_newint(py_TValue* out, int64_t val) {
+    tinypy__scalar_header(out, tp_int);
     out->_i64 = val;
 }
-static inline void pk__inline_newfloat(py_TValue* out, double val) {
-    pk__scalar_header(out, tp_float);
+static inline void tinypy__inline_newfloat(py_TValue* out, double val) {
+    tinypy__scalar_header(out, tp_float);
     out->_f64 = val;
 }
-static inline void pk__inline_newbool(py_TValue* out, bool val) {
-    pk__scalar_header(out, tp_bool);
+static inline void tinypy__inline_newbool(py_TValue* out, bool val) {
+    tinypy__scalar_header(out, tp_bool);
     out->_i64 = val ? 1 : 0;
 }
-static inline void pk__inline_newscalar(py_TValue* out, py_Type type) {
-    pk__scalar_header(out, type);
+static inline void tinypy__inline_newscalar(py_TValue* out, py_Type type) {
+    tinypy__scalar_header(out, type);
     out->_i64 = 0;
 }
-#define py_newint(out, val) pk__inline_newint((out), (val))
-#define py_newfloat(out, val) pk__inline_newfloat((out), (val))
-#define py_newbool(out, val) pk__inline_newbool((out), (val))
-#define py_newnone(out) pk__inline_newscalar((out), tp_NoneType)
-#define py_newnil(out) pk__inline_newscalar((out), tp_nil)
+#define py_newint(out, val) tinypy__inline_newint((out), (val))
+#define py_newfloat(out, val) tinypy__inline_newfloat((out), (val))
+#define py_newbool(out, val) tinypy__inline_newbool((out), (val))
+#define py_newnone(out) tinypy__inline_newscalar((out), tp_NoneType)
+#define py_newnil(out) tinypy__inline_newscalar((out), tp_nil)
 #endif

@@ -11,11 +11,11 @@ const char* py_Frame_sourceloc(py_Frame* self, int* lineno) {
 
 void py_Frame_newglobals(py_Frame* frame, py_OutRef out) {
     if(!frame) {
-        pk_mappingproxy__namedict(out, pk_current_vm->main);
+        tinypy_mappingproxy__namedict(out, tinypy_current_vm->main);
         return;
     }
     if(frame->globals->type == tp_module) {
-        pk_mappingproxy__namedict(out, frame->globals);
+        tinypy_mappingproxy__namedict(out, frame->globals);
     } else {
         *out = *frame->globals;  // dict
     }
@@ -36,8 +36,8 @@ void py_Frame_newlocals(py_Frame* frame, py_OutRef out) {
         }
     }
     /* Native code or scalar banks may hold scalar-replaced objects for this frame's locals. */
-    RegJit__force_frame(pk_current_vm, frame);
-    RegVM__force_frame(pk_current_vm, frame);
+    RegJit__force_frame(tinypy_current_vm, frame);
+    RegVM__force_frame(tinypy_current_vm, frame);
     FastLocals__to_dict(frame->locals, frame->co);
     py_assign(out, py_retval());
 }

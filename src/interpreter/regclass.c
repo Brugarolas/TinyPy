@@ -101,8 +101,8 @@ done:
 static bool class_qualifies(VM* vm, py_TypeInfo* ti, unsigned argc, PyHirClass* c) {
     if(!ti->is_python || ti->getattribute || ti->setattribute || ti->self.type != tp_type ||
        argc > PY_HIR_CLASS_MAX_ARGS) return false;
-    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
-    if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != pk__object_new ||
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
+    if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != tinypy__object_new ||
        ti->cached_init.type != tp_function) return false;
     const Function* init = py_touserdata(&ti->cached_init);
     if(init->cfunc || !init->decl || init->decl->type != FuncType_SIMPLE ||
@@ -112,8 +112,8 @@ static bool class_qualifies(VM* vm, py_TypeInfo* ti, unsigned argc, PyHirClass* 
     } else if(!class_init_fields(init->decl, argc, c)) return false;
     /* A data descriptor (a property, say) would intercept the stores and reads. */
     for(unsigned i = 0; i < c->field_count; ++i) {
-        py_Ref cls_var = pk_tpfindname(ti, c->fields[i].name);
-        if(cls_var && pk_is_data_descriptor(cls_var)) return false;
+        py_Ref cls_var = tinypy_tpfindname(ti, c->fields[i].name);
+        if(cls_var && tinypy_is_data_descriptor(cls_var)) return false;
     }
     return true;
 }
@@ -134,7 +134,7 @@ static const Function* class_lowering_function(VM* vm, const CodeObject* co) {
 }
 
 static uint8_t class_speculate(const CodeObject* co, uint16_t load_opcode, uint16_t name, unsigned argc) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     if(!vm || !co || name >= co->names.length || argc > PY_HIR_CLASS_MAX_ARGS ||
        (load_opcode != OP_LOAD_GLOBAL && load_opcode != OP_LOAD_NONLOCAL)) return 0;
     const Function* fn = class_lowering_function(vm, co);
@@ -173,7 +173,7 @@ static uint8_t class_speculate(const CodeObject* co, uint16_t load_opcode, uint1
     c->argc = (uint8_t)argc;
     c->id = (uint8_t)(table->count + 1u);
     c->init = ((const Function*)py_touserdata(&ti->cached_init))->decl;
-    PK_INCREF(c->init);
+    TINYPY_INCREF(c->init);
     table->entries[table->count++] = c;
     ti->virtual_id = c->id;
     /* What the guards compare the class with (OP_GUARD_CTOR). */
@@ -182,7 +182,7 @@ static uint8_t class_speculate(const CodeObject* co, uint16_t load_opcode, uint1
 }
 
 static const PyHirClass* class_get(uint8_t id) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     PyHirClassTable* table = vm ? vm->hir_classes : NULL;
     return table && id >= 1 && id <= table->count ? table->entries[id - 1] : NULL;
 }
@@ -203,7 +203,7 @@ void RegVM__class_changed(VM* self, py_Type type) {
     bool dropped = false;
     for(unsigned i = 0; table && i < table->count; ++i) {
         PyHirClass* c = table->entries[i];
-        py_TypeInfo* ti = pk_typeinfo(c->type);
+        py_TypeInfo* ti = tinypy_typeinfo(c->type);
         if(!ti->virtual_id) continue;
         bool affected = false;
         for(py_TypeInfo* t = ti; t && !affected; t = t->base_ti) affected = t->index == type;
@@ -221,7 +221,7 @@ void RegVM__classes_destroy(VM* self) {
     PyHirClassTable* table = self->hir_classes;
     if(!table) return;
     for(unsigned i = 0; i < table->count; ++i) {
-        PK_DECREF(table->entries[i]->init);
+        TINYPY_DECREF(table->entries[i]->init);
         py_free(table->entries[i]);
     }
     py_free(table);
@@ -231,7 +231,7 @@ void RegVM__classes_destroy(VM* self) {
 /* An instance of `c` built as its __init__ would, from the arguments in
  * `args` (RegVM__force_frame). */
 void RegVM__class_build(const PyHirClass* c, const py_TValue* args, py_OutRef out) {
-    py_newobject(out, c->type, PK_OBJ_SHAPED_SLOTS, 0);
+    py_newobject(out, c->type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     for(unsigned i = 0; i < c->field_count; ++i) {
         const PyHirClassField* f = &c->fields[i];
         py_TValue value = f->component >= 0 ? args[f->component] : f->constant;

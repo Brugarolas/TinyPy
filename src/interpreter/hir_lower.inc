@@ -38,7 +38,7 @@ static RegBytecode hir_literal_word(PyHirSourceHeader bc, uint16_t dst) {
     return RBC_ABC(RBC_NOP, 0, 0, 0);
 }
 
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
 /* Return zero without modifying the builder on a rejected region, the
  * number of consumed legacy instructions on success, or -1 on emission
  * failure. Preserve the existing source IPs and register-bytecode ABI. */

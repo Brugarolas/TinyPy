@@ -11,7 +11,7 @@ typedef struct PyObject {
     /* Immix objects: exact size in 8-byte units. Large objects: a quantized
      * size for accounting (heap.c). */
     uint8_t size_8b;
-    uint8_t gc_marked;  /* PK_GC_* bits below */
+    uint8_t gc_marked;  /* TINYPY_GC_* bits below */
     int slots;          // number of slots in the object
     char flex[];
 } PyObject;
@@ -22,12 +22,12 @@ typedef struct PyObject {
  * a collection never has to clear the marks of the previous one, and new
  * objects (state 0) are unmarked whatever the cycle.
  */
-#define PK_GC_MARK_MASK UINT8_C(0x03)
-#define PK_GC_UNTRACKED UINT8_C(0x04) /* gc.untrack(): its references are not traced */
+#define TINYPY_GC_MARK_MASK UINT8_C(0x03)
+#define TINYPY_GC_UNTRACKED UINT8_C(0x04) /* gc.untrack(): its references are not traced */
 /* Its type has no write barriers: while old, every minor collection rescans it. */
-#define PK_GC_RESCAN UINT8_C(0x08)
-#define PK_GC_LARGE UINT8_C(0x10)     /* in the large object space, not in an Immix block */
-#define PK_GC_FINALIZE UINT8_C(0x20)  /* registered to run PyObject__dtor when it dies */
+#define TINYPY_GC_RESCAN UINT8_C(0x08)
+#define TINYPY_GC_LARGE UINT8_C(0x10)     /* in the large object space, not in an Immix block */
+#define TINYPY_GC_FINALIZE UINT8_C(0x20)  /* registered to run PyObject__dtor when it dies */
 /*
  * Sticky Immix generations: marked objects stay marked between minor
  * collections, so they are "old". An old object of a barriered type carries
@@ -35,17 +35,17 @@ typedef struct PyObject {
  * remembered set (PyObject__write_barrier); minor collections trace from the
  * remembered and the rescanned old objects instead of the whole old heap.
  */
-#define PK_GC_UNLOGGED UINT8_C(0x40)
+#define TINYPY_GC_UNLOGGED UINT8_C(0x40)
 /* Never moved by evacuation: its address was exposed (hash()/id(), pickle's
  * memo, a code constant that native code may embed). */
-#define PK_GC_PINNED UINT8_C(0x80)
+#define TINYPY_GC_PINNED UINT8_C(0x80)
 
 /* An evacuated object's old copy: type 0, then the address of the new copy. */
-#define PK_GC_FORWARDED_TYPE 0
-static inline bool PyObject__is_forwarded(const PyObject* self) { return self->type == PK_GC_FORWARDED_TYPE; }
+#define TINYPY_GC_FORWARDED_TYPE 0
+static inline bool PyObject__is_forwarded(const PyObject* self) { return self->type == TINYPY_GC_FORWARDED_TYPE; }
 static inline PyObject* PyObject__forwardee(const PyObject* self) { return *(PyObject* const*)self->flex; }
 
-static inline void PyObject__pin(PyObject* self) { self->gc_marked |= PK_GC_PINNED; }
+static inline void PyObject__pin(PyObject* self) { self->gc_marked |= TINYPY_GC_PINNED; }
 
 /*
  * What a marking pass needs besides its worklist. Every marking function
@@ -56,7 +56,7 @@ typedef struct PkGcMarker {
     c11_vector stack; /* PyObject*; must stay the first member */
     uint8_t mark_state;
     uint8_t line_epoch;
-    /* Nonzero: every mark goes through pk__gc_visit_special (heap.c): a census
+    /* Nonzero: every mark goes through tinypy__gc_visit_special (heap.c): a census
      * or verification traversal through a side table that leaves headers
      * untouched, or ordinary marking that also counts objects per type. */
     uint8_t special;
@@ -68,7 +68,7 @@ typedef struct PkGcMarker {
     /* Minor collections: old objects queued before marking (remembered and
      * rescanned) at the bottom of the stack, which are not promotions. */
     int seeds;
-    c11_vector rescan;  /* PyObject*: old objects with PK_GC_RESCAN */
+    c11_vector rescan;  /* PyObject*: old objects with TINYPY_GC_RESCAN */
     PyObject* scanning; /* the object whose references are being traced (diagnostics) */
     int* census;        /* per type, for the special modes that count */
     c11_vector untracked; /* PyObject*: untracked objects marked while evacuating */
@@ -85,12 +85,12 @@ typedef struct PkGcMarker {
     bool parallel_hint;
     /* Tracing with other markers (heap.c). Marking stays plain stores: two
      * markers may both mark (and trace) an object, which only repeats work.
-     * Only moving needs a claim (PK_GC_SPECIAL_PARALLEL). */
+     * Only moving needs a claim (TINYPY_GC_SPECIAL_PARALLEL). */
     bool parallel;
 } PkGcMarker;
 
 /* Barrier slow path (heap.c): record `obj` in the remembered set. */
-void pk__gc_remember(PyObject* obj);
+void tinypy__gc_remember(PyObject* obj);
 
 /*
  * Call before storing a reference into `obj` (a field, slot, item or entry it
@@ -98,7 +98,7 @@ void pk__gc_remember(PyObject* obj);
  * for objects already remembered since the last collection.
  */
 static inline void PyObject__write_barrier(PyObject* obj) {
-    if(obj->gc_marked & PK_GC_UNLOGGED) pk__gc_remember(obj);
+    if(obj->gc_marked & TINYPY_GC_UNLOGGED) tinypy__gc_remember(obj);
 }
 
 static inline void py__write_barrier(py_Ref owner) {
@@ -112,16 +112,16 @@ static inline void PyObject__write_barrier_value(PyObject* obj, const py_TValue*
 }
 
 // slots >= 0, allocate N slots
-// slots == -1 (PK_OBJ_DICT_SLOTS), allocate a dict (types, modules, ...)
-// slots == -2 (PK_OBJ_SHAPED_SLOTS), a ShapeStorage* (instances of Python classes)
+// slots == -1 (TINYPY_OBJ_DICT_SLOTS), allocate a dict (types, modules, ...)
+// slots == -2 (TINYPY_OBJ_SHAPED_SLOTS), a ShapeStorage* (instances of Python classes)
 
 // | HEADER | <N slots>     | <userdata>
 // | HEADER | <dict>        | <userdata>
 // | HEADER | ShapeStorage* | <inline ShapeStorage> | <userdata>
 
-#define PK_OBJ_DICT_SLOTS (-1)
-#ifndef PK_OBJ_SHAPED_SLOTS
-#define PK_OBJ_SHAPED_SLOTS (-2)
+#define TINYPY_OBJ_DICT_SLOTS (-1)
+#ifndef TINYPY_OBJ_SHAPED_SLOTS
+#define TINYPY_OBJ_SHAPED_SLOTS (-2)
 #endif
 
 py_TValue* PyObject__slots(PyObject* self);
@@ -130,26 +130,26 @@ void* PyObject__userdata(PyObject* self);
 
 /* True when the object has a per-instance attribute namespace (dict or shape). */
 #define PyObject__has_namespace(self)                                                              \
-    ((self)->slots == PK_OBJ_DICT_SLOTS || (self)->slots == PK_OBJ_SHAPED_SLOTS)
+    ((self)->slots == TINYPY_OBJ_DICT_SLOTS || (self)->slots == TINYPY_OBJ_SHAPED_SLOTS)
 
 /* Number of live attributes in an object's namespace (0 when it has none). */
 int PyObject__namespace_length(PyObject* self);
 
-#define PK_OBJ_SLOTS_SIZE(slots)                                                                   \
+#define TINYPY_OBJ_SLOTS_SIZE(slots)                                                                   \
     ((slots) >= 0 ? sizeof(py_TValue) * (slots)                                                    \
-                  : (slots) == PK_OBJ_DICT_SLOTS ? sizeof(NameDict)                             \
-                                                 : sizeof(void*) + PK_SHAPE_INLINE_BYTES)
+                  : (slots) == TINYPY_OBJ_DICT_SLOTS ? sizeof(NameDict)                             \
+                                                 : sizeof(void*) + TINYPY_SHAPE_INLINE_BYTES)
 
-#ifndef PK_NO_INLINE_ACCESSORS
-static inline void* pk__inline_userdata(PyObject* self) {
-    return self->flex + PK_OBJ_SLOTS_SIZE(self->slots);
+#ifndef TINYPY_NO_INLINE_ACCESSORS
+static inline void* tinypy__inline_userdata(PyObject* self) {
+    return self->flex + TINYPY_OBJ_SLOTS_SIZE(self->slots);
 }
-static inline void* pk__inline_touserdata(py_Ref self) {
+static inline void* tinypy__inline_touserdata(py_Ref self) {
     assert(self && self->is_ptr);
-    return pk__inline_userdata(self->_obj);
+    return tinypy__inline_userdata(self->_obj);
 }
-#define PyObject__userdata(self) pk__inline_userdata((self))
-#define py_touserdata(self) pk__inline_touserdata((self))
+#define PyObject__userdata(self) tinypy__inline_userdata((self))
+#define py_touserdata(self) tinypy__inline_touserdata((self))
 #endif
 
 void PyObject__dtor(PyObject* self);
@@ -163,20 +163,20 @@ static inline bool PyObject__gc_has_children(const PyObject* self) {
 }
 
 static inline bool PyObject__gc_is_marked(const PyObject* self, uint8_t mark_state) {
-    return (self->gc_marked & PK_GC_MARK_MASK) == mark_state;
+    return (self->gc_marked & TINYPY_GC_MARK_MASK) == mark_state;
 }
 
 /* Record that the lines an Immix object spans are live in this collection;
  * returns its size (0 for a large object, which has no lines). */
 static inline size_t PyObject__gc_mark_lines(const PyObject* self, uint8_t epoch) {
-    if(self->gc_marked & PK_GC_LARGE) return 0;
+    if(self->gc_marked & TINYPY_GC_LARGE) return 0;
     const uintptr_t addr = (uintptr_t)self;
-    const uintptr_t block = addr & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1);
+    const uintptr_t block = addr & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1);
     uint8_t* lines = (uint8_t*)block; /* the line table starts the block */
     const uintptr_t offset = addr - block;
     const uintptr_t size = (uintptr_t)self->size_8b << 3;
-    uintptr_t line = offset >> PK_IMMIX_LINE_BITS;
-    const uintptr_t last = (offset + size - 1) >> PK_IMMIX_LINE_BITS;
+    uintptr_t line = offset >> TINYPY_IMMIX_LINE_BITS;
+    const uintptr_t last = (offset + size - 1) >> TINYPY_IMMIX_LINE_BITS;
     /* Parallel markers share the table's cache line: write only on change. */
     do {
         if(lines[line] != epoch) lines[line] = epoch;
@@ -186,27 +186,27 @@ static inline size_t PyObject__gc_mark_lines(const PyObject* self, uint8_t epoch
 
 /*
  * Marking a reference reads (and writes) the object's header, rarely cached.
- * Loops over arrays of references prefetch the header PK_GC_PREFETCH_DISTANCE
+ * Loops over arrays of references prefetch the header TINYPY_GC_PREFETCH_DISTANCE
  * items ahead: 32 measured best (gc_live_heap marking -28%, a shuffled heap
  * -7%; 8 and 16 hid too little latency, 64 was no better). Prefetching the
  * block's line-table entry too did not help: blocks share it. Prefetches never
  * fault; scalars are skipped so their bits never look like addresses.
  */
-#if(defined(__GNUC__) || defined(__clang__)) && !defined(PK_GC_NO_PREFETCH)
-#define PK_GC_PREFETCH(p) __builtin_prefetch((const void*)(p), 1, 3)
+#if(defined(__GNUC__) || defined(__clang__)) && !defined(TINYPY_GC_NO_PREFETCH)
+#define TINYPY_GC_PREFETCH(p) __builtin_prefetch((const void*)(p), 1, 3)
 #else
-#define PK_GC_PREFETCH(p) ((void)0)
+#define TINYPY_GC_PREFETCH(p) ((void)0)
 #endif
-#ifndef PK_GC_PREFETCH_DISTANCE
-#define PK_GC_PREFETCH_DISTANCE 32
+#ifndef TINYPY_GC_PREFETCH_DISTANCE
+#define TINYPY_GC_PREFETCH_DISTANCE 32
 #endif
 
-static inline void pk__gc_prefetch_value(const py_TValue* val) {
-    if(val->is_ptr) PK_GC_PREFETCH(val->_obj);
+static inline void tinypy__gc_prefetch_value(const py_TValue* val) {
+    if(val->is_ptr) TINYPY_GC_PREFETCH(val->_obj);
 }
 
 /* Census/verification visit (heap.c): true the first time it sees `obj`. */
-bool pk__gc_visit_special(PyObject* obj, PkGcMarker* marker);
+bool tinypy__gc_visit_special(PyObject* obj, PkGcMarker* marker);
 
 /*
  * Mark `obj`: set its mark state and its lines, and queue it for tracing when
@@ -216,50 +216,50 @@ bool pk__gc_visit_special(PyObject* obj, PkGcMarker* marker);
  */
 static inline bool PyObject__gc_mark_plain(PyObject* obj, PkGcMarker* marker) {
     const uint8_t bits = obj->gc_marked;
-    if((bits & PK_GC_MARK_MASK) == marker->mark_state) return false;
-    const uint8_t unlogged = (bits & PK_GC_RESCAN) ? 0 : PK_GC_UNLOGGED;
-    obj->gc_marked = (uint8_t)((bits & ~PK_GC_MARK_MASK) | marker->mark_state | unlogged);
+    if((bits & TINYPY_GC_MARK_MASK) == marker->mark_state) return false;
+    const uint8_t unlogged = (bits & TINYPY_GC_RESCAN) ? 0 : TINYPY_GC_UNLOGGED;
+    obj->gc_marked = (uint8_t)((bits & ~TINYPY_GC_MARK_MASK) | marker->mark_state | unlogged);
     marker->marked_bytes += PyObject__gc_mark_lines(obj, marker->line_epoch);
     marker->marked++;
-    if(bits & PK_GC_RESCAN) c11_vector__push(PyObject*, &marker->rescan, obj);
+    if(bits & TINYPY_GC_RESCAN) c11_vector__push(PyObject*, &marker->rescan, obj);
     return true;
 }
 
 /* PkGcMarker::special: flags for ordinary marking, or one visiting mode. */
-#define PK_GC_SPECIAL_COUNT 0x01    /* also count marked objects per type */
-#define PK_GC_SPECIAL_EVACUATE 0x02 /* move objects out of evacuation candidate blocks */
+#define TINYPY_GC_SPECIAL_COUNT 0x01    /* also count marked objects per type */
+#define TINYPY_GC_SPECIAL_EVACUATE 0x02 /* move objects out of evacuation candidate blocks */
 /* Several markers evacuate at once (heap.c): moving an object is claimed with
  * an atomic operation on its header. Combines with EVACUATE only. */
-#define PK_GC_SPECIAL_PARALLEL 0x04
-#define PK_GC_SPECIAL_CENSUS 0x10   /* side-table visit: count reachable objects per type */
-#define PK_GC_SPECIAL_VERIFY 0x20   /* side-table visit: every reachable object must be marked */
+#define TINYPY_GC_SPECIAL_PARALLEL 0x04
+#define TINYPY_GC_SPECIAL_CENSUS 0x10   /* side-table visit: count reachable objects per type */
+#define TINYPY_GC_SPECIAL_VERIFY 0x20   /* side-table visit: every reachable object must be marked */
 /* After evacuation: only redirect references to moved objects (in untracked
  * objects, whose references marking does not trace). */
-#define PK_GC_SPECIAL_FIXUP 0x40
-#define PK_GC_SPECIAL_VISITS (PK_GC_SPECIAL_CENSUS | PK_GC_SPECIAL_VERIFY)
+#define TINYPY_GC_SPECIAL_FIXUP 0x40
+#define TINYPY_GC_SPECIAL_VISITS (TINYPY_GC_SPECIAL_CENSUS | TINYPY_GC_SPECIAL_VERIFY)
 
 /* Marking an object reached without a reference to update (never moves it). */
 static inline bool PyObject__gc_mark(PyObject* obj, c11_vector* p_stack) {
     PkGcMarker* marker = (PkGcMarker*)p_stack;
-    if(marker->special & PK_GC_SPECIAL_VISITS) return pk__gc_visit_special(obj, marker);
+    if(marker->special & TINYPY_GC_SPECIAL_VISITS) return tinypy__gc_visit_special(obj, marker);
     return PyObject__gc_mark_plain(obj, marker);
 }
 
 /* The special modes, from a reference (heap.c): evacuation updates it. */
-void pk__gc_mark_value_special(py_Ref val, PkGcMarker* marker);
+void tinypy__gc_mark_value_special(py_Ref val, PkGcMarker* marker);
 
-static inline void pk__gc_mark_value(py_Ref val, c11_vector* p_stack) {
+static inline void tinypy__gc_mark_value(py_Ref val, c11_vector* p_stack) {
     PkGcMarker* marker = (PkGcMarker*)p_stack;
     if(marker->special) {
-        pk__gc_mark_value_special(val, marker);
+        tinypy__gc_mark_value_special(val, marker);
         return;
     }
     PyObject* obj = val->_obj;
-    if(PyObject__gc_mark_plain(obj, marker) && !(obj->gc_marked & PK_GC_UNTRACKED) &&
+    if(PyObject__gc_mark_plain(obj, marker) && !(obj->gc_marked & TINYPY_GC_UNTRACKED) &&
        PyObject__gc_has_children(obj))
         c11_vector__push(PyObject*, p_stack, obj);
 }
 
 /* Mark the object al references (updating al if the object moves). */
-#define pk__mark_value(val)                                                                        \
-    if((val)->is_ptr) pk__gc_mark_value((val), p_stack)
+#define tinypy__mark_value(val)                                                                        \
+    if((val)->is_ptr) tinypy__gc_mark_value((val), p_stack)

@@ -44,7 +44,7 @@ static PyHirFact sccp_number(uint16_t types) {
     return (PyHirFact){.types = types, .defined = 1};
 }
 
-/* fastpath.h's pk_int_floordiv / pk_int_mod (b != 0), for folding. */
+/* fastpath.h's tinypy_int_floordiv / tinypy_int_mod (b != 0), for folding. */
 static int64_t sccp_floordiv(int64_t a, int64_t b) {
     if(b == -1) return (int64_t)(0 - (uint64_t)a);
     int64_t q = a / b;
@@ -224,7 +224,7 @@ static PyHirFact sccp_evaluate(const PyHirSsa* s, const PyHirSsaOp* op, Bytecode
  * Facts of fast locals, per block entry. A LOAD_FAST reads the fact of the
  * value its slot holds, which an exact analysis can know: only exec/eval
  * called with one argument while this frame is on top rebinds its fast
- * locals (pk_push_special_locals). That needs an operation that may call
+ * locals (tinypy_push_special_locals). That needs an operation that may call
  * (CALL effect under the current facts) or, through an embedder's trace
  * callback, a line event: RegVM only raises those for a frame in its slow
  * mode, which is sticky for the invocation and (in builds without the JIT,

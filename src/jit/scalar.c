@@ -272,7 +272,7 @@ size_t JitScalar__size(const JitScalarCode* code) { return code == NULL ? 0 : co
 bool JitScalar__call(JitScalarCode* code, VM* vm, py_Frame* frame) {
     if(code == NULL || code->failures >= 8 || vm->trace_info.func != NULL || frame->p0 == NULL ||
        frame->p0->type != tp_function || frame->globals->type != tp_module
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
        || vm->watchdog_info.max_reset_time > 0
 #endif
        ) return false;

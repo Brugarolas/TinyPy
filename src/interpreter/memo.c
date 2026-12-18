@@ -19,7 +19,7 @@
 /* ------------------------------------------------------------------------- */
 /* Settings                                                                   */
 
-bool pk_memo_enabled = true;
+bool tinypy_memo_enabled = true;
 static int memo_settings_read = 0;
 static bool memo_stats = false;
 
@@ -27,7 +27,7 @@ static void memo_read_settings(void) {
     if(memo_settings_read) return;
     memo_settings_read = 1;
     const char* enabled = getenv("TINYPY_MEMO");
-    if(enabled != NULL && enabled[0] == '0') pk_memo_enabled = false;
+    if(enabled != NULL && enabled[0] == '0') tinypy_memo_enabled = false;
     const char* stats = getenv("TINYPY_MEMO_STATS");
     memo_stats = stats != NULL && stats[0] != '\0' && stats[0] != '0';
 }
@@ -181,7 +181,7 @@ static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int c
     decl->memo_global_count = (uint8_t)global_count;
     decl->memo_pure = 1;
     const int params = decl->args.length + decl->kwargs.length;
-    if(pk_memo_enabled && worth && params >= 1 && params <= 2 && decl->starred_arg == -1 &&
+    if(tinypy_memo_enabled && worth && params >= 1 && params <= 2 && decl->starred_arg == -1 &&
        decl->starred_kwarg == -1)
         decl->memo_state = MEMO_PENDING;
 }
@@ -407,7 +407,7 @@ static bool memo_deps_current(const MemoTable* t) {
 
 /* A namespace changed: keep the entries only if every dependency still holds
  * the same value. */
-static PK_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Function* fn) {
+static TINYPY_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Function* fn) {
     MemoResolve r;
     if(!memo_resolve(vm, fn, &r)) {
         memo_disable(t);
@@ -424,7 +424,7 @@ static PK_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Function*
     return true;
 }
 
-static PK_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn) {
+static TINYPY_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn) {
     FuncDecl* decl = fn->decl;
     MemoTable* t = calloc(1, sizeof(MemoTable));
     if(t == NULL) c11__abort("memo: out of memory");
@@ -479,7 +479,7 @@ int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* c
     if(!memo_deps_current(t) && !memo_refresh(vm, t, fn)) return MEMO_BYPASS;
     /* Any write to a type's namespace may change what an operator, subscript or
      * builtin does on these values (e.g. tuple.__getitem__ replaced). */
-    if(PK_REGVM_UNLIKELY(t->type_version != vm->type_version)) {
+    if(TINYPY_REGVM_UNLIKELY(t->type_version != vm->type_version)) {
         memo_clear(t);
         t->type_version = vm->type_version;
     }
@@ -532,7 +532,7 @@ void Memo__store(const MemoCall* call, const py_TValue* result) {
     uint64_t word;
     const int vkind = memo_kind(result, &word);
     if(vkind == KIND_EMPTY) return; /* only GC-free results are kept */
-    if(t->count >= PK_MEMO_MAX_ENTRIES) {
+    if(t->count >= TINYPY_MEMO_MAX_ENTRIES) {
         t->full = true; /* stop memoizing new arguments */
         return;
     }

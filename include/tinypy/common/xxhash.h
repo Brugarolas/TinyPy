@@ -8,8 +8,8 @@
 #include "xxh_x86dispatch.h"
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #include "tinypy/common/xxhash_arm64.h"
-#define XXH3_64bits pk_xxh3_arm64
-#define XXH3_64bits_withSeed pk_xxh3_arm64_seed
-#define XXH3_64bits_update pk_xxh3_arm64_update
-#define XXH3_64bits_digest pk_xxh3_arm64_digest
+#define XXH3_64bits tinypy_xxh3_arm64
+#define XXH3_64bits_withSeed tinypy_xxh3_arm64_seed
+#define XXH3_64bits_update tinypy_xxh3_arm64_update
+#define XXH3_64bits_digest tinypy_xxh3_arm64_digest
 #endif

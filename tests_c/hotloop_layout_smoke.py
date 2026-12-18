@@ -10,11 +10,11 @@ assert "#define REG_SYNC_IP()" in regvm
 assert "RegVM__slow_error" in regvm
 # The dispatch loop is reg_run(); VM__run_top_frame() and the call fast paths
 # only validate the frame and enter it.
-assert "static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(" in regvm
+assert "static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(" in regvm
 assert "FrameResult VM__run_top_frame(VM* self)" in regvm
 assert "const int32_t code_length = rc->code.length;" in regvm
 assert "RegRuntimeSite* runtime_sites = (RegRuntimeSite*)rc->runtime_sites.data;" in regvm
-assert "PK_REGVM_ASSUME((unsigned)op < RBC__COUNT);" in regvm
+assert "TINYPY_REGVM_ASSUME((unsigned)op < RBC__COUNT);" in regvm
 # JIT entry/backedge routing is on with the JIT attached (unless the body is
 # never compiled or tracing is active), but per-op profiling only runs while the
 # code is still cold (shared RegVM/JIT profile).
@@ -33,6 +33,6 @@ for name in (
     "RegVM__slow_error",
 ):
     assert name in slow
-assert "PK_CEVAL_COLD" in slow
+assert "TINYPY_CEVAL_COLD" in slow
 
 print("hotloop layout smoke: ok")

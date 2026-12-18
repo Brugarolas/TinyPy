@@ -2,49 +2,49 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/jitbridge.h"
 
-PK_INLINE py_Ref(py_peek)(int i) {
+TINYPY_INLINE py_Ref(py_peek)(int i) {
     assert(i <= 0);
-    return pk_current_vm->stack.sp + i;
+    return tinypy_current_vm->stack.sp + i;
 }
 
-PK_INLINE void(py_push)(py_Ref src) {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void(py_push)(py_Ref src) {
+    VM* vm = tinypy_current_vm;
     *vm->stack.sp++ = *src;
 }
 
-PK_INLINE void(py_pushnil)() {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void(py_pushnil)() {
+    VM* vm = tinypy_current_vm;
     py_newnil(vm->stack.sp++);
 }
 
-PK_INLINE void(py_pushnone)() {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void(py_pushnone)() {
+    VM* vm = tinypy_current_vm;
     py_newnone(vm->stack.sp++);
 }
 
-PK_INLINE void py_pushname(py_Name name) {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void py_pushname(py_Name name) {
+    VM* vm = tinypy_current_vm;
     py_newint(vm->stack.sp++, (uintptr_t)name);
 }
 
-PK_INLINE void(py_pop)() {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void(py_pop)() {
+    VM* vm = tinypy_current_vm;
     vm->stack.sp--;
 }
 
-PK_INLINE void(py_shrink)(int n) {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE void(py_shrink)(int n) {
+    VM* vm = tinypy_current_vm;
     vm->stack.sp -= n;
 }
 
-PK_INLINE py_Ref(py_pushtmp)() {
-    VM* vm = pk_current_vm;
+TINYPY_INLINE py_Ref(py_pushtmp)() {
+    VM* vm = tinypy_current_vm;
     return vm->stack.sp++;
 }
 
-PK_INLINE bool py_pushmethod(py_Name name) {
-    bool ok = pk_loadmethod(py_peek(-1), name);
-    if(ok) pk_current_vm->stack.sp++;
+TINYPY_INLINE bool py_pushmethod(py_Name name) {
+    bool ok = tinypy_loadmethod(py_peek(-1), name);
+    if(ok) tinypy_current_vm->stack.sp++;
     return ok;
 }
 
@@ -55,15 +55,15 @@ bool py_pusheval(const char* expr, py_GlobalRef module) {
     return true;
 }
 
-PK_INLINE bool py_vectorcall(uint16_t argc, uint16_t kwargc) {
-    return VM__vectorcall(pk_current_vm, argc, kwargc) != RES_ERROR;
+TINYPY_INLINE bool py_vectorcall(uint16_t argc, uint16_t kwargc) {
+    return VM__vectorcall(tinypy_current_vm, argc, kwargc) != RES_ERROR;
 }
 
 bool py_call(py_Ref f, int argc, py_Ref argv) {
     if(f->type == tp_nativefunc) {
         return py_callcfunc(f->_cfunc, argc, argv);
     } else {
-        VM* vm = pk_current_vm;
+        VM* vm = tinypy_current_vm;
         if(f->type == tp_function && vm->regjit_hooks != NULL && vm->regjit_hooks->call != NULL) {
             int result = vm->regjit_hooks->call(vm, f, argc, argv);
             if(result >= 0) return result != 0;
@@ -80,7 +80,7 @@ bool py_call(py_Ref f, int argc, py_Ref argv) {
 #ifndef NDEBUG
 bool py_callcfunc(py_CFunction f, int argc, py_Ref argv) {
     if(py_checkexc()) {
-        const char* name = py_tpname(pk_current_vm->unhandled_exc.type);
+        const char* name = py_tpname(tinypy_current_vm->unhandled_exc.type);
         c11__abort("unhandled exception `%s` was set!", name);
     }
     py_StackRef p0 = py_peek(0);
@@ -100,7 +100,7 @@ bool py_callcfunc(py_CFunction f, int argc, py_Ref argv) {
             "py_CFunction returns nothing! Did you forget to call `py_newnone(py_retval())`?");
     }
     if(py_checkexc()) {
-        const char* name = py_tpname(pk_current_vm->unhandled_exc.type);
+        const char* name = py_tpname(tinypy_current_vm->unhandled_exc.type);
         c11__abort("py_CFunction returns `true`, but `%s` was set!", name);
     }
     return true;
@@ -114,12 +114,12 @@ bool py_tpcall(py_Type type, int argc, py_Ref argv) {
 bool py_binaryop(py_Ref lhs, py_Ref rhs, py_Name op, py_Name rop) {
     py_push(lhs);
     py_push(rhs);
-    bool ok = pk_stack_binaryop(pk_current_vm, op, rop);
+    bool ok = tinypy_stack_binaryop(tinypy_current_vm, op, rop);
     py_shrink(2);
     return ok;
 }
 
-bool pk_loadmethod(py_StackRef self, py_Name name) {
+bool tinypy_loadmethod(py_StackRef self, py_Name name) {
     // NOTE: `out` and `out_self` may overlap with `self`
     py_Type type;
 
@@ -149,24 +149,24 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
     if(py_istype(self, tp_super)) {
         type = *(py_Type*)py_touserdata(self);
         // BUG: here we modify `self` which refers to the stack directly
-        // If `pk_loadmethod` fails, `self` will be corrupted
+        // If `tinypy_loadmethod` fails, `self` will be corrupted
         self_bak = *py_getslot(self, 0);
     } else {
         type = self->type;
         self_bak = *self;
     }
 
-    py_TypeInfo* ti = pk_typeinfo(type);
+    py_TypeInfo* ti = tinypy_typeinfo(type);
 
     /*
      * `Class.name(...)`: the class's own MRO comes before its metaclass, whose
      * methods (e.g. type.__getitem__ for `dict[int]`) only apply when the class
      * does not define the name. Read from a class, functions stay unbound.
      */
-    py_Ref meta_var = type == tp_type && self_bak.type == tp_type ? pk_tpfindname(ti, name) : NULL;
+    py_Ref meta_var = type == tp_type && self_bak.type == tp_type ? tinypy_tpfindname(ti, name) : NULL;
     /* ...except metaclass data descriptors, as in py_getattr(). */
-    if(type == tp_type && self_bak.type == tp_type && !pk_is_data_descriptor(meta_var)) {
-        py_Ref attr = pk_tpfindname(py_touserdata(&self_bak), name);
+    if(type == tp_type && self_bak.type == tp_type && !tinypy_is_data_descriptor(meta_var)) {
+        py_Ref attr = tinypy_tpfindname(py_touserdata(&self_bak), name);
         if(attr != NULL) {
             switch(attr->type) {
                 case tp_staticmethod:
@@ -178,7 +178,7 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
                     self[1] = self_bak;
                     return true;
                 default:
-                    if(pk_descrtype(attr)->descr_get != NULL) return false;
+                    if(tinypy_descrtype(attr)->descr_get != NULL) return false;
                     self[0] = *attr;
                     self[1] = *py_NIL();
                     return true;
@@ -198,7 +198,7 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
         }
     }
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     if(cls_var != NULL) {
         // Methods are non-data descriptors: an instance attribute with the same
         // name shadows them. Let the caller fall back to a full getattr.
@@ -228,7 +228,7 @@ bool pk_loadmethod(py_StackRef self, py_Name name) {
     return false;
 }
 
-bool pk_callmagic(py_Name name, int argc, py_Ref argv) {
+bool tinypy_callmagic(py_Name name, int argc, py_Ref argv) {
     assert(argc >= 1);
     // assert(py_ismagicname(name));
     py_Ref tmp = py_tpfindmagic(argv->type, name);

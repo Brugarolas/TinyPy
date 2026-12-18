@@ -316,18 +316,18 @@ _Static_assert(sizeof(RegBytecode) == 4, "register bytecode word must stay 32-bi
  * callee pattern matchers expect the in-place shapes, and there every
  * decoder reads Bx unchanged.
  */
-#ifndef PK_REG_THREE_ADDRESS
-#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
-#define PK_REG_THREE_ADDRESS 0
+#ifndef TINYPY_REG_THREE_ADDRESS
+#if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
+#define TINYPY_REG_THREE_ADDRESS 0
 #else
-#define PK_REG_THREE_ADDRESS 1
+#define TINYPY_REG_THREE_ADDRESS 1
 #endif
 #endif
 #define RBC_ATTR3_FLAG 0x80u
 #define RBC_ATTR3_MAX_OBJECT 0x7Fu
 #define RBC_ATTR3_MAX_NAME 0xFFu
-#define RBC_ATTR_MAX_INPLACE_NAME (PK_REG_THREE_ADDRESS ? 0x7FFFu : 0xFFFFu)
-#define RBC_ATTR_IS3(i) (PK_REG_THREE_ADDRESS && (RBC_C(i) & RBC_ATTR3_FLAG) != 0)
+#define RBC_ATTR_MAX_INPLACE_NAME (TINYPY_REG_THREE_ADDRESS ? 0x7FFFu : 0xFFFFu)
+#define RBC_ATTR_IS3(i) (TINYPY_REG_THREE_ADDRESS && (RBC_C(i) & RBC_ATTR3_FLAG) != 0)
 #define RBC_ATTR_NAME(i) (RBC_ATTR_IS3(i) ? (uint32_t)RBC_B(i) : (uint32_t)RBC_BX(i))
 #define RBC_ATTR_OBJECT(i, in_place) \
     (RBC_ATTR_IS3(i) ? (uint32_t)(RBC_C(i) & RBC_ATTR3_MAX_OBJECT) : (uint32_t)(in_place))

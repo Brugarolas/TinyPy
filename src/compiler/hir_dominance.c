@@ -143,7 +143,7 @@ bool PyHirDom__build(PyHirDominance* out,FrontendArena* arena,const PyHirSsa* s)
     if(!out) return false;
     *out=(PyHirDominance){0};
     if(!arena||!s||!s->cfg||!s->cfg->source||s->cfg->source->source_words.length<1||
-       (unsigned)s->cfg->source->source_words.length>DOM_MAX_OPS||(PK_HIR_VERIFY&&!PyHirSsa__verify(s))) return false;
+       (unsigned)s->cfg->source->source_words.length>DOM_MAX_OPS||(TINYPY_HIR_VERIFY&&!PyHirSsa__verify(s))) return false;
     PyHirDominance d={0};
     d.exit=PyHirDom__before(s->cfg->source->source_words.length); d.node_count=d.exit+1u;
     uint32_t n=d.node_count;

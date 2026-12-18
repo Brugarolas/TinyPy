@@ -3,8 +3,8 @@
 #include <stdlib.h>
 #include <time.h>
 
-#ifndef PK_DISPATCH_PROBE_STEPS
-#define PK_DISPATCH_PROBE_STEPS 20000000u
+#ifndef TINYPY_DISPATCH_PROBE_STEPS
+#define TINYPY_DISPATCH_PROBE_STEPS 20000000u
 #endif
 
 static uint64_t ns_now(void) {
@@ -75,13 +75,13 @@ int main(void) {
     }
 
     uint64_t t0 = ns_now();
-    uint64_t a = run_switch(code, N, PK_DISPATCH_PROBE_STEPS);
+    uint64_t a = run_switch(code, N, TINYPY_DISPATCH_PROBE_STEPS);
     uint64_t t1 = ns_now();
     printf("switch:   %.3f ms checksum=%llu\n", (double)(t1 - t0) / 1e6, (unsigned long long)a);
 
 #if defined(__GNUC__) || defined(__clang__)
     t0 = ns_now();
-    uint64_t b = run_threaded(code, N, PK_DISPATCH_PROBE_STEPS);
+    uint64_t b = run_threaded(code, N, TINYPY_DISPATCH_PROBE_STEPS);
     t1 = ns_now();
     printf("threaded: %.3f ms checksum=%llu\n", (double)(t1 - t0) / 1e6, (unsigned long long)b);
     if(a != b) {

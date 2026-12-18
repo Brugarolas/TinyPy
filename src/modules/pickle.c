@@ -43,7 +43,7 @@ typedef struct {
 } PickleObject;
 
 static void PickleObject__ctor(PickleObject* self) {
-    self->used_types_length = pk_current_vm->types.length;
+    self->used_types_length = tinypy_current_vm->types.length;
     self->used_types = py_malloc(self->used_types_length);
     memset(self->used_types, 0, self->used_types_length);
     c11_smallmap_p2i__ctor(&self->memo);
@@ -63,7 +63,7 @@ static void PickleObject__write_bytes(PickleObject* buf, const void* data, int s
 }
 
 static void c11_sbuf__write_type_path(c11_sbuf* path_buf, py_Type type) {
-    py_TypeInfo* ti = pk_typeinfo(type);
+    py_TypeInfo* ti = tinypy_typeinfo(type);
     if(py_isnil(ti->module)) {
         c11_sbuf__write_cstr(path_buf, py_name2str(ti->name));
         return;
@@ -161,7 +161,7 @@ static bool pickle_dumps(int argc, py_Ref argv) {
     return py_pickle_dumps(argv);
 }
 
-void pk__add_module_pickle() {
+void tinypy__add_module_pickle() {
     py_Ref mod = py_newmodule("pickle");
 
     py_bindfunc(mod, "loads", pickle_loads);
@@ -418,7 +418,7 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
             // try memo for `is_ptr=true` objects
             if(pkl__try_memo(buf, obj->_obj)) return true;
 
-            py_TypeInfo* ti = pk_typeinfo(obj->type);
+            py_TypeInfo* ti = tinypy_typeinfo(obj->type);
             py_Ref f_reduce = py_tpfindmagic(obj->type, __reduce__);
             if(f_reduce != NULL) {
                 if(!py_call(f_reduce, 1, obj)) return false;
@@ -497,7 +497,7 @@ static py_Type pkl__header_find_type(c11_sv path) {
     if(sep_index == -1) return py_gettype(NULL, py_namev(path));
     c11_sv mod_name = c11_sv__slice2(path, 0, sep_index);
     c11_sv name = c11_sv__slice(path, sep_index + 1);
-    char buf[PK_MAX_MODULE_PATH_LEN + 1];
+    char buf[TINYPY_MAX_MODULE_PATH_LEN + 1];
     memcpy(buf, mod_name.data, mod_name.size);
     buf[mod_name.size] = '\0';
     return py_gettype(buf, py_namev(name));
@@ -763,7 +763,7 @@ bool py_pickle_loads_body(const unsigned char* p, int memo_length, c11_smallmap_
                 py_Type type = (py_Type)pkl__read_int(&p);
                 type = pkl__fix_type(type, type_mapping);
                 // same representation as object.__new__ (shape-backed attributes)
-                py_newobject(py_pushtmp(), type, PK_OBJ_SHAPED_SLOTS, 0);
+                py_newobject(py_pushtmp(), type, TINYPY_OBJ_SHAPED_SLOTS, 0);
                 break;
             }
             case PKL_FILL_OBJECT: {

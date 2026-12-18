@@ -40,7 +40,7 @@ DEF_TVALUE_METHODS(vec2i, _vec2i)
 
 static bool tinypy_memory_usage(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     py_i64 size = (py_i64)ManagedHeap__committed_bytes(heap);
     size += sizeof(VM);
     py_newint(py_retval(), size);
@@ -49,7 +49,7 @@ static bool tinypy_memory_usage(int argc, py_Ref argv) {
 
 static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     int large_object_count = heap->large_objects.length;
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
@@ -59,21 +59,21 @@ static bool tinypy_memory_usage_info(int argc, py_Ref argv) {
     c11_sbuf__write_f64(&buf, vm_size_mb, 2);
     c11_sbuf__write_cstr(&buf, " MB\n");
     c11_sbuf__write_cstr(&buf, "== heap.immix ==\n");
-    pk_sprintf(&buf, "blocks=%d (free %d, recyclable %d)\n", heap->immix.block_count, heap->immix.free_count,
+    tinypy_sprintf(&buf, "blocks=%d (free %d, recyclable %d)\n", heap->immix.block_count, heap->immix.free_count,
                heap->immix.recyclable_count);
     double immix_mb = (double)(ImmixSpace__committed_bytes(&heap->immix) / 1024) / 1024.0;
     c11_sbuf__write_cstr(&buf, "Total: ");
     c11_sbuf__write_f64(&buf, immix_mb, 2);
     c11_sbuf__write_cstr(&buf, " MB\n");
     c11_sbuf__write_cstr(&buf, "== heap.large_objects ==\n");
-    pk_sprintf(&buf, "len(large_objects)=%d\n", large_object_count);
+    tinypy_sprintf(&buf, "len(large_objects)=%d\n", large_object_count);
     double large_total_size_mb = (size_t)(heap->large_total_size / 1024) / 1024.0;
     c11_sbuf__write_cstr(&buf, "Total: ~");
     c11_sbuf__write_f64(&buf, large_total_size_mb, 2);
     c11_sbuf__write_cstr(&buf, " MB\n");
     c11_sbuf__write_cstr(&buf, "== heap.gc ==\n");
-    pk_sprintf(&buf, "gc_counter=%i\n", (py_i64)heap->gc_counter);
-    pk_sprintf(&buf, "gc_threshold=%i", (py_i64)heap->gc_threshold);
+    tinypy_sprintf(&buf, "gc_counter=%i\n", (py_i64)heap->gc_counter);
+    tinypy_sprintf(&buf, "gc_threshold=%i", (py_i64)heap->gc_threshold);
     // c11_sbuf__write_cstr(&buf, "== vm.pool_frame ==\n");
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
@@ -85,14 +85,14 @@ static bool tinypy_currentvm(int argc, py_Ref argv) {
     return true;
 }
 
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
 void py_watchdog_begin(py_i64 timeout) {
-    WatchdogInfo* info = &pk_current_vm->watchdog_info;
+    WatchdogInfo* info = &tinypy_current_vm->watchdog_info;
     info->max_reset_time = clock() + (timeout * (CLOCKS_PER_SEC / 1000));
 }
 
 void py_watchdog_end() {
-    WatchdogInfo* info = &pk_current_vm->watchdog_info;
+    WatchdogInfo* info = &tinypy_current_vm->watchdog_info;
     info->max_reset_time = 0;
 }
 
@@ -112,7 +112,7 @@ static bool tinypy_watchdog_end(int argc, py_Ref argv) {
 }
 #endif
 
-#if PK_ENABLE_THREADS
+#if TINYPY_ENABLE_THREADS
 
 typedef struct c11_ComputeThread c11_ComputeThread;
 
@@ -165,7 +165,7 @@ static void
     self->job_dtor = job_dtor;
 }
 
-static bool _pk_compute_thread_flags[16];
+static bool _tinypy_compute_thread_flags[16];
 
 static void c11_ComputeThread__dtor(c11_ComputeThread* self) {
     if(!atomic_load(&self->is_done)) {
@@ -175,7 +175,7 @@ static void c11_ComputeThread__dtor(c11_ComputeThread* self) {
     if(self->last_retval_data) py_free(self->last_retval_data);
     if(self->last_error) py_free(self->last_error);
     c11_ComputeThread__reset_job(self, NULL, NULL);
-    _pk_compute_thread_flags[self->vm_index] = false;
+    _tinypy_compute_thread_flags[self->vm_index] = false;
 }
 
 static void c11_ComputeThread__on_job_begin(c11_ComputeThread* self) {
@@ -210,10 +210,10 @@ static bool ComputeThread__init__(int argc, py_Ref argv) {
     c11_ComputeThread* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
     if(index >= 1 && index < 16) {
-        if(_pk_compute_thread_flags[index]) {
+        if(_tinypy_compute_thread_flags[index]) {
             return ValueError("vm_index %d is already in use", index);
         }
-        _pk_compute_thread_flags[index] = true;
+        _tinypy_compute_thread_flags[index] = true;
         self->vm_index = index;
     } else {
         return ValueError("vm_index %d is out of range", index);
@@ -444,7 +444,7 @@ static bool ComputeThread_eval(int argc, py_Ref argv) {
     return c11_ComputeThread__exec_blocked(self, source, EVAL_MODE);
 }
 
-static void pk_ComputeThread__register(py_Ref mod) {
+static void tinypy_ComputeThread__register(py_Ref mod) {
     py_Type type = py_newtype("ComputeThread", tp_object, mod, (py_Dtor)c11_ComputeThread__dtor);
 
     py_bindmagic(type, __new__, ComputeThread__new__);
@@ -464,7 +464,7 @@ static void pk_ComputeThread__register(py_Ref mod) {
     py_bindmethod(type, "eval", ComputeThread_eval);
 }
 
-#endif  // PK_ENABLE_THREADS
+#endif  // TINYPY_ENABLE_THREADS
 
 static void tinypy_configmacros_add(py_Ref dict, const char* key, int val) {
     assert(dict->type == tp_dict);
@@ -475,33 +475,33 @@ static void tinypy_configmacros_add(py_Ref dict, const char* key, int val) {
 
 static bool tinypy_profiler_begin(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    TraceInfo* trace_info = &pk_current_vm->trace_info;
+    TraceInfo* trace_info = &tinypy_current_vm->trace_info;
     if(trace_info->func == NULL) py_sys_settrace(LineProfiler_tracefunc, true);
     if(trace_info->func != LineProfiler_tracefunc) {
         return RuntimeError("LineProfiler_tracefunc() should be set as the trace function");
     }
-    LineProfiler__begin(&pk_current_vm->line_profiler);
+    LineProfiler__begin(&tinypy_current_vm->line_profiler);
     py_newnone(py_retval());
     return true;
 }
 
 static bool tinypy_profiler_end(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    LineProfiler__end(&pk_current_vm->line_profiler);
+    LineProfiler__end(&tinypy_current_vm->line_profiler);
     py_newnone(py_retval());
     return true;
 }
 
 static bool tinypy_profiler_reset(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    LineProfiler__reset(&pk_current_vm->line_profiler);
+    LineProfiler__reset(&tinypy_current_vm->line_profiler);
     py_newnone(py_retval());
     return true;
 }
 
 static bool tinypy_profiler_report(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    LineProfiler* lp = &pk_current_vm->line_profiler;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
     if(lp->enabled) LineProfiler__end(lp);
     c11_string* report = LineProfiler__get_report(lp);
     bool ok = py_json_loads(report->data);
@@ -509,32 +509,32 @@ static bool tinypy_profiler_report(int argc, py_Ref argv) {
     return ok;
 }
 
-void pk__add_module_tinypy() {
+void tinypy__add_module_tinypy() {
     py_Ref mod = py_newmodule("tinypy");
 
     py_Type ttype;
     py_Ref TValue_dict = py_pushtmp();
     py_newdict(TValue_dict);
 
-    ttype = pk_newtype("TValue_int", tp_object, mod, NULL, false, false);
+    ttype = tinypy_newtype("TValue_int", tp_object, mod, NULL, false, false);
     py_bindmagic(ttype, __new__, TValue_int__new__);
     py_bindmagic(ttype, __repr__, TValue_int__repr__);
     py_bindproperty(ttype, "value", TValue_int_value, NULL);
     py_dict_setitem(TValue_dict, py_tpobject(tp_int), py_tpobject(ttype));
 
-    ttype = pk_newtype("TValue_float", tp_object, mod, NULL, false, false);
+    ttype = tinypy_newtype("TValue_float", tp_object, mod, NULL, false, false);
     py_bindmagic(ttype, __new__, TValue_float__new__);
     py_bindmagic(ttype, __repr__, TValue_float__repr__);
     py_bindproperty(ttype, "value", TValue_float_value, NULL);
     py_dict_setitem(TValue_dict, py_tpobject(tp_float), py_tpobject(ttype));
 
-    ttype = pk_newtype("TValue_vec2", tp_object, mod, NULL, false, false);
+    ttype = tinypy_newtype("TValue_vec2", tp_object, mod, NULL, false, false);
     py_bindmagic(ttype, __new__, TValue_vec2__new__);
     py_bindmagic(ttype, __repr__, TValue_vec2__repr__);
     py_bindproperty(ttype, "value", TValue_vec2_value, NULL);
     py_dict_setitem(TValue_dict, py_tpobject(tp_vec2), py_tpobject(ttype));
 
-    ttype = pk_newtype("TValue_vec2i", tp_object, mod, NULL, false, false);
+    ttype = tinypy_newtype("TValue_vec2i", tp_object, mod, NULL, false, false);
     py_bindmagic(ttype, __new__, TValue_vec2i__new__);
     py_bindmagic(ttype, __repr__, TValue_vec2i__repr__);
     py_bindproperty(ttype, "value", TValue_vec2i_value, NULL);
@@ -548,13 +548,13 @@ void pk__add_module_tinypy() {
 
     py_bindfunc(mod, "currentvm", tinypy_currentvm);
 
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     py_bindfunc(mod, "watchdog_begin", tinypy_watchdog_begin);
     py_bindfunc(mod, "watchdog_end", tinypy_watchdog_end);
 #endif
 
-#if PK_ENABLE_THREADS
-    pk_ComputeThread__register(mod);
+#if TINYPY_ENABLE_THREADS
+    tinypy_ComputeThread__register(mod);
 #endif
 
     py_bindfunc(mod, "profiler_begin", tinypy_profiler_begin);
@@ -564,13 +564,13 @@ void pk__add_module_tinypy() {
 
     py_Ref configmacros = py_emplacedict(mod, py_name("configmacros"));
     py_newdict(configmacros);
-    tinypy_configmacros_add(configmacros, "PK_ENABLE_OS", PK_ENABLE_OS);
-    tinypy_configmacros_add(configmacros, "PK_ENABLE_THREADS", PK_ENABLE_THREADS);
-    tinypy_configmacros_add(configmacros, "PK_ENABLE_DETERMINISM", PK_ENABLE_DETERMINISM);
-    tinypy_configmacros_add(configmacros, "PK_ENABLE_WATCHDOG", PK_ENABLE_WATCHDOG);
-    tinypy_configmacros_add(configmacros, "PK_GC_YOUNG_BYTES", PK_GC_YOUNG_BYTES);
-    tinypy_configmacros_add(configmacros, "PK_GC_PARALLEL", PK_GC_PARALLEL);
-    tinypy_configmacros_add(configmacros, "PK_VM_STACK_SIZE", PK_VM_STACK_SIZE);
+    tinypy_configmacros_add(configmacros, "TINYPY_ENABLE_OS", TINYPY_ENABLE_OS);
+    tinypy_configmacros_add(configmacros, "TINYPY_ENABLE_THREADS", TINYPY_ENABLE_THREADS);
+    tinypy_configmacros_add(configmacros, "TINYPY_ENABLE_DETERMINISM", TINYPY_ENABLE_DETERMINISM);
+    tinypy_configmacros_add(configmacros, "TINYPY_ENABLE_WATCHDOG", TINYPY_ENABLE_WATCHDOG);
+    tinypy_configmacros_add(configmacros, "TINYPY_GC_YOUNG_BYTES", TINYPY_GC_YOUNG_BYTES);
+    tinypy_configmacros_add(configmacros, "TINYPY_GC_PARALLEL", TINYPY_GC_PARALLEL);
+    tinypy_configmacros_add(configmacros, "TINYPY_VM_STACK_SIZE", TINYPY_VM_STACK_SIZE);
 }
 
 #undef DEF_TVALUE_METHODS

@@ -222,7 +222,7 @@ int32_t PyHirLocals__literal_source(const PyHirSsa* s, int32_t ip) {
         if(st->operand_count != 1 || st->operand_base >= s->operand_count) return -1;
         operand = s->operands[st->operand_base];
     }
-#if PK_HIR_VERIFY
+#if TINYPY_HIR_VERIFY
     /* The scan must agree with the frame-version graph whenever both exist. */
     if(l) {
         const PyHirLocalDef* def = PyHirLocals__definition(l, l->ops[ip].read);

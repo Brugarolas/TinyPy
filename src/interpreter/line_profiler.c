@@ -16,7 +16,7 @@ void LineProfiler__dtor(LineProfiler* self) {
     for(int i = 0; i < self->records.length; i++) {
         c11_smallmap_p2i_KV kv = c11__getitem(c11_smallmap_p2i_KV, &self->records, i);
         SourceData_ src = (SourceData_)kv.key;
-        PK_DECREF(src);
+        TINYPY_DECREF(src);
         py_free((void*)kv.value);
     }
     c11_smallmap_p2i__dtor(&self->records);
@@ -30,7 +30,7 @@ LineRecord* LineProfiler__get_record(LineProfiler* self, SourceLocation loc) {
         lines = py_malloc(sizeof(LineRecord) * (max_lineno + 1));
         memset(lines, 0, sizeof(LineRecord) * (max_lineno + 1));
         c11_smallmap_p2i__set(&self->records, loc.src, (py_i64)lines);
-        PK_INCREF(loc.src);
+        TINYPY_INCREF(loc.src);
     }
     return &lines[loc.lineno];
 }

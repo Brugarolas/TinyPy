@@ -2,7 +2,7 @@
 #include "tinypy/compiler/arena.h"
 #include "tinypy/compiler/hir.h"
 
-#if PK_ENABLE_HIR && PK_HIR_REGALLOC && !PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_REGALLOC && !TINYPY_ENABLE_WATCHDOG
 
 /* Bound all compilation work. These are optimization budgets, not VM limits. */
 #define RA_MAX_WORDS 4096
@@ -381,7 +381,7 @@ bool PyHirRegAlloc__compact(RegCode* code, const CodeObject* co) {
     const int n=code->code.length;
     const unsigned limit=code->nregs;
     unsigned base=code->temp_base;
-#if PK_HIR_REUSE_CANONICAL
+#if TINYPY_HIR_REUSE_CANONICAL
     if(co && co->nlocals>=0 && (unsigned)co->nlocals<=base) base=(unsigned)co->nlocals;
 #endif
     /* RegVM__force_frame reads the frame state and bank registers by number:

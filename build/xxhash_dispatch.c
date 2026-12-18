@@ -8,12 +8,12 @@
  * concurrent first hashes cannot race in the upstream lazy initialization. */
 #if defined(_MSC_VER) && XXH_DISPATCH_MAYBE_NULL
 #pragma section(".CRT$XCU", read)
-__declspec(allocate(".CRT$XCU")) void (__cdecl* const pk_xxh_init)(void) = XXH_setDispatch;
+__declspec(allocate(".CRT$XCU")) void (__cdecl* const tinypy_xxh_init)(void) = XXH_setDispatch;
 /* Retain the initializer even when /OPT:REF or LTCG removes unused data. */
 #if defined(_M_IX86)
-#pragma comment(linker, "/include:_pk_xxh_init")
+#pragma comment(linker, "/include:_tinypy_xxh_init")
 #else
-#pragma comment(linker, "/include:pk_xxh_init")
+#pragma comment(linker, "/include:tinypy_xxh_init")
 #endif
 #endif
 #endif

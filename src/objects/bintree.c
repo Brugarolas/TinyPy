@@ -66,7 +66,7 @@ py_Ref BinTree__try_get(BinTree* self, void* key) {
 bool BinTree__contains(BinTree* self, void* key) { return BinTree__try_get(self, key) != NULL; }
 
 void BinTree__apply_mark(BinTree* self, c11_vector* p_stack) {
-    pk__mark_value(&self->value);
+    tinypy__mark_value(&self->value);
     if(self->left) BinTree__apply_mark(self->left, p_stack);
     if(self->right) BinTree__apply_mark(self->right, p_stack);
 }

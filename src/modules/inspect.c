@@ -74,7 +74,7 @@ static bool inspect__signature_data(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_inspect() {
+void tinypy__add_module_inspect() {
     py_Ref mod = py_newmodule("inspect");
 
     py_bindfunc(mod, "isgeneratorfunction", inspect_isgeneratorfunction);

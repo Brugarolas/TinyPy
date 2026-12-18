@@ -26,8 +26,8 @@
 #define REG_MAX_REGISTERS 256u
 #define HIR_DEAD_REG UINT16_MAX
 
-#if PK_HIR_REQUIRE_DIRECT && (!PK_HIR_GLOBAL_SSA || !PK_HIR_OPTIMIZE)
-#error "PK_HIR_REQUIRE_DIRECT requires the SSA lowering pipeline"
+#if TINYPY_HIR_REQUIRE_DIRECT && (!TINYPY_HIR_GLOBAL_SSA || !TINYPY_HIR_OPTIMIZE)
+#error "TINYPY_HIR_REQUIRE_DIRECT requires the SSA lowering pipeline"
 #endif
 
 typedef struct RegPatch {
@@ -45,7 +45,7 @@ typedef struct RegBuilder {
     int32_t* source_to_reg;
     c11_vector /*T=RegPatch*/ patches;
 
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
     uint16_t* vstack;
     int32_t vdepth;
 #endif
@@ -166,7 +166,7 @@ static void temp_mark_busy(RegBuilder* b, uint32_t reg) {
     b->temp_busy[reg / 64] |= UINT64_C(1) << (reg % 64);
 }
 
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
 /* Instruction boundary: only temporaries still on the virtual stack stay allocated. */
 static void reset_temps(RegBuilder* b) {
     memset(b->temp_busy, 0, sizeof(b->temp_busy));
@@ -254,7 +254,7 @@ static bool emit_move(RegBuilder* b, uint16_t dst, uint16_t src) {
     return emit_def(b, RBC_ABC(RBC_MOVE, dst, src, 0), dst, true);
 }
 
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
 static bool vpush(RegBuilder* b, uint16_t reg) {
     if(b->vdepth >= b->analysis.max_stack + 2) {
         set_error(b->error,
@@ -432,7 +432,7 @@ static RegOpcode binary_reg_opcode(Opcode op, uint16_t arg) {
  * its result: the lowest operand that is a temporary no longer on the stack
  * (so `t = a - 1` feeding a call window needs no copy), else a fresh one.
  */
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
 static bool result_reg(RegBuilder* b, uint16_t x, uint16_t y, uint16_t* out) {
     uint16_t best = UINT16_MAX;
     if(x != HIR_DEAD_REG && x >= b->alloc_base && count_stack_reg(b, x) == 0) best = x;
@@ -1118,7 +1118,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
 
 #endif
 
-#if PK_ENABLE_HIR
+#if TINYPY_ENABLE_HIR
 #include "hir_lower.inc"
 #endif
 
@@ -1135,8 +1135,8 @@ static void shrink_vector(c11_vector* v) {
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
                             FrontendArena* arena, bool hir_rewritten, bool fresh_lowering, const uint8_t* quiet);
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
-#if !PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
+#if !TINYPY_HIR_OPTIMIZE
 /* Only construct whole-body SSA when a pass can consume it. The separate
  * arena releases the graph before register allocation and runtime metadata. */
 static uint8_t* hir_truth_plan(FrontendArena* arena, const PyHirCfg* cfg, uint8_t** live_blocks) {
@@ -1213,7 +1213,7 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
                                       FrontendArena* scratch, PyHirSsa* graph) {
     if((uint32_t)cfg->source->source_words.length>PY_HIR_OPT_MAX_OPS ||
        (uint32_t)cfg->max_stack>PY_HIR_OPT_MAX_STACK || !PyHirOpt__candidate(cfg) ||
-       (PyHirSsa__has_opaque_control(cfg) && (!PK_HIR_SPECIAL_SCCP || !PK_HIR_DIRECT_LOWER || !allow_extra))) return NULL;
+       (PyHirSsa__has_opaque_control(cfg) && (!TINYPY_HIR_SPECIAL_SCCP || !TINYPY_HIR_DIRECT_LOWER || !allow_extra))) return NULL;
     const PyHirRewrite* result = NULL;
     PyHirSsa ssa;
     bool built = false;
@@ -1236,7 +1236,7 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
             FrontendArena__destroy(&pass);
             uint8_t width = 0;
             PyHirBanks banks = {0};
-#if PK_HIR_GLOBAL_EA
+#if TINYPY_HIR_GLOBAL_EA
             /* Avoid increasing register pressure near the encoding limit.
              * The emitter can additionally retry without EA on failure. */
             if(allow_extra && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + PY_HIR_EA_MAX_WIDTH + 16u < REG_MAX_REGISTERS) {
@@ -1288,7 +1288,7 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
     return result;
 }
 
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
 static bool hir_apply_rewrite(RegBuilder* b, const Bytecode* bc, PyHirRewrite r) {
     if(r.kind == PY_HIR_REUSE_VALUE) {
         /* The compatibility emitter uses the source cursor index; the SSA
@@ -1426,7 +1426,7 @@ static bool hir_check_inputs(RegBuilder* b, const Bytecode* bc) {
 
 #endif
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE && TINYPY_HIR_DIRECT_LOWER
 #include "hir_direct.inc"
 #endif
 
@@ -1479,7 +1479,7 @@ static bool lower_impl(RegCode* out,
     out->suspendable = false;
     const bool legacy_exhausted=(uint32_t)co->nlocals+(uint32_t)analysis.max_stack>=REG_MAX_REGISTERS;
     bool may_direct_rescue=false;
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER && PK_HIR_COMPACT_FRAMES
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE && TINYPY_HIR_DIRECT_LOWER && TINYPY_HIR_COMPACT_FRAMES
     /* The old operand-stack bound is not a physical-register bound for SSA.
      * Only the canonical edge slots and actual live values need registers. */
     may_direct_rescue=(uint32_t)analysis.max_stack<=PY_HIR_STRUCT_MAX_CURSOR &&
@@ -1535,7 +1535,7 @@ static bool lower_impl(RegCode* out,
     b.source_to_reg = source_to_reg;
     c11_vector__ctor(&b.patches, sizeof(RegPatch));
     b.stack_base = (uint16_t)co->nlocals;
-#if PK_ENABLE_HIR && PK_HIR_COMPACT_FRAMES
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_COMPACT_FRAMES
     b.temp_base = (uint16_t)(co->nlocals + analysis.max_canonical_stack);
 #else
     b.temp_base = (uint16_t)(co->nlocals + analysis.max_stack);
@@ -1548,11 +1548,11 @@ static bool lower_impl(RegCode* out,
 
 
     bool ok = true;
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
     uint8_t* live_blocks = NULL;
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
     uint8_t* live_params = NULL;
-#if !PK_HIR_REQUIRE_DIRECT
+#if !TINYPY_HIR_REQUIRE_DIRECT
     uint32_t param_offset = 0;
 #endif
     uint8_t virtual_width = 0;
@@ -1564,7 +1564,7 @@ static bool lower_impl(RegCode* out,
          PyHirSsa__build_source(&graph, &graph_arena, &analysis,
                                seed->ops.data, seed->ops.length));
     const PyHirRewrite* opt_plan = NULL;
-    if(allow_extra || !PK_HIR_DIRECT_LOWER)
+    if(allow_extra || !TINYPY_HIR_DIRECT_LOWER)
         opt_plan = hir_opt_plan(arena, &analysis, &live_blocks, &live_params,
                                 &virtual_width, &hoist, allow_extra,&graph_arena,&graph);
     if(hoist.banks.state) {
@@ -1587,7 +1587,7 @@ static bool lower_impl(RegCode* out,
 #endif
 
     /* Consume global scalar, EA, GVN and LICM plans in SSA form. */
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE && TINYPY_HIR_DIRECT_LOWER
     const bool direct_eligible = direct_candidate(&b.analysis,opt_plan);
     bool direct_lowered = try_direct_lower(&b,opt_plan,live_blocks,live_params,&graph,&hoist,allow_extra,direct_eligible);
     if(direct_lowered && hoist.banks.state) {
@@ -1614,12 +1614,12 @@ static bool lower_impl(RegCode* out,
 #else
     bool direct_lowered = false;
 #endif
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
     if(used_seed) *used_seed = parser_graph && direct_lowered;
     FrontendArena__destroy(&graph_arena);
 #endif
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE && TINYPY_HIR_DIRECT_LOWER
     /* An optional transformation must not force a return to the legacy
      * operand-stack allocator. Retry structural SSA without a rewrite plan. */
     if(!direct_lowered && direct_eligible && allow_extra && opt_plan) {
@@ -1635,7 +1635,7 @@ static bool lower_impl(RegCode* out,
         return false;
     }
 
-#if PK_HIR_REQUIRE_DIRECT
+#if TINYPY_HIR_REQUIRE_DIRECT
     if(!direct_lowered) {
         set_error(error,REG_LOWER_UNSUPPORTED,-1,
                   "direct HIR lowering unavailable (source/SSA budget, control or register pressure)");
@@ -1643,7 +1643,7 @@ static bool lower_impl(RegCode* out,
     }
 #else
     if(!direct_lowered) {
-#if PK_HIR_DIRECT_DIAGNOSTICS
+#if TINYPY_HIR_DIRECT_DIAGNOSTICS
         fprintf(stderr,"[TinyPy HIR compatibility] %s: %d operations\n",co->name?co->name->data:"?",n);
 #endif
         b.vstack=FrontendArena__alloc(arena,(size_t)(analysis.max_stack+2)*sizeof(*b.vstack));
@@ -1658,7 +1658,7 @@ static bool lower_impl(RegCode* out,
      * need the final parallel copy here (taken edges do it in the emitter). */
     for(int32_t id = 0; !direct_lowered && ok && id < analysis.block_count; ++id) {
         const PyHirBlock* block = &analysis.blocks[id];
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
         if(hoist.insertion_ip >= 0) {
             bool inside=block->start>=hoist.loop_start && block->start<hoist.loop_end;
             b.alloc_base=b.temp_base=(uint16_t)(b.hoist_reg+inside);
@@ -1667,21 +1667,21 @@ static bool lower_impl(RegCode* out,
         const uint8_t* incoming_live = live_params ? live_params + param_offset : NULL;
         param_offset += (uint32_t)block->parameter_count;
 #endif
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
         if(live_blocks && !live_blocks[id]) continue;
 #endif
         if(block->start == n) continue;
         b.vdepth = block->parameter_count;
         b.last_def_retargetable = false;
         for(int32_t i = 0; i < b.vdepth; ++i) {
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
             if(incoming_live && !incoming_live[i]) b.vstack[i] = HIR_DEAD_REG;
             else
 #endif
             b.vstack[i] = (uint16_t)(b.stack_base + i);
         }
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
         int32_t next_rewrite = block->start;
 #endif
         for(int32_t ip = block->start; ip < block->end; ++ip) {
@@ -1689,8 +1689,8 @@ static bool lower_impl(RegCode* out,
             b.source_to_reg[ip] = b.out->code.length;
             reset_temps(&b);
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA
-#if PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
+#if TINYPY_HIR_OPTIMIZE
             if(ip == hoist.insertion_ip) {
                 /* Reuse the preheader's existing register bank. If the pin
                  * still holds an operand, snapshot it before overwriting. */
@@ -1734,10 +1734,10 @@ static bool lower_impl(RegCode* out,
             }
 #endif
 #endif
-#if PK_ENABLE_HIR
+#if TINYPY_ENABLE_HIR
             int32_t region_end = block->end;
             bool can_region = true;
-#if PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
             if(opt_plan) {
                 /* A regional rewrite must not eat another planned operation
                  * or try to allocate a register for an abstract dead slot. */
@@ -1806,7 +1806,7 @@ static bool lower_impl(RegCode* out,
         }
     }
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
     /* Attach replay records to a real instruction in the same basic block.
      * An external incoming edge must never bypass the original store but
      * enter its replay. If an optional rewrite erased the anchor, retry the
@@ -1849,7 +1849,7 @@ static bool lower_impl(RegCode* out,
         /* Source-to-register maps, CFG and rewrite plans are no longer
          * needed. Do not overlap their lifetime with register allocation. */
         uint8_t* quiet = NULL;
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
         if(direct_lowered && hoist.quiet && (quiet = py_malloc((size_t)co->source_words.length)) != NULL)
             memcpy(quiet, hoist.quiet, (size_t)co->source_words.length);
 #endif
@@ -1867,7 +1867,7 @@ static bool lower_impl(RegCode* out,
         out->trace_stores=NULL;
     }
 
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
     if(!ok && (hir_rewritten || direct_lowered) && allow_extra) {
         out->no_jit=initial_no_jit;
         /* Optional EA/GVN/LICM may increase pressure or jump distances.
@@ -1876,7 +1876,7 @@ static bool lower_impl(RegCode* out,
         return lower_impl(out,arena,co,entry_bound,error,false,NULL,used_seed);
     }
 #endif
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE && PK_HIR_DIRECT_LOWER && PK_HIR_DIRECT_DIAGNOSTICS
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE && TINYPY_HIR_DIRECT_LOWER && TINYPY_HIR_DIRECT_DIAGNOSTICS
     if(ok && direct_lowered)
         fprintf(stderr,"[TinyPy HIR direct] %s: %d operations, %u registers\n",co->name?co->name->data:"?",co->source_words.length,(unsigned)out->nregs);
 #endif
@@ -2348,7 +2348,7 @@ static void invert_branches_over_jumps(RegCode* code, uint8_t* target) {
  * Branches into a removed NOP land on the next kept instruction; fused
  * compare-branches lose the NOP words they used to skip.
  */
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
 /* Remove forward jumps to the following instruction only when that
  * instruction can carry the same trace-line anchor. Leave virtual returns,
  * fused payloads and jumps crossing a source boundary alone. The existing
@@ -2571,13 +2571,13 @@ static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* 
     code->superinstruction_count = 0;
     optimize_superinstructions(code, (uint8_t*)scratch);
     invert_branches_over_jumps(code, (uint8_t*)scratch);
-#if PK_ENABLE_HIR && PK_HIR_GLOBAL_SSA && PK_HIR_OPTIMIZE
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
     if(hir_rewritten) remove_fallthrough_jumps(code, co, quiet);
 #else
     (void)hir_rewritten;
 #endif
     compact_nops(code, scratch);
-#if PK_ENABLE_HIR && PK_HIR_REGALLOC
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_REGALLOC
     if(fresh_lowering) {
         (void)PyHirRegAlloc__compact(code, co);
         if(drop_self_moves(code, co, quiet)) compact_nops(code, scratch);
@@ -2964,7 +2964,7 @@ bool RegCode__lower(RegCode* out, const CodeObject* co, RegLowerError* error) {
     return ok;
 }
 
-#if PK_HIR_RANGE_VERSIONING
+#if TINYPY_HIR_RANGE_VERSIONING
 /* Register code lowered from a versioned view (hir_version.h): map its source
  * IDs back to the persistent CodeObject. Both copies of an operation share
  * one ID; an in-place call lends its window only if both copies may. Trace
@@ -3002,7 +3002,7 @@ static bool lower_function(RegCode* out, const FuncDecl* decl, RegLowerError* er
     }
     uint64_t entry_bound = PyHirCfg__entry_bound(decl);
     FrontendArena arena = {0};
-#if PK_HIR_RANGE_VERSIONING
+#if TINYPY_HIR_RANGE_VERSIONING
     /* Range loops get a guarded fast copy; on any failure lower the original. */
     if(seed == NULL) {
         PyHirVersioned v;

@@ -45,9 +45,9 @@ the serialized stack instruction stream are subsequent work.
 Build normally with Clank Builder; the compiler source glob discovers the new
 C files. Both optimizations are enabled by default:
 
-- `PK_ENABLE_HIR=0`: disable regional scalarization and frame compaction; the
+- `TINYPY_ENABLE_HIR=0`: disable regional scalarization and frame compaction; the
   whole-body CFG is still used by the register emitter.
-- `PK_HIR_COMPACT_FRAMES=0`: retain regional SSA/SROA, but use the previous
+- `TINYPY_HIR_COMPACT_FRAMES=0`: retain regional SSA/SROA, but use the previous
   canonical frame reservation. This isolates the frame-layout change.
 
 For example, on macOS using the Homebrew LLVM toolchain:
@@ -60,7 +60,7 @@ bun run build/tinypy.build.ts --release --compiler clang \
 To compare, copy the output executable to a separate file before rebuilding:
 
 ```sh
-TINYPY_LIB_CFLAGS='-DPK_ENABLE_HIR=0' \
+TINYPY_LIB_CFLAGS='-DTINYPY_ENABLE_HIR=0' \
   bun run build/tinypy.build.ts --release --compiler clang \
   --toolchain-dir "$(brew --prefix llvm)/bin" --jit off --allocator mimalloc
 ```
@@ -145,7 +145,7 @@ Exact tag facts and finite unions of common runtime types are propagated along
 normal CFG edges. Scalar truth facts are separate: `int | bool` may have known
 truth even without an exact tag. The solver starts unknown and refines for at
 most 16 rounds; unresolved loop facts stay conservative. Only the exact scalar
-truth paths implemented in `pk_ceval_bool` (None, bool, int and float) are used
+truth paths implemented in `tinypy_ceval_bool` (None, bool, int and float) are used
 for transformations. General truth conversion may invoke arbitrary Python;
 mutable builtin magic methods, rich comparisons, subscripts and attributes
 must not be treated as pure based on a type tag alone.
@@ -171,12 +171,12 @@ Optimization limits are 8,192 source operations, 32,768 SSA values, 65,536
 operand/edge arguments and 256 operand slots. Unsupported or oversized bodies
 fall back. No graph survives in a `CodeObject` or `RegCode`.
 
-`PK_HIR_GLOBAL_SSA=0` disables the new SSA passes without disabling the earlier
-regional SROA or frame compaction. `PK_ENABLE_HIR=0` still disables both stages.
+`TINYPY_HIR_GLOBAL_SSA=0` disables the new SSA passes without disabling the earlier
+regional SROA or frame compaction. `TINYPY_ENABLE_HIR=0` still disables both stages.
 For A/B tests, save the enabled executable before rebuilding:
 
 ```sh
-TINYPY_LIB_CFLAGS='-DPK_HIR_GLOBAL_SSA=0' \
+TINYPY_LIB_CFLAGS='-DTINYPY_HIR_GLOBAL_SSA=0' \
   bun run build/tinypy.build.ts --release --compiler clang --jit off --allocator system
 python3 tools/hir_ssa_verify.py /absolute/path/to/disabled/tinypy --disabled
 ```
@@ -272,14 +272,14 @@ The first DSE implementation removes overwritten `STORE_FAST` operations in
 right-hand sides must be scalar literals; there must be no intervening call,
 read, control transfer, allocation, exception, or trace-line boundary. The last
 store is kept, so definite-assignment facts remain valid. DSE is disabled when
-`PK_ENABLE_WATCHDOG=1` to avoid changing bindings visible at an intermediate
+`TINYPY_ENABLE_WATCHDOG=1` to avoid changing bindings visible at an intermediate
 watchdog interruption. Stores to globals, closures, attributes, containers,
 across source lines or across blocks are not removed. Local SSA and full memory
 DSE require additional observability and materialization analysis.
 
 ## Cost and controls
 
-`PK_HIR_OPTIMIZE=0` disables phase 4 only, retaining the phase-3 truth solver,
+`TINYPY_HIR_OPTIMIZE=0` disables phase 4 only, retaining the phase-3 truth solver,
 regional SROA and frame compaction. The candidate scan avoids SSA construction
 for common direct dynamic `x is None` and `not x` cases without a prospective
 consumer. Graphs, facts and worklists are released before bytecode emission;
@@ -313,7 +313,7 @@ python3 tools/hir_opt_differential.py /path/to/phase3/tinypy /path/to/phase4/tin
 A/B build on macOS, with Homebrew LLVM, using your usual allocator and flags:
 
 ```sh
-TINYPY_LIB_CFLAGS='-DPK_HIR_OPTIMIZE=0' \
+TINYPY_LIB_CFLAGS='-DTINYPY_HIR_OPTIMIZE=0' \
   bun run build/tinypy.build.ts --release --compiler clang \
     --toolchain-dir "$(brew --prefix llvm)/bin" --jit off
 sh tests_c/run_hir_tests.sh /path/to/disabled/tinypy --phase4-disabled
@@ -390,7 +390,7 @@ partial escape/materialization, arbitrary classes and live-across-backedge
 virtuals are deliberately not optimized. The existing regional and JIT EA
 remain in place.
 
-Both `PK_HIR_LOCAL_SSA` and `PK_HIR_GLOBAL_EA` default to 1. Set either to 0
+Both `TINYPY_HIR_LOCAL_SSA` and `TINYPY_HIR_GLOBAL_EA` default to 1. Set either to 0
 via `TINYPY_LIB_CFLAGS` to disable it; both are subordinate to the existing
 HIR/SSA optimizer switches. Structural SSA for special control is currently
 used by the verifier/tests, not by normal runtime lowering. The optimized
@@ -467,7 +467,7 @@ retain their original frame sizes. The pass does not combine hoisting with
 cross-block EA in the same body. Optional EA/GVN/LICM rewrites are discarded
 and lowering retried if the first emission fails.
 
-`PK_HIR_GVN` defaults to 1; `PK_HIR_LICM` defaults to `!PK_ENABLE_JIT` to
+`TINYPY_HIR_GVN` defaults to 1; `TINYPY_HIR_LICM` defaults to `!TINYPY_ENABLE_JIT` to
 preserve native immediate specialization. Both require the ordinary HIR/SSA
 optimizer and are disabled with watchdog support. Explicit LICM in JIT
 builds is experimental and has not been validated. GVN is enabled in the
@@ -568,8 +568,8 @@ budget; they are profitability limits, not new language limits. The scratch
 arena is released before runtime metadata is initialized. No persistent HIR
 metadata or extra instructions are added to the running VM.
 
-`PK_HIR_REGALLOC` defaults to 1 (requires `PK_ENABLE_HIR` and no watchdog).
-`PK_HIR_REUSE_CANONICAL` defaults to `!PK_ENABLE_JIT`: in interpreter-only
+`TINYPY_HIR_REGALLOC` defaults to 1 (requires `TINYPY_ENABLE_HIR` and no watchdog).
+`TINYPY_HIR_REUSE_CANONICAL` defaults to `!TINYPY_ENABLE_JIT`: in interpreter-only
 builds, nonlocal canonical slots can also be reused when liveness permits;
 JIT builds retain their existing canonical/temporary distinction because the
 native optimizer uses it to decide which values survive exits. Explicit
@@ -636,8 +636,8 @@ before finishing register-bytecode lowering; the old virtual stack is only
 allocated if compatibility lowering is required. No HIR metadata is retained
 in the running VM.
 
-`PK_HIR_DIRECT_LOWER` defaults to 1 and requires `PK_ENABLE_HIR`,
-`PK_HIR_GLOBAL_SSA` and `PK_HIR_OPTIMIZE`. The attempt is bounded to 512 source
+`TINYPY_HIR_DIRECT_LOWER` defaults to 1 and requires `TINYPY_ENABLE_HIR`,
+`TINYPY_HIR_GLOBAL_SSA` and `TINYPY_HIR_OPTIMIZE`. The attempt is bounded to 512 source
 operations. Supported ordinary-flow functions include scalar operations,
 local accesses, branches, short circuiting, iteration, calls and ordinary
 aggregate operations. Bodies with exceptional/suspendable control,
@@ -674,9 +674,9 @@ bytes (system/no-JIT) and 2,190,408 -> 2,207,160 bytes (mimalloc/JIT).
 
 ```sh
 python3 tools/hir_direct_verify.py /path/to/tinypy
-# For a build compiled with -DPK_HIR_DIRECT_DIAGNOSTICS=1:
+# For a build compiled with -DTINYPY_HIR_DIRECT_DIAGNOSTICS=1:
 python3 tools/hir_direct_verify.py /path/to/tinypy --diagnostics
-# For a phase 7 build or one compiled with -DPK_HIR_DIRECT_LOWER=0:
+# For a phase 7 build or one compiled with -DTINYPY_HIR_DIRECT_LOWER=0:
 python3 tools/hir_direct_verify.py /path/to/tinypy --disabled
 ```
 
@@ -703,7 +703,7 @@ The allocator pins class slots whose addresses are published to the VM.
 The register-bytecode verifier now accepts DELETE_GLOBAL with zero value
 registers, consistent with the instruction's name-only operand.
 
-The direct attempt remains bounded by PK_HIR_DIRECT_MAX_OPS (default 512)
+The direct attempt remains bounded by TINYPY_HIR_DIRECT_MAX_OPS (default 512)
 and the structural SSA limits. Emission or verification failures preserve the
 compatibility path. Diagnostic success is printed only after final bytecode
 preparation succeeds. The parser and persistent CodeObject format remain
@@ -743,15 +743,15 @@ arenas. The default parser still emits stack-shaped operations; the legacy
 projection is retained for lazy CFG/SSA construction, source IP mapping,
 serialization and disassembly. This is not yet a full stack-free frontend.
 
-`PK_HIR_PARSER=0` selects the original emitter. With the opt-in
-`PK_HIR_PARSER_EAGER=1`, eligible straight-line function bodies incrementally
+`TINYPY_HIR_PARSER=0` selects the original emitter. With the opt-in
+`TINYPY_HIR_PARSER_EAGER=1`, eligible straight-line function bodies incrementally
 create explicit SSA operand/result IDs as the parser emits source operations.
 The independently verified graph is passed into register lowering, reusing
 analysis and optimization passes. Branching bodies, special control, docstring
 rewrites and unsupported/budget-exceeding seeds retain lazy lowering. No
 partial seed survives compilation. Eager mode is not the default: retaining
 RegCode for never-executed functions could increase memory and startup cost.
-`PK_HIR_PARSER_DIAGNOSTICS=1` reports successfully consumed parser seeds.
+`TINYPY_HIR_PARSER_DIAGNOSTICS=1` reports successfully consumed parser seeds.
 
 ### Auto-memoization
 
@@ -797,7 +797,7 @@ exposes stable operation IDs, absolute branch targets and source locations.
 The parser still publishes the legacy projection before eager lowering;
 there are no additional persistent fields in CodeObject or FuncDecl.
 
-With `PK_HIR_PARSER_EAGER=1`, the CFG builder consumes resolved parser source
+With `TINYPY_HIR_PARSER_EAGER=1`, the CFG builder consumes resolved parser source
 operations and their absolute targets and exception regions. Its verifier
 checks the compatibility projection. The linear builder is still incremental;
 for multi-block bodies the SSA graph is finalized once all source edges are
@@ -873,8 +873,8 @@ result for this release.
 ## Phase 11a: compact persistent source HIR
 
 This phase removes the original parser emitter and the `CodeObject.codes` /
-`CodeObject.codes_ex` fields. `PK_HIR_PARSER=0` is no longer a supported switch;
-`PK_ENABLE_HIR=0` disables optional HIR optimizations, not source HIR emission.
+`CodeObject.codes_ex` fields. `TINYPY_HIR_PARSER=0` is no longer a supported switch;
+`TINYPY_ENABLE_HIR=0` disables optional HIR optimizations, not source HIR emission.
 The parser and the legacy 1.1 wire decoder publish the same immutable packed
 source storage. Every source word is 32 bits: an 8-bit opcode and a 24-bit
 payload. Branch payloads contain absolute source IDs; other instructions retain
@@ -928,18 +928,18 @@ cc -std=c11 -O2 -D_GNU_SOURCE -Iinclude tests_c/hir_storage_smoke.c \
 
 ## Phase 11b: strict direct SSA lowering
 
-`PK_HIR_REQUIRE_DIRECT=1` excludes the historical virtual-stack register
-lowerer from the build. It requires `PK_ENABLE_HIR`, `PK_HIR_DIRECT_LOWER`,
-`PK_HIR_GLOBAL_SSA` and `PK_HIR_OPTIMIZE`. If direct emission cannot represent
+`TINYPY_HIR_REQUIRE_DIRECT=1` excludes the historical virtual-stack register
+lowerer from the build. It requires `TINYPY_ENABLE_HIR`, `TINYPY_HIR_DIRECT_LOWER`,
+`TINYPY_HIR_GLOBAL_SSA` and `TINYPY_HIR_OPTIMIZE`. If direct emission cannot represent
 an input, lowering returns an explicit error instead of falling back. The
-normal build retains compatibility lowering (`PK_HIR_REQUIRE_DIRECT=0`) for
+normal build retains compatibility lowering (`TINYPY_HIR_REQUIRE_DIRECT=0`) for
 inputs outside the currently verified domain. This is intentionally not an
 unconditional removal of the compatibility path.
 
 Structural SSA construction now accepts up to 32768 source operations,
 131072 values and 524288 operand entries. Optional optimization retains its
 smaller budgets (8192 operations, 32768 values and 65536 operand entries).
-`PK_HIR_DIRECT_MAX_OPS` can lower the emitter budget; it cannot extend the
+`TINYPY_HIR_DIRECT_MAX_OPS` can lower the emitter budget; it cannot extend the
 structural limits. Large functions can use structural emission without paying
 for optional fact analysis. The 8-bit register encoding is unchanged.
 
@@ -953,8 +953,8 @@ index. Dynamic branch parameters are conservatively retained when required by
 canonical edge transfers. Regional scalarization is retried without its
 optional plan if it cannot preserve a source observation anchor.
 
-For validation, build with `-DPK_HIR_REQUIRE_DIRECT=1` and
-`-DPK_HIR_DIRECT_DIAGNOSTICS=1`, then run:
+For validation, build with `-DTINYPY_HIR_REQUIRE_DIRECT=1` and
+`-DTINYPY_HIR_DIRECT_DIAGNOSTICS=1`, then run:
 
 ```sh
 python3 tools/hir_direct_verify.py EXE --diagnostics
@@ -971,16 +971,16 @@ all compatibility APIs. No additional persistent HIR fields are introduced.
 
 ## Phase 11c: default direct lowering and larger structural SSA
 
-The normal optimized build now defaults to `PK_HIR_REQUIRE_DIRECT=1`.
+The normal optimized build now defaults to `TINYPY_HIR_REQUIRE_DIRECT=1`.
 The virtual-stack RegVM emitter is excluded from that build. For diagnostic
 comparisons or inputs outside the verified structural domain, explicitly set
-`PK_HIR_REQUIRE_DIRECT=0`. Disabling the main HIR, direct emitter, global SSA
+`TINYPY_HIR_REQUIRE_DIRECT=0`. Disabling the main HIR, direct emitter, global SSA
 or HIR optimization also defaults to compatibility mode for existing A/B
 configurations. Direct-only emission reports a controlled error when its
 limits cannot be satisfied; this is a deliberate change in the default.
 
 The structural operation budget defaults to 1048576 (configurable downward
-with `PK_HIR_DIRECT_MAX_OPS`), with at most four times as many SSA values and
+with `TINYPY_HIR_DIRECT_MAX_OPS`), with at most four times as many SSA values and
 sixteen times as many operand entries. Optional optimization keeps the
 previous 8192-operation, 32768-value and 65536-operand budgets. Structural
 ordinary-control construction supports a temporary operand cursor of up to
@@ -1154,7 +1154,7 @@ and backward local liveness. Source tracing alone is not a fast-path
 observer; calls, frame access, GC/allocation, backedges, suspension,
 exception/exit and watchdog barriers remain conservative. Known bound
 local reads and effect-free operations can refine that classification.
-`PK_HIR_FRAME_DSE` (default 1) enables removal of dead, immediately
+`TINYPY_HIR_FRAME_DSE` (default 1) enables removal of dead, immediately
 consumed scalar literal stores on ordinary control flow. It excludes
 opaque control, potentially aliased local reads within the block,
 unsupported locals, watchdog builds, and stores without a safe replay
@@ -1171,7 +1171,7 @@ RegCode and, only when needed, a count plus eight bytes per replay entry
 introduced. The ABI change requires rebuilding the interpreter and JIT
 against the updated internal headers.
 
-`PK_HIR_LOCAL_PROPAGATION` (default 1) enables a forward must-dataflow
+`TINYPY_HIR_LOCAL_PROPAGATION` (default 1) enables a forward must-dataflow
 analysis of scalar truth values. It intersects facts at joins and clears
 facts at possible dynamic observers. A known truth value can replace NOT
 of a local with the existing trace-aware guarded boolean load. These
@@ -1191,16 +1191,16 @@ its dependencies with the system allocator configuration.
 
 ## Phase 15: multiple projections and guarded partial escape analysis
 
-`PK_HIR_ADVANCED_EA` (default 1) extends aggregate EA to exact tuples and
+`TINYPY_HIR_ADVANCED_EA` (default 1) extends aggregate EA to exact tuples and
 lists of one to eight elements with multiple SSA uses. All uses and edge
 arguments are counted. The single-block, same-source-location analysis
 accepts exact unpacking followed by local stores and at most one final
 escaping store or return. Prior unpackings become scalar projections;
 materialization at the final escaping use preserves the original type,
 component order and identity. The old cross-block merge optimization
-remains independently available through `PK_HIR_GLOBAL_EA`.
+remains independently available through `TINYPY_HIR_GLOBAL_EA`.
 
-`PK_HIR_LOCAL_EA` defaults to `!PK_ENABLE_JIT && !PK_ENABLE_WATCHDOG`.
+`TINYPY_HIR_LOCAL_EA` defaults to `!TINYPY_ENABLE_JIT && !TINYPY_ENABLE_WATCHDOG`.
 It supports a local binding created by a builtin aggregate, exact
 unpacking, and a proven overwrite or return. It can eliminate allocations
 inside a loop when the binding dies within each iteration. A second,
@@ -1237,7 +1237,7 @@ hyperfine --warmup 3 '/path/to/tinypy tools/hir_advanced_ea_bench.py'
 
 `tests_c/hir_advanced_ea_trace_smoke.c` is a real-runtime test. Compile
 with the same internal configuration as the linked TinyPy library (in
-particular `PK_ENABLE_THREADS` and `PK_ENABLE_JIT`), without NDEBUG, using
+particular `TINYPY_ENABLE_THREADS` and `TINYPY_ENABLE_JIT`), without NDEBUG, using
 the system allocator build. It checks trace-time replacement of an aggregate,
 including a replacement with an incorrect unpack width, then counts heap
 allocations in 1000 warmed calls per path with GC disabled. In the default
@@ -1247,7 +1247,7 @@ objects; the returning branch allocates one list per call.
 ## Phase 13B (after phase 15): special-control SCCP and SSA availability
 
 The scalar SCCP/DCE pipeline can now optimize bodies with exceptional or
-suspendable control. `PK_HIR_SPECIAL_SCCP` defaults to 1; setting it to 0
+suspendable control. `TINYPY_HIR_SPECIAL_SCCP` defaults to 1; setting it to 0
 restores the previous opaque-control optimization policy. The direct SSA
 emitter and the ordinary optimization switches remain independent.
 
@@ -1339,7 +1339,7 @@ Two runtime causes, not bytecode quality:
 
 ### Lowering pipeline cost
 
-* `PK_HIR_VERIFY` (default: on without `NDEBUG`, off in release) gates the
+* `TINYPY_HIR_VERIFY` (default: on without `NDEBUG`, off in release) gates the
   re-verification performed inside the constructors themselves: CFG verify,
   the verifying replay of `construct`, `PyHirSsa__verify` inside analysis
   and dominance construction, the control-overlay verifier and the
@@ -1391,8 +1391,8 @@ copy traffic that local promotion would remove is instead removed in the
 register backend, where MOVE accounted for 11-40% of all dispatched
 instructions in function-heavy benchmarks:
 
-* Three-address attribute forms (`PK_REG_THREE_ADDRESS`, default
-  `!PK_ENABLE_JIT`). If C has its high bit set, the name index is B (< 256)
+* Three-address attribute forms (`TINYPY_REG_THREE_ADDRESS`, default
+  `!TINYPY_ENABLE_JIT`). If C has its high bit set, the name index is B (< 256)
   and the object is register `C & 0x7F` (< 128): `LOAD_ATTR`, `LOAD_METHOD`
   and `STORE_ATTR` name the object directly instead of copying it into the
   in-place operand or a contiguous STORE_ATTR window, and the result of a
@@ -1504,7 +1504,7 @@ for t in tools/hir_*_verify.py; do python3 "$t" /path/to/tinypy; done
   guarded on `REG_BUILTIN_TUPLE_GET`/`LIST_GET`, and mixed-state merges for
   immutable tuples (scalars stay valid after materialization).
 * 15C-15E and 16 are not started. 15D needs native deoptimization able to
-  represent unmaterialized locals before `PK_HIR_LOCAL_EA` can run with
+  represent unmaterialized locals before `TINYPY_HIR_LOCAL_EA` can run with
   the JIT.
 
 ## Phase 17: pipeline time (2026-12-17)
@@ -1580,8 +1580,8 @@ induction value its int fact.
 
 Roadmap steps 1 (the exact part of 14B) and 2 (range loop versioning, part of
 16). Both only run in interpreter builds without the JIT and without the
-watchdog (`PK_HIR_RANGE_VERSIONING`, `include/tinypy/compiler/hir_version.h`;
-`-DPK_HIR_RANGE_VERSIONING=0` turns it off). JIT builds emit the same code as
+watchdog (`TINYPY_HIR_RANGE_VERSIONING`, `include/tinypy/compiler/hir_version.h`;
+`-DTINYPY_HIR_RANGE_VERSIONING=0` turns it off). JIT builds emit the same code as
 before.
 
 ### Local facts in SCCP
@@ -1702,7 +1702,7 @@ fails on a build with one of the two clobbers removed from SCCP: the Python
 test without the call clobber (`exec` on the same line as the use), the C test
 without marking the frame as possibly traced after a call. The C integration
 tests must be compiled with the library's configuration macros (from
-`compile_commands.json`, e.g. `-DPK_ENABLE_JIT=0`), otherwise they see a
+`compile_commands.json`, e.g. `-DTINYPY_ENABLE_JIT=0`), otherwise they see a
 different `VM` layout; all nine pass against the no-JIT library.
 
 ### Next
@@ -1978,7 +1978,7 @@ finds (`PyHirClass__speculate`, at most 255). Its fields are analyzed once,
 from `__init__`'s source operations. A registered class has an id
 (`py_TypeInfo::virtual_id`) and a builtin `__vclass_<id>__` that is the class
 while it qualifies. Every change to the namespace of the class or a base
-(`pk_type_namespace_changed`, now out of line and cold) rechecks it; one that
+(`tinypy_type_namespace_changed`, now out of line and cold) rechecks it; one that
 stops qualifying (a replaced `__init__`, a property added for a field) never
 qualifies again: its builtin becomes None and every frame is forced
 (`RegVM__force_all_frames`), so fast copies leave at their next resume guard.
@@ -2084,7 +2084,7 @@ too).
 
 ### Not covered
 
-* `-x` (`NEG`) always calls `__neg__` through `pk_callmagic`, and no VM flag
+* `-x` (`NEG`) always calls `__neg__` through `tinypy_callmagic`, and no VM flag
   watches `int.__neg__`: an argument computed with it makes the construction
   an ordinary call.
 * A loop with calls keeps a guard at each construction (four dispatches), and

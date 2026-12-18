@@ -8,7 +8,7 @@
 
 /* Bound structural memory independently of the optimizer. The same limits
  * apply to parser seeds, normal construction and independent verification. */
-#define SSA_MAX_OPS ((unsigned)PK_HIR_DIRECT_MAX_OPS)
+#define SSA_MAX_OPS ((unsigned)TINYPY_HIR_DIRECT_MAX_OPS)
 #define SSA_MAX_VALUES PY_HIR_STRUCT_MAX_VALUES
 #define SSA_MAX_OPERANDS PY_HIR_STRUCT_MAX_OPERANDS
 /* Keep optional analyses at their previous budgets. Structural lowering
@@ -363,7 +363,7 @@ static void infer(PyHirSsa* s, FrontendArena* arena) {
     }
 }
 
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
 #include "hir_sccp.inc"
 #endif
 
@@ -505,14 +505,14 @@ static bool build_structural(PyHirSsa* out, FrontendArena* arena, const PyHirCfg
     if(!arena || !cfg || !cfg->source || cfg->max_stack<0 || (uint32_t)cfg->max_stack > PY_HIR_STRUCT_MAX_CURSOR ||
        cfg->source->source_words.length < 1 || (unsigned)cfg->source->source_words.length > SSA_MAX_OPS ||
        cfg->block_count < 1 || (unsigned)cfg->block_count > SSA_MAX_OPS+1 ||
-       (PK_HIR_VERIFY && !PyHirCfg__verify(cfg))) return false;
+       (TINYPY_HIR_VERIFY && !PyHirCfg__verify(cfg))) return false;
     PyHirSsa s = {0};
     s.cfg = cfg;
     s.opaque_control = PyHirSsa__has_opaque_control(cfg);
     s.blocks = FrontendArena__calloc(arena,(size_t)cfg->block_count,sizeof(*s.blocks));
     s.ops = FrontendArena__calloc(arena,(size_t)cfg->source->source_words.length,sizeof(*s.ops));
     if(!s.blocks || !s.ops || !construct(&s,arena,false,source) ||
-       (PK_HIR_VERIFY && !construct(&s,NULL,true,NULL))) return false;
+       (TINYPY_HIR_VERIFY && !construct(&s,NULL,true,NULL))) return false;
     if(s.opaque_control) {
         PyHirControl* control=FrontendArena__alloc(arena,sizeof(*control));
         if(!control || !PyHirControl__build(control,arena,&s)) return false;
@@ -577,7 +577,7 @@ static bool analyze(PyHirSsa* s, FrontendArena* arena, bool lean) {
     s->fact_integers = NULL;
     /* The only producers of integer constants are literals and operations
      * on already-known integers. No literal means no cold payload array. */
-    if(!s->opaque_control || PK_HIR_SPECIAL_SCCP) {
+    if(!s->opaque_control || TINYPY_HIR_SPECIAL_SCCP) {
         for(int32_t ip = 0; ip < cfg->source->source_words.length; ++ip) {
             const PyHirSsaOp* op = &s->ops[ip];
             if(!op->present) continue;
@@ -591,11 +591,11 @@ static bool analyze(PyHirSsa* s, FrontendArena* arena, bool lean) {
             }
         }
     }
-#if PK_HIR_LOCAL_SSA
+#if TINYPY_HIR_LOCAL_SSA
     /* Lowering never needs the frame-version graph: its only optimizing
      * consumer rescans the block (PyHirLocals__literal_source). Verifying
      * builds still construct it to cross-check that scan. */
-    if(cfg->source->nlocals > 0 && (!lean || PK_HIR_VERIFY)) {
+    if(cfg->source->nlocals > 0 && (!lean || TINYPY_HIR_VERIFY)) {
         PyHirLocals* locals = FrontendArena__alloc(arena,sizeof(*locals));
         if(locals && PyHirLocals__build(locals,arena,s)) s->locals = locals;
     }
@@ -605,15 +605,15 @@ static bool analyze(PyHirSsa* s, FrontendArena* arena, bool lean) {
         if(!control || !PyHirControl__build(control,arena,s)) return false;
         s->control=control;
     }
-    if(PK_HIR_VERIFY && !PyHirSsa__verify(s)) return false;
+    if(TINYPY_HIR_VERIFY && !PyHirSsa__verify(s)) return false;
     /* The special-control solver conservatively merges opaque snapshots
      * at handlers/resumptions. Only ordinary conditional edges are pruned. */
-    if(s->opaque_control && (!PK_HIR_SPECIAL_SCCP || !PK_HIR_OPTIMIZE)) {
+    if(s->opaque_control && (!TINYPY_HIR_SPECIAL_SCCP || !TINYPY_HIR_OPTIMIZE)) {
         for(PyHirValueId id=1;id<=s->value_count;++id) s->fact_meta[id] = PY_HIR_FACT_DEFINED;
         return true;
     }
     FrontendArena solver = {.minimum_capacity = 512};
-#if PK_HIR_OPTIMIZE
+#if TINYPY_HIR_OPTIMIZE
     if(!sccp(s, &solver, arena)) {
         s->traced = NULL;
         FrontendArena__reset(&solver);

@@ -1,6 +1,6 @@
 #include "tinypy/common/socket.h"
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
 
 #include <stddef.h>
 
@@ -123,4 +123,4 @@ int c11_socket_get_last_error(){
 #undef SOCKET_HANDLERTOFD
 #undef SOCKET_FDTOHANDLER
 
-#endif // PK_ENABLE_OS
+#endif // TINYPY_ENABLE_OS

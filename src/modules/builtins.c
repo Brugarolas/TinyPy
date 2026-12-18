@@ -51,7 +51,7 @@ static bool builtins_repr(int argc, py_Ref argv) {
     return py_repr(argv);
 }
 
-bool pk_builtins_len(int argc, py_Ref argv) {
+bool tinypy_builtins_len(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     return py_len(argv);
 }
@@ -61,7 +61,7 @@ bool pk_builtins_len(int argc, py_Ref argv) {
  * several are the candidates; an item replaces the current one only when it
  * compares strictly lower (min) or higher (max), so the first wins ties.
  */
-bool pk_builtins_minmax2(py_Ref a, py_Ref b, bool is_max) {
+bool tinypy_builtins_minmax2(py_Ref a, py_Ref b, bool is_max) {
     bool replace;
     if(a->type == tp_int && b->type == tp_int) {
         replace = is_max ? b->_i64 > a->_i64 : b->_i64 < a->_i64;
@@ -83,7 +83,7 @@ static bool builtins_minmax(py_Ref argv, bool is_max) {
     py_TValue* items = py_tuple_data(args);
     const bool keyed = !py_isnone(key);
     if(n == 0) return TypeError("%s expected at least 1 argument, got 0", name);
-    if(n == 2 && !keyed && pk_builtins_minmax2(&items[0], &items[1], is_max)) return true;
+    if(n == 2 && !keyed && tinypy_builtins_minmax2(&items[0], &items[1], is_max)) return true;
     /* Rooted temporaries: the iterator, the current item and both keys. */
     py_StackRef iter = py_pushtmp();
     py_newnil(iter);
@@ -145,9 +145,9 @@ fail:
     return false;
 }
 
-bool pk_builtins_min(int argc, py_Ref argv) { return builtins_minmax(argv, false); }
+bool tinypy_builtins_min(int argc, py_Ref argv) { return builtins_minmax(argv, false); }
 
-bool pk_builtins_max(int argc, py_Ref argv) { return builtins_minmax(argv, true); }
+bool tinypy_builtins_max(int argc, py_Ref argv) { return builtins_minmax(argv, true); }
 
 static bool builtins_hex(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
@@ -221,7 +221,7 @@ static bool builtins_next(int argc, py_Ref argv) {
     if(res) return true;
     if(argc == 1) {
         // py_retval() holds the StopIteration value, or nil if there is none
-        return pk__raise_stopiteration();
+        return tinypy__raise_stopiteration();
     } else {
         py_assign(py_retval(), py_arg(1));
         return true;
@@ -236,14 +236,14 @@ static bool builtins_hash(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_builtins_abs(int argc, py_Ref argv) {
+bool tinypy_builtins_abs(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    return pk_callmagic(__abs__, 1, argv);
+    return tinypy_callmagic(__abs__, 1, argv);
 }
 
 static bool builtins_divmod(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    return pk_callmagic(__divmod__, 2, argv);
+    return tinypy_callmagic(__divmod__, 2, argv);
 }
 
 static bool builtins_round(int argc, py_Ref argv) {
@@ -276,7 +276,7 @@ static bool builtins_round(int argc, py_Ref argv) {
         return true;
     }
 
-    return pk_callmagic(__round__, argc, argv);
+    return tinypy_callmagic(__round__, argc, argv);
 }
 
 static bool builtins_print(int argc, py_Ref argv) {
@@ -446,8 +446,8 @@ static bool builtins_locals(int argc, py_Ref argv) {
     return true;
 }
 
-static void pk_push_special_locals() {
-    py_Frame* frame = pk_current_vm->top_frame;
+static void tinypy_push_special_locals() {
+    py_Frame* frame = tinypy_current_vm->top_frame;
     /* An outlined module loop evaluates like module code: names go to globals. */
     if(!frame || frame->co->is_outline) {
         py_pushnil();
@@ -457,8 +457,8 @@ static void pk_push_special_locals() {
         py_push(frame->locals);
     } else {
         /* eval/exec read and write this frame's locals by name from now on. */
-        RegJit__force_frame(pk_current_vm, frame);
-        RegVM__force_frame(pk_current_vm, frame);
+        RegJit__force_frame(tinypy_current_vm, frame);
+        RegVM__force_frame(tinypy_current_vm, frame);
         py_StackRef out = py_pushtmp();
         out->type = tp_locals;
         out->is_ptr = false;
@@ -473,7 +473,7 @@ static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_
     switch(argc) {
         case 1: {
             py_newglobals(py_pushtmp());
-            pk_push_special_locals();
+            tinypy_push_special_locals();
             break;
         }
         case 2: {
@@ -515,11 +515,11 @@ static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_
         return TypeError("%s() expected 'str' or 'code', got '%t'", title, argv->type);
     }
 
-    py_Frame* frame = pk_current_vm->top_frame;
+    py_Frame* frame = tinypy_current_vm->top_frame;
     // [globals, locals, code]
     CodeObject* code = py_touserdata(py_peek(-1));
     if(code->src->is_dynamic) {
-        bool ok = pk_execdyn(code, frame ? frame->module : NULL, py_peek(-3), py_peek(-2));
+        bool ok = tinypy_execdyn(code, frame ? frame->module : NULL, py_peek(-3), py_peek(-2));
         py_shrink(3);
         return ok;
     } else {
@@ -527,7 +527,7 @@ static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_
             return ValueError(
                 "code object is not dynamic, `globals` and `locals` must not be specified");
         }
-        bool ok = pk_exec(code, frame ? frame->module : NULL);
+        bool ok = tinypy_exec(code, frame ? frame->module : NULL);
         py_shrink(3);
         return ok;
     }
@@ -585,7 +585,7 @@ static bool NoneType__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_NoneType);
     // None is an immediate singleton, so its hash must not depend on an address.
-    py_newint(py_retval(), (py_i64)pk_hash_bytes("None", 4));
+    py_newint(py_retval(), (py_i64)tinypy_hash_bytes("None", 4));
     return true;
 }
 
@@ -621,20 +621,20 @@ static bool NotImplementedType__repr__(int argc, py_Ref argv) {
     return true;
 }
 
-py_GlobalRef pk_builtins__register() {
+py_GlobalRef tinypy_builtins__register() {
     py_GlobalRef builtins = py_newmodule("builtins");
     py_bindfunc(builtins, "exit", builtins_exit);
     py_bindfunc(builtins, "input", builtins_input);
     py_bindfunc(builtins, "repr", builtins_repr);
-    py_bindfunc(builtins, "len", pk_builtins_len);
+    py_bindfunc(builtins, "len", tinypy_builtins_len);
     py_bindfunc(builtins, "hex", builtins_hex);
     py_bindfunc(builtins, "bin", builtins_bin);
     py_bindfunc(builtins, "iter", builtins_iter);
     py_bindfunc(builtins, "next", builtins_next);
     py_bindfunc(builtins, "hash", builtins_hash);
-    py_bindfunc(builtins, "abs", pk_builtins_abs);
-    py_bind(builtins, "min(*args, key=None)", pk_builtins_min);
-    py_bind(builtins, "max(*args, key=None)", pk_builtins_max);
+    py_bindfunc(builtins, "abs", tinypy_builtins_abs);
+    py_bind(builtins, "min(*args, key=None)", tinypy_builtins_min);
+    py_bind(builtins, "max(*args, key=None)", tinypy_builtins_max);
     py_bindfunc(builtins, "divmod", builtins_divmod);
     py_bindfunc(builtins, "round", builtins_round);
 
@@ -675,13 +675,13 @@ py_GlobalRef pk_builtins__register() {
 
 void function__gc_mark(void* ud, c11_vector* p_stack) {
     Function* func = ud;
-    pk__mark_value(&func->globals);
+    tinypy__mark_value(&func->globals);
     if(func->closure) {
         NameDict* dict = func->closure;
         for(int i = 0; i < dict->capacity; i++) {
             NameDict_KV* kv = &dict->items[i];
             if(kv->key == NULL) continue;
-            pk__mark_value(&kv->value);
+            tinypy__mark_value(&kv->value);
         }
     }
     FuncDecl__gc_mark(func->decl, p_stack);
@@ -720,9 +720,9 @@ static bool function__repr__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_function__register() {
+py_Type tinypy_function__register() {
     py_Type type =
-        pk_newtype("function", tp_object, NULL, (void (*)(void*))Function__dtor, false, true);
+        tinypy_newtype("function", tp_object, NULL, (void (*)(void*))Function__dtor, false, true);
     py_bindproperty(type, "__doc__", function__doc__, NULL);
     py_bindproperty(type, "__name__", function__name__, NULL);
     py_bindmagic(type, __repr__, function__repr__);
@@ -735,15 +735,15 @@ static bool nativefunc__repr__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_nativefunc__register() {
-    py_Type type = pk_newtype("nativefunc", tp_object, NULL, NULL, false, true);
+py_Type tinypy_nativefunc__register() {
+    py_Type type = tinypy_newtype("nativefunc", tp_object, NULL, NULL, false, true);
     py_bindmagic(type, __repr__, nativefunc__repr__);
     return type;
 }
 
 static bool super__new__(int argc, py_Ref argv) {
     py_Type class_arg = 0;
-    py_Frame* frame = pk_current_vm->top_frame;
+    py_Frame* frame = tinypy_current_vm->top_frame;
     py_Ref self_arg = NULL;
     if(argc == 1) {
         // super()
@@ -761,7 +761,7 @@ static bool super__new__(int argc, py_Ref argv) {
         if(class_arg == 0 || self_arg == NULL) return RuntimeError("super(): no arguments");
         if(self_arg->type == tp_type) {
             // f(cls, ...)
-            class_arg = pk_typeinfo(class_arg)->base;
+            class_arg = tinypy_typeinfo(class_arg)->base;
             if(class_arg == 0) return RuntimeError("super(): base class is invalid");
             py_assign(py_retval(), py_tpobject(class_arg));
             return true;
@@ -778,7 +778,7 @@ static bool super__new__(int argc, py_Ref argv) {
         return TypeError("super() takes 0 or 2 arguments");
     }
 
-    class_arg = pk_typeinfo(class_arg)->base;
+    class_arg = tinypy_typeinfo(class_arg)->base;
     if(class_arg == 0) return RuntimeError("super(): base class is invalid");
 
     py_Type* p_class_arg = py_newobject(py_retval(), tp_super, 1, sizeof(py_Type));
@@ -787,8 +787,8 @@ static bool super__new__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_super__register() {
-    py_Type type = pk_newtype("super", tp_object, NULL, NULL, false, true);
+py_Type tinypy_super__register() {
+    py_Type type = tinypy_newtype("super", tp_object, NULL, NULL, false, true);
     py_bindmagic(type, __new__, super__new__);
     return type;
 }

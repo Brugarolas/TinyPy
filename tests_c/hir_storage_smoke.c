@@ -64,11 +64,11 @@ static void walk(const CodeObject* co, StorageStats* stats) {
 static bool compile(const char* source, const char* filename, StorageStats* stats, bool roundtrip) {
     SourceData_ src = SourceData__rcnew(source, filename, EXEC_MODE, false);
     CodeObject co;
-    Error* error = pk_compile(src, &co);
-    PK_DECREF(src);
+    Error* error = tinypy_compile(src, &co);
+    TINYPY_DECREF(src);
     if(error) {
         fprintf(stderr, "%s: %s\n", filename, error->msg);
-        PK_DECREF(error->src);
+        TINYPY_DECREF(error->src);
         py_free(error);
         return false;
     }

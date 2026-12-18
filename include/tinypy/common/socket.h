@@ -3,7 +3,7 @@
 #include "tinypy/config.h"
 #include <stdint.h>
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
 
 typedef void* c11_socket_handler;
 
@@ -27,4 +27,4 @@ int c11_socket_set_block(c11_socket_handler socket, int flag);
 c11_socket_handler c11_socket_invalid_socket_handler();
 int c11_socket_get_last_error();
 
-#endif // PK_ENABLE_OS
+#endif // TINYPY_ENABLE_OS

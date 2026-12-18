@@ -22,11 +22,11 @@ int main(void) {
     append_runtime_site(&code, 11);
     append_runtime_site(&code, 12);
 
-    for(unsigned i = 1; i < PK_JIT_FUNCTION_THRESHOLD; i++) {
+    for(unsigned i = 1; i < TINYPY_JIT_FUNCTION_THRESHOLD; i++) {
         assert(!RegProfile__function_entry(&code));
     }
     assert(RegProfile__function_entry(&code));
-    assert(code.function_hotness == PK_JIT_FUNCTION_THRESHOLD);
+    assert(code.function_hotness == TINYPY_JIT_FUNCTION_THRESHOLD);
 
     for(int i = 0; i < 8; i++) RegProfile__record_type_pair(&code, 0, 1, 2);
     for(int i = 0; i < 2; i++) RegProfile__record_type_pair(&code, 0, 2, 2);
@@ -55,14 +55,14 @@ int main(void) {
     assert(target == target_a);
     assert(confidence > 45000u);
 
-    for(unsigned i = 0; i < PK_JIT_LOOP_THRESHOLD; i++) {
+    for(unsigned i = 0; i < TINYPY_JIT_LOOP_THRESHOLD; i++) {
         RegLoopProfile* loop = RegProfile__loop_backedge(&code, 2, 0, 10);
         assert(loop != NULL);
     }
     const RegLoopProfile* loop = RegProfile__loop(&code, 0);
     assert(loop != NULL);
-    assert(loop->hotness == PK_JIT_LOOP_THRESHOLD);
-    assert(loop->backedges == PK_JIT_LOOP_THRESHOLD);
+    assert(loop->hotness == TINYPY_JIT_LOOP_THRESHOLD);
+    assert(loop->backedges == TINYPY_JIT_LOOP_THRESHOLD);
 
     RegProfileView view;
     RegProfile__view(&code, &view);

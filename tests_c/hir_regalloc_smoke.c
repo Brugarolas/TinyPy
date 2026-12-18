@@ -148,7 +148,7 @@ static void differential(void) {
 }
 
 static void canonical_reuse(void) {
-#if PK_HIR_REUSE_CANONICAL
+#if TINYPY_HIR_REUSE_CANONICAL
     RegBytecode words[]={I(8,7),W(RETURN,8,0,0)};
     RegCode code=make_code(words,COUNT(words),6,9);
     CodeObject co={0}; co.nlocals=2;
@@ -175,7 +175,7 @@ static void tail_and_fallback(void) {
  * the high bit set) attached to its renamed producer. An in-place form with a
  * wide name index (C < 0x80) is never mistaken for one. */
 static void three_address_attrs(void) {
-#if PK_REG_THREE_ADDRESS
+#if TINYPY_REG_THREE_ADDRESS
     RegBytecode words[]={I(8,7),
         RBC_ATTR3(RBC_LOAD_ATTR,10,0,8),     /* r10 = r8.name0 */
         RBC_ATTR3(RBC_LOAD_METHOD,11,1,10),  /* r11, r12 = r10.name1 */

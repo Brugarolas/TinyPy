@@ -4,11 +4,11 @@
 #include "tinypy/compiler/hir_source.h"
 #include "tinypy/compiler/hir_ssa.h"
 
-#ifndef PK_HIR_PARSER_EAGER
-#define PK_HIR_PARSER_EAGER 0
+#ifndef TINYPY_HIR_PARSER_EAGER
+#define TINYPY_HIR_PARSER_EAGER 0
 #endif
-#ifndef PK_HIR_PARSER_DIAGNOSTICS
-#define PK_HIR_PARSER_DIAGNOSTICS 0
+#ifndef TINYPY_HIR_PARSER_DIAGNOSTICS
+#define TINYPY_HIR_PARSER_DIAGNOSTICS 0
 #endif
 
 typedef struct PyHirParser {

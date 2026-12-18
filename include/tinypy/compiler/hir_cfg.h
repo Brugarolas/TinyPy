@@ -5,11 +5,11 @@
  * graphs and dominated lowering time, so release builds trust the
  * constructors; debug builds and the standalone HIR tests keep them. The
  * public verifiers remain available to tests, tools and dis.flow(). */
-#ifndef PK_HIR_VERIFY
+#ifndef TINYPY_HIR_VERIFY
 #ifdef NDEBUG
-#define PK_HIR_VERIFY 0
+#define TINYPY_HIR_VERIFY 0
 #else
-#define PK_HIR_VERIFY 1
+#define TINYPY_HIR_VERIFY 1
 #endif
 #endif
 

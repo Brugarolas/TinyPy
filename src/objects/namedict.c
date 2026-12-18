@@ -13,7 +13,7 @@ static inline void NameDict__bump_version(NameDict* self) {
 
 static inline uintptr_t NameDict__hash_key(py_Name key) {
     /* Names already cache a full XXH3 hash at interning time. */
-    return (uintptr_t)pk_name_hash(key);
+    return (uintptr_t)tinypy_name_hash(key);
 }
 
 #define HASH_KEY(__k) NameDict__hash_key(__k)

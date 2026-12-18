@@ -29,7 +29,7 @@ static void execute(const char* source) {
 static size_t count_calls(const char* name, bool branch, bool escape) {
     py_Ref fn=py_getglobal(py_name(name));
     assert(fn);
-    size_t before=pk_current_vm->heap.objects_since_gc;
+    size_t before=tinypy_current_vm->heap.objects_since_gc;
     for(unsigned i=0;i<1000;++i) {
         py_push(fn); py_pushnil();
         if(branch) { if(escape) py_pushnone(); else py_newbool(py_pushtmp(),false); }
@@ -38,7 +38,7 @@ static size_t count_calls(const char* name, bool branch, bool escape) {
         if(escape) assert(py_istype(py_retval(),tp_list));
         else assert(py_isint(py_retval()) && py_toint(py_retval())==10);
     }
-    return pk_current_vm->heap.objects_since_gc-before;
+    return tinypy_current_vm->heap.objects_since_gc-before;
 }
 int main(void) {
     py_initialize();
@@ -77,14 +77,14 @@ int main(void) {
     py_sys_settrace(NULL,true);
     assert(observed==4);
     py_gc_collect();
-    pk_current_vm->heap.gc_enabled=false;
+    tinypy_current_vm->heap.gc_enabled=false;
     size_t local=count_calls("ea_local",false,false);
     size_t scalar=count_calls("ea_branch",true,false);
     size_t escaping=count_calls("ea_branch",true,true);
-    pk_current_vm->heap.gc_enabled=true;
+    tinypy_current_vm->heap.gc_enabled=true;
     printf("HIR advanced EA: trace ok, allocations/1000 calls: local=%zu partial=%zu escaping=%zu\n",local,scalar,escaping);
     assert(escaping==1000);
-#if PK_HIR_LOCAL_EA && PK_HIR_ADVANCED_EA && PK_HIR_GLOBAL_EA && PK_ENABLE_HIR && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_LOCAL_EA && TINYPY_HIR_ADVANCED_EA && TINYPY_HIR_GLOBAL_EA && TINYPY_ENABLE_HIR && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
     assert(local==0 && scalar==0);
 #endif
     py_finalize();

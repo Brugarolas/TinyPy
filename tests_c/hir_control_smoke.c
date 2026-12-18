@@ -81,15 +81,15 @@ static void walk(const CodeObject* co) {
 static void compile(const char* source, const char* filename) {
     SourceData_ src = SourceData__rcnew(source, filename, EXEC_MODE, false);
     CodeObject co;
-    Error* error = pk_compile(src, &co);
+    Error* error = tinypy_compile(src, &co);
     if(error) {
         fprintf(stderr, "Compile failed: %s: %s\n", filename, error->msg);
-        PK_DECREF(error->src);
+        TINYPY_DECREF(error->src);
         py_free(error);
-        PK_DECREF(src);
+        TINYPY_DECREF(src);
         exit(1);
     }
-    PK_DECREF(src);
+    TINYPY_DECREF(src);
     walk(&co);
     CodeObject__dtor(&co);
 }

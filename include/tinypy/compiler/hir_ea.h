@@ -3,20 +3,20 @@
 #include "tinypy/compiler/hir_opt.h"
 #include "tinypy/compiler/hir.h"
 
-#ifndef PK_HIR_GLOBAL_EA
-#define PK_HIR_GLOBAL_EA 1
+#ifndef TINYPY_HIR_GLOBAL_EA
+#define TINYPY_HIR_GLOBAL_EA 1
 #endif
 
 /* The guarded local transformation is interpreter-only until native
  * deoptimization can represent an unmaterialized observable local. */
-#ifndef PK_HIR_ADVANCED_EA
-#define PK_HIR_ADVANCED_EA 1
+#ifndef TINYPY_HIR_ADVANCED_EA
+#define TINYPY_HIR_ADVANCED_EA 1
 #endif
-#ifndef PK_HIR_LOCAL_EA
-#define PK_HIR_LOCAL_EA (!PK_ENABLE_JIT && !PK_ENABLE_WATCHDOG)
+#ifndef TINYPY_HIR_LOCAL_EA
+#define TINYPY_HIR_LOCAL_EA (!TINYPY_ENABLE_JIT && !TINYPY_ENABLE_WATCHDOG)
 #endif
-#if PK_HIR_LOCAL_EA && PK_ENABLE_JIT
-#error "PK_HIR_LOCAL_EA requires an interpreter-only build"
+#if TINYPY_HIR_LOCAL_EA && TINYPY_ENABLE_JIT
+#error "TINYPY_HIR_LOCAL_EA requires an interpreter-only build"
 #endif
 
 /* Bounded, nonescaping aggregate families with disjoint lifetimes. Each

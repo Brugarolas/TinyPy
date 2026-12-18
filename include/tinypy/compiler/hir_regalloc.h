@@ -2,14 +2,14 @@
 
 #include "tinypy/interpreter/regbytecode.h"
 
-#ifndef PK_HIR_REGALLOC
-#define PK_HIR_REGALLOC 1
+#ifndef TINYPY_HIR_REGALLOC
+#define TINYPY_HIR_REGALLOC 1
 #endif
 
 /* Canonical slots are conservatively observable by the existing native JIT.
  * Permit their reuse only in interpreter-only builds by default. */
-#ifndef PK_HIR_REUSE_CANONICAL
-#define PK_HIR_REUSE_CANONICAL (!PK_ENABLE_JIT)
+#ifndef TINYPY_HIR_REUSE_CANONICAL
+#define TINYPY_HIR_REUSE_CANONICAL (!TINYPY_ENABLE_JIT)
 #endif
 
 /* Late, transient register allocation for freshly lowered ordinary RegVM

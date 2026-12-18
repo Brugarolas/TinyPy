@@ -121,7 +121,7 @@ bool RegProfile__function_entry(RegCode* code) {
     code->function_entries = sat_inc_u32(code->function_entries);
     if(code->function_jit_state != (uint8_t)REG_JIT_COLD) return false;
     code->function_hotness = sat_inc_u16(code->function_hotness);
-    return code->function_hotness >= PK_JIT_FUNCTION_THRESHOLD;
+    return code->function_hotness >= TINYPY_JIT_FUNCTION_THRESHOLD;
 }
 
 RegLoopProfile* RegProfile__loop_backedge(RegCode* code,

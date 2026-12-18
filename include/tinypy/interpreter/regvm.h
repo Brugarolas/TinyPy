@@ -96,7 +96,7 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
  * TINYPY_REGVM_OPSTATS=1: dispatched-instruction and pair counts, reported at
  * VM shutdown. Enabling it runs everything interpreted (slow mode).
  */
-extern bool pk_regvm_opstats;
+extern bool tinypy_regvm_opstats;
 void RegVM__opstats_init(void);
 void RegVM__opstats_report(void);
 

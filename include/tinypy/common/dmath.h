@@ -15,13 +15,13 @@ _Static_assert(sizeof(double) == 8 && FLT_RADIX == 2 && DBL_MANT_DIG == 53 &&
 #error "dmath cannot be compiled with fast-math or finite-math-only"
 #endif
 
-static inline uint64_t pk_dmath_bits(double x) {
+static inline uint64_t tinypy_dmath_bits(double x) {
     uint64_t u;
     memcpy(&u, &x, sizeof(u));
     return u;
 }
 
-static inline double pk_dmath_from_bits(uint64_t u) {
+static inline double tinypy_dmath_from_bits(uint64_t u) {
     double x;
     memcpy(&x, &u, sizeof(x));
     return x;
@@ -30,8 +30,8 @@ static inline double pk_dmath_from_bits(uint64_t u) {
 // Construct constants without arithmetic: directed rounding can turn an
 // overflowing product into a finite number, making the old infinity * 0 zero.
 // The chosen NaN encoding is an implementation detail, not a result contract.
-#define DMATH_INFINITY (pk_dmath_from_bits(UINT64_C(0x7ff0000000000000)))
-#define DMATH_NAN (pk_dmath_from_bits(UINT64_C(0x7ff8000000000000)))
+#define DMATH_INFINITY (tinypy_dmath_from_bits(UINT64_C(0x7ff0000000000000)))
+#define DMATH_NAN (tinypy_dmath_from_bits(UINT64_C(0x7ff8000000000000)))
 #define DMATH_PI 3.1415926535897932384
 #define DMATH_E 2.7182818284590452354
 #define DMATH_DEG2RAD 0.017453292519943295

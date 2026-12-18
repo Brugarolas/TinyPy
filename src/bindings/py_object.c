@@ -4,7 +4,7 @@
 #include "tinypy/objects/object.h"
 #include "tinypy/tinypy.h"
 
-bool pk__object_new(int argc, py_Ref argv) {
+bool tinypy__object_new(int argc, py_Ref argv) {
     if(argc == 0) return TypeError("object.__new__(): not enough arguments");
     py_TypeInfo* ti = py_touserdata(argv);
     py_Type cls = ti->index;
@@ -12,7 +12,7 @@ bool pk__object_new(int argc, py_Ref argv) {
         return TypeError("object.__new__(%t) is not safe, use %t.__new__() instead", cls, cls);
     }
     /* Instance attributes live in shape-backed storage (see shape.h). */
-    py_newobject(py_retval(), cls, PK_OBJ_SHAPED_SLOTS, 0);
+    py_newobject(py_retval(), cls, TINYPY_OBJ_SHAPED_SLOTS, 0);
     return true;
 }
 
@@ -21,7 +21,7 @@ static bool object__hash__(int argc, py_Ref argv) {
     assert(argv->is_ptr);
     /* The hash is the address: the object must never move from now on. */
     PyObject__pin(argv->_obj);
-    py_newint(py_retval(), (py_i64)pk_hash_uint64((uint64_t)(uintptr_t)argv->_obj));
+    py_newint(py_retval(), (py_i64)tinypy_hash_uint64((uint64_t)(uintptr_t)argv->_obj));
     return true;
 }
 
@@ -44,9 +44,9 @@ static bool object__repr__(int argc, py_Ref argv) {
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
     if(argv->is_ptr) {
-        pk_sprintf(&buf, "<%t object at %p>", argv->type, argv->_obj);
+        tinypy_sprintf(&buf, "<%t object at %p>", argv->type, argv->_obj);
     } else {
-        pk_sprintf(&buf, "<%t trivial object>", argv->type);
+        tinypy_sprintf(&buf, "<%t trivial object>", argv->type);
     }
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
@@ -55,7 +55,7 @@ static bool object__repr__(int argc, py_Ref argv) {
 static bool object__dict__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     if(argv->is_ptr && PyObject__has_namespace(argv->_obj)) {
-        pk_mappingproxy__namedict(py_retval(), argv);
+        tinypy_mappingproxy__namedict(py_retval(), argv);
     } else {
         py_newnone(py_retval());
     }
@@ -66,7 +66,7 @@ static bool type__repr__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    pk_sprintf(&buf, "<class '%t'>", py_totype(argv));
+    tinypy_sprintf(&buf, "<class '%t'>", py_totype(argv));
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
@@ -134,8 +134,8 @@ static bool type__subclasses__(int argc, py_Ref argv) {
     py_TypeInfo* base_ti = py_touserdata(argv);
     py_newlist(py_retval());
 
-    for(py_Type i = 1; i < pk_current_vm->types.length; i++) {
-        py_TypeInfo* ti = pk_typeinfo(i);
+    for(py_Type i = 1; i < tinypy_current_vm->types.length; i++) {
+        py_TypeInfo* ti = tinypy_typeinfo(i);
         if(ti->base == base_ti->index) {
             py_list_append(py_retval(), &ti->self);
         }
@@ -143,8 +143,8 @@ static bool type__subclasses__(int argc, py_Ref argv) {
     return true;
 }
 
-void pk_object__register() {
-    py_bindmagic(tp_object, __new__, pk__object_new);
+void tinypy_object__register() {
+    py_bindmagic(tp_object, __new__, tinypy__object_new);
 
     py_bindmagic(tp_object, __hash__, object__hash__);
     py_bindmagic(tp_object, __eq__, object__eq__);

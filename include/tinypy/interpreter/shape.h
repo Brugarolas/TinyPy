@@ -10,8 +10,8 @@ extern "C" {
 #endif
 
 /* PyObject::slots sentinel for shape-backed dynamic attributes (also in object.h). */
-#ifndef PK_OBJ_SHAPED_SLOTS
-#define PK_OBJ_SHAPED_SLOTS (-2)
+#ifndef TINYPY_OBJ_SHAPED_SLOTS
+#define TINYPY_OBJ_SHAPED_SLOTS (-2)
 #endif
 
 typedef struct PyObject PyObject;
@@ -41,7 +41,7 @@ struct ShapeArena {
     uint32_t next_id;
     /* Most attributes any instance has had (the deepest shape's slot_count). */
     uint16_t max_slot_count;
-    /* Instances created so far, saturating at PK_SHAPE_WARMUP_INSTANCES. */
+    /* Instances created so far, saturating at TINYPY_SHAPE_WARMUP_INSTANCES. */
     uint16_t instances;
 };
 
@@ -65,24 +65,24 @@ struct ShapeStorage {
  * The inline capacity follows the type: the most attributes any of its
  * instances has had (ShapeArena::max_slot_count), so a class whose __init__
  * sets two attributes gets instances with two slots. The first
- * PK_SHAPE_WARMUP_INSTANCES instances get at least PK_SHAPE_INLINE_CAPACITY
+ * TINYPY_SHAPE_WARMUP_INSTANCES instances get at least TINYPY_SHAPE_INLINE_CAPACITY
  * while that maximum is still being discovered. Shaped objects have no
  * userdata (subclasses of native types use a NameDict), so the object size
  * may vary per type.
  */
-#define PK_SHAPE_INLINE_CAPACITY 4u
-#define PK_SHAPE_MAX_INLINE_CAPACITY 32u
-#define PK_SHAPE_WARMUP_INSTANCES 8u
-#define PK_SHAPE_INLINE_BYTES (sizeof(ShapeStorage) + PK_SHAPE_INLINE_CAPACITY * sizeof(py_TValue))
+#define TINYPY_SHAPE_INLINE_CAPACITY 4u
+#define TINYPY_SHAPE_MAX_INLINE_CAPACITY 32u
+#define TINYPY_SHAPE_WARMUP_INSTANCES 8u
+#define TINYPY_SHAPE_INLINE_BYTES (sizeof(ShapeStorage) + TINYPY_SHAPE_INLINE_CAPACITY * sizeof(py_TValue))
 
 /* The inline capacity for a new instance of the arena's type (counts it). */
 static inline uint16_t ShapeArena__inline_capacity(ShapeArena* self) {
     uint16_t capacity = self->max_slot_count;
-    if(self->instances < PK_SHAPE_WARMUP_INSTANCES) {
+    if(self->instances < TINYPY_SHAPE_WARMUP_INSTANCES) {
         self->instances++;
-        if(capacity < PK_SHAPE_INLINE_CAPACITY) capacity = PK_SHAPE_INLINE_CAPACITY;
+        if(capacity < TINYPY_SHAPE_INLINE_CAPACITY) capacity = TINYPY_SHAPE_INLINE_CAPACITY;
     }
-    return capacity < PK_SHAPE_MAX_INLINE_CAPACITY ? capacity : PK_SHAPE_MAX_INLINE_CAPACITY;
+    return capacity < TINYPY_SHAPE_MAX_INLINE_CAPACITY ? capacity : TINYPY_SHAPE_MAX_INLINE_CAPACITY;
 }
 
 ShapeArena* ShapeArena__new(void);

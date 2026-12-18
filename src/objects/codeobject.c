@@ -10,7 +10,7 @@
 void FuncDecl__dtor(void* p) {
     FuncDecl* self = p;
     if(self->regcode != NULL) {
-        RegJit__release_code(pk_current_vm, self->regcode);
+        RegJit__release_code(tinypy_current_vm, self->regcode);
         RegCode__delete(self->regcode);
         self->regcode = NULL;
     }
@@ -97,7 +97,7 @@ void FuncDecl__add_starred_kwarg(FuncDecl* self, py_Name name) {
 
 void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
     self->src = src;
-    PK_INCREF(src);
+    TINYPY_INCREF(src);
     self->name = c11_string__new2(name.data, name.size);
 
     c11_vector__ctor(&self->source_words, sizeof(uint32_t));
@@ -127,11 +127,11 @@ void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
 
 void CodeObject__dtor(CodeObject* self) {
     if(self->exec_regcode != NULL) {
-        RegJit__release_code(pk_current_vm, self->exec_regcode);
+        RegJit__release_code(tinypy_current_vm, self->exec_regcode);
         RegCode__delete(self->exec_regcode);
         self->exec_regcode = NULL;
     }
-    PK_DECREF(self->src);
+    TINYPY_DECREF(self->src);
     c11_string__delete(self->name);
 
     c11_vector__dtor(&self->source_words);
@@ -148,13 +148,13 @@ void CodeObject__dtor(CodeObject* self) {
 
     for(int i = 0; i < self->func_decls.length; i++) {
         FuncDecl_ decl = c11__getitem(FuncDecl_, &self->func_decls, i);
-        PK_DECREF(decl);
+        TINYPY_DECREF(decl);
     }
     c11_vector__dtor(&self->func_decls);
 }
 
 void Function__ctor(Function* self, FuncDecl_ decl, py_GlobalRef module, py_Ref globals) {
-    PK_INCREF(decl);
+    TINYPY_INCREF(decl);
     self->decl = decl;
     self->module = module;
     self->globals = globals != NULL ? *globals : *py_NIL();
@@ -185,7 +185,7 @@ int CodeObject__add_name(CodeObject* self, py_Name name) {
 void Function__dtor(Function* self) {
     // printf("%s() in %s freed!\n", self->decl->code.name->data,
     // self->decl->code.src->filename->data);
-    PK_DECREF(self->decl);
+    TINYPY_DECREF(self->decl);
     if(self->closure) NameDict__delete(self->closure);
     memset(self, 0, sizeof(Function));
 }

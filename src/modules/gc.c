@@ -3,7 +3,7 @@
 
 static bool gc_enable(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     heap->gc_enabled = true;
     py_newnone(py_retval());
     return true;
@@ -11,7 +11,7 @@ static bool gc_enable(int argc, py_Ref argv) {
 
 static bool gc_disable(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     heap->gc_enabled = false;
     py_newnone(py_retval());
     return true;
@@ -19,14 +19,14 @@ static bool gc_disable(int argc, py_Ref argv) {
 
 static bool gc_isenabled(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     py_newbool(py_retval(), heap->gc_enabled);
     return true;
 }
 
 static bool gc_collect(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     int freed = ManagedHeap__collect(heap);
     py_newint(py_retval(), freed);
     return true;
@@ -34,14 +34,14 @@ static bool gc_collect(int argc, py_Ref argv) {
 
 static bool gc_collect_minor(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    int freed = ManagedHeap__collect_minor(&pk_current_vm->heap);
+    int freed = ManagedHeap__collect_minor(&tinypy_current_vm->heap);
     py_newint(py_retval(), freed);
     return true;
 }
 
 static bool gc_collect_hint(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     int freed = ManagedHeap__collect_hint(heap);
     py_newint(py_retval(), freed);
     return true;
@@ -49,7 +49,7 @@ static bool gc_collect_hint(int argc, py_Ref argv) {
 
 static bool gc_setup_debug_callback(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     ManagedHeap__set_debug_callback(heap, argv);
     py_newnone(py_retval());
     return true;
@@ -58,7 +58,7 @@ static bool gc_setup_debug_callback(int argc, py_Ref argv) {
 /* Return a snapshot; do not expose internal bookkeeping memory to Python. */
 static bool gc_stats(int argc, py_Ref argv) {
     PY_CHECK_ARGC(0);
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     py_newdict(py_retval());
     py_TValue number;
 
@@ -91,7 +91,7 @@ static bool gc_is_tracked(int argc, py_Ref argv) {
         py_newbool(py_retval(), false);
         return true;
     }
-    bool res = !(argv->_obj->gc_marked & PK_GC_UNTRACKED);
+    bool res = !(argv->_obj->gc_marked & TINYPY_GC_UNTRACKED);
     py_newbool(py_retval(), res);
     return true;
 }
@@ -100,7 +100,7 @@ static bool gc_track(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     if(!argv->is_ptr) return TypeError("gc.track() only accepts objects");
     /* Preserve generation/age metadata when changing tracking state. */
-    argv->_obj->gc_marked &= (uint8_t)~PK_GC_UNTRACKED;
+    argv->_obj->gc_marked &= (uint8_t)~TINYPY_GC_UNTRACKED;
     py_newnone(py_retval());
     return true;
 }
@@ -108,12 +108,12 @@ static bool gc_track(int argc, py_Ref argv) {
 static bool gc_untrack(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     if(!argv->is_ptr) return TypeError("gc.untrack() only accepts objects");
-    argv->_obj->gc_marked |= PK_GC_UNTRACKED;
+    argv->_obj->gc_marked |= TINYPY_GC_UNTRACKED;
     py_newnone(py_retval());
     return true;
 }
 
-void pk__add_module_gc() {
+void tinypy__add_module_gc() {
     py_Ref mod = py_newmodule("gc");
 
     py_bindfunc(mod, "enable", gc_enable);

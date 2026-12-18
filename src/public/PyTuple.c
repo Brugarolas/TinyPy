@@ -8,7 +8,7 @@
 #include "tinypy/interpreter/vm.h"
 
 py_ObjectRef py_newtuple(py_OutRef out, int n) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     PyObject* obj = ManagedHeap__gcnew(&vm->heap, tp_tuple, n, 0);
     out->type = tp_tuple;
     out->is_ptr = true;
@@ -43,7 +43,7 @@ static bool tuple__add__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_tuple__len__(int argc, py_Ref argv) {
+bool tinypy_tuple__len__(int argc, py_Ref argv) {
     py_newint(py_retval(), py_tuple_len(argv));
     return true;
 }
@@ -90,22 +90,22 @@ static bool tuple__new__(int argc, py_Ref argv) {
     return TypeError("tuple() takes at most 1 argument");
 }
 
-bool pk_tuple__getitem__(int argc, py_Ref argv) {
+bool tinypy_tuple__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     int length = py_tuple_len(argv);
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
-        if(!pk__normalize_index(&index, length)) return false;
+        if(!tinypy__normalize_index(&index, length)) return false;
         *py_retval() = *py_getslot(argv, index);
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
-        bool ok = pk__parse_int_slice(_1, length, &start, &stop, &step);
+        bool ok = tinypy__parse_int_slice(_1, length, &start, &stop, &step);
         if(!ok) return false;
         py_Ref tmp = py_pushtmp();
         py_newlist(tmp);
-        PK_SLICE_LOOP(i, start, stop, step) py_list_append(tmp, py_getslot(argv, i));
+        TINYPY_SLICE_LOOP(i, start, stop, step) py_list_append(tmp, py_getslot(argv, i));
         // convert list to tuple
         py_Ref p = py_newtuple(py_retval(), py_list_len(tmp));
         for(int i = 0; i < py_tuple_len(py_retval()); i++) {
@@ -119,7 +119,7 @@ bool pk_tuple__getitem__(int argc, py_Ref argv) {
 }
 
 static bool tuple__eq__(int argc, py_Ref argv) {
-    return pk_wrapper__arrayequal(tp_tuple, argc, argv);
+    return tinypy_wrapper__arrayequal(tp_tuple, argc, argv);
 }
 
 static bool tuple__ne__(int argc, py_Ref argv) {
@@ -162,7 +162,7 @@ static bool tuple__lt__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_tuple__iter__(int argc, py_Ref argv) {
+bool tinypy_tuple__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     tuple_iterator* ud = py_newobject(py_retval(), tp_tuple_iterator, 1, sizeof(tuple_iterator));
     ud->p = py_tuple_data(argv);
@@ -174,7 +174,7 @@ bool pk_tuple__iter__(int argc, py_Ref argv) {
 
 static bool tuple__contains__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    return pk_arraycontains(py_arg(0), py_arg(1));
+    return tinypy_arraycontains(py_arg(0), py_arg(1));
 }
 
 static bool tuple__hash__(int argc, py_Ref argv) {
@@ -195,18 +195,18 @@ static bool tuple__hash__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_tuple__register() {
-    py_Type type = pk_newtype("tuple", tp_object, NULL, NULL, false, true);
+py_Type tinypy_tuple__register() {
+    py_Type type = tinypy_newtype("tuple", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __add__, tuple__add__);
-    py_bindmagic(type, __len__, pk_tuple__len__);
+    py_bindmagic(type, __len__, tinypy_tuple__len__);
     py_bindmagic(type, __repr__, tuple__repr__);
     py_bindmagic(type, __new__, tuple__new__);
-    py_bindmagic(type, __getitem__, pk_tuple__getitem__);
+    py_bindmagic(type, __getitem__, tinypy_tuple__getitem__);
     py_bindmagic(type, __eq__, tuple__eq__);
     py_bindmagic(type, __ne__, tuple__ne__);
     py_bindmagic(type, __lt__, tuple__lt__);
-    py_bindmagic(type, __iter__, pk_tuple__iter__);
+    py_bindmagic(type, __iter__, tinypy_tuple__iter__);
     py_bindmagic(type, __contains__, tuple__contains__);
     py_bindmagic(type, __hash__, tuple__hash__);
     return type;

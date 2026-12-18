@@ -193,12 +193,12 @@ async function main(): Promise<void> {
     cFlags: [...determinismFlags, ...(process.env.TINYPY_EXTRA_CFLAGS ?? '').split(' ').filter(Boolean)],
     threads: true,
     defines: {
-      PK_ENABLE_OS: 1,
-      PK_ENABLE_THREADS: 1,
-      PK_ENABLE_DLL: 1,
-      PK_ENABLE_DETERMINISM: 1,
-      PK_ENABLE_WATCHDOG: 0,
-      PK_ENABLE_CUSTOM_SNAME: 0,
+      TINYPY_ENABLE_OS: 1,
+      TINYPY_ENABLE_THREADS: 1,
+      TINYPY_ENABLE_DLL: 1,
+      TINYPY_ENABLE_DETERMINISM: 1,
+      TINYPY_ENABLE_WATCHDOG: 0,
+      TINYPY_ENABLE_CUSTOM_SNAME: 0,
       ...(windows ? { _CRT_SECURE_NO_WARNINGS: 1 } : {}),
     },
     libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
@@ -293,7 +293,7 @@ async function main(): Promise<void> {
     ],
     cFlags: [...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
     defines: {
-      PK_ENABLE_JIT: jit === 'on' ? 1 : 0,
+      TINYPY_ENABLE_JIT: jit === 'on' ? 1 : 0,
     },
     dependencies: ['xxhash', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
     pic: true,
@@ -317,7 +317,7 @@ async function main(): Promise<void> {
     builder.addExecutable('tinypy-mir-test', {
       sources: ['tests/reg_frontend_test.c'],
       includeDirs: ['include'],
-      defines: { PK_ENABLE_JIT: jit === 'on' ? 1 : 0 },
+      defines: { TINYPY_ENABLE_JIT: jit === 'on' ? 1 : 0 },
       dependencies: ['tinypy'],
       outputName: 'tinypy-mir-test',
     });

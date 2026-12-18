@@ -108,7 +108,7 @@ def workload():
 
 assert workload()
 
-if '--child' in sys.argv and tinypy.configmacros['PK_GC_PARALLEL']:
+if '--child' in sys.argv and tinypy.configmacros['TINYPY_GC_PARALLEL']:
     assert gc.stats()['parallel_marks'] > 0, gc.stats()
 
 try:

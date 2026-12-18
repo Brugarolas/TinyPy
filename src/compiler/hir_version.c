@@ -712,7 +712,7 @@ static VersionOp* version_loop(FrontendArena* arena, const VersionOp* ops, int32
 
 bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
     memset(out, 0, sizeof(*out));
-#if PK_HIR_RANGE_VERSIONING
+#if TINYPY_HIR_RANGE_VERSIONING
     if(!co || !co->source_packed || co->is_outline) return false;
     const int32_t n = co->source_words.length;
     if(n < 6 || n > VERSION_MAX_SOURCE / 2 || PyHirSource__count(co) != n) return false;

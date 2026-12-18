@@ -13,7 +13,7 @@ typedef struct ValueStack {
     // We allocate extra places to keep `_sp` valid to detect stack overflow
     /* Cache-line aligned, so frame registers keep the same alignment however
      * the VM fields before the stack grow or shrink. */
-    _Alignas(64) py_TValue begin[PK_VM_STACK_SIZE + PK_MAX_CO_VARNAMES];
+    _Alignas(64) py_TValue begin[TINYPY_VM_STACK_SIZE + TINYPY_MAX_CO_VARNAMES];
 } ValueStack;
 
 /*

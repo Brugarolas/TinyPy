@@ -7,7 +7,7 @@
 #include "tinypy/objects/exception.h"
 #include "tinypy/tinypy.h"
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
 
 #define DAP_COMMAND_LIST(X)                                                                        \
     X(initialize)                                                                                  \
@@ -105,7 +105,7 @@ void c11_dap_handle_configurationDone(py_Ref arguments, c11_sbuf* buffer) {
 }
 
 inline static void c11_dap_build_Breakpoint(int id, int line, c11_sbuf* buffer) {
-    pk_sprintf(buffer, "{\"id\":%d,\"verified\":true,\"line\":%d}", id, line);
+    tinypy_sprintf(buffer, "{\"id\":%d,\"verified\":true,\"line\":%d}", id, line);
 }
 
 void c11_dap_handle_setBreakpoints(py_Ref arguments, c11_sbuf* buffer) {
@@ -141,10 +141,10 @@ static void c11_dap_build_ExceptionInfo(const char* exc_type, const char* exc_me
 
     c11_sbuf combined_buffer;
     c11_sbuf__ctor(&combined_buffer);
-    pk_sprintf(&combined_buffer, "%s: %s", safe_type, safe_message);
+    tinypy_sprintf(&combined_buffer, "%s: %s", safe_type, safe_message);
     c11_string* combined_details = c11_sbuf__submit(&combined_buffer);
 
-    pk_sprintf(buffer, 
+    tinypy_sprintf(buffer, 
         "{\"exceptionId\":%Q,"
         "\"description\":%Q,"
         "\"breakMode\":\"unhandled\"}",
@@ -204,7 +204,7 @@ void c11_dap_handle_evaluate(py_Ref arguments, c11_sbuf* buffer) {
     }
 
     c11_sv result_sv = {.data = result, .size = strlen(result)};
-    pk_sprintf(buffer, "{\"result\":%Q,\"variablesReference\":0}", result_sv);
+    tinypy_sprintf(buffer, "{\"result\":%Q,\"variablesReference\":0}", result_sv);
     py_free((void*)result);
     c11_sbuf__write_char(buffer, ',');
 }
@@ -278,7 +278,7 @@ const char* c11_dap_handle_request(const char* message) {
 
     c11_sbuf response_buffer;
     c11_sbuf__ctor(&response_buffer);
-    pk_sprintf(&response_buffer,
+    tinypy_sprintf(&response_buffer,
                "{\"seq\":%d,\"type\":\"response\",\"request_seq\":%d,\"command\":\"%s\",",
                server.dap_next_seq++,
                request_seq,
@@ -306,7 +306,7 @@ void c11_dap_send_event(const char* event_name, const char* body_json) {
     c11_sbuf buffer;
     char header[64];
     c11_sbuf__ctor(&buffer);
-    pk_sprintf(&buffer,
+    tinypy_sprintf(&buffer,
                "{\"seq\":%d,\"type\":\"event\",\"event\":\"%s\",\"body\":%s}",
                server.dap_next_seq++,
                event_name,
@@ -324,14 +324,14 @@ void c11_dap_send_output_event(const char* category, const char* fmt, ...) {
     va_start(args, fmt);
     c11_sbuf output;
     c11_sbuf__ctor(&output);
-    pk_vsprintf(&output, fmt, args);
+    tinypy_vsprintf(&output, fmt, args);
     va_end(args);
 
     c11_sbuf buffer;
     c11_string* output_json = c11_sbuf__submit(&output);
     c11_sv sv_output = {.data = output_json->data, .size = output_json->size};
     c11_sbuf__ctor(&buffer);
-    pk_sprintf(&buffer, "{\"category\":\"%s\",\"output\":%Q}", category, sv_output);
+    tinypy_sprintf(&buffer, "{\"category\":\"%s\",\"output\":%Q}", category, sv_output);
     c11_string* body_json = c11_sbuf__submit(&buffer);
     c11_dap_send_event("output", body_json->data);
     c11_string__delete(body_json);
@@ -349,7 +349,7 @@ void c11_dap_send_stop_event(C11_STOP_REASON reason) {
     }
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    pk_sprintf(&buf, "{\"reason\":\"%s\",\"threadId\":1,\"allThreadsStopped\":true", reason_str);
+    tinypy_sprintf(&buf, "{\"reason\":\"%s\",\"threadId\":1,\"allThreadsStopped\":true", reason_str);
     c11_sbuf__write_char(&buf, '}');
     c11_string* body_json = c11_sbuf__submit(&buf);
     c11_dap_send_event("stopped", body_json->data);
@@ -471,7 +471,7 @@ inline static void c11_dap_handle_message() {
     }
     c11_sbuf buffer;
     c11_sbuf__ctor(&buffer);
-    pk_sprintf(&buffer, "Content-Length: %d\r\n\r\n%s", strlen(response_content), response_content);
+    tinypy_sprintf(&buffer, "Content-Length: %d\r\n\r\n%s", strlen(response_content), response_content);
     c11_string* response = c11_sbuf__submit(&buffer);
     c11_socket_send(server.toclient, response->data, response->size);
     py_free((void*)message);
@@ -572,4 +572,4 @@ void dap_exceptionbreakpoint(py_Ref exc) {
     }
 }
 
-#endif // PK_ENABLE_OS
+#endif // TINYPY_ENABLE_OS

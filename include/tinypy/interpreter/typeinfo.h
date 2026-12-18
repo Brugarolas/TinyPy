@@ -5,7 +5,7 @@
 
 typedef struct ShapeArena ShapeArena;
 
-#define PK_MAGIC_CACHE_SIZE 8
+#define TINYPY_MAGIC_CACHE_SIZE 8
 
 typedef struct py_MagicCacheEntry {
     py_Name name;
@@ -50,7 +50,7 @@ typedef struct py_TypeInfo {
      * potentially reallocating dictionary mutation can make them observable.
      * Misses are cached by storing value == NULL.
      */
-    py_MagicCacheEntry magic_cache[PK_MAGIC_CACHE_SIZE];
+    py_MagicCacheEntry magic_cache[TINYPY_MAGIC_CACHE_SIZE];
 
     /* Descriptor slots, including absent slots, resolved together. Pointers
      * into class dictionaries are only valid at descriptor_version. */
@@ -64,26 +64,26 @@ typedef struct py_TypeInfo {
     void (*on_end_subclass)(struct py_TypeInfo*);  // backdoor for enum module
 } py_TypeInfo;
 
-py_TypeInfo* pk_typeinfo(py_Type type);
-py_ItemRef pk_tpfindname(py_TypeInfo* ti, py_Name name);
-py_ItemRef pk_tpfindmagic_cached(py_TypeInfo* ti, py_Name name);
+py_TypeInfo* tinypy_typeinfo(py_Type type);
+py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name);
+py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name);
 /// Re-resolve `cached_new`/`cached_init` against the current `type_version`.
-void pk_tpresolvemagics(py_TypeInfo* ti);
-py_TypeInfo* pk_descrtype(py_Ref descriptor);
-bool pk_is_data_descriptor(py_Ref descriptor);
-bool pk_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra);
-bool pk_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name);
-ShapeArena* pk_type_shape_arena(py_Type type);
-#define pk_tpfindmagic pk_tpfindmagic_cached
+void tinypy_tpresolvemagics(py_TypeInfo* ti);
+py_TypeInfo* tinypy_descrtype(py_Ref descriptor);
+bool tinypy_is_data_descriptor(py_Ref descriptor);
+bool tinypy_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra);
+bool tinypy_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name);
+ShapeArena* tinypy_type_shape_arena(py_Type type);
+#define tinypy_tpfindmagic tinypy_tpfindmagic_cached
 
-py_Type pk_newtype(const char* name,
+py_Type tinypy_newtype(const char* name,
                    py_Type base,
                    const py_GlobalRef module,
                    void (*dtor)(void*),
                    bool is_python,
                    bool is_final);
 
-py_Type pk_newtypewithmode(py_Name name,
+py_Type tinypy_newtypewithmode(py_Name name,
                            py_Type base,
                            const py_GlobalRef module,
                            void (*dtor)(void*),

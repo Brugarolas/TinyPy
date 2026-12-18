@@ -14,21 +14,21 @@ typedef struct c11_string {
     char data[];  // flexible array member
 } c11_string;
 
-c11_string* pk_tostr(py_Ref self);
+c11_string* tinypy_tostr(py_Ref self);
 
-#ifndef PK_NO_INLINE_ACCESSORS
-static inline c11_string* pk__inline_tostr(py_Ref self) {
+#ifndef TINYPY_NO_INLINE_ACCESSORS
+static inline c11_string* tinypy__inline_tostr(py_Ref self) {
     assert(self->type == tp_str);
     return self->is_ptr ? (c11_string*)PyObject__userdata(self->_obj)
                         : (c11_string*)&self->extra;
 }
-static inline c11_sv pk__inline_tosv(py_Ref self) {
-    const c11_string* str = pk__inline_tostr(self);
+static inline c11_sv tinypy__inline_tosv(py_Ref self) {
+    const c11_string* str = tinypy__inline_tostr(self);
     c11_sv view = {str->data, str->size};
     return view;
 }
-#define pk_tostr(self) pk__inline_tostr((self))
-#define py_tosv(self) pk__inline_tosv((self))
+#define tinypy_tostr(self) tinypy__inline_tostr((self))
+#define py_tosv(self) tinypy__inline_tosv((self))
 #endif
 
 /* bytes */

@@ -9,12 +9,12 @@
 #include "tinypy/interpreter/vm.h"
 #include <stdlib.h>
 
-PK_THREAD_LOCAL VM* pk_current_vm;
+TINYPY_THREAD_LOCAL VM* tinypy_current_vm;
 
-static bool pk_initialized;
-static bool pk_finalized;
+static bool tinypy_initialized;
+static bool tinypy_finalized;
 
-static VM pk_default_vm;
+static VM tinypy_default_vm;
 
 /* VM has cache-line aligned members (the value stack): malloc only guarantees
  * 16 bytes, so over-allocate and keep the original pointer just before it. */
@@ -28,23 +28,23 @@ static VM* vm_alloc(void) {
 }
 
 static void vm_free(VM* vm) { py_free(((void**)vm)[-1]); }
-static VM* pk_all_vm[16];
+static VM* tinypy_all_vm[16];
 static py_TValue _True, _False, _None, _NIL;
-static py_AppCallbacks pk_app_callbacks = {
+static py_AppCallbacks tinypy_app_callbacks = {
     .malloc = malloc,
     .realloc = realloc,
     .free = free,
 };
 
 void py_initialize() {
-    c11__rtassert(!pk_finalized);
+    c11__rtassert(!tinypy_finalized);
 
-    if(pk_initialized) {
+    if(tinypy_initialized) {
         // c11__abort("py_initialize() can only be called once!");
         return;
     }
 
-#if PK_ENABLE_OS
+#if TINYPY_ENABLE_OS
     py_AppCallbacks* callbacks = py_appcallbacks();
     callbacks->debugger_waitforattach = dap_waitforattach;
     callbacks->debugger_status = dap_status;
@@ -52,7 +52,7 @@ void py_initialize() {
     callbacks->debugger_exit = dap_exit;
 #endif
 
-    pk_names_initialize();
+    tinypy_names_initialize();
 
     // check endianness
     int x = 1;
@@ -67,61 +67,61 @@ void py_initialize() {
     _Static_assert(sizeof(float) == 4, "");
     _Static_assert(sizeof(double) == 8, "");
 
-    pk_current_vm = pk_all_vm[0] = &pk_default_vm;
+    tinypy_current_vm = tinypy_all_vm[0] = &tinypy_default_vm;
 
     // initialize some convenient references
     py_newbool(&_True, true);
     py_newbool(&_False, false);
     py_newnone(&_None);
     py_newnil(&_NIL);
-    VM__ctor(&pk_default_vm);
+    VM__ctor(&tinypy_default_vm);
 
-    pk_initialized = true;
+    tinypy_initialized = true;
 }
 
 void py_finalize() {
-    if(pk_finalized) c11__abort("py_finalize() can only be called once!");
-    pk_finalized = true;
+    if(tinypy_finalized) c11__abort("py_finalize() can only be called once!");
+    tinypy_finalized = true;
 
     for(int i = 1; i < 16; i++) {
-        VM* vm = pk_all_vm[i];
+        VM* vm = tinypy_all_vm[i];
         if(vm) {
             // temp fix https://github.com/tinypy/tinypy/issues/315
             // TODO: refactor VM__ctor and VM__dtor
-            pk_current_vm = vm;
+            tinypy_current_vm = vm;
             VM__dtor(vm);
             vm_free(vm);
         }
     }
-    pk_current_vm = &pk_default_vm;
-    VM__dtor(&pk_default_vm);
-    pk_current_vm = NULL;
+    tinypy_current_vm = &tinypy_default_vm;
+    VM__dtor(&tinypy_default_vm);
+    tinypy_current_vm = NULL;
 
-    pk_names_finalize();
+    tinypy_names_finalize();
 }
 
 int VM__index(VM* self) {
     for(int i = 0; i < 16; i++) {
-        if(pk_all_vm[i] == self) return i;
+        if(tinypy_all_vm[i] == self) return i;
     }
     return -1;
 }
 
-int py_currentvm() { return VM__index(pk_current_vm); }
+int py_currentvm() { return VM__index(tinypy_current_vm); }
 
 void py_switchvm(int index) {
     if(index < 0 || index >= 16) c11__abort("invalid vm index");
-    if(!pk_all_vm[index]) {
-        pk_current_vm = pk_all_vm[index] = vm_alloc();
-        memset(pk_current_vm, 0, sizeof(VM));
-        VM__ctor(pk_all_vm[index]);
+    if(!tinypy_all_vm[index]) {
+        tinypy_current_vm = tinypy_all_vm[index] = vm_alloc();
+        memset(tinypy_current_vm, 0, sizeof(VM));
+        VM__ctor(tinypy_all_vm[index]);
     } else {
-        pk_current_vm = pk_all_vm[index];
+        tinypy_current_vm = tinypy_all_vm[index];
     }
 }
 
 void py_resetvm() {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     VM__dtor(vm);
     memset(vm, 0, sizeof(VM));
     VM__ctor(vm);
@@ -135,13 +135,13 @@ void py_resetallvm() {
     py_switchvm(0);
 }
 
-void* py_getvmctx() { return pk_current_vm->ctx; }
+void* py_getvmctx() { return tinypy_current_vm->ctx; }
 
-void py_setvmctx(void* ctx) { pk_current_vm->ctx = ctx; }
+void py_setvmctx(void* ctx) { tinypy_current_vm->ctx = ctx; }
 
-py_Callbacks* py_callbacks() { return &pk_current_vm->callbacks; }
+py_Callbacks* py_callbacks() { return &tinypy_current_vm->callbacks; }
 
-py_AppCallbacks* py_appcallbacks() { return &pk_app_callbacks; }
+py_AppCallbacks* py_appcallbacks() { return &tinypy_app_callbacks; }
 
 /////////////////////////////
 
@@ -159,30 +159,30 @@ void py_sys_setargv(int argc, char** argv) {
 }
 
 void py_sys_settrace(py_TraceFunc func, bool reset) {
-    TraceInfo* info = &pk_current_vm->trace_info;
+    TraceInfo* info = &tinypy_current_vm->trace_info;
     info->func = func;
     /* Traced frames must not keep locals virtual (scalar banks). */
-    if(func != NULL) RegVM__force_all_frames(pk_current_vm);
+    if(func != NULL) RegVM__force_all_frames(tinypy_current_vm);
     if(!reset) return;
     if(info->prev_loc.src) {
-        PK_DECREF(info->prev_loc.src);
+        TINYPY_DECREF(info->prev_loc.src);
         info->prev_loc.src = NULL;
     }
     info->prev_loc.lineno = -1;
 }
 
 int py_gc_collect() {
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     return ManagedHeap__collect(heap);
 }
 
 /////////////////////////////
 
-void* py_malloc(size_t size) { return pk_app_callbacks.malloc(size); }
+void* py_malloc(size_t size) { return tinypy_app_callbacks.malloc(size); }
 
-void* py_realloc(void* ptr, size_t size) { return pk_app_callbacks.realloc(ptr, size); }
+void* py_realloc(void* ptr, size_t size) { return tinypy_app_callbacks.realloc(ptr, size); }
 
-void py_free(void* ptr) { pk_app_callbacks.free(ptr); }
+void py_free(void* ptr) { tinypy_app_callbacks.free(ptr); }
 
 /////////////////////////////
 
@@ -196,7 +196,7 @@ py_GlobalRef py_NIL() { return &_NIL; }
 
 /////////////////////////////
 
-const char* pk_opname(Opcode op) {
+const char* tinypy_opname(Opcode op) {
     const static char* OP_NAMES[] = {
 #define OPCODE(name) #name,
 #include "tinypy/xmacros/opcodes.h"

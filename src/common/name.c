@@ -1,4 +1,4 @@
-#if PK_ENABLE_CUSTOM_SNAME == 0
+#if TINYPY_ENABLE_CUSTOM_SNAME == 0
 
 #include "tinypy/common/name.h"
 #include "tinypy/common/str.h"
@@ -17,42 +17,42 @@ typedef struct NameBucket {
 
 static struct {
     NameBucket* table[0x10000];
-#if PK_ENABLE_THREADS
+#if TINYPY_ENABLE_THREADS
     atomic_flag lock;
 #endif
-} pk_string_table;
+} tinypy_string_table;
 
 #define MAGIC_METHOD(x) py_Name x;
 #include "tinypy/xmacros/magics.h"
 #undef MAGIC_METHOD
 
-void pk_names_initialize() {
+void tinypy_names_initialize() {
 #define MAGIC_METHOD(x) x = py_name(#x);
 #include "tinypy/xmacros/magics.h"
 #undef MAGIC_METHOD
 }
 
-void pk_names_finalize() {
+void tinypy_names_finalize() {
     for(int i = 0; i < 0x10000; i++) {
-        NameBucket* p = pk_string_table.table[i];
+        NameBucket* p = tinypy_string_table.table[i];
         while(p) {
             NameBucket* next = p->next;
             py_free(p);
             p = next;
         }
-        pk_string_table.table[i] = NULL;
+        tinypy_string_table.table[i] = NULL;
     }
 }
 
 py_Name py_namev(c11_sv name) {
-#if PK_ENABLE_THREADS
-    while(atomic_flag_test_and_set(&pk_string_table.lock)) {
+#if TINYPY_ENABLE_THREADS
+    while(atomic_flag_test_and_set(&tinypy_string_table.lock)) {
         c11_thrd__yield();
     }
 #endif
     uint64_t hash = c11_sv__hash(name);
     int index = hash & 0xFFFF;
-    NameBucket* p = pk_string_table.table[index];
+    NameBucket* p = tinypy_string_table.table[index];
     NameBucket* prev = NULL;
     bool found = false;
     while(p) {
@@ -65,8 +65,8 @@ py_Name py_namev(c11_sv name) {
         p = p->next;
     }
     if(found) {
-#if PK_ENABLE_THREADS
-        atomic_flag_clear(&pk_string_table.lock);
+#if TINYPY_ENABLE_THREADS
+        atomic_flag_clear(&tinypy_string_table.lock);
 #endif
         return (py_Name)p;
     }
@@ -78,13 +78,13 @@ py_Name py_namev(c11_sv name) {
     memcpy(bucket->data, name.data, name.size);
     bucket->data[name.size] = '\0';
     if(prev == NULL) {
-        pk_string_table.table[index] = bucket;
+        tinypy_string_table.table[index] = bucket;
     } else {
         assert(prev->next == NULL);
         prev->next = bucket;
     }
-#if PK_ENABLE_THREADS
-    atomic_flag_clear(&pk_string_table.lock);
+#if TINYPY_ENABLE_THREADS
+    atomic_flag_clear(&tinypy_string_table.lock);
 #endif
     return (py_Name)bucket;
 }
@@ -106,7 +106,7 @@ const char* py_name2str(py_Name index) {
     return p->data;
 }
 
-uint64_t pk_name_hash(py_Name index) {
+uint64_t tinypy_name_hash(py_Name index) {
     assert(index != NULL);
     return ((NameBucket*)index)->hash;
 }

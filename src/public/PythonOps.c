@@ -120,7 +120,7 @@ bool py_callable(py_Ref val) {
 }
 
 bool py_hash(py_Ref val, int64_t* out) {
-    py_TypeInfo* ti = pk_typeinfo(val->type);
+    py_TypeInfo* ti = tinypy_typeinfo(val->type);
     do {
         py_Ref slot_hash = py_getdict(&ti->self, __hash__);
         if(slot_hash && py_isnone(slot_hash)) break;
@@ -156,7 +156,7 @@ int py_next(py_Ref val) {
         default: break;
     }
 
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     py_Ref tmp = py_tpfindmagic(val->type, __next__);
     if(!tmp) {
         TypeError("'%t' object is not an iterator", val->type);
@@ -184,15 +184,15 @@ bool py_str(py_Ref val) {
     return py_call(tmp, 1, val);
 }
 
-bool py_repr(py_Ref val) { return pk_callmagic(__repr__, 1, val); }
+bool py_repr(py_Ref val) { return tinypy_callmagic(__repr__, 1, val); }
 
-bool py_len(py_Ref val) { return pk_callmagic(__len__, 1, val); }
+bool py_len(py_Ref val) { return tinypy_callmagic(__len__, 1, val); }
 
 /* Root every argument before invoking Python. Resolve special methods on the
  * descriptor's type, never on its instance dictionary. */
 static bool call_descr_get(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref owner);
 
-bool pk_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra) {
+bool tinypy_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra) {
     if(method->type == tp_function || method->type == tp_nativefunc) {
         py_push(method);
         py_push(descriptor);
@@ -203,7 +203,7 @@ bool pk_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Re
         py_push(py_getslot(method, 0));
         py_push(py_tpobject(descriptor->type));
     } else {
-        py_Ref getter = pk_descrtype(method)->descr_get;
+        py_Ref getter = tinypy_descrtype(method)->descr_get;
         if(getter != NULL) {
             /* A descriptor may itself supply the __set__/__delete__ method.
              * Keep the operation's arguments rooted across this binding. */
@@ -240,7 +240,7 @@ static bool call_descr_get(py_Ref method, py_Ref descriptor, py_Ref instance, py
     return py_vectorcall(3, 0);
 }
 
-bool pk_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name) {
+bool tinypy_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name) {
     /* Public callers may pass py_retval(), which the getter overwrites. */
     py_TValue receiver_copy = *receiver;
     receiver = &receiver_copy;
@@ -261,10 +261,10 @@ static bool super_getattr(py_Ref self, py_Name name) {
     py_Type start = *(py_Type*)py_touserdata(self);
     py_Ref instance = py_getslot(self, 0);
     py_Ref owner = py_tpobject(instance->type);
-    py_Ref attr = pk_tpfindname(pk_typeinfo(start), name);
+    py_Ref attr = tinypy_tpfindname(tinypy_typeinfo(start), name);
     if(attr == NULL) return AttributeError(self, name);
     if(attr->type == tp_property) return py_call(py_getslot(attr, 0), 1, instance);
-    py_Ref getter = pk_descrtype(attr)->descr_get;
+    py_Ref getter = tinypy_descrtype(attr)->descr_get;
     if(getter != NULL) return call_descr_get(getter, attr, instance, owner);
     switch(attr->type) {
         case tp_function:
@@ -287,10 +287,10 @@ static bool super_getattr(py_Ref self, py_Name name) {
 bool py_getattr(py_Ref self, py_Name name) {
     if(self->type == tp_super) return super_getattr(self, name);
     // https://docs.python.org/3/howto/descriptor.html#invocation-from-an-instance
-    py_TypeInfo* ti = pk_typeinfo(self->type);
+    py_TypeInfo* ti = tinypy_typeinfo(self->type);
     if(ti->getattribute) return ti->getattribute(self, name);
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     py_Ref descr_get = NULL;
     if(cls_var) {
         // handle descriptor
@@ -298,10 +298,10 @@ bool py_getattr(py_Ref self, py_Name name) {
             py_Ref getter = py_getslot(cls_var, 0);
             return py_call(getter, 1, self);
         }
-        py_TypeInfo* dt = pk_descrtype(cls_var);
+        py_TypeInfo* dt = tinypy_descrtype(cls_var);
         descr_get = dt->descr_get;
         if(descr_get != NULL && (dt->descr_set != NULL || dt->descr_delete != NULL))
-            return pk_descriptor_get(descr_get, cls_var, self, false, name);
+            return tinypy_descriptor_get(descr_get, cls_var, self, false, name);
     }
     // handle instance __dict__
     if(self->is_ptr && PyObject__has_namespace(self->_obj)) {
@@ -314,7 +314,7 @@ bool py_getattr(py_Ref self, py_Name name) {
         } else {
             // self is a type object
             py_TypeInfo* inner_type = py_touserdata(self);
-            py_Ref res = pk_tpfindname(inner_type, name);
+            py_Ref res = tinypy_tpfindname(inner_type, name);
             if(res) {
                 if(py_istype(res, tp_staticmethod)) {
                     res = py_getslot(res, 0);
@@ -325,9 +325,9 @@ bool py_getattr(py_Ref self, py_Name name) {
                     py_newboundmethod(py_retval(), self, res);
                     return true;
                 }
-                py_Ref getter = pk_descrtype(res)->descr_get;
+                py_Ref getter = tinypy_descrtype(res)->descr_get;
                 if(getter != NULL)
-                    return pk_descriptor_get(getter, res, self, true, name);
+                    return tinypy_descriptor_get(getter, res, self, true, name);
                 py_assign(py_retval(), res);
                 return true;
             }
@@ -336,7 +336,7 @@ bool py_getattr(py_Ref self, py_Name name) {
 
     if(cls_var) {
         if(descr_get != NULL)
-            return pk_descriptor_get(descr_get, cls_var, self, false, name);
+            return tinypy_descriptor_get(descr_get, cls_var, self, false, name);
         // bound method is non-data descriptor
         switch(cls_var->type) {
             case tp_function: {
@@ -365,7 +365,7 @@ bool py_getattr(py_Ref self, py_Name name) {
         }
     }
 
-    py_Ref fallback = pk_tpfindmagic(ti, __getattr__);
+    py_Ref fallback = tinypy_tpfindmagic(ti, __getattr__);
     if(fallback) {
         py_push(fallback);
         py_push(self);
@@ -377,7 +377,7 @@ bool py_getattr(py_Ref self, py_Name name) {
         py_ModuleInfo* mi = py_touserdata(self);
         c11_sbuf buf;
         c11_sbuf__ctor(&buf);
-        pk_sprintf(&buf, "%v.%n", c11_string__sv(mi->path), name);
+        tinypy_sprintf(&buf, "%v.%n", c11_string__sv(mi->path), name);
         c11_string* new_path = c11_sbuf__submit(&buf);
         int res = py_import(new_path->data);
         c11_string__delete(new_path);
@@ -392,10 +392,10 @@ bool py_getattr(py_Ref self, py_Name name) {
 }
 
 bool py_setattr(py_Ref self, py_Name name, py_Ref val) {
-    py_TypeInfo* ti = pk_typeinfo(self->type);
+    py_TypeInfo* ti = tinypy_typeinfo(self->type);
     if(ti->setattribute) return ti->setattribute(self, name, val);
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     if(cls_var) {
         // handle descriptor
         if(py_istype(cls_var, tp_property)) {
@@ -409,9 +409,9 @@ bool py_setattr(py_Ref self, py_Name name, py_Ref val) {
                 return TypeError("readonly attribute: '%n'", name);
             }
         }
-        py_TypeInfo* dt = pk_descrtype(cls_var);
+        py_TypeInfo* dt = tinypy_descrtype(cls_var);
         if(dt->descr_set != NULL)
-            return pk_call_descriptor(dt->descr_set, cls_var, self, val);
+            return tinypy_call_descriptor(dt->descr_set, cls_var, self, val);
         if(dt->descr_delete != NULL) return AttributeError(cls_var, __set__);
     }
 
@@ -425,14 +425,14 @@ bool py_setattr(py_Ref self, py_Name name, py_Ref val) {
 }
 
 bool py_delattr(py_Ref self, py_Name name) {
-    py_TypeInfo* ti = pk_typeinfo(self->type);
+    py_TypeInfo* ti = tinypy_typeinfo(self->type);
     if(ti->delattribute) return ti->delattribute(self, name);
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
-    if(cls_var != NULL && pk_is_data_descriptor(cls_var)) {
-        py_Ref deleter = pk_descrtype(cls_var)->descr_delete;
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
+    if(cls_var != NULL && tinypy_is_data_descriptor(cls_var)) {
+        py_Ref deleter = tinypy_descrtype(cls_var)->descr_delete;
         if(deleter == NULL) return AttributeError(cls_var, __delete__);
-        return pk_call_descriptor(deleter, cls_var, self, NULL);
+        return tinypy_call_descriptor(deleter, cls_var, self, NULL);
     }
 
     if(self->is_ptr && PyObject__has_namespace(self->_obj)) {
@@ -445,7 +445,7 @@ bool py_delattr(py_Ref self, py_Name name) {
 bool py_getitem(py_Ref self, py_Ref key) {
     py_push(self);
     py_push(key);
-    bool ok = pk_callmagic(__getitem__, 2, py_peek(-2));
+    bool ok = tinypy_callmagic(__getitem__, 2, py_peek(-2));
     py_shrink(2);
     return ok;
 }
@@ -454,7 +454,7 @@ bool py_setitem(py_Ref self, py_Ref key, py_Ref val) {
     py_push(self);
     py_push(key);
     py_push(val);
-    bool ok = pk_callmagic(__setitem__, 3, py_peek(-3));
+    bool ok = tinypy_callmagic(__setitem__, 3, py_peek(-3));
     py_shrink(3);
     return ok;
 }
@@ -462,7 +462,7 @@ bool py_setitem(py_Ref self, py_Ref key, py_Ref val) {
 bool py_delitem(py_Ref self, py_Ref key) {
     py_push(self);
     py_push(key);
-    bool ok = pk_callmagic(__delitem__, 2, py_peek(-2));
+    bool ok = tinypy_callmagic(__delitem__, 2, py_peek(-2));
     py_shrink(2);
     return ok;
 }

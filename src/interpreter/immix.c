@@ -32,7 +32,7 @@
 #endif
 
 #define IMMIX_CHUNK_BLOCKS 16 /* 512 KB per OS allocation */
-#define IMMIX_CHUNK_SIZE ((size_t)IMMIX_CHUNK_BLOCKS * PK_IMMIX_BLOCK_SIZE)
+#define IMMIX_CHUNK_SIZE ((size_t)IMMIX_CHUNK_BLOCKS * TINYPY_IMMIX_BLOCK_SIZE)
 
 enum { BLOCK_FREE = 0, BLOCK_RECYCLABLE = 1, BLOCK_IN_USE = 2 };
 /* ImmixBlock::evacuate: every object may move (defragmentation), or only the
@@ -40,25 +40,25 @@ enum { BLOCK_FREE = 0, BLOCK_RECYCLABLE = 1, BLOCK_IN_USE = 2 };
 enum { IMMIX_EVACUATE_NONE = 0, IMMIX_EVACUATE_ALL = 1, IMMIX_EVACUATE_YOUNG = 2 };
 
 struct ImmixBlock {
-    uint8_t lines[PK_IMMIX_LINES]; /* must start the block: see object.h */
+    uint8_t lines[TINYPY_IMMIX_LINES]; /* must start the block: see object.h */
     ImmixBlock* next;
     uint16_t live_lines;
     uint8_t state;
     /* Evacuation candidate of the current collection (IMMIX_EVACUATE_*); its
      * lines that a conservative root points into are pinned (objects there stay). */
     uint8_t evacuate;
-    uint8_t pinned[PK_IMMIX_LINES / 8];
+    uint8_t pinned[TINYPY_IMMIX_LINES / 8];
 };
 
 _Static_assert(offsetof(ImmixBlock, lines) == 0, "the line table must start the block");
 
 /* Lines covered by the block header are never handed out. */
-#define IMMIX_FIRST_LINE ((int)((sizeof(ImmixBlock) + PK_IMMIX_LINE_SIZE - 1) / PK_IMMIX_LINE_SIZE))
-#define IMMIX_USABLE_LINES (PK_IMMIX_LINES - IMMIX_FIRST_LINE)
+#define IMMIX_FIRST_LINE ((int)((sizeof(ImmixBlock) + TINYPY_IMMIX_LINE_SIZE - 1) / TINYPY_IMMIX_LINE_SIZE))
+#define IMMIX_USABLE_LINES (TINYPY_IMMIX_LINES - IMMIX_FIRST_LINE)
 
 typedef struct ImmixChunk {
     void* raw;    /* what the OS (or malloc) returned */
-    char* blocks; /* first block, aligned to PK_IMMIX_BLOCK_SIZE */
+    char* blocks; /* first block, aligned to TINYPY_IMMIX_BLOCK_SIZE */
     /* Bit i: block i was returned to the OS; its header must not be read. */
     uint32_t decommitted;
 } ImmixChunk;
@@ -73,10 +73,10 @@ static ImmixChunk immix_chunk_map(void) {
     chunk.raw = VirtualAlloc(NULL, IMMIX_CHUNK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     chunk.blocks = chunk.raw;
 #elif defined(IMMIX_MMAP)
-    const size_t mapped = IMMIX_CHUNK_SIZE + PK_IMMIX_BLOCK_SIZE;
+    const size_t mapped = IMMIX_CHUNK_SIZE + TINYPY_IMMIX_BLOCK_SIZE;
     char* raw = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if(raw == MAP_FAILED) return chunk;
-    char* aligned = (char*)(((uintptr_t)raw + PK_IMMIX_BLOCK_SIZE - 1) & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1));
+    char* aligned = (char*)(((uintptr_t)raw + TINYPY_IMMIX_BLOCK_SIZE - 1) & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1));
     if(aligned > raw) munmap(raw, (size_t)(aligned - raw));
     char* end = raw + mapped;
     char* chunk_end = aligned + IMMIX_CHUNK_SIZE;
@@ -84,12 +84,12 @@ static ImmixChunk immix_chunk_map(void) {
     chunk.raw = aligned;
     chunk.blocks = aligned;
 #else
-    char* raw = py_malloc(IMMIX_CHUNK_SIZE + PK_IMMIX_BLOCK_SIZE);
+    char* raw = py_malloc(IMMIX_CHUNK_SIZE + TINYPY_IMMIX_BLOCK_SIZE);
     if(raw == NULL) return chunk;
     chunk.raw = raw;
-    chunk.blocks = (char*)(((uintptr_t)raw + PK_IMMIX_BLOCK_SIZE - 1) & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1));
+    chunk.blocks = (char*)(((uintptr_t)raw + TINYPY_IMMIX_BLOCK_SIZE - 1) & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1));
     for(int i = 0; i < IMMIX_CHUNK_BLOCKS; i++)
-        memset(chunk.blocks + (size_t)i * PK_IMMIX_BLOCK_SIZE, 0, sizeof(ImmixBlock));
+        memset(chunk.blocks + (size_t)i * TINYPY_IMMIX_BLOCK_SIZE, 0, sizeof(ImmixBlock));
 #endif
     return chunk;
 }
@@ -105,7 +105,7 @@ static void immix_chunk_unmap(ImmixChunk* chunk) {
 }
 
 static ImmixBlock* immix_block_at(const ImmixChunk* chunk, int i) {
-    return (ImmixBlock*)(chunk->blocks + (size_t)i * PK_IMMIX_BLOCK_SIZE);
+    return (ImmixBlock*)(chunk->blocks + (size_t)i * TINYPY_IMMIX_BLOCK_SIZE);
 }
 
 static bool immix_is_decommitted(const ImmixChunk* chunk, int i) { return (chunk->decommitted >> i) & 1u; }
@@ -120,9 +120,9 @@ static int immix_popcount16(uint32_t x) {
 static bool immix_decommit(ImmixSpace* self, ImmixChunk* chunk, int i) {
     void* block = immix_block_at(chunk, i);
 #if defined(_WIN32)
-    if(!VirtualFree(block, PK_IMMIX_BLOCK_SIZE, MEM_DECOMMIT)) return false;
+    if(!VirtualFree(block, TINYPY_IMMIX_BLOCK_SIZE, MEM_DECOMMIT)) return false;
 #elif defined(IMMIX_MMAP) && defined(MADV_DONTNEED)
-    if(madvise(block, PK_IMMIX_BLOCK_SIZE, MADV_DONTNEED) != 0) return false;
+    if(madvise(block, TINYPY_IMMIX_BLOCK_SIZE, MADV_DONTNEED) != 0) return false;
 #else
     (void)block;
     return false; /* Retain the block when the platform cannot discard it. */
@@ -141,7 +141,7 @@ static ImmixBlock* immix_recommit(ImmixSpace* self) {
         while(!immix_is_decommitted(chunk, i)) i++;
         void* block = immix_block_at(chunk, i);
 #if defined(_WIN32)
-        if(VirtualAlloc(block, PK_IMMIX_BLOCK_SIZE, MEM_COMMIT, PAGE_READWRITE) == NULL) return NULL;
+        if(VirtualAlloc(block, TINYPY_IMMIX_BLOCK_SIZE, MEM_COMMIT, PAGE_READWRITE) == NULL) return NULL;
 #endif
         chunk->decommitted &= ~(1u << i);
         self->decommitted_count--;
@@ -224,27 +224,27 @@ static bool immix_next_hole(const ImmixSpace* self, ImmixAllocator* a) {
     const ImmixBlock* block = a->block;
     const uint8_t epoch = self->epoch;
     int line = a->line;
-    while(line < PK_IMMIX_LINES && block->lines[line] == epoch) line++;
-    if(line >= PK_IMMIX_LINES) return false;
+    while(line < TINYPY_IMMIX_LINES && block->lines[line] == epoch) line++;
+    if(line >= TINYPY_IMMIX_LINES) return false;
     int end = line + 1;
-    while(end < PK_IMMIX_LINES && block->lines[end] != epoch) end++;
-    a->cursor = (char*)block + (size_t)line * PK_IMMIX_LINE_SIZE;
-    a->limit = (char*)block + (size_t)end * PK_IMMIX_LINE_SIZE;
+    while(end < TINYPY_IMMIX_LINES && block->lines[end] != epoch) end++;
+    a->cursor = (char*)block + (size_t)line * TINYPY_IMMIX_LINE_SIZE;
+    a->limit = (char*)block + (size_t)end * TINYPY_IMMIX_LINE_SIZE;
     a->line = end;
     return true;
 }
 
 void* ImmixSpace__alloc_slow(ImmixSpace* self, size_t size) {
-    assert(size % 8 == 0 && size <= PK_IMMIX_MAX_OBJECT);
-    if(size > PK_IMMIX_LINE_SIZE) {
+    assert(size % 8 == 0 && size <= TINYPY_IMMIX_MAX_OBJECT);
+    if(size > TINYPY_IMMIX_LINE_SIZE) {
         /* Medium object that missed the current hole: overflow allocation. */
         ImmixAllocator* o = &self->overflow;
         if((size_t)(o->limit - o->cursor) < size) {
             ImmixBlock* block = immix_take_free(self);
             o->block = block;
-            o->cursor = (char*)block + (size_t)IMMIX_FIRST_LINE * PK_IMMIX_LINE_SIZE;
-            o->limit = (char*)block + PK_IMMIX_BLOCK_SIZE;
-            o->line = PK_IMMIX_LINES;
+            o->cursor = (char*)block + (size_t)IMMIX_FIRST_LINE * TINYPY_IMMIX_LINE_SIZE;
+            o->limit = (char*)block + TINYPY_IMMIX_BLOCK_SIZE;
+            o->line = TINYPY_IMMIX_LINES;
         }
         char* result = o->cursor;
         o->cursor += size;
@@ -270,7 +270,7 @@ void* ImmixSpace__alloc_slow(ImmixSpace* self, size_t size) {
 
 /* Parallel marking: the block lists are shared by the markers' allocators. */
 static void immix_lock(ImmixSpace* self) {
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
     if(!self->shared) return;
     while(__atomic_exchange_n(&self->lock, 1, __ATOMIC_ACQUIRE)) {
         while(__atomic_load_n(&self->lock, __ATOMIC_RELAXED)) {
@@ -285,7 +285,7 @@ static void immix_lock(ImmixSpace* self) {
 }
 
 static void immix_unlock(ImmixSpace* self) {
-#if PK_GC_PARALLEL
+#if TINYPY_GC_PARALLEL
     if(self->shared) __atomic_store_n(&self->lock, 0, __ATOMIC_RELEASE);
 #else
     (void)self;
@@ -313,7 +313,7 @@ void* ImmixSpace__alloc_evac(ImmixSpace* self, ImmixAllocator* e, ImmixAllocator
      * A block taken by an allocator is its own: no other marker writes copies
      * there, and a minor collection marks no line of a recyclable block.
      */
-    if(self->evac_into_holes && size <= PK_IMMIX_LINE_SIZE) {
+    if(self->evac_into_holes && size <= TINYPY_IMMIX_LINE_SIZE) {
         for(;;) {
             if(e->block != NULL && immix_next_hole(self, e)) {
                 char* result = e->cursor;
@@ -328,13 +328,13 @@ void* ImmixSpace__alloc_evac(ImmixSpace* self, ImmixAllocator* e, ImmixAllocator
             e->line = IMMIX_FIRST_LINE;
         }
     }
-    ImmixAllocator* m = size <= PK_IMMIX_LINE_SIZE ? e : medium;
+    ImmixAllocator* m = size <= TINYPY_IMMIX_LINE_SIZE ? e : medium;
     if((size_t)(m->limit - m->cursor) < size) {
         ImmixBlock* block = immix_take_free_locked(self);
         m->block = block;
-        m->cursor = (char*)block + (size_t)IMMIX_FIRST_LINE * PK_IMMIX_LINE_SIZE;
-        m->limit = (char*)block + PK_IMMIX_BLOCK_SIZE;
-        m->line = PK_IMMIX_LINES;
+        m->cursor = (char*)block + (size_t)IMMIX_FIRST_LINE * TINYPY_IMMIX_LINE_SIZE;
+        m->limit = (char*)block + TINYPY_IMMIX_BLOCK_SIZE;
+        m->line = TINYPY_IMMIX_LINES;
     }
     char* result = m->cursor;
     m->cursor += size;
@@ -428,11 +428,11 @@ static void immix_pin_address(ImmixSpace* self, uintptr_t address) {
         } else if(address >= start + IMMIX_CHUNK_SIZE) {
             lo = mid + 1;
         } else {
-            const int index = (int)((address - start) / PK_IMMIX_BLOCK_SIZE);
+            const int index = (int)((address - start) / TINYPY_IMMIX_BLOCK_SIZE);
             if(immix_is_decommitted(chunk, index)) return;
-            ImmixBlock* block = (ImmixBlock*)(address & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1));
+            ImmixBlock* block = (ImmixBlock*)(address & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1));
             if(!block->evacuate) return;
-            const unsigned line = (unsigned)((address - (uintptr_t)block) >> PK_IMMIX_LINE_BITS);
+            const unsigned line = (unsigned)((address - (uintptr_t)block) >> TINYPY_IMMIX_LINE_BITS);
             block->pinned[line >> 3] |= (uint8_t)(1u << (line & 7u));
             return;
         }
@@ -458,11 +458,11 @@ void ImmixSpace__pin_words(ImmixSpace* self, const void* from, const void* to) {
 
 bool ImmixSpace__can_evacuate(const void* object, size_t size, bool young) {
     const uintptr_t addr = (uintptr_t)object;
-    const ImmixBlock* block = (const ImmixBlock*)(addr & ~(uintptr_t)(PK_IMMIX_BLOCK_SIZE - 1));
+    const ImmixBlock* block = (const ImmixBlock*)(addr & ~(uintptr_t)(TINYPY_IMMIX_BLOCK_SIZE - 1));
     if(block->evacuate == IMMIX_EVACUATE_NONE) return false;
     if(block->evacuate == IMMIX_EVACUATE_YOUNG && !young) return false;
-    const unsigned first = (unsigned)((addr - (uintptr_t)block) >> PK_IMMIX_LINE_BITS);
-    const unsigned last = (unsigned)((addr - (uintptr_t)block + size - 1) >> PK_IMMIX_LINE_BITS);
+    const unsigned first = (unsigned)((addr - (uintptr_t)block) >> TINYPY_IMMIX_LINE_BITS);
+    const unsigned last = (unsigned)((addr - (uintptr_t)block + size - 1) >> TINYPY_IMMIX_LINE_BITS);
     for(unsigned line = first; line <= last; line++)
         if(block->pinned[line >> 3] & (1u << (line & 7u))) return false;
     return true;
@@ -478,15 +478,15 @@ uint8_t ImmixSpace__begin_collection(ImmixSpace* self) {
 
 /* Stress modes: the old copies of evacuated objects must never be read again. */
 static void immix_poison_free_lines(ImmixBlock* block, uint8_t epoch) {
-    for(int l = IMMIX_FIRST_LINE; l < PK_IMMIX_LINES; l++)
-        if(block->lines[l] != epoch) memset((char*)block + (size_t)l * PK_IMMIX_LINE_SIZE, 0xDB, PK_IMMIX_LINE_SIZE);
+    for(int l = IMMIX_FIRST_LINE; l < TINYPY_IMMIX_LINES; l++)
+        if(block->lines[l] != epoch) memset((char*)block + (size_t)l * TINYPY_IMMIX_LINE_SIZE, 0xDB, TINYPY_IMMIX_LINE_SIZE);
 }
 
 static int immix_sweep_block(ImmixBlock* block, uint8_t epoch) {
     int live = 0;
     /* Normalize while counting: dead lines go back to 0, so an epoch that
      * wraps around can never find a stale mark equal to itself. */
-    for(int i = IMMIX_FIRST_LINE; i < PK_IMMIX_LINES; i++) {
+    for(int i = IMMIX_FIRST_LINE; i < TINYPY_IMMIX_LINES; i++) {
         const bool is_live = block->lines[i] == epoch;
         live += is_live;
         block->lines[i] = is_live ? epoch : 0;
@@ -565,7 +565,7 @@ void ImmixSpace__sweep(ImmixSpace* self, int keep_free_blocks) {
             }
         }
     }
-    self->live_bytes_estimate = live_lines * PK_IMMIX_LINE_SIZE;
+    self->live_bytes_estimate = live_lines * TINYPY_IMMIX_LINE_SIZE;
     self->blocks_taken = 0;
 
     /*
@@ -621,5 +621,5 @@ void ImmixSpace__sweep(ImmixSpace* self, int keep_free_blocks) {
     }
 }
 size_t ImmixSpace__committed_bytes(const ImmixSpace* self) {
-    return (size_t)self->chunks.length * IMMIX_CHUNK_SIZE - (size_t)self->decommitted_count * PK_IMMIX_BLOCK_SIZE;
+    return (size_t)self->chunks.length * IMMIX_CHUNK_SIZE - (size_t)self->decommitted_count * TINYPY_IMMIX_BLOCK_SIZE;
 }

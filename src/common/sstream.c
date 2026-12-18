@@ -134,8 +134,8 @@ void c11_sbuf__write_quoted(c11_sbuf* self, c11_sv sv, char quote) {
                     if(!isprint((unsigned char)c)) {
                         unsigned char uc = (unsigned char)c;
                         c11_sbuf__write_cstrn(self, "\\x", 2);
-                        c11_sbuf__write_char(self, PK_HEX_TABLE[uc >> 4]);
-                        c11_sbuf__write_char(self, PK_HEX_TABLE[uc & 0xf]);
+                        c11_sbuf__write_char(self, TINYPY_HEX_TABLE[uc >> 4]);
+                        c11_sbuf__write_char(self, TINYPY_HEX_TABLE[uc & 0xf]);
                     } else {
                         c11_sbuf__write_char(self, c);
                     }
@@ -156,11 +156,11 @@ void c11_sbuf__write_hex(c11_sbuf* self, unsigned char c, bool non_zero) {
     unsigned char high = c >> 4;
     unsigned char low = c & 0xf;
     if(non_zero) {
-        if(high) c11_sbuf__write_char(self, PK_HEX_TABLE[high]);
-        if(high || low) c11_sbuf__write_char(self, PK_HEX_TABLE[low]);
+        if(high) c11_sbuf__write_char(self, TINYPY_HEX_TABLE[high]);
+        if(high || low) c11_sbuf__write_char(self, TINYPY_HEX_TABLE[low]);
     } else {
-        c11_sbuf__write_char(self, PK_HEX_TABLE[high]);
-        c11_sbuf__write_char(self, PK_HEX_TABLE[low]);
+        c11_sbuf__write_char(self, TINYPY_HEX_TABLE[high]);
+        c11_sbuf__write_char(self, TINYPY_HEX_TABLE[low]);
     }
 }
 
@@ -193,7 +193,7 @@ void c11_sbuf__py_submit(c11_sbuf* self, py_Ref out) {
     c11_string__delete(res);
 }
 
-void pk_vsprintf(c11_sbuf* ss, const char* fmt, va_list args) {
+void tinypy_vsprintf(c11_sbuf* ss, const char* fmt, va_list args) {
     while(*fmt) {
         char c = *fmt;
         if(c != '%') {
@@ -271,9 +271,9 @@ void pk_vsprintf(c11_sbuf* ss, const char* fmt, va_list args) {
     }
 }
 
-void pk_sprintf(c11_sbuf* ss, const char* fmt, ...) {
+void tinypy_sprintf(c11_sbuf* ss, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    pk_vsprintf(ss, fmt, args);
+    tinypy_vsprintf(ss, fmt, args);
     va_end(args);
 }

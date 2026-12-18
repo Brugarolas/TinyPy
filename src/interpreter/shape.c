@@ -87,12 +87,12 @@ static size_t storage_size(uint16_t capacity) {
 }
 
 ShapeStorage* ShapeObject__storage(PyObject* object) {
-    if(object == NULL || object->slots != PK_OBJ_SHAPED_SLOTS) return NULL;
+    if(object == NULL || object->slots != TINYPY_OBJ_SHAPED_SLOTS) return NULL;
     return *(ShapeStorage**)object->flex;
 }
 
 ShapeStorage** ShapeObject__storage_ref(PyObject* object) {
-    assert(object != NULL && object->slots == PK_OBJ_SHAPED_SLOTS);
+    assert(object != NULL && object->slots == TINYPY_OBJ_SHAPED_SLOTS);
     return (ShapeStorage**)object->flex;
 }
 
@@ -177,7 +177,7 @@ void ShapeStorage__set(ShapeArena* arena,
         storage = storage_reserve(storage, next->slot_count);
         if(was_inline && !storage->is_inline) {
             /* The object now owns malloc'd storage: free it when it dies. */
-            ManagedHeap__register_finalizer(&pk_current_vm->heap, owner);
+            ManagedHeap__register_finalizer(&tinypy_current_vm->heap, owner);
         }
         storage->shape = next;
         slot = next->added_slot;

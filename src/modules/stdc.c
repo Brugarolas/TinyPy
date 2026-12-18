@@ -73,7 +73,7 @@
         py_newnone(py_retval());                                                                   \
         return true;                                                                               \
     }                                                                                              \
-    static void pk__bind_stdc_##Char_(py_Ref mod) {                                                \
+    static void tinypy__bind_stdc_##Char_(py_Ref mod) {                                                \
         py_Type type = py_newtype(#Char_, tp_stdc_Memory, mod, NULL);                              \
         py_tpsetfinal(type);                                                                       \
         assert(type == tp_stdc_##Char_);                                                           \
@@ -230,7 +230,7 @@ static bool stdc_write_bytes(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_stdc() {
+void tinypy__add_module_stdc() {
     py_Ref mod = py_newmodule("stdc");
 
     py_bindfunc(mod, "malloc", stdc_malloc);
@@ -250,16 +250,16 @@ void pk__add_module_stdc() {
     py_Type Memory = py_newtype("Memory", tp_object, mod, NULL);
     assert(Memory == tp_stdc_Memory);
 
-    pk__bind_stdc_Char(mod);
-    pk__bind_stdc_UChar(mod);
-    pk__bind_stdc_Short(mod);
-    pk__bind_stdc_UShort(mod);
-    pk__bind_stdc_Int(mod);
-    pk__bind_stdc_UInt(mod);
-    pk__bind_stdc_Long(mod);
-    pk__bind_stdc_ULong(mod);
-    pk__bind_stdc_LongLong(mod);
-    pk__bind_stdc_ULongLong(mod);
+    tinypy__bind_stdc_Char(mod);
+    tinypy__bind_stdc_UChar(mod);
+    tinypy__bind_stdc_Short(mod);
+    tinypy__bind_stdc_UShort(mod);
+    tinypy__bind_stdc_Int(mod);
+    tinypy__bind_stdc_UInt(mod);
+    tinypy__bind_stdc_Long(mod);
+    tinypy__bind_stdc_ULong(mod);
+    tinypy__bind_stdc_LongLong(mod);
+    tinypy__bind_stdc_ULongLong(mod);
 
     for(int size = 1; size <= 8; size *= 2) {
         for(py_Type t = tp_stdc_Char; t <= tp_stdc_ULongLong; t += 2) {
@@ -291,8 +291,8 @@ void pk__add_module_stdc() {
         c11__abort("unsupported pointer size");
     }
 
-    pk__bind_stdc_Float(mod);
-    pk__bind_stdc_Double(mod);
-    pk__bind_stdc_Pointer(mod);
-    pk__bind_stdc_Bool(mod);
+    tinypy__bind_stdc_Float(mod);
+    tinypy__bind_stdc_Double(mod);
+    tinypy__bind_stdc_Pointer(mod);
+    tinypy__bind_stdc_Bool(mod);
 }

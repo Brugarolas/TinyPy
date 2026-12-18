@@ -9,13 +9,13 @@
 
 
 py_Ref py_getmodule(const char* path) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     return BinTree__try_get(&vm->modules, (void*)path);
 }
 
-static py_Ref pk_newmodule(const char* path, bool is_init) {
+static py_Ref tinypy_newmodule(const char* path, bool is_init) {
     c11_sv pathv = {path, strlen(path)};
-    if(pathv.size > PK_MAX_MODULE_PATH_LEN) c11__abort("module path too long: %s", path);
+    if(pathv.size > TINYPY_MAX_MODULE_PATH_LEN) c11__abort("module path too long: %s", path);
     if(pathv.size == 0) c11__abort("module path cannot be empty");
 
     py_ModuleInfo* mi = py_newobject(py_retval(), tp_module, -1, sizeof(py_ModuleInfo));
@@ -33,10 +33,10 @@ static py_Ref pk_newmodule(const char* path, bool is_init) {
 
     // we do not allow override in order to avoid memory leak
     // it is because Module objects are not garbage collected
-    bool exists = BinTree__contains(&pk_current_vm->modules, (void*)path);
+    bool exists = BinTree__contains(&tinypy_current_vm->modules, (void*)path);
     if(exists) c11__abort("module '%s' already exists", path);
 
-    BinTree__set(&pk_current_vm->modules, (void*)path, py_retval());
+    BinTree__set(&tinypy_current_vm->modules, (void*)path, py_retval());
     py_GlobalRef retval = py_getmodule(path);
     mi->self = retval;
 
@@ -48,7 +48,7 @@ static py_Ref pk_newmodule(const char* path, bool is_init) {
 }
 
 py_Ref py_newmodule(const char* path) {
-    return pk_newmodule(path, false);
+    return tinypy_newmodule(path, false);
 }
 
 static void py_ModuleInfo__dtor(py_ModuleInfo* mi) {
@@ -61,13 +61,13 @@ static bool module__repr__(int argc, py_Ref argv) {
     py_ModuleInfo* self = py_touserdata(argv);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    pk_sprintf(&buf, "<module '%s'>", self->path->data);
+    tinypy_sprintf(&buf, "<module '%s'>", self->path->data);
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
 
-py_Type pk_module__register() {
-    py_Type type = pk_newtype("module", tp_object, NULL, (py_Dtor)py_ModuleInfo__dtor, false, true);
+py_Type tinypy_module__register() {
+    py_Type type = tinypy_newtype("module", tp_object, NULL, (py_Dtor)py_ModuleInfo__dtor, false, true);
     py_bindmagic(type, __repr__, module__repr__);
     return type;
 }
@@ -75,13 +75,13 @@ py_Type pk_module__register() {
 int load_module_from_dll_desktop_only(const char* path) PY_RAISE PY_RETURN;
 
 int py_import(const char* path_cstr) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     c11_sv path = {path_cstr, strlen(path_cstr)};
     if(path.size == 0) {
         ValueError("empty module name");
         return -1;
     }
-    if(path.size > PK_MAX_MODULE_PATH_LEN) {
+    if(path.size > TINYPY_MAX_MODULE_PATH_LEN) {
         ValueError("module name too long: %v", path);
         return -1;
     }
@@ -138,7 +138,7 @@ int py_import(const char* path_cstr) {
         c11_sv ppath = c11_sv__slice2(path, 0, last_dot_index);
         py_GlobalRef ext_mod = py_getmodule(ppath.data);
         if(!ext_mod) {
-            char buf[PK_MAX_MODULE_PATH_LEN + 1];
+            char buf[TINYPY_MAX_MODULE_PATH_LEN + 1];
             memcpy(buf, ppath.data, ppath.size);
             buf[ppath.size] = '\0';
             int res = py_import(buf);
@@ -164,7 +164,7 @@ int py_import(const char* path_cstr) {
     }
 
     // try import
-    c11_string* slashed_path = c11_sv__replace(path, '.', PK_PLATFORM_SEP);
+    c11_string* slashed_path = c11_sv__replace(path, '.', TINYPY_PLATFORM_SEP);
     c11_string* filename = c11_string__new3("%s.py", slashed_path->data);
 
     bool need_free = true;
@@ -190,7 +190,7 @@ int py_import(const char* path_cstr) {
     }
 
     c11_string__delete(filename);
-    filename = c11_string__new3("%s%c__init__.py", slashed_path->data, PK_PLATFORM_SEP);
+    filename = c11_string__new3("%s%c__init__.py", slashed_path->data, TINYPY_PLATFORM_SEP);
     data = vm->callbacks.importfile(filename->data, &data_size);
     if(data != NULL) {
         is_init = true;
@@ -198,7 +198,7 @@ int py_import(const char* path_cstr) {
     }
 
     c11_string__delete(filename);
-    filename = c11_string__new3("%s%c__init__.pyc", slashed_path->data, PK_PLATFORM_SEP);
+    filename = c11_string__new3("%s%c__init__.pyc", slashed_path->data, TINYPY_PLATFORM_SEP);
     data = vm->callbacks.importfile(filename->data, &data_size);
     if(data != NULL) {
         is_pyc = true;
@@ -215,7 +215,7 @@ __SUCCESS:
     do {
     } while(0);
     
-    py_GlobalRef mod = pk_newmodule(path_cstr, is_init);
+    py_GlobalRef mod = tinypy_newmodule(path_cstr, is_init);
 
     bool ok;
     if(is_pyc) {
@@ -232,19 +232,19 @@ __SUCCESS:
 }
 
 bool py_importlib_reload(py_Ref module) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     py_ModuleInfo* mi = py_touserdata(module);
     // We should ensure that the module is its original py_GlobalRef
     module = mi->self;
     c11_sv path = c11_string__sv(mi->path);
-    c11_string* slashed_path = c11_sv__replace(path, '.', PK_PLATFORM_SEP);
+    c11_string* slashed_path = c11_sv__replace(path, '.', TINYPY_PLATFORM_SEP);
     c11_string* filename = c11_string__new3("%s.py", slashed_path->data);
     // Here we only consider source modules.
     // Because compiled modules have no source file (it cannot be reloaded)
     char* data = vm->callbacks.importfile(filename->data, NULL);
     if(data == NULL) {
         c11_string__delete(filename);
-        filename = c11_string__new3("%s%c__init__.py", slashed_path->data, PK_PLATFORM_SEP);
+        filename = c11_string__new3("%s%c__init__.py", slashed_path->data, TINYPY_PLATFORM_SEP);
         data = vm->callbacks.importfile(filename->data, NULL);
     }
     c11_string__delete(slashed_path);

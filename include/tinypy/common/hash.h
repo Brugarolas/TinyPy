@@ -8,10 +8,10 @@ extern "C" {
 #endif
 
 /* XXH3-64, deterministic across the scalar and SIMD implementations. */
-uint64_t pk_hash_bytes(const void* data, size_t size);
-uint64_t pk_hash_bytes_seed(const void* data, size_t size, uint64_t seed);
+uint64_t tinypy_hash_bytes(const void* data, size_t size);
+uint64_t tinypy_hash_bytes_seed(const void* data, size_t size, uint64_t seed);
 /* Hash a canonical byte representation, independent of host endianness. */
-uint64_t pk_hash_uint64(uint64_t value);
+uint64_t tinypy_hash_uint64(uint64_t value);
 
 #ifdef __cplusplus
 }

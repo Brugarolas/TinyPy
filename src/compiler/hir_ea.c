@@ -154,16 +154,16 @@ static uint8_t plan_join(const PyHirSsa* s, FrontendArena* scratch,
     return max_width;
 }
 
-#if PK_HIR_ADVANCED_EA && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
+#if TINYPY_HIR_ADVANCED_EA && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
 /* A cheap filter, separate from the cross-block merge pass. The actual
  * decision uses SSA use counts, not a bytecode pattern alone. */
 static bool linear_candidate(const PyHirCfg* cfg) {
     const CodeObject* co=cfg->source;
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
     bool has_store=false, has_unpack=false;
 #endif
     for(int32_t ip=0;ip+1<co->source_words.length;++ip) {
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
         has_unpack |= unpack_site(cfg,ip);
         if(has_store && has_unpack) return true;
 #endif
@@ -173,7 +173,7 @@ static bool linear_candidate(const PyHirCfg* cfg) {
            !h.immediate || h.immediate>PY_HIR_EA_MAX_WIDTH) continue;
         Opcode next=(Opcode)PyHirSource__header(co,ip+1).opcode;
         if(next==OP_DUP_TOP || next==OP_DUP_TOP_TWO) return true;
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
         has_store |= next==OP_STORE_FAST;
         if(has_store && has_unpack) return true;
 #endif
@@ -232,7 +232,7 @@ static bool plan_multi(const PyHirSsa* s,const PyHirBlock* b,int32_t start,
     return true;
 }
 
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
 /* Prove that the virtual binding cannot be inspected on the unchecked
  * path. A checked path materializes it normally and performs real unpacking
  * (including user-defined iteration if a debugger replaced the local).
@@ -970,7 +970,7 @@ static uint8_t plan_linear(const PyHirSsa* s,FrontendArena* scratch,
     }
     uint8_t max_width=0;
     unsigned attempts=0;
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
     uint8_t* marks=NULL;
     uint32_t *preds=NULL,*incoming=NULL;
     unsigned partial_attempts=0;
@@ -984,7 +984,7 @@ static uint8_t plan_linear(const PyHirSsa* s,FrontendArena* scratch,
                !free_site(plan,occupied,ip)) continue;
             ++attempts;
             bool changed=plan_multi(s,b,ip,uses,plan,occupied);
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_LOCAL_EA
             if(!changed) changed=plan_local(s,b,ip,uses,plan,occupied);
             if(!changed && ip+1<b->end && s->ops[ip+1].opcode==OP_STORE_FAST && partial_attempts<8) {
                 ++partial_attempts;
@@ -1008,8 +1008,8 @@ static uint8_t plan_linear(const PyHirSsa* s,FrontendArena* scratch,
 
 bool PyHirEa__candidate(const PyHirCfg* cfg) {
     if(join_candidate(cfg)) return true;
-#if PK_HIR_ADVANCED_EA && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_ADVANCED_EA && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
+#if TINYPY_HIR_LOCAL_EA
     /* Scalar banks: a `BUILD_TUPLE/BUILD_LIST; STORE_FAST` in a function
      * with a versioned range loop. */
     if(cfg->range_guards) {
@@ -1035,8 +1035,8 @@ uint8_t PyHirEa__plan(const PyHirSsa* s,FrontendArena* scratch,
     uint8_t* occupied=FrontendArena__calloc(scratch,(size_t)s->cfg->source->source_words.length,1);
     if(!occupied) return 0;
     uint8_t width=plan_join(s,scratch,plan,live_params,occupied);
-#if PK_HIR_ADVANCED_EA && PK_HIR_DIRECT_LOWER && !PK_ENABLE_WATCHDOG
-#if PK_HIR_LOCAL_EA
+#if TINYPY_HIR_ADVANCED_EA && TINYPY_HIR_DIRECT_LOWER && !TINYPY_ENABLE_WATCHDOG
+#if TINYPY_HIR_LOCAL_EA
     /* Before the guarded forms: where the frame is clean no guard is needed. */
     uint8_t scalar=plan_scalars(s,scratch,plan,occupied,banks);
     if(scalar>width) width=scalar;

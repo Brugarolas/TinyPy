@@ -53,15 +53,15 @@ static bool disassemble(CodeObject* co) {
         snprintf(buf, sizeof(buf), "%-8s%-3s%-3d ", line, pointer, i);
         c11_sbuf__write_cstr(&ss, buf);
 
-        c11_sbuf__write_cstr(&ss, pk_opname(op.opcode));
+        c11_sbuf__write_cstr(&ss, tinypy_opname(op.opcode));
         c11_sbuf__write_char(&ss, ' ');
-        int padding = 24 - strlen(pk_opname(op.opcode));
+        int padding = 24 - strlen(tinypy_opname(op.opcode));
         for(int j = 0; j < padding; j++)
             c11_sbuf__write_char(&ss, ' ');
 
         do {
             if(op.target >= 0) {
-                pk_sprintf(&ss, "%d (to %d)", op.target - i, op.target);
+                tinypy_sprintf(&ss, "%d (to %d)", op.target - i, op.target);
                 break;
             }
 
@@ -70,7 +70,7 @@ static bool disassemble(CodeObject* co) {
                 case OP_LOAD_CONST: {
                     py_Ref value = c11__at(py_TValue, &co->consts, op.immediate);
                     if(py_repr(value)) {
-                        pk_sprintf(&ss, " (%v)", py_tosv(py_retval()));
+                        tinypy_sprintf(&ss, " (%v)", py_tosv(py_retval()));
                     } else {
                         c11_sbuf__dtor(&ss);
                         FrontendArena__destroy(&arena);
@@ -81,7 +81,7 @@ static bool disassemble(CodeObject* co) {
                 case OP_FORMAT_STRING:
                 case OP_IMPORT_PATH: {
                     py_Ref path = c11__at(py_TValue, &co->consts, op.immediate);
-                    pk_sprintf(&ss, " (%q)", py_tosv(path));
+                    tinypy_sprintf(&ss, " (%q)", py_tosv(path));
                     break;
                 }
                 case OP_LOAD_NAME: case OP_LOAD_NAME_AS_INT:
@@ -98,24 +98,24 @@ static bool disassemble(CodeObject* co) {
                 case OP_DELETE_GLOBAL:
                 case OP_STORE_CLASS_ATTR: {
                     py_Name name = c11__getitem(py_Name, &co->names, op.immediate);
-                    pk_sprintf(&ss, " (%n)", name);
+                    tinypy_sprintf(&ss, " (%n)", name);
                     break;
                 }
                 case OP_LOAD_FAST:
                 case OP_STORE_FAST:
                 case OP_DELETE_FAST: {
                     py_Name name = c11__getitem(py_Name, &co->varnames, op.immediate);
-                    pk_sprintf(&ss, " (%n)", name);
+                    tinypy_sprintf(&ss, " (%n)", name);
                     break;
                 }
                 case OP_LOAD_FUNCTION: {
                     const FuncDecl* decl = c11__getitem(FuncDecl*, &co->func_decls, op.immediate);
-                    pk_sprintf(&ss, " (%s)", decl->code.name->data);
+                    tinypy_sprintf(&ss, " (%s)", decl->code.name->data);
                     break;
                 }
 #define CASE_BINARY_OP(label, op, rop)                                                             \
     case label: {                                                                                  \
-        pk_sprintf(&ss, " (%s)", pk_op2str(op));                                                   \
+        tinypy_sprintf(&ss, " (%s)", tinypy_op2str(op));                                                   \
         break;                                                                                     \
     }
                     CASE_BINARY_OP(OP_BINARY_ADD, __add__, __radd__)
@@ -145,8 +145,8 @@ static bool disassemble(CodeObject* co) {
     }
 
     c11_string* output = c11_sbuf__submit(&ss);
-    pk_current_vm->callbacks.print(output->data);
-    pk_current_vm->callbacks.print("\n");
+    tinypy_current_vm->callbacks.print(output->data);
+    tinypy_current_vm->callbacks.print("\n");
     c11_string__delete(output);
     FrontendArena__destroy(&arena);
     return true;
@@ -167,8 +167,8 @@ static CodeObject* dis_target(py_Ref value, FuncDecl** decl) {
 
 static void dis_publish(c11_sbuf* ss) {
     c11_string* text = c11_sbuf__submit(ss);
-    pk_current_vm->callbacks.print(text->data);
-    pk_current_vm->callbacks.print("\n");
+    tinypy_current_vm->callbacks.print(text->data);
+    tinypy_current_vm->callbacks.print("\n");
     c11_string__delete(text);
     py_newnone(py_retval());
 }
@@ -187,7 +187,7 @@ static void dis_ids(c11_sbuf* ss, const PyHirValueId* values, PyHirValueId base,
     c11_sbuf__write_char(ss, '(');
     for(unsigned i = 0; i < count; ++i) {
         if(i) c11_sbuf__write_cstr(ss, ", ");
-        pk_sprintf(ss, "v%d", (int)(values ? values[i] : base + i));
+        tinypy_sprintf(ss, "v%d", (int)(values ? values[i] : base + i));
     }
     c11_sbuf__write_char(ss, ')');
 }
@@ -211,12 +211,12 @@ static bool dis_hir(int argc, py_Ref argv) {
     }
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
-    pk_sprintf(&ss, "HIR %s: %d blocks, %d values, %d operands (structural, before optimization)\n",
+    tinypy_sprintf(&ss, "HIR %s: %d blocks, %d values, %d operands (structural, before optimization)\n",
                co->name->data, cfg.block_count, (int)ssa.value_count, (int)ssa.operand_count);
     for(int32_t b = 0; b < cfg.block_count; ++b) {
         const PyHirBlock* block = &cfg.blocks[b];
         const PyHirSsaBlock* sb = &ssa.blocks[b];
-        pk_sprintf(&ss, "B%d", b);
+        tinypy_sprintf(&ss, "B%d", b);
         dis_ids(&ss, NULL, sb->parameter_base, (unsigned)block->parameter_count);
         c11_sbuf__write_cstr(&ss, ":\n");
         for(int32_t ip = block->start; ip < block->end; ++ip) {
@@ -227,23 +227,23 @@ static bool dis_hir(int argc, py_Ref argv) {
                 FrontendArena__destroy(&arena);
                 return RuntimeError("invalid source HIR operation %d", ip);
             }
-            pk_sprintf(&ss, "  @%d line=%d ", ip, source.line);
+            tinypy_sprintf(&ss, "  @%d line=%d ", ip, source.line);
             if(op->result_count) {
                 dis_ids(&ss, NULL, op->result_base, op->result_count);
                 c11_sbuf__write_cstr(&ss, " = ");
             }
-            c11_sbuf__write_cstr(&ss, pk_opname((Opcode)op->opcode));
+            c11_sbuf__write_cstr(&ss, tinypy_opname((Opcode)op->opcode));
             dis_ids(&ss, op->operand_count ? ssa.operands + op->operand_base : NULL, 0, op->operand_count);
-            if(source.target >= 0) pk_sprintf(&ss, " target=@%d", source.target);
-            else pk_sprintf(&ss, " imm=%d", (int)source.immediate);
-            pk_sprintf(&ss, " effects=%d\n", (int)op->effects);
+            if(source.target >= 0) tinypy_sprintf(&ss, " target=@%d", source.target);
+            else tinypy_sprintf(&ss, " imm=%d", (int)source.immediate);
+            tinypy_sprintf(&ss, " effects=%d\n", (int)op->effects);
         }
         for(unsigned e = 0; e < block->successor_count; ++e) {
             const PyHirEdge* edge = &block->successors[e];
             const PyHirSsaEdge* values = &sb->edges[e];
             const char* kind = edge->kind == PY_HIR_EDGE_FALLTHROUGH ? "fallthrough" :
                                edge->kind == PY_HIR_EDGE_HANDLER_ENTRY ? "handler-entry" : "branch";
-            pk_sprintf(&ss, "  %s -> B%d", kind, edge->block);
+            tinypy_sprintf(&ss, "  %s -> B%d", kind, edge->block);
             dis_ids(&ss, values->argument_count ? ssa.operands + values->argument_base : NULL,
                     0, values->argument_count);
             c11_sbuf__write_char(&ss, '\n');
@@ -276,21 +276,21 @@ static bool dis_flow(int argc, py_Ref argv) {
     static const char* const kinds[]={"invalid","complete","normal","branch","handler-entry",
         "exception","resume","resume-throw","exit"};
     c11_sbuf ss; c11_sbuf__ctor(&ss);
-    pk_sprintf(&ss,"HIR flow %s: %d points, %d arcs (p1=entry, p%d=exit)\n",
+    tinypy_sprintf(&ss,"HIR flow %s: %d points, %d arcs (p1=entry, p%d=exit)\n",
         co->name->data,(int)d.node_count-1,(int)d.arc_count,(int)d.exit);
     for(uint32_t node=1;node<d.node_count;++node) {
         if(!d.idom[node]) continue;
-        if(node==d.exit) { pk_sprintf(&ss,"  p%d exit idom=p%d\n",(int)node,(int)d.idom[node]); continue; }
+        if(node==d.exit) { tinypy_sprintf(&ss,"  p%d exit idom=p%d\n",(int)node,(int)d.idom[node]); continue; }
         int32_t ip=(int32_t)((node-1)/2);
-        pk_sprintf(&ss,"  p%d @%d %s idom=p%d",(int)node,ip,node&1 ? "before" : "completed",(int)d.idom[node]);
+        tinypy_sprintf(&ss,"  p%d @%d %s idom=p%d",(int)node,ip,node&1 ? "before" : "completed",(int)d.idom[node]);
         if(node&1) {
             PyHirFrameEffect f=PyHirObserve__at(&s,ip);
-            pk_sprintf(&ss," observe=%d read=%d write=%d",(int)f.flags,f.read_slot,f.write_slot);
+            tinypy_sprintf(&ss," observe=%d read=%d write=%d",(int)f.flags,f.read_slot,f.write_slot);
             if(s.control) {
                 PyHirPayloadInputs inputs;
                 if(PyHirControl__payload_inputs(s.control,&s,ip,&inputs) &&
                    (inputs.exception||inputs.sent||inputs.throwing))
-                    pk_sprintf(&ss," payload=(v%d,v%d,v%d)",(int)inputs.exception,(int)inputs.sent,(int)inputs.throwing);
+                    tinypy_sprintf(&ss," payload=(v%d,v%d,v%d)",(int)inputs.exception,(int)inputs.sent,(int)inputs.throwing);
             }
         }
         if(has_live) {
@@ -298,14 +298,14 @@ static bool dis_flow(int argc, py_Ref argv) {
             bool first=true;
             for(unsigned slot=0;slot<live.slots;++slot) if(live.live[node]&(UINT64_C(1)<<slot)) {
                 if(!first) c11_sbuf__write_cstr(&ss,", ");
-                pk_sprintf(&ss,"%d",(int)slot); first=false;
+                tinypy_sprintf(&ss,"%d",(int)slot); first=false;
             }
             c11_sbuf__write_char(&ss,')');
         }
         c11_sbuf__write_char(&ss,'\n');
         for(uint32_t e=d.offsets[node];e<d.offsets[node+1];++e) {
             PyHirArc a=d.arcs[e];
-            pk_sprintf(&ss,"    %s -> p%d\n",kinds[a.kind],(int)a.target);
+            tinypy_sprintf(&ss,"    %s -> p%d\n",kinds[a.kind],(int)a.target);
         }
         if((node&1) && s.control) for(unsigned resume=0;resume<2;++resume) {
             uint32_t count=PyHirControl__edge_count(s.control,&s,ip,resume!=0);
@@ -317,7 +317,7 @@ static bool dis_flow(int argc, py_Ref argv) {
                 }
                 /* Numeric IDs are printed unsigned without relying on the
                  * runtime formatter supporting unsigned long conversions. */
-                pk_sprintf(&ss,"    %s state v%d kind=%d slot=%d target=@%d operand=v%d origin=v%d local=%d payload=v%d\n",
+                tinypy_sprintf(&ss,"    %s state v%d kind=%d slot=%d target=@%d operand=v%d origin=v%d local=%d payload=v%d\n",
                     resume ? "resume" : "exception",(int)v.id,(int)v.kind,(int)v.slot,v.target_ip,
                     (int)v.target_operand,(int)(resume ? v.saved_operand : v.canonical_origin),(int)v.target_local,(int)v.target_payload);
             }
@@ -341,14 +341,14 @@ static bool dis_reg(int argc, py_Ref argv) {
     }
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
-    pk_sprintf(&ss, "RegVM %s: nregs=%d nlocals=%d length=%d (fresh lowering)\n",
+    tinypy_sprintf(&ss, "RegVM %s: nregs=%d nlocals=%d length=%d (fresh lowering)\n",
                co->name->data, (int)code.nregs, co->nlocals, code.code.length);
     for(int32_t pc = 0; pc < code.code.length; ++pc) {
         RegBytecode word = c11__getitem(RegBytecode, &code.code, pc);
         int32_t ip = c11__getitem(int32_t, &code.source_ip, pc);
         PyHirSourceOp source;
         int line = PyHirSource__get(co, ip, &source) ? source.line : -1;
-        pk_sprintf(&ss, "  %d @%d line=%d %s A=%d B=%d C=%d sBx=%d\n", pc, ip, line,
+        tinypy_sprintf(&ss, "  %d @%d line=%d %s A=%d B=%d C=%d sBx=%d\n", pc, ip, line,
                    RegOpcode__name(RBC_OP(word)), (int)RBC_A(word), (int)RBC_B(word),
                    (int)RBC_C(word), (int)RBC_SBX(word));
     }
@@ -357,7 +357,7 @@ static bool dis_reg(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_dis() {
+void tinypy__add_module_dis() {
     py_Ref mod = py_newmodule("dis");
     py_bindfunc(mod, "dis", dis_dis);
     py_bindfunc(mod, "hir", dis_hir);

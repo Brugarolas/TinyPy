@@ -14,8 +14,8 @@
  * lowering reads a transient view and maps the register code back to the
  * original source IDs.
  */
-#ifndef PK_HIR_RANGE_VERSIONING
-#define PK_HIR_RANGE_VERSIONING (PK_ENABLE_HIR && !PK_ENABLE_JIT && !PK_ENABLE_WATCHDOG)
+#ifndef TINYPY_HIR_RANGE_VERSIONING
+#define TINYPY_HIR_RANGE_VERSIONING (TINYPY_ENABLE_HIR && !TINYPY_ENABLE_JIT && !TINYPY_ENABLE_WATCHDOG)
 #endif
 
 typedef struct PyHirVersioned {

@@ -420,17 +420,17 @@ done:
 }
 
 bool JitEa__object_valid(const JitEaVirtual* v) {
-    VM* vm = pk_current_vm;
-    py_TypeInfo* ti = pk_typeinfo(v->type);
-    if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
+    VM* vm = tinypy_current_vm;
+    py_TypeInfo* ti = tinypy_typeinfo(v->type);
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(!ti->is_python || ti->getattribute != NULL || ti->setattribute != NULL) return false;
-    if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != pk__object_new) return false;
+    if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != tinypy__object_new) return false;
     if(ti->cached_init.type != tp_function) return false;
     const Function* init = py_touserdata(&ti->cached_init);
     if(init->decl != v->init_decl || init->cfunc != NULL) return false;
     for(int i = 0; i < v->field_count; i++) {
-        py_Ref cls_var = pk_tpfindname(ti, v->fields[i].name);
-        if(pk_is_data_descriptor(cls_var)) return false;
+        py_Ref cls_var = tinypy_tpfindname(ti, v->fields[i].name);
+        if(tinypy_is_data_descriptor(cls_var)) return false;
     }
     return true;
 }
@@ -473,8 +473,8 @@ static bool candidate(EaCtx* ctx, int pc, JitEaVirtual* v) {
              * The cached decl pointer is only an identity: read the live
              * __init__ through the (immortal) class and require it to match.
              */
-            py_TypeInfo* ti = pk_typeinfo(cache->type);
-            if(ti->magics_version != pk_current_vm->type_version) pk_tpresolvemagics(ti);
+            py_TypeInfo* ti = tinypy_typeinfo(cache->type);
+            if(ti->magics_version != tinypy_current_vm->type_version) tinypy_tpresolvemagics(ti);
             if(ti->cached_init.type != tp_function) return false;
             const Function* init = py_touserdata(&ti->cached_init);
             if((uintptr_t)init->decl != cache->guard1) return false;
@@ -577,7 +577,7 @@ static bool merge_site(JitEaSite* into, const JitEaSite* use) {
 }
 
 static bool canonical_sequence_method(JitEaKind kind, py_Name name, py_CFunction expected) {
-    py_Ref method = pk_tpfindmagic(pk_typeinfo(kind == JIT_EA_LIST ? tp_list : tp_tuple), name);
+    py_Ref method = tinypy_tpfindmagic(tinypy_typeinfo(kind == JIT_EA_LIST ? tp_list : tp_tuple), name);
     return method != NULL && method->type == tp_nativefunc && method->_cfunc == expected;
 }
 
@@ -623,7 +623,7 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
     if((op == RBC_LOAD_SUBSCR || op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_SUBSCR_BRANCH) &&
        items && JitEaRegs__has(in, b) && !JitEaRegs__has(in, c) &&
        canonical_sequence_method(v->kind, __getitem__,
-                                 v->kind == JIT_EA_LIST ? pk_list__getitem__ : pk_tuple__getitem__)) {
+                                 v->kind == JIT_EA_LIST ? tinypy_list__getitem__ : tinypy_tuple__getitem__)) {
         int index;
         if(known_int(ctx, pc, c, &index)) {
             if(index < 0) index += v->component_count;
@@ -637,7 +637,7 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
     if(op == RBC_STORE_SUBSCR && v->kind == JIT_EA_LIST && JitEaRegs__has(in, b) &&
        !JitEaRegs__has(in, a) && !JitEaRegs__has(in, c)) {
         int index;
-        if(canonical_sequence_method(v->kind, __setitem__, pk_list__setitem__) &&
+        if(canonical_sequence_method(v->kind, __setitem__, tinypy_list__setitem__) &&
            known_int(ctx, pc, c, &index)) {
             if(index < 0) index += v->component_count;
             if(index >= 0 && index < v->component_count) {
@@ -650,7 +650,7 @@ static bool transfer(const EaCtx* ctx, const JitEaVirtual* v, int vindex, int pc
        JitEaRegs__has(in, a + 2) && !JitEaRegs__has(in, a) && !JitEaRegs__has(in, a + 1) &&
        calls_len(code, pc, len_cfunc) &&
        canonical_sequence_method(v->kind, __len__,
-                                 v->kind == JIT_EA_LIST ? pk_list__len__ : pk_tuple__len__)) {
+                                 v->kind == JIT_EA_LIST ? tinypy_list__len__ : tinypy_tuple__len__)) {
         sites[pc] = site_for(JIT_EA_LEN, vindex, 0, a + 2);
         regs_del(out, a);
         return true;
@@ -869,8 +869,8 @@ void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResul
     out->live = calloc((size_t)code->code.length + 1, 1);
     out->materialize = calloc((size_t)code->code.length + 1, sizeof(uint16_t));
     if(out->sites == NULL || out->live == NULL || out->materialize == NULL) return;
-    py_Ref len = pk_current_vm != NULL && pk_current_vm->builtins != NULL
-                     ? py_getdict(pk_current_vm->builtins, py_name("len"))
+    py_Ref len = tinypy_current_vm != NULL && tinypy_current_vm->builtins != NULL
+                     ? py_getdict(tinypy_current_vm->builtins, py_name("len"))
                      : NULL;
     if(len != NULL && len->type == tp_nativefunc) out->len_cfunc = len->_cfunc;
 
@@ -942,7 +942,7 @@ void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResul
         out->sites[pc] = site_for(JIT_EA_BUILD, out->virtual_count, 0, v->result_reg);
         v->save_offset = out->save_count;
         out->save_count = (uint16_t)(out->save_count + v->slot_count);
-        if(v->kind == JIT_EA_OBJECT) PK_INCREF(v->init_decl);
+        if(v->kind == JIT_EA_OBJECT) TINYPY_INCREF(v->init_decl);
         out->virtual_count++;
     }
     /*
@@ -989,7 +989,7 @@ void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResul
 void JitEa__dtor(JitEaResult* self) {
     for(int i = 0; i < self->virtual_count; i++) {
         JitEaVirtual* v = &self->virtuals[i];
-        if(v->kind == JIT_EA_OBJECT && v->init_decl != NULL) PK_DECREF(v->init_decl);
+        if(v->kind == JIT_EA_OBJECT && v->init_decl != NULL) TINYPY_DECREF(v->init_decl);
         virtual_dtor(v);
     }
     free(self->sites);

@@ -2,11 +2,11 @@
 
 #include "tinypy/compiler/hir_ssa.h"
 
-#ifndef PK_HIR_FRAME_DSE
-#define PK_HIR_FRAME_DSE 1
+#ifndef TINYPY_HIR_FRAME_DSE
+#define TINYPY_HIR_FRAME_DSE 1
 #endif
-#ifndef PK_HIR_LOCAL_PROPAGATION
-#define PK_HIR_LOCAL_PROPAGATION 1
+#ifndef TINYPY_HIR_LOCAL_PROPAGATION
+#define TINYPY_HIR_LOCAL_PROPAGATION 1
 #endif
 
 /* Compact, transient lowering plan. The source stream and its offsets remain

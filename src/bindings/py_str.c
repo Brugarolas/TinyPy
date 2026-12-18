@@ -9,7 +9,7 @@
 #include "tinypy/interpreter/bindings.h"
 #include <stdbool.h>
 
-c11_string* (pk_tostr)(py_Ref self) {
+c11_string* (tinypy_tostr)(py_Ref self) {
     assert(self->type == tp_str);
     if(!self->is_ptr) {
         return (c11_string*)(&self->extra);
@@ -38,14 +38,14 @@ static bool str__hash__(int argc, py_Ref argv) {
 
 static bool str__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     py_newint(py_retval(), c11_sv__u8_length((c11_sv){self->data, self->size}));
     return true;
 }
 
 static bool str__mod__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     // %s
     // %d %i
     // %f
@@ -155,11 +155,11 @@ static bool str__mod__(int argc, py_Ref argv) {
 
 static bool str__add__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     if(py_arg(1)->type != tp_str) {
         py_newnotimplemented(py_retval());
     } else {
-        c11_string* other = pk_tostr(&argv[1]);
+        c11_string* other = tinypy_tostr(&argv[1]);
         char* p = py_newstrn(py_retval(), self->size + other->size);
         memcpy(p, self->data, self->size);
         memcpy(p + self->size, other->data, other->size);
@@ -169,7 +169,7 @@ static bool str__add__(int argc, py_Ref argv) {
 
 static bool str__mul__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     if(py_arg(1)->type != tp_int) {
         py_newnotimplemented(py_retval());
     } else {
@@ -190,11 +190,11 @@ static bool str__rmul__(int argc, py_Ref argv) { return str__mul__(argc, argv); 
 
 static bool str__contains__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     if(py_arg(1)->type != tp_str) {
         py_newnotimplemented(py_retval());
     } else {
-        c11_string* other = pk_tostr(&argv[1]);
+        c11_string* other = tinypy_tostr(&argv[1]);
         const char* p = strstr(self->data, other->data);
         py_newbool(py_retval(), p != NULL);
     }
@@ -226,18 +226,18 @@ static bool str__iter__(int argc, py_Ref argv) {
 
 static bool str__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
         int u8_len = c11_sv__u8_length(self);
-        if(!pk__normalize_index(&index, u8_len)) return false;
+        if(!tinypy__normalize_index(&index, u8_len)) return false;
         c11_sv res = c11_sv__u8_getitem(self, index);
         py_newstrv(py_retval(), res);
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
-        bool ok = pk__parse_int_slice(_1, c11_sv__u8_length(self), &start, &stop, &step);
+        bool ok = tinypy__parse_int_slice(_1, c11_sv__u8_length(self), &start, &stop, &step);
         if(!ok) return false;
         c11_string* res = c11_sv__u8_slice(self, start, stop, step);
         py_newstrv(py_retval(), (c11_sv){res->data, res->size});
@@ -251,11 +251,11 @@ static bool str__getitem__(int argc, py_Ref argv) {
 #define DEF_STR_CMP_OP(op, __f, __cond)                                                            \
     static bool str##op(int argc, py_Ref argv) {                                                   \
         PY_CHECK_ARGC(2);                                                                          \
-        c11_string* self = pk_tostr(&argv[0]);                                                     \
+        c11_string* self = tinypy_tostr(&argv[0]);                                                     \
         if(py_arg(1)->type != tp_str) {                                                            \
             py_newnotimplemented(py_retval());                                                     \
         } else {                                                                                   \
-            c11_string* other = pk_tostr(&argv[1]);                                                \
+            c11_string* other = tinypy_tostr(&argv[1]);                                                \
             int res = __f(c11_string__sv(self), c11_string__sv(other));                            \
             py_newbool(py_retval(), __cond);                                                       \
         }                                                                                          \
@@ -273,7 +273,7 @@ DEF_STR_CMP_OP(__ge__, c11_sv__cmp, res >= 0)
 
 static bool str_lower(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     char* p = py_newstrn(py_retval(), self->size);
     for(int i = 0; i < self->size; i++) {
         char c = self->data[i];
@@ -284,7 +284,7 @@ static bool str_lower(int argc, py_Ref argv) {
 
 static bool str_upper(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     char* p = py_newstrn(py_retval(), self->size);
     for(int i = 0; i < self->size; i++) {
         char c = self->data[i];
@@ -295,25 +295,25 @@ static bool str_upper(int argc, py_Ref argv) {
 
 static bool str_startswith(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     PY_CHECK_ARG_TYPE(1, tp_str);
-    c11_string* other = pk_tostr(&argv[1]);
+    c11_string* other = tinypy_tostr(&argv[1]);
     py_newbool(py_retval(), c11_sv__startswith(c11_string__sv(self), c11_string__sv(other)));
     return true;
 }
 
 static bool str_endswith(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     PY_CHECK_ARG_TYPE(1, tp_str);
-    c11_string* other = pk_tostr(&argv[1]);
+    c11_string* other = tinypy_tostr(&argv[1]);
     py_newbool(py_retval(), c11_sv__endswith(c11_string__sv(self), c11_string__sv(other)));
     return true;
 }
 
 static bool str_join(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_sv self = c11_string__sv(pk_tostr(argv));
+    c11_sv self = c11_string__sv(tinypy_tostr(argv));
 
     if(!py_iter(py_arg(1))) return false;
     py_push(py_retval());  // iter
@@ -335,7 +335,7 @@ static bool str_join(int argc, py_Ref argv) {
             c11_sbuf__dtor(&buf);
             return false;
         }
-        c11_string* item = pk_tostr(py_retval());
+        c11_string* item = tinypy_tostr(py_retval());
         c11_sbuf__write_cstrn(&buf, item->data, item->size);
         first = false;
     }
@@ -347,11 +347,11 @@ static bool str_join(int argc, py_Ref argv) {
 
 static bool str_replace(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     PY_CHECK_ARG_TYPE(1, tp_str);
     PY_CHECK_ARG_TYPE(2, tp_str);
-    c11_string* old = pk_tostr(&argv[1]);
-    c11_string* new_ = pk_tostr(&argv[2]);
+    c11_string* old = tinypy_tostr(&argv[1]);
+    c11_string* new_ = tinypy_tostr(&argv[2]);
     c11_string* res =
         c11_sv__replace2(c11_string__sv(self), c11_string__sv(old), c11_string__sv(new_));
     py_newstrv(py_retval(), (c11_sv){res->data, res->size});
@@ -360,7 +360,7 @@ static bool str_replace(int argc, py_Ref argv) {
 }
 
 static bool str_split(int argc, py_Ref argv) {
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     c11_vector res;
     bool discard_empty = false;
     if(argc > 2) return TypeError("split() takes at most 2 arguments");
@@ -372,7 +372,7 @@ static bool str_split(int argc, py_Ref argv) {
     if(argc == 2) {
         // sep = argv[1]
         if(!py_checkstr(&argv[1])) return false;
-        c11_sv sep = c11_string__sv(pk_tostr(&argv[1]));
+        c11_sv sep = c11_string__sv(tinypy_tostr(&argv[1]));
         if(sep.size == 0) return ValueError("empty separator");
         res = c11_sv__split2(self, sep);
     }
@@ -387,7 +387,7 @@ static bool str_split(int argc, py_Ref argv) {
 }
 
 static bool str_splitlines(int argc, py_Ref argv) {
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     c11_vector res;
     bool keepends = false;
     if(argc > 2) return TypeError("splitlines() takes at most 2 arguments");
@@ -407,22 +407,22 @@ static bool str_splitlines(int argc, py_Ref argv) {
 
 static bool str_count(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_string* self = pk_tostr(&argv[0]);
+    c11_string* self = tinypy_tostr(&argv[0]);
     PY_CHECK_ARG_TYPE(1, tp_str);
-    c11_string* sub = pk_tostr(&argv[1]);
+    c11_string* sub = tinypy_tostr(&argv[1]);
     int res = c11_sv__count(c11_string__sv(self), c11_string__sv(sub));
     py_newint(py_retval(), res);
     return true;
 }
 
 static bool str__strip_impl(bool left, bool right, int argc, py_Ref argv) {
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     c11_sv chars;
     if(argc == 1) {
         chars = (c11_sv){" \t\n\r", 4};
     } else if(argc == 2) {
         if(!py_checkstr(&argv[1])) return false;
-        chars = c11_string__sv(pk_tostr(&argv[1]));
+        chars = c11_string__sv(tinypy_tostr(&argv[1]));
     } else {
         return TypeError("strip() takes at most 2 arguments");
     }
@@ -439,7 +439,7 @@ static bool str_rstrip(int argc, py_Ref argv) { return str__strip_impl(false, tr
 
 static bool str_zfill(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     PY_CHECK_ARG_TYPE(1, tp_int);
     int width = py_toint(py_arg(1));
     int delta = width - c11_sv__u8_length(self);
@@ -470,11 +470,11 @@ static bool str__widthjust_impl(bool left, int argc, py_Ref argv) {
         pad = (c11_sv){" ", 1};
     } else {
         if(!py_checkstr(&argv[2])) return false;
-        pad = c11_string__sv(pk_tostr(&argv[2]));
+        pad = c11_string__sv(tinypy_tostr(&argv[2]));
         if(c11_sv__u8_length(pad) != 1)
             return TypeError("The fill character must be exactly one character long");
     }
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     PY_CHECK_ARG_TYPE(1, tp_int);
     int width = py_toint(py_arg(1));
     int delta = width - c11_sv__u8_length(self);
@@ -505,7 +505,7 @@ static bool str_rjust(int argc, py_Ref argv) { return str__widthjust_impl(false,
 
 static bool str_find(int argc, py_Ref argv) {
     if(argc > 3) return TypeError("find() takes at most 3 arguments");
-    c11_sv self = c11_string__sv(pk_tostr(&argv[0]));
+    c11_sv self = c11_string__sv(tinypy_tostr(&argv[0]));
     int u8_len = c11_sv__u8_length(self);
     int start = 0;
     if(argc == 3) {
@@ -515,7 +515,7 @@ static bool str_find(int argc, py_Ref argv) {
         if(start < 0) start = 0;
     }
     PY_CHECK_ARG_TYPE(1, tp_str);
-    c11_sv sub = c11_string__sv(pk_tostr(&argv[1]));
+    c11_sv sub = c11_string__sv(tinypy_tostr(&argv[1]));
     if(start > u8_len) {
         py_newint(py_retval(), -1);
         return true;
@@ -614,7 +614,7 @@ static bool str_format(int argc, py_Ref argv) {
                     return IndexError("replacement index %i out of range for positional args tuple",
                                       arg_index);
                 }
-                bool ok = pk_format_object(pk_current_vm, &args[arg_index], spec);
+                bool ok = tinypy_format_object(tinypy_current_vm, &args[arg_index], spec);
                 if(!ok) {
                     c11_sbuf__dtor(&buf);
                     return false;
@@ -643,8 +643,8 @@ static bool str_format(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_str__register() {
-    py_Type type = pk_newtype("str", tp_object, NULL, NULL, false, true);
+py_Type tinypy_str__register() {
+    py_Type type = tinypy_newtype("str", tp_object, NULL, NULL, false, true);
     // no need to dtor because the memory is controlled by the object
 
     py_bindmagic(tp_str, __new__, str__new__);
@@ -689,7 +689,7 @@ py_Type pk_str__register() {
     return type;
 }
 
-PK_DEFINE_NEXT_WRAPPER(str_iterator)
+TINYPY_DEFINE_NEXT_WRAPPER(str_iterator)
 
 int str_iterator__iternext(py_Ref self) {
     int* ud = py_touserdata(self);
@@ -706,10 +706,10 @@ int str_iterator__iternext(py_Ref self) {
     return 1;
 }
 
-py_Type pk_str_iterator__register() {
-    py_Type type = pk_newtype("str_iterator", tp_object, NULL, NULL, false, true);
+py_Type tinypy_str_iterator__register() {
+    py_Type type = tinypy_newtype("str_iterator", tp_object, NULL, NULL, false, true);
 
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, str_iterator__next__);
     return type;
 }
@@ -721,7 +721,7 @@ static bool bytes__new__(int argc, py_Ref argv) {
     }
     if(argc > 2) return TypeError("bytes() takes at most 1 argument");
     py_TValue* p;
-    int length = pk_arrayview(&argv[1], &p);
+    int length = tinypy_arrayview(&argv[1], &p);
     if(length == -1) return TypeError("bytes() argument must be a list or tuple");
     unsigned char* data = py_newbytes(py_retval(), length);
     for(int i = 0; i < length; i++) {
@@ -751,12 +751,12 @@ static bool bytes__getitem__(int argc, py_Ref argv) {
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(_1);
-        if(!pk__normalize_index(&index, size)) return false;
+        if(!tinypy__normalize_index(&index, size)) return false;
         py_newint(py_retval(), data[index]);
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
-        bool ok = pk__parse_int_slice(_1, size, &start, &stop, &step);
+        bool ok = tinypy__parse_int_slice(_1, size, &start, &stop, &step);
         if(!ok) return false;
         c11_vector res;
         c11_vector__ctor(&res, sizeof(unsigned char));
@@ -799,7 +799,7 @@ static bool bytes__ne__(int argc, py_Ref argv) {
 static bool bytes__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_bytes* self = py_touserdata(&argv[0]);
-    uint64_t res = pk_hash_bytes(self->data, (size_t)self->size);
+    uint64_t res = tinypy_hash_bytes(self->data, (size_t)self->size);
     py_newint(py_retval(), res);
     return true;
 }
@@ -860,19 +860,19 @@ bool bytes_iterator__next__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_bytes_iterator__register() {
+py_Type tinypy_bytes_iterator__register() {
     py_Type type =
-        pk_newtype("bytes_iterator", tp_object, NULL, NULL, false, true);
+        tinypy_newtype("bytes_iterator", tp_object, NULL, NULL, false, true);
 
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, bytes_iterator__next__);
 
     return type;
 }
 
 
-py_Type pk_bytes__register() {
-    py_Type type = pk_newtype("bytes", tp_object, NULL, NULL, false, true);
+py_Type tinypy_bytes__register() {
+    py_Type type = tinypy_newtype("bytes", tp_object, NULL, NULL, false, true);
     // no need to dtor because the memory is controlled by the object
 
     py_bindmagic(tp_bytes, __new__, bytes__new__);

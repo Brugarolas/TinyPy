@@ -6,43 +6,43 @@
 
 /* Regional optimization is optional and bounded. Unsupported regions are
  * left unoptimized. Structural SSA has its own independent limits. */
-#ifndef PK_ENABLE_HIR
-#define PK_ENABLE_HIR 1
+#ifndef TINYPY_ENABLE_HIR
+#define TINYPY_ENABLE_HIR 1
 #endif
 
 /* Disable independently when diagnosing register-layout regressions. */
-#ifndef PK_HIR_COMPACT_FRAMES
-#define PK_HIR_COMPACT_FRAMES 1
+#ifndef TINYPY_HIR_COMPACT_FRAMES
+#define TINYPY_HIR_COMPACT_FRAMES 1
 #endif
 
 /* Enable the direct SSA emitter independently. */
-#ifndef PK_HIR_DIRECT_LOWER
-#define PK_HIR_DIRECT_LOWER 1
+#ifndef TINYPY_HIR_DIRECT_LOWER
+#define TINYPY_HIR_DIRECT_LOWER 1
 #endif
-#ifndef PK_HIR_DIRECT_MAX_OPS
-#define PK_HIR_DIRECT_MAX_OPS 1048576
+#ifndef TINYPY_HIR_DIRECT_MAX_OPS
+#define TINYPY_HIR_DIRECT_MAX_OPS 1048576
 #endif
 /* The normal optimized build uses SSA only. Keep an explicit diagnostic
  * escape hatch while the source-format and register-encoding limits remain. */
-#ifndef PK_HIR_REQUIRE_DIRECT
-#if PK_ENABLE_HIR && PK_HIR_DIRECT_LOWER && (!defined(PK_HIR_GLOBAL_SSA) || PK_HIR_GLOBAL_SSA) && (!defined(PK_HIR_OPTIMIZE) || PK_HIR_OPTIMIZE)
-#define PK_HIR_REQUIRE_DIRECT 1
+#ifndef TINYPY_HIR_REQUIRE_DIRECT
+#if TINYPY_ENABLE_HIR && TINYPY_HIR_DIRECT_LOWER && (!defined(TINYPY_HIR_GLOBAL_SSA) || TINYPY_HIR_GLOBAL_SSA) && (!defined(TINYPY_HIR_OPTIMIZE) || TINYPY_HIR_OPTIMIZE)
+#define TINYPY_HIR_REQUIRE_DIRECT 1
 #else
-#define PK_HIR_REQUIRE_DIRECT 0
+#define TINYPY_HIR_REQUIRE_DIRECT 0
 #endif
 #endif
 /* Structural limits are distinct from optimization budgets. IDs and operand
  * vector lengths must also fit the packed alias index and c11_vector. */
-#if PK_HIR_DIRECT_MAX_OPS < 1 || PK_HIR_DIRECT_MAX_OPS > 1048576
-#error "PK_HIR_DIRECT_MAX_OPS must be in [1, 1048576]"
+#if TINYPY_HIR_DIRECT_MAX_OPS < 1 || TINYPY_HIR_DIRECT_MAX_OPS > 1048576
+#error "TINYPY_HIR_DIRECT_MAX_OPS must be in [1, 1048576]"
 #endif
-#define PY_HIR_STRUCT_MAX_VALUES ((uint32_t)PK_HIR_DIRECT_MAX_OPS * 4u)
-#define PY_HIR_STRUCT_MAX_OPERANDS ((uint32_t)PK_HIR_DIRECT_MAX_OPS * 16u)
-#if PK_HIR_REQUIRE_DIRECT && (!PK_ENABLE_HIR || !PK_HIR_DIRECT_LOWER)
-#error "PK_HIR_REQUIRE_DIRECT requires the direct HIR emitter"
+#define PY_HIR_STRUCT_MAX_VALUES ((uint32_t)TINYPY_HIR_DIRECT_MAX_OPS * 4u)
+#define PY_HIR_STRUCT_MAX_OPERANDS ((uint32_t)TINYPY_HIR_DIRECT_MAX_OPS * 16u)
+#if TINYPY_HIR_REQUIRE_DIRECT && (!TINYPY_ENABLE_HIR || !TINYPY_HIR_DIRECT_LOWER)
+#error "TINYPY_HIR_REQUIRE_DIRECT requires the direct HIR emitter"
 #endif
-#ifndef PK_HIR_DIRECT_DIAGNOSTICS
-#define PK_HIR_DIRECT_DIAGNOSTICS 0
+#ifndef TINYPY_HIR_DIRECT_DIAGNOSTICS
+#define TINYPY_HIR_DIRECT_DIAGNOSTICS 0
 #endif
 
 #define PY_HIR_MAX_INSTRUCTIONS 32u

@@ -5,7 +5,7 @@
 #include "tinypy/interpreter/vm.h"
 
 py_ObjectRef py_newslice(py_OutRef out) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     PyObject* obj = ManagedHeap__gcnew(&vm->heap, tp_slice, 3, 0);
     out->type = tp_slice;
     out->is_ptr = true;
@@ -99,8 +99,8 @@ static bool slice__ne__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_slice__register() {
-    py_Type type = pk_newtype("slice", tp_object, NULL, NULL, false, true);
+py_Type tinypy_slice__register() {
+    py_Type type = tinypy_newtype("slice", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, slice__new__);
     py_bindmagic(type, __repr__, slice__repr__);

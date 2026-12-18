@@ -51,7 +51,7 @@ static inline PyHirFrameEffect PyHirObserve__at(const PyHirSsa* s, int32_t ip) {
     if(op==OP_LOAD_SELF_ATTR || op==OP_STORE_SELF_ATTR) f.read_slot=0;
     if((effects&(PY_HIR_EFFECT_READ_FRAME|PY_HIR_EFFECT_WRITE_FRAME)) &&
        op!=OP_LOAD_FAST && op!=OP_STORE_FAST && op!=OP_DELETE_FAST) f.flags|=PY_HIR_OBSERVE_FRAME;
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     f.flags|=PY_HIR_OBSERVE_WATCHDOG;
 #endif
     f.may_clobber_after=PyHirObserve__after_clobber(op);

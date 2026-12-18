@@ -27,7 +27,7 @@ bool jit_profile_function_entry(JitCodeProfile* profile) {
     if(profile->function_state != JIT_HOT_COLD) return false;
     uint16_t before = profile->function_counter;
     profile->function_counter = saturating_inc_u16(profile->function_counter);
-    if(before < PK_JIT_FUNCTION_THRESHOLD && profile->function_counter >= PK_JIT_FUNCTION_THRESHOLD) {
+    if(before < TINYPY_JIT_FUNCTION_THRESHOLD && profile->function_counter >= TINYPY_JIT_FUNCTION_THRESHOLD) {
         profile->function_state = JIT_HOT_COMPILING;
         return true;
     }
@@ -57,7 +57,7 @@ bool jit_profile_loop_backedge(JitCodeProfile* profile, int32_t header_ip) {
     if(loop->state != JIT_HOT_COLD) return false;
     uint16_t before = loop->counter;
     loop->counter = saturating_inc_u16(loop->counter);
-    if(before < PK_JIT_LOOP_THRESHOLD && loop->counter >= PK_JIT_LOOP_THRESHOLD) {
+    if(before < TINYPY_JIT_LOOP_THRESHOLD && loop->counter >= TINYPY_JIT_LOOP_THRESHOLD) {
         loop->state = JIT_HOT_COMPILING;
         return true;
     }

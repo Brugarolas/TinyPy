@@ -37,11 +37,11 @@
  * watchdog: the interpreter then checks every instruction and stays out of
  * native code.
  */
-static PK_INLINE bool reg_slow_checks(const VM* self) {
-#if PK_ENABLE_WATCHDOG
+static TINYPY_INLINE bool reg_slow_checks(const VM* self) {
+#if TINYPY_ENABLE_WATCHDOG
     if(self->watchdog_info.max_reset_time > 0) return true;
 #endif
-    return self->trace_info.func != NULL || pk_regvm_opstats;
+    return self->trace_info.func != NULL || tinypy_regvm_opstats;
 }
 
 /*
@@ -50,21 +50,21 @@ static PK_INLINE bool reg_slow_checks(const VM* self) {
  * dispatches, then report at VM shutdown. Counting runs in the interpreter's
  * slow mode, so it costs nothing when disabled and keeps native code out.
  */
-bool pk_regvm_opstats = false;
+bool tinypy_regvm_opstats = false;
 static uint64_t reg_opstats_ops[RBC__COUNT];
 static uint64_t* reg_opstats_pairs; /* [prev * RBC__COUNT + op] */
 static int reg_opstats_prev = -1;
 
 void RegVM__opstats_init(void) {
     const char* value = getenv("TINYPY_REGVM_OPSTATS");
-    pk_regvm_opstats = value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
-    if(pk_regvm_opstats && reg_opstats_pairs == NULL) {
+    tinypy_regvm_opstats = value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
+    if(tinypy_regvm_opstats && reg_opstats_pairs == NULL) {
         reg_opstats_pairs = calloc((size_t)RBC__COUNT * RBC__COUNT, sizeof(uint64_t));
-        if(reg_opstats_pairs == NULL) pk_regvm_opstats = false;
+        if(reg_opstats_pairs == NULL) tinypy_regvm_opstats = false;
     }
 }
 
-static PK_REGVM_COLD void reg_opstats_count(RegOpcode op) {
+static TINYPY_REGVM_COLD void reg_opstats_count(RegOpcode op) {
     reg_opstats_ops[op]++;
     if(reg_opstats_prev >= 0) reg_opstats_pairs[(size_t)reg_opstats_prev * RBC__COUNT + op]++;
     reg_opstats_prev = (int)op;
@@ -81,7 +81,7 @@ static int reg_opstats_cmp(const void* a, const void* b) {
 }
 
 void RegVM__opstats_report(void) {
-    if(!pk_regvm_opstats) return;
+    if(!tinypy_regvm_opstats) return;
     uint64_t total = 0;
     RegOpstatsEntry ops[RBC__COUNT];
     for(int i = 0; i < RBC__COUNT; i++) {
@@ -117,40 +117,40 @@ void RegVM__opstats_report(void) {
     }
 }
 
-static PK_INLINE bool reg_isnum(const py_TValue* v) {
+static TINYPY_INLINE bool reg_isnum(const py_TValue* v) {
     return v->type == tp_int || v->type == tp_float;
 }
 
-static PK_INLINE py_f64 reg_tof64(const py_TValue* v) {
+static TINYPY_INLINE py_f64 reg_tof64(const py_TValue* v) {
     return v->type == tp_int ? (py_f64)v->_i64 : v->_f64;
 }
 
-static PK_INLINE uintptr_t reg_shape_identity(py_Ref value) {
+static TINYPY_INLINE uintptr_t reg_shape_identity(py_Ref value) {
     if(value == NULL || !value->is_ptr || value->_obj == NULL ||
-       value->_obj->slots != PK_OBJ_SHAPED_SLOTS)
+       value->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
         return (uintptr_t)0;
     ShapeStorage* storage = ShapeObject__storage(value->_obj);
     return storage == NULL ? (uintptr_t)0 : (uintptr_t)ShapeStorage__shape(storage);
 }
 
-static PK_INLINE uintptr_t reg_call_identity(py_Ref callable) {
+static TINYPY_INLINE uintptr_t reg_call_identity(py_Ref callable) {
     if(callable->type == tp_nativefunc) return (uintptr_t)callable->_cfunc;
     if(callable->type == tp_function) return (uintptr_t)callable->_obj;
     return (uintptr_t)(uint16_t)callable->type;
 }
 
 
-static PK_INLINE RegRuntimeSite* reg_runtime_site(RegCode* code, int32_t pc) {
+static TINYPY_INLINE RegRuntimeSite* reg_runtime_site(RegCode* code, int32_t pc) {
     assert(pc >= 0 && pc < code->runtime_sites.length);
     return c11__at(RegRuntimeSite, &code->runtime_sites, pc);
 }
 
-static PK_INLINE void reg_rewrite_opcode(RegCode* code, int32_t pc, RegOpcode op) {
+static TINYPY_INLINE void reg_rewrite_opcode(RegCode* code, int32_t pc, RegOpcode op) {
     RegBytecode* word = c11__at(RegBytecode, &code->code, pc);
     *word = (*word & ~UINT32_C(0xFF)) | (uint32_t)op;
 }
 
-static PK_INLINE uint32_t reg_pack_types(py_Type lhs, py_Type rhs) {
+static TINYPY_INLINE uint32_t reg_pack_types(py_Type lhs, py_Type rhs) {
     return (uint32_t)(uint16_t)lhs | ((uint32_t)(uint16_t)rhs << 16);
 }
 
@@ -470,28 +470,28 @@ enum {
 };
 
 static bool reg_method_is(py_Type type, py_Name name, py_CFunction fn) {
-    py_ItemRef method = pk_tpfindmagic(pk_typeinfo(type), name);
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(type), name);
     return method != NULL && method->type == tp_nativefunc && method->_cfunc == fn;
 }
 
-static PK_REGVM_COLD uint32_t reg_refresh_builtins(VM* self) {
+static TINYPY_REGVM_COLD uint32_t reg_refresh_builtins(VM* self) {
     uint32_t flags = 0;
-    if(reg_method_is(tp_list, __getitem__, pk_list__getitem__)) flags |= REG_BUILTIN_LIST_GET;
-    if(reg_method_is(tp_list, __setitem__, pk_list__setitem__)) flags |= REG_BUILTIN_LIST_SET;
-    if(reg_method_is(tp_tuple, __getitem__, pk_tuple__getitem__)) flags |= REG_BUILTIN_TUPLE_GET;
-    if(reg_method_is(tp_dict, __getitem__, pk_dict__getitem__)) flags |= REG_BUILTIN_DICT_GET;
-    if(reg_method_is(tp_dict, __setitem__, pk_dict__setitem__)) flags |= REG_BUILTIN_DICT_SET;
-    if(reg_method_is(tp_dict, __delitem__, pk_dict__delitem__)) flags |= REG_BUILTIN_DICT_DEL;
-    if(reg_method_is(tp_dict, __contains__, pk_dict__contains__)) flags |= REG_BUILTIN_DICT_CONTAINS;
-    if(pk_number_divmod_native(false)) flags |= REG_BUILTIN_FLOAT_FLOORDIV;
-    if(pk_number_divmod_native(true)) flags |= REG_BUILTIN_FLOAT_MOD;
+    if(reg_method_is(tp_list, __getitem__, tinypy_list__getitem__)) flags |= REG_BUILTIN_LIST_GET;
+    if(reg_method_is(tp_list, __setitem__, tinypy_list__setitem__)) flags |= REG_BUILTIN_LIST_SET;
+    if(reg_method_is(tp_tuple, __getitem__, tinypy_tuple__getitem__)) flags |= REG_BUILTIN_TUPLE_GET;
+    if(reg_method_is(tp_dict, __getitem__, tinypy_dict__getitem__)) flags |= REG_BUILTIN_DICT_GET;
+    if(reg_method_is(tp_dict, __setitem__, tinypy_dict__setitem__)) flags |= REG_BUILTIN_DICT_SET;
+    if(reg_method_is(tp_dict, __delitem__, tinypy_dict__delitem__)) flags |= REG_BUILTIN_DICT_DEL;
+    if(reg_method_is(tp_dict, __contains__, tinypy_dict__contains__)) flags |= REG_BUILTIN_DICT_CONTAINS;
+    if(tinypy_number_divmod_native(false)) flags |= REG_BUILTIN_FLOAT_FLOORDIV;
+    if(tinypy_number_divmod_native(true)) flags |= REG_BUILTIN_FLOAT_MOD;
     self->reg_builtin_flags = flags;
     self->reg_builtin_version = self->type_version;
     return flags;
 }
 
-static PK_INLINE uint32_t reg_builtins(VM* self) {
-    return PK_REGVM_LIKELY(self->reg_builtin_version == self->type_version) ? self->reg_builtin_flags
+static TINYPY_INLINE uint32_t reg_builtins(VM* self) {
+    return TINYPY_REGVM_LIKELY(self->reg_builtin_version == self->type_version) ? self->reg_builtin_flags
                                                                            : reg_refresh_builtins(self);
 }
 
@@ -508,9 +508,9 @@ void RegVM__refresh_versioned(VM* self, py_Type type_namespace) {
     if(!self->reg_versioned_ready) return;
     if(type_namespace && type_namespace != tp_list && type_namespace != tp_tuple && type_namespace != tp_object) return;
     const bool was = self->reg_versioned;
-    self->reg_versioned = reg_method_is(tp_list, __getitem__, pk_list__getitem__) &&
-                          reg_method_is(tp_list, __setitem__, pk_list__setitem__) &&
-                          reg_method_is(tp_tuple, __getitem__, pk_tuple__getitem__) &&
+    self->reg_versioned = reg_method_is(tp_list, __getitem__, tinypy_list__getitem__) &&
+                          reg_method_is(tp_list, __setitem__, tinypy_list__setitem__) &&
+                          reg_method_is(tp_tuple, __getitem__, tinypy_tuple__getitem__) &&
                           py_isnone(&self->heap.debug_callback);
     /* Running fast copies relied on it: they leave at their next resume guard. */
     if(was && !self->reg_versioned) RegVM__force_all_frames(self);
@@ -584,7 +584,7 @@ void RegVM__force_all_frames(VM* self) {
 }
 
 /* Inline `object[key]` for exact builtins; false (no effects) when the generic path is needed. */
-static PK_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, py_Ref out) {
+static TINYPY_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, py_Ref out) {
     const py_Type type = object->type;
     if(type == tp_list) {
         if(key->type != tp_int || !(reg_builtins(self) & REG_BUILTIN_LIST_GET)) return false;
@@ -608,7 +608,7 @@ static PK_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, py_R
         if(!(reg_builtins(self) & REG_BUILTIN_DICT_GET)) return false;
         DictEntry* entry;
         /* A miss keeps __missing__ and KeyError on the generic path. */
-        if(!pk_dict_lookup_primitive(object, key, &entry) || entry == NULL) return false;
+        if(!tinypy_dict_lookup_primitive(object, key, &entry) || entry == NULL) return false;
         *out = entry->val;
         return true;
     }
@@ -621,12 +621,12 @@ static PK_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, py_R
  * lookup that can neither call Python nor raise); anything else, including a
  * probe that meets a user-defined key, takes the generic path.
  */
-static PK_REGVM_NOINLINE bool reg_exec_contains(VM* self, py_Ref out, py_Ref container, py_Ref needle,
+static TINYPY_REGVM_NOINLINE bool reg_exec_contains(VM* self, py_Ref out, py_Ref container, py_Ref needle,
                                                 bool invert) {
     if(container->type == tp_dict && (needle->type == tp_int || needle->type == tp_str) &&
        (reg_builtins(self) & REG_BUILTIN_DICT_CONTAINS)) {
         DictEntry* entry;
-        if(pk_dict_lookup_primitive(container, needle, &entry)) {
+        if(tinypy_dict_lookup_primitive(container, needle, &entry)) {
             py_newbool(out, (entry != NULL) != invert);
             return true;
         }
@@ -640,7 +640,7 @@ static PK_REGVM_NOINLINE bool reg_exec_contains(VM* self, py_Ref out, py_Ref con
  * False (no effects) when the generic path is needed: int/int, zero divisor
  * (ZeroDivisionError) or a patched numeric dunder.
  */
-static PK_REGVM_NOINLINE bool reg_float_divmod(VM* self, py_Ref out, py_Ref lhs, py_Ref rhs, bool modulo) {
+static TINYPY_REGVM_NOINLINE bool reg_float_divmod(VM* self, py_Ref out, py_Ref lhs, py_Ref rhs, bool modulo) {
     if(!reg_isnum(lhs) || !reg_isnum(rhs)) return false;
     if(lhs->type != tp_float && rhs->type != tp_float) return false;
     const py_f64 divisor = reg_tof64(rhs);
@@ -653,7 +653,7 @@ static PK_REGVM_NOINLINE bool reg_float_divmod(VM* self, py_Ref out, py_Ref lhs,
 }
 
 /* STORE_SUBSCR: object[key] = value, inline for exact lists and dicts. */
-static PK_INLINE bool reg_exec_store_subscr(VM* self, py_Ref object, py_Ref key, py_Ref value) {
+static TINYPY_INLINE bool reg_exec_store_subscr(VM* self, py_Ref object, py_Ref key, py_Ref value) {
     const py_Type type = object->type;
     if(type == tp_list && key->type == tp_int && (reg_builtins(self) & REG_BUILTIN_LIST_SET)) {
         List* list = py_touserdata(object);
@@ -671,7 +671,7 @@ static PK_INLINE bool reg_exec_store_subscr(VM* self, py_Ref object, py_Ref key,
 }
 
 /* DELETE_SUBSCR: del object[key], inline for exact dicts. */
-static PK_INLINE bool reg_exec_delete_subscr(VM* self, py_Ref object, py_Ref key) {
+static TINYPY_INLINE bool reg_exec_delete_subscr(VM* self, py_Ref object, py_Ref key) {
     if(object->type == tp_dict && (reg_builtins(self) & REG_BUILTIN_DICT_DEL)) {
         /* exactly dict.__delitem__ */
         int res = py_dict_delitem(object, key);
@@ -688,7 +688,7 @@ static PK_INLINE bool reg_exec_delete_subscr(VM* self, py_Ref object, py_Ref key
  * right after its object header, so its address identifies the module without
  * re-validating the object; the guard was taken from a live module namespace.
  */
-static PK_INLINE NameDict* reg_cached_globals(const py_Frame* frame, const RegInlineCache* cache) {
+static TINYPY_INLINE NameDict* reg_cached_globals(const py_Frame* frame, const RegInlineCache* cache) {
     const py_TValue* g = frame->globals;
     if(g->type != tp_module) return NULL;
     NameDict* globals = (NameDict*)g->_obj->flex;
@@ -696,7 +696,7 @@ static PK_INLINE NameDict* reg_cached_globals(const py_Frame* frame, const RegIn
     return globals;
 }
 
-static PK_INLINE bool reg_global_cache_apply(VM* self,
+static TINYPY_INLINE bool reg_global_cache_apply(VM* self,
                                    py_Frame* frame,
                                    py_Name name,
                                    const RegInlineCache* cache,
@@ -732,14 +732,14 @@ static bool reg_attr_cache_fill(VM* self,
                                 py_Name name,
                                 RegInlineCache* cache) {
     if(object->type == tp_type || object->type == tp_super) return false;
-    py_TypeInfo* ti = pk_typeinfo(object->type);
+    py_TypeInfo* ti = tinypy_typeinfo(object->type);
     if(ti->getattribute != NULL) return false;
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     uint8_t variant = REG_ATTR_CACHE_NONE;
     ShapeStorage* shaped = NULL;
     int shaped_slot = -1;
-    py_TypeInfo* dt = cls_var != NULL ? pk_descrtype(cls_var) : NULL;
+    py_TypeInfo* dt = cls_var != NULL ? tinypy_descrtype(cls_var) : NULL;
 
     /* Data descriptors still win over instance storage. */
     if(cls_var != NULL && cls_var->type == tp_property) {
@@ -748,7 +748,7 @@ static bool reg_attr_cache_fill(VM* self,
               (dt->descr_set != NULL || dt->descr_delete != NULL)) {
         variant = REG_ATTR_CACHE_DATA_DESCRIPTOR;
     } else {
-        if(object->is_ptr && object->_obj->slots == PK_OBJ_SHAPED_SLOTS) {
+        if(object->is_ptr && object->_obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
             shaped = ShapeObject__storage(object->_obj);
             if(shaped != NULL) shaped_slot = Shape__lookup(ShapeStorage__shape(shaped), name);
             if(shaped_slot >= 0 && !py_isnil(ShapeStorage__slot(shaped, (uint16_t)shaped_slot))) {
@@ -791,7 +791,7 @@ static bool reg_attr_cache_fill(VM* self,
 }
 
 /* 1 = hit, 0 = guarded fallback, -1 = exception. */
-static PK_INLINE int reg_attr_cache_apply(VM* self,
+static TINYPY_INLINE int reg_attr_cache_apply(VM* self,
                                 py_Ref object,
                                 py_Name name,
                                 const RegInlineCache* cache,
@@ -811,7 +811,7 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
         return 1;
     }
     if(cache->variant == REG_ATTR_CACHE_SHAPE_SLOT) {
-        if(!object->is_ptr || object->_obj->slots != PK_OBJ_SHAPED_SLOTS) return 0;
+        if(!object->is_ptr || object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return 0;
         ShapeStorage* shaped = ShapeObject__storage(object->_obj);
         if(shaped == NULL || (uintptr_t)ShapeStorage__shape(shaped) != cache->guard0) return 0;
         py_Ref value = ShapeStorage__slot(shaped, (uint16_t)cache->index0);
@@ -821,12 +821,12 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
     }
 
     if(cache->variant == REG_ATTR_CACHE_DATA_DESCRIPTOR) {
-        if(!pk_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
+        if(!tinypy_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
         *out = self->last_retval;
         return 1;
     }
 
-    if(object->is_ptr && (object->_obj->slots == -1 || object->_obj->slots == PK_OBJ_SHAPED_SLOTS)) {
+    if(object->is_ptr && (object->_obj->slots == -1 || object->_obj->slots == TINYPY_OBJ_SHAPED_SLOTS)) {
         py_Ref value = py_getdict(object, name);
         if(value != NULL) {
             *out = *value;
@@ -836,7 +836,7 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
 
     switch(cache->variant) {
         case REG_ATTR_CACHE_DESCRIPTOR:
-            if(!pk_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
+            if(!tinypy_descriptor_get((py_Ref)cache->guard1, cache->slot, object, false, name)) return -1;
             *out = self->last_retval;
             return 1;
         case REG_ATTR_CACHE_FUNCTION:
@@ -847,7 +847,7 @@ static PK_INLINE int reg_attr_cache_apply(VM* self,
             *out = *py_getslot(cache->slot, 0);
             return 1;
         case REG_ATTR_CACHE_CLASSMETHOD:
-            py_newboundmethod(out, &pk_typeinfo(object->type)->self, py_getslot(cache->slot, 0));
+            py_newboundmethod(out, &tinypy_typeinfo(object->type)->self, py_getslot(cache->slot, 0));
             return 1;
         case REG_ATTR_CACHE_CLASS_VALUE:
             *out = *cache->slot;
@@ -871,12 +871,12 @@ static bool reg_store_attr_cache_fill(VM* self,
                                       Shape* before,
                                       RegInlineCache* cache) {
     if(object->type == tp_type || object->type == tp_super) return false;
-    py_TypeInfo* ti = pk_typeinfo(object->type);
+    py_TypeInfo* ti = tinypy_typeinfo(object->type);
     if(ti->setattribute != NULL) return false;
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     if(cls_var != NULL && cls_var->type == tp_property) return false;
-    if(pk_is_data_descriptor(cls_var)) {
-        py_Ref setter = pk_descrtype(cls_var)->descr_set;
+    if(tinypy_is_data_descriptor(cls_var)) {
+        py_Ref setter = tinypy_descrtype(cls_var)->descr_set;
         if(setter == NULL) return false;
         memset(cache, 0, sizeof(*cache));
         cache->kind = REG_IC_KIND_STORE_ATTR;
@@ -887,7 +887,7 @@ static bool reg_store_attr_cache_fill(VM* self,
         cache->guard1 = (uintptr_t)setter;
         return true;
     }
-    if(before == NULL || !object->is_ptr || object->_obj->slots != PK_OBJ_SHAPED_SLOTS) return false;
+    if(before == NULL || !object->is_ptr || object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return false;
 
     Shape* after = ShapeStorage__shape(ShapeObject__storage(object->_obj));
     uint8_t variant;
@@ -914,13 +914,13 @@ static bool reg_store_attr_cache_fill(VM* self,
     return true;
 }
 
-static PK_INLINE bool reg_store_attr_cache_apply(VM* self,
+static TINYPY_INLINE bool reg_store_attr_cache_apply(VM* self,
                                        py_Ref object,
                                        py_Ref value,
                                        const RegInlineCache* cache) {
     if(cache == NULL || cache->kind != REG_IC_KIND_STORE_ATTR || object->type != cache->type ||
        self->type_version != cache->version0 || !object->is_ptr ||
-       object->_obj->slots != PK_OBJ_SHAPED_SLOTS)
+       object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
         return false;
     ShapeStorage* storage = ShapeObject__storage(object->_obj);
     if((uintptr_t)storage->shape != cache->guard0) return false;
@@ -944,10 +944,10 @@ static bool reg_method_cache_fill(VM* self,
      * the result depends on which class it is: not cacheable by type alone.
      */
     if(name == __new__ || object->type == tp_super || object->type == tp_type) return false;
-    py_TypeInfo* ti = pk_typeinfo(object->type);
+    py_TypeInfo* ti = tinypy_typeinfo(object->type);
     if(ti->getunboundmethod != NULL) return false;
 
-    py_Ref cls_var = pk_tpfindname(ti, name);
+    py_Ref cls_var = tinypy_tpfindname(ti, name);
     if(cls_var == NULL) {
         /* `module.function(...)`: the value lives in the module namespace. */
         if(object->type != tp_module || !object->is_ptr || object->_obj->slots != -1 ||
@@ -995,21 +995,21 @@ static bool reg_method_cache_fill(VM* self,
  * cached method. Shapes record which names exist, so a shape already verified
  * once (cache->guard0) needs no lookup at all.
  */
-static PK_INLINE bool reg_method_not_shadowed(py_Ref object, py_Name name, RegInlineCache* cache) {
+static TINYPY_INLINE bool reg_method_not_shadowed(py_Ref object, py_Name name, RegInlineCache* cache) {
     if(!object->is_ptr || object->type == tp_type) return true;
     PyObject* obj = object->_obj;
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
         Shape* shape = ShapeStorage__shape(ShapeObject__storage(obj));
         if((uintptr_t)shape == cache->guard0) return true;
         if(Shape__lookup(shape, name) >= 0) return false;
         cache->guard0 = (uintptr_t)shape;
         return true;
     }
-    if(obj->slots == PK_OBJ_DICT_SLOTS) return py_getdict(object, name) == NULL;
+    if(obj->slots == TINYPY_OBJ_DICT_SLOTS) return py_getdict(object, name) == NULL;
     return true;
 }
 
-static PK_INLINE bool reg_method_cache_apply(VM* self,
+static TINYPY_INLINE bool reg_method_cache_apply(VM* self,
                                    py_Ref object,
                                    py_Name name,
                                    RegInlineCache* cache,
@@ -1043,7 +1043,7 @@ static PK_INLINE bool reg_method_cache_apply(VM* self,
             return true;
         case REG_METHOD_CACHE_CLASS:
             *out_callable = *py_getslot(cache->slot, 0);
-            *out_self = pk_typeinfo(object->type)->self;
+            *out_self = tinypy_typeinfo(object->type)->self;
             return true;
         default: return false;
     }
@@ -1067,9 +1067,9 @@ static bool reg_call_cache_fill(py_Ref callable,
     if(callable->type == tp_type) {
         /* Instantiation: object.__new__ followed by a simple Python __init__. */
         py_TypeInfo* ti = py_touserdata(callable);
-        VM* vm = pk_current_vm;
-        if(ti->magics_version != vm->type_version) pk_tpresolvemagics(ti);
-        if(ti->cached_new.type == tp_nativefunc && ti->cached_new._cfunc != pk__object_new &&
+        VM* vm = tinypy_current_vm;
+        if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
+        if(ti->cached_new.type == tp_nativefunc && ti->cached_new._cfunc != tinypy__object_new &&
            py_isnil(&ti->cached_init)) {
             cache->variant = REG_CALL_CACHE_NATIVE_TYPE;
             cache->version0 = vm->type_version;
@@ -1078,7 +1078,7 @@ static bool reg_call_cache_fill(py_Ref callable,
             return true;
         }
         if(!ti->is_python || ti->cached_new.type != tp_nativefunc ||
-           ti->cached_new._cfunc != pk__object_new || ti->cached_init.type != tp_function)
+           ti->cached_new._cfunc != tinypy__object_new || ti->cached_init.type != tp_function)
             return false;
         Function* init = py_touserdata(&ti->cached_init);
         if(init->decl == NULL || init->decl->type != FuncType_SIMPLE || init->cfunc != NULL ||
@@ -1114,10 +1114,10 @@ void RegVM__jit_cache_call(RegCode* code, int32_t pc, py_Ref callable) {
         reg_mark_quickened(code, pc, RBC_CALL_IC);
 }
 
-static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
+static TINYPY_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
 
 /* A simple call of a memoized function (interpreter/memo.h), out of line. */
-static PK_REGVM_NOINLINE FrameResult reg_call_memoized(VM* self, Function* fn, py_StackRef p0,
+static TINYPY_REGVM_NOINLINE FrameResult reg_call_memoized(VM* self, Function* fn, py_StackRef p0,
                                                        py_StackRef argv, py_TValue* frame_limit) {
     MemoCall call;
     const int probe = Memo__probe(self, fn, argv, &call, &self->last_retval);
@@ -1133,7 +1133,7 @@ static PK_REGVM_NOINLINE FrameResult reg_call_memoized(VM* self, Function* fn, p
     return res;
 }
 
-static PK_INLINE bool reg_call_simple_prepare(VM* self,
+static TINYPY_INLINE bool reg_call_simple_prepare(VM* self,
                                     py_TValue* frame_limit,
                                     py_Ref callbase,
                                     uint8_t argc,
@@ -1184,7 +1184,7 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
         return true;
     }
 
-    if(PK_REGVM_UNLIKELY(fn->decl->memo_state != MEMO_OFF)) {
+    if(TINYPY_REGVM_UNLIKELY(fn->decl->memo_state != MEMO_OFF)) {
         *result = reg_call_memoized(self, fn, p0, argv, frame_limit);
         return true;
     }
@@ -1196,7 +1196,7 @@ static PK_INLINE bool reg_call_simple_prepare(VM* self,
     return true;
 }
 
-static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
+static TINYPY_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
 
 /*
  * REG_CALL_CACHE_CONSTRUCT: the same steps as VM__vectorcall() on a type
@@ -1204,14 +1204,14 @@ static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl);
  * instance replaces the class in the caller's register, which keeps it rooted
  * while __init__ runs and is where the result belongs anyway.
  */
-static PK_REGVM_NOINLINE bool reg_call_construct(VM* self,
+static TINYPY_REGVM_NOINLINE bool reg_call_construct(VM* self,
                                                  py_TValue* frame_limit,
                                                  py_Ref callbase,
                                                  uint8_t argc,
                                                  const RegInlineCache* cache,
                                                  FrameResult* result) {
     Function* init = py_touserdata(cache->slot);
-#if PK_ENABLE_JIT
+#if TINYPY_ENABLE_JIT
     if(RegJit__construct(self, cache->type, argc, callbase + 2)) {
         *callbase = self->last_retval;
         *result = RES_RETURN;
@@ -1226,7 +1226,7 @@ static PK_REGVM_NOINLINE bool reg_call_construct(VM* self,
         return true;
     }
 
-    py_newobject(callbase, cache->type, PK_OBJ_SHAPED_SLOTS, 0);
+    py_newobject(callbase, cache->type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     py_StackRef p0 = frame_limit;
     p0[0] = *cache->slot; /* __init__ */
     p0[1] = *callbase;    /* self */
@@ -1251,7 +1251,7 @@ static PK_REGVM_NOINLINE bool reg_call_construct(VM* self,
     return true;
 }
 
-static PK_INLINE bool reg_call_cache_apply(VM* self,
+static TINYPY_INLINE bool reg_call_cache_apply(VM* self,
                                  py_TValue* frame_limit,
                                  py_Ref callbase,
                                  uint8_t argc,
@@ -1378,7 +1378,7 @@ static int reg_specialized_next(RegOpcode op, py_Ref iterator) {
 }
 
 /* TINYPY_REGVM_DUMP=1 prints every function's register bytecode once lowered. */
-static PK_REGVM_COLD void reg_dump_code(const FuncDecl* decl, const RegCode* code) {
+static TINYPY_REGVM_COLD void reg_dump_code(const FuncDecl* decl, const RegCode* code) {
     static int enabled = -1;
     if(enabled < 0) {
         const char* value = getenv("TINYPY_REGVM_DUMP");
@@ -1397,7 +1397,7 @@ static PK_REGVM_COLD void reg_dump_code(const FuncDecl* decl, const RegCode* cod
 
 void RegVM__try_parser_code(FuncDecl* decl, const PyHirParser* seed) {
     if(!decl || !seed || decl->regcode_state != REGCODE_UNBUILT ||
-       seed->ops.length > PK_HIR_DIRECT_MAX_OPS) return;
+       seed->ops.length > TINYPY_HIR_DIRECT_MAX_OPS) return;
     RegCode* code = RegCode__new();
     if(!code) return;
     RegLowerError error;
@@ -1407,7 +1407,7 @@ void RegVM__try_parser_code(FuncDecl* decl, const PyHirParser* seed) {
     }
     decl->regcode = code;
     decl->regcode_state = REGCODE_READY;
-#if PK_HIR_PARSER_DIAGNOSTICS
+#if TINYPY_HIR_PARSER_DIAGNOSTICS
     fprintf(stderr, "[TinyPy parser SSA] %s: %d operations, %u registers\n",
             decl->code.name->data, seed->ops.length, (unsigned)code->nregs);
 #endif
@@ -1479,7 +1479,7 @@ bool RegVM__can_run_frame(py_Frame* frame, RegCode** out_code) {
  * The top frame's code cannot be lowered (exhausted register space or invalid
  * bytecode). Lower it again to report why, raise, and unwind the frame.
  */
-static PK_REGVM_COLD FrameResult reg_cannot_run(VM* self, py_Frame* frame) {
+static TINYPY_REGVM_COLD FrameResult reg_cannot_run(VM* self, py_Frame* frame) {
     RegLowerError error;
     error.message[0] = '\0';
     error.bytecode_ip = -1;
@@ -1556,7 +1556,7 @@ static bool reg_handle_backedge(VM* self,
         code, from_pc, target_pc, source_ip);
     if(loop == NULL) return false;
 
-    if(loop->state == REG_JIT_COLD && loop->hotness >= PK_JIT_LOOP_THRESHOLD) {
+    if(loop->state == REG_JIT_COLD && loop->hotness >= TINYPY_JIT_LOOP_THRESHOLD) {
         (void)RegJit__request_loop(self, decl, code, loop);
     }
 
@@ -1577,7 +1577,7 @@ static bool reg_binary(VM* self,
                        py_Ref out,
                        py_Ref lhs,
                        py_Ref rhs) {
-    if(PK_CEVAL_LIKELY(lhs->type == tp_int && rhs->type == tp_int)) {
+    if(TINYPY_CEVAL_LIKELY(lhs->type == tp_int && rhs->type == tp_int)) {
         py_i64 a = lhs->_i64;
         py_i64 b = rhs->_i64;
         switch(op) {
@@ -1586,13 +1586,13 @@ static bool reg_binary(VM* self,
             case RBC_MUL: py_newint(out, a * b); return true;
             case RBC_FLOORDIV:
                 if(b != 0) {
-                    py_newint(out, pk_int_floordiv(a, b));
+                    py_newint(out, tinypy_int_floordiv(a, b));
                     return true;
                 }
                 break;
             case RBC_MOD:
                 if(b != 0) {
-                    py_newint(out, pk_int_mod(a, b));
+                    py_newint(out, tinypy_int_mod(a, b));
                     return true;
                 }
                 break;
@@ -1657,7 +1657,7 @@ FrameResult RegVM__resume_generator(VM* self, RegResume* resume) {
  * skips the interpreter's setup entirely when native code runs to completion.
  * Returns false (nothing done) when the interpreter must handle the entry.
  */
-static PK_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCode* rc,
                                                FrameResult* result) {
     py_TValue* frame_limit = frame->locals + rc->nregs;
     if(self->recursion_depth >= self->max_recursion_depth || frame_limit > self->stack.end)
@@ -1694,9 +1694,9 @@ static PK_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCod
  * satisfies RegVM__can_run_frame() once its body is lowered: skip re-validating,
  * and enter compiled bodies natively without the interpreter's setup.
  */
-static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl) {
+static TINYPY_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl) {
     py_Frame* frame = self->top_frame;
-    if(PK_REGVM_LIKELY(decl->regcode_state == REGCODE_READY)) {
+    if(TINYPY_REGVM_LIKELY(decl->regcode_state == REGCODE_READY)) {
         RegCode* rc = decl->regcode;
         FrameResult result;
         if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED && !reg_slow_checks(self) &&
@@ -1713,11 +1713,11 @@ static PK_INLINE FrameResult reg_run_callee(VM* self, const FuncDecl* decl) {
  * engines run one implementation. The caller has synced frame->ip. Returns
  * false with an exception set.
  */
-static PK_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TValue* frame_limit,
+static TINYPY_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_TValue* frame_limit,
                                     int32_t here, RegOpcode op, unsigned A, unsigned B, unsigned C,
                                     bool profile_enabled, bool interpreted) {
     /* Match the legacy CALL safepoint; the register window is rooted. */
-    if(PK_REGVM_UNLIKELY(self->heap.gc_enabled &&
+    if(TINYPY_REGVM_UNLIKELY(self->heap.gc_enabled &&
                         self->heap.gc_counter >= self->heap.gc_threshold)) {
         ManagedHeap__collect_hint(&self->heap);
     }
@@ -1791,7 +1791,7 @@ static bool reg_unpack_kwargs(py_Ref key, py_Ref val, void* ctx) {
  * directly on the value stack above the frame, so the number of expanded
  * arguments is bounded only by the stack.
  */
-static PK_REGVM_NOINLINE bool reg_exec_call_vargs(VM* self, py_TValue* R, py_TValue* frame_limit,
+static TINYPY_REGVM_NOINLINE bool reg_exec_call_vargs(VM* self, py_TValue* R, py_TValue* frame_limit,
                                                   unsigned A, unsigned B, unsigned C) {
     if(self->heap.gc_enabled && self->heap.gc_counter >= self->heap.gc_threshold)
         ManagedHeap__collect_hint(&self->heap);
@@ -1813,7 +1813,7 @@ static PK_REGVM_NOINLINE bool reg_exec_call_vargs(VM* self, py_TValue* R, py_TVa
         }
         py_Ref args = py_getslot((py_Ref)v, 0);
         py_TValue* p;
-        int length = pk_arrayview(args, &p);
+        int length = tinypy_arrayview(args, &p);
         if(length == -1) return TypeError("*args must be a list or tuple, got '%t'", args->type);
         if(out + length > end) goto overflow;
         memcpy(out, p, (size_t)length * sizeof(py_TValue));
@@ -1852,7 +1852,7 @@ overflow:
 }
 
 /* WITH_ENTER / WITH_EXIT: manager.__enter__() / manager.__exit__(), result in py_retval(). */
-static PK_REGVM_NOINLINE bool reg_with_call(VM* self, py_TValue* frame_limit, py_Ref manager,
+static TINYPY_REGVM_NOINLINE bool reg_with_call(VM* self, py_TValue* frame_limit, py_Ref manager,
                                             py_Name name) {
     self->stack.sp = frame_limit;
     py_push(manager);
@@ -1867,7 +1867,7 @@ static PK_REGVM_NOINLINE bool reg_with_call(VM* self, py_TValue* frame_limit, py
 }
 
 /* Record this frame in the in-flight exception's traceback at `source_ip`. */
-static PK_REGVM_COLD void reg_push_traceback(VM* self, py_Frame* frame, int32_t source_ip) {
+static TINYPY_REGVM_COLD void reg_push_traceback(VM* self, py_Frame* frame, int32_t source_ip) {
     frame->ip = source_ip;
     assert(!py_isnil(&self->unhandled_exc));
     py_BaseException__stpush(frame,
@@ -1881,7 +1881,7 @@ static PK_REGVM_COLD void reg_push_traceback(VM* self, py_Frame* frame, int32_t 
  * Per-instruction work while tracing or under a watchdog: line events and the
  * timeout. Returns false with TimeoutError set.
  */
-static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t source_ip) {
+static TINYPY_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t source_ip) {
     /* Synthetic, non-throwing HIR scalar moves have no source event. */
     if(source_ip == -1) return true;
     frame->ip = source_ip;
@@ -1893,14 +1893,14 @@ static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t sourc
             SourceLocation loc = Frame__source_location(frame);
             SourceLocation prev_loc = self->trace_info.prev_loc;
             if(loc.lineno != prev_loc.lineno || loc.src != prev_loc.src) {
-                if(prev_loc.src) PK_DECREF(prev_loc.src);
-                PK_INCREF(loc.src);
+                if(prev_loc.src) TINYPY_DECREF(prev_loc.src);
+                TINYPY_INCREF(loc.src);
                 self->trace_info.prev_loc = loc;
                 self->trace_info.func(frame, TRACE_EVENT_LINE);
             }
         }
     }
-#if PK_ENABLE_WATCHDOG
+#if TINYPY_ENABLE_WATCHDOG
     if(self->watchdog_info.max_reset_time > 0) {
         if(py_debugger_status() == 0 && clock() > self->watchdog_info.max_reset_time) {
             self->watchdog_info.max_reset_time = 0;
@@ -1914,7 +1914,7 @@ static PK_REGVM_COLD bool reg_slow_step(VM* self, py_Frame* frame, int32_t sourc
 /* Replay removed scalar assignments only while executing the checked path.
  * Normal dispatch and JIT never consult this table. The verifier guarantees
  * the original literal and destination are still available in the source. */
-static PK_REGVM_COLD bool reg_replay_stores(VM* self, py_Frame* frame, const RegCode* rc,
+static TINYPY_REGVM_COLD bool reg_replay_stores(VM* self, py_Frame* frame, const RegCode* rc,
                                            py_TValue* regs, int32_t pc) {
     if(!rc->trace_stores || !self->trace_info.func) return true;
     uint32_t i=RegCode__trace_store_begin(rc,pc);
@@ -1946,23 +1946,23 @@ enum { REG_SLOW_FAIL = 0, REG_SLOW_RUN = 1, REG_SLOW_DONE = 2 };
  * reset the line state and re-enter on the same source line. The fast
  * dispatch treats it as an ordinary constant; slow execution re-evaluates
  * exactly the original NOT against the current local. */
-static PK_REGVM_COLD int reg_slow_prelude(VM* self, py_Frame* frame, const RegCode* rc,
+static TINYPY_REGVM_COLD int reg_slow_prelude(VM* self, py_Frame* frame, const RegCode* rc,
                                           py_TValue* regs, int32_t here) {
     const RegBytecode inst = ((const RegBytecode*)rc->code.data)[here];
     const int32_t source = ((const int32_t*)rc->source_ip.data)[here];
-    if(pk_regvm_opstats) reg_opstats_count(RBC_OP(inst));
+    if(tinypy_regvm_opstats) reg_opstats_count(RBC_OP(inst));
     if(!reg_replay_stores(self, frame, rc, regs, here)) return REG_SLOW_FAIL;
     if(!reg_slow_step(self, frame, source)) return REG_SLOW_FAIL;
     if(RBC_OP(inst) != RBC_LOAD_BOOL || RBC_C(inst) == 0) return REG_SLOW_RUN;
     frame->ip = source;
-    const int value = pk_ceval_bool(&regs[RBC_C(inst) - 1u]);
+    const int value = tinypy_ceval_bool(&regs[RBC_C(inst) - 1u]);
     if(value < 0) return REG_SLOW_FAIL;
     py_newbool(&regs[RBC_A(inst)], !value);
     return REG_SLOW_DONE;
 }
 
 /* LOAD_NAME: dynamic frame locals (dict or another frame's proxy), globals, builtins. */
-static PK_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name name, py_Ref out) {
+static TINYPY_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name name, py_Ref out) {
     switch(frame->locals->type) {
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
@@ -1998,7 +1998,7 @@ static PK_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name name,
     return NameError(name);
 }
 
-static PK_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_Ref value) {
+static TINYPY_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_Ref value) {
     switch(frame->locals->type) {
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
@@ -2013,7 +2013,7 @@ static PK_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_Ref v
     }
 }
 
-static PK_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
+static TINYPY_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
     switch(frame->locals->type) {
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
@@ -2039,7 +2039,7 @@ static PK_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
 }
 
 /* LOAD_CLASS_GLOBAL: the class being defined, then globals, then builtins. */
-static PK_REGVM_COLD bool reg_load_class_global(VM* self, py_Frame* frame, py_Name name,
+static TINYPY_REGVM_COLD bool reg_load_class_global(VM* self, py_Frame* frame, py_Name name,
                                                 py_Ref out) {
     if(self->curr_class) {
         py_Ref tmp = py_getdict(self->curr_class, name);
@@ -2062,7 +2062,7 @@ static PK_REGVM_COLD bool reg_load_class_global(VM* self, py_Frame* frame, py_Na
     return NameError(name);
 }
 
-static PK_REGVM_COLD bool reg_import_path(VM* self, py_Ref path_object, py_Ref out) {
+static TINYPY_REGVM_COLD bool reg_import_path(VM* self, py_Ref path_object, py_Ref out) {
     const char* path = py_tostr(path_object);
     int res = py_import(path);
     if(res == -1) return false;
@@ -2072,12 +2072,12 @@ static PK_REGVM_COLD bool reg_import_path(VM* self, py_Ref path_object, py_Ref o
 }
 
 /* from <module> import * */
-static PK_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
+static TINYPY_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
     NameDict* dict = PyObject__dict(module->_obj);
     py_ItemRef all = NameDict__try_get(dict, __all__);
     if(all) {
         py_TValue* p;
-        int length = pk_arrayview(all, &p);
+        int length = tinypy_arrayview(all, &p);
         if(length == -1)
             return TypeError("'__all__' must be a list or tuple, got '%t'", all->type);
         for(int i = 0; i < length; i++) {
@@ -2099,7 +2099,7 @@ static PK_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
 }
 
 /* BEGIN_CLASS: R[A] holds the base (or None) and becomes the new class. */
-static PK_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
+static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
     py_Type base;
     if(py_isnone(slot)) {
         base = tp_object;
@@ -2107,9 +2107,9 @@ static PK_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name nam
         if(!py_checktype(slot, tp_type)) return false;
         base = py_totype(slot);
     }
-    py_TypeInfo* base_ti = pk_typeinfo(base);
+    py_TypeInfo* base_ti = tinypy_typeinfo(base);
     if(base_ti->is_final) return TypeError("type '%t' is not an acceptable base type", base);
-    py_Type type = pk_newtypewithmode(name,
+    py_Type type = tinypy_newtypewithmode(name,
                                       base,
                                       frame->module,
                                       NULL,
@@ -2122,7 +2122,7 @@ static PK_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name nam
 }
 
 /* END_CLASS: bind the (possibly decorated) class and finish it. */
-static PK_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
+static TINYPY_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
     if(!Frame__setglobal(frame, name, value)) return false;
     if(py_istype(value, tp_type)) {
         py_TypeInfo* ti = py_touserdata(value);
@@ -2139,7 +2139,7 @@ static PK_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name,
     return true;
 }
 
-static PK_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, py_Ref hint) {
+static TINYPY_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, py_Ref hint) {
     c11__rtassert(self->curr_class != NULL);
     py_TypeInfo* ti = py_touserdata(self->curr_class);
     if(py_isnil(&ti->annotations)) py_newdict(&ti->annotations);
@@ -2147,7 +2147,7 @@ static PK_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, py_Re
 }
 
 /* BUILD_SET: set() then .add() each item, all on the value stack above the frame. */
-static PK_REGVM_COLD bool reg_build_set(VM* self, py_TValue* frame_limit, py_Ref out,
+static TINYPY_REGVM_COLD bool reg_build_set(VM* self, py_TValue* frame_limit, py_Ref out,
                                         py_Ref begin, int count) {
     self->stack.sp = frame_limit;
     py_Ref set_type = py_getdict(self->builtins, py_name("set"));
@@ -2171,7 +2171,7 @@ fail:
     return false;
 }
 
-static PK_REGVM_COLD bool reg_set_add(VM* self, py_TValue* frame_limit, py_Ref set, py_Ref value) {
+static TINYPY_REGVM_COLD bool reg_set_add(VM* self, py_TValue* frame_limit, py_Ref set, py_Ref value) {
     self->stack.sp = frame_limit;
     py_push(set);
     if(!py_pushmethod(py_name("add"))) c11__abort("SET_ADD: failed to load method 'add'");
@@ -2181,7 +2181,7 @@ static PK_REGVM_COLD bool reg_set_add(VM* self, py_TValue* frame_limit, py_Ref s
     return ok;
 }
 
-static PK_REGVM_COLD bool reg_print_expr(VM* self, py_Ref value) {
+static TINYPY_REGVM_COLD bool reg_print_expr(VM* self, py_Ref value) {
     if(self->callbacks.displayhook) return self->callbacks.displayhook(value);
     if(value->type != tp_NoneType) {
         if(!py_repr(value)) return false;
@@ -2195,7 +2195,7 @@ static PK_REGVM_COLD bool reg_print_expr(VM* self, py_Ref value) {
  * EXCEPTION_MATCH: does the exception being handled match class(es) `spec`?
  * Returns 1/0, or -1 with an exception set (the handled one is dropped).
  */
-static PK_REGVM_COLD int reg_exception_match(py_Frame* frame, py_Ref spec) {
+static TINYPY_REGVM_COLD int reg_exception_match(py_Frame* frame, py_Ref spec) {
     FrameExcInfo* info = Frame__top_exc_info(frame);
     assert(info != NULL && !py_isnil(&info->exc));
     bool ok = false;
@@ -2232,7 +2232,7 @@ static PK_REGVM_COLD int reg_exception_match(py_Frame* frame, py_Ref spec) {
 }
 
 /* ASYNC_WITH_ENTER A, B: R[A..A+2] = __aexit__, manager, manager.__aenter__(). */
-static PK_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref manager) {
+static TINYPY_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref manager) {
     py_Ref enter = py_tpfindmagic(manager->type, __aenter__);
     py_Ref exit = py_tpfindmagic(manager->type, __aexit__);
     if(enter == NULL || exit == NULL) {
@@ -2251,7 +2251,7 @@ static PK_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref mana
  * ASYNC_WITH_EXIT A, B: R[A] = R[A](R[A + 1], type, exc, None) with the
  * exception being handled (B = 1) or None. Arguments live on the value stack.
  */
-static PK_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_TValue* frame_limit,
+static TINYPY_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_TValue* frame_limit,
                                               py_Ref base, bool with_exception) {
     self->stack.sp = frame_limit;
     py_StackRef args = self->stack.sp;
@@ -2273,7 +2273,7 @@ static PK_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_TVal
     return true;
 }
 
-static PK_REGVM_COLD bool reg_get_aiter(VM* self, py_Ref out, py_Ref value) {
+static TINYPY_REGVM_COLD bool reg_get_aiter(VM* self, py_Ref out, py_Ref value) {
     py_Ref method = py_tpfindmagic(value->type, __aiter__);
     if(method == NULL)
         return TypeError("'%t' object does not support asynchronous iteration", value->type);
@@ -2285,7 +2285,7 @@ static PK_REGVM_COLD bool reg_get_aiter(VM* self, py_Ref out, py_Ref value) {
     return true;
 }
 
-static PK_REGVM_COLD bool reg_get_anext(VM* self, py_Ref out, py_Ref iterator) {
+static TINYPY_REGVM_COLD bool reg_get_anext(VM* self, py_Ref out, py_Ref iterator) {
     py_Ref method = py_tpfindmagic(iterator->type, __anext__);
     if(method == NULL) return TypeError("async iterator has no __anext__");
     py_TValue fn = *method;
@@ -2298,7 +2298,7 @@ static PK_REGVM_COLD bool reg_get_anext(VM* self, py_Ref out, py_Ref iterator) {
  * LOAD_METHOD / LOAD_METHOD_IC A, Bx: R[A], R[A + 1] = callable, self (or nil).
  * Shared like reg_exec_call(); the caller has synced frame->ip.
  */
-static PK_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, int32_t here,
+static TINYPY_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, int32_t here,
                                            RegOpcode op, unsigned A, unsigned src, py_Name name,
                                            bool profile_enabled) {
     py_TValue object = R[src];
@@ -2322,7 +2322,7 @@ static PK_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, 
     }
 
     R[A] = object;
-    if(!pk_loadmethod(&R[A], name)) {
+    if(!tinypy_loadmethod(&R[A], name)) {
         R[A] = object;
         if(!py_getattr(&R[A], name)) return false;
         R[A] = self->last_retval;
@@ -2344,7 +2344,7 @@ static PK_INLINE bool reg_exec_load_method(VM* self, RegCode* rc, py_TValue* R, 
 }
 
 /* LOAD_GLOBAL / LOAD_GLOBAL_IC A, Bx. Shared like reg_exec_call(). */
-static PK_INLINE bool reg_exec_load_global(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+static TINYPY_INLINE bool reg_exec_load_global(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                            int32_t here, RegOpcode op, unsigned A, py_Name name,
                                            bool profile_enabled) {
     RegRuntimeSite* site = reg_runtime_site(rc, here);
@@ -2399,7 +2399,7 @@ static PK_INLINE bool reg_exec_load_global(VM* self, py_Frame* frame, RegCode* r
  * while the namespace version is unchanged (only insertions, deletions and
  * rehashes bump it). Anything else takes the generic path and refills the cache.
  */
-static PK_INLINE bool reg_exec_store_global(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+static TINYPY_INLINE bool reg_exec_store_global(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                             int32_t here, unsigned A, py_Name name) {
     RegRuntimeSite* site = reg_runtime_site(rc, here);
     RegInlineCache* cache = reg_cache_at(rc, site);
@@ -2424,7 +2424,7 @@ static PK_INLINE bool reg_exec_store_global(VM* self, py_Frame* frame, RegCode* 
  * LOAD_NONLOCAL / LOAD_NONLOCAL_IC A, Bx. Without a closure, a nonlocal lookup
  * is exactly the global IC's lookup.
  */
-static PK_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+static TINYPY_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                              int32_t here, RegOpcode op, unsigned A, py_Name name,
                                              bool no_closure, bool profile_enabled) {
     RegRuntimeSite* site = reg_runtime_site(rc, here);
@@ -2467,7 +2467,7 @@ static PK_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegCode*
 }
 
 /* LOAD_ATTR / LOAD_ATTR_IC A, Bx (in place). The caller has synced frame->ip. */
-static PK_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, int32_t here,
+static TINYPY_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, int32_t here,
                                          RegOpcode op, unsigned A, unsigned src, py_Name name,
                                          bool profile_enabled) {
     py_TValue object = R[src];
@@ -2510,7 +2510,7 @@ static PK_INLINE bool reg_exec_load_attr(VM* self, RegCode* rc, py_TValue* R, in
 }
 
 /* STORE_ATTR / STORE_ATTR_IC A, Bx: R[A + 1].name = R[A]. Syncs frame->ip itself. */
-static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+static TINYPY_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                           int32_t here, int32_t source_ip, RegOpcode op,
                                           unsigned A, unsigned obj, py_Name name) {
     py_Ref object = &R[obj];
@@ -2526,7 +2526,7 @@ static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc
            self->type_version == cache->version0) {
             frame->ip = source_ip;
             site->misses = 0;
-            return pk_call_descriptor((py_Ref)cache->guard1, cache->slot, object, &R[A]);
+            return tinypy_call_descriptor((py_Ref)cache->guard1, cache->slot, object, &R[A]);
         }
         (void)reg_specialization_miss(rc, here, RBC_STORE_ATTR);
     }
@@ -2558,14 +2558,14 @@ static PK_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode* rc
     py_TValue* R = frame->locals;                                                                  \
     (void)ip
 
-static PK_REGVM_NOINLINE bool reg_jit_call(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+static TINYPY_REGVM_NOINLINE bool reg_jit_call(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_call(self, rc, R, R + rc->nregs, pc, op, RBC_A(inst), RBC_B(inst),
                          RBC_C(inst), false, false);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
@@ -2573,7 +2573,7 @@ static PK_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, Reg
                                 c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)), false);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_load_global(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_load_global(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
@@ -2581,7 +2581,7 @@ static PK_REGVM_NOINLINE bool reg_jit_load_global(VM* self, py_Frame* frame, Reg
                                 c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)), false);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_store_global(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_store_global(VM* self, py_Frame* frame, RegCode* rc,
                                                    int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
@@ -2590,7 +2590,7 @@ static PK_REGVM_NOINLINE bool reg_jit_store_global(VM* self, py_Frame* frame, Re
                                  c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)));
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_load_nonlocal(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_load_nonlocal(VM* self, py_Frame* frame, RegCode* rc,
                                                     int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
@@ -2600,7 +2600,7 @@ static PK_REGVM_NOINLINE bool reg_jit_load_nonlocal(VM* self, py_Frame* frame, R
                                   fn->closure == NULL, false);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, RegCode* rc,
                                                 int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
@@ -2608,14 +2608,14 @@ static PK_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, RegCo
                               c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)), false);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_store_attr(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_store_attr(VM* self, py_Frame* frame, RegCode* rc,
                                                  int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     return reg_exec_store_attr(self, frame, rc, R, pc, ip, op, RBC_A(inst), RBC_A(inst) + 1u,
                                c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)));
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
@@ -2626,7 +2626,7 @@ static PK_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame, Reg
     return true;
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* frame, RegCode* rc,
                                                       int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
@@ -2635,7 +2635,7 @@ static PK_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* frame,
     return RegVM__slow_unpack_sequence(&R[RBC_B(inst)], &R[RBC_A(inst)], RBC_C(inst));
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame, RegCode* rc,
                                                    int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
@@ -2644,7 +2644,7 @@ static PK_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame, Re
 }
 
 /* BUILD_TUPLE / BUILD_LIST A, B, C: the same steps as their interpreter handlers. */
-static PK_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, RegCode* rc,
+static TINYPY_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, RegCode* rc,
                                                      int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     (void)self;
@@ -2657,7 +2657,7 @@ static PK_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, 
             p[i] = R[B + i];
             if(p[i].is_ptr) need_track = true;
         }
-        if(!need_track) R[A]._obj->gc_marked |= PK_GC_UNTRACKED;
+        if(!need_track) R[A]._obj->gc_marked |= TINYPY_GC_UNTRACKED;
         return true;
     }
     py_newlistn(&R[A], (int)count);
@@ -2685,7 +2685,7 @@ static RegOpcode reg_i8_base(RegOpcode op) {
  * specializes for (objects with dunders, strings, floats, ...). Same steps as
  * the interpreter's generic handler, without quickening (the code is compiled).
  */
-static PK_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+static TINYPY_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst), B = RBC_B(inst);
     RegOpcode base = reg_i8_base(op);
@@ -2701,7 +2701,7 @@ static PK_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegCode*
     return reg_binary(self, frame, ip, base, &R[A], &R[B], rhs);
 }
 
-static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+static TINYPY_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst), B = RBC_B(inst), C = RBC_C(inst);
     frame->ip = ip;
@@ -2721,7 +2721,7 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
             return true;
         case RBC_BUILD_DICT:
             py_newdict(&R[A]);
-            pk_dict_reserve(&R[A], (int)C);
+            tinypy_dict_reserve(&R[A], (int)C);
             for(unsigned i = 0; i < C; i++) {
                 if(!py_dict_setitem(&R[A], &R[B + i * 2], &R[B + i * 2 + 1])) return false;
             }
@@ -2732,17 +2732,17 @@ static PK_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode*
         case RBC_MATCH_PATTERN: return RegVM__slow_match_pattern(&R[B], &R[C], &R[A]);
         case RBC_INVERT:
             if(R[B].type == tp_int) { py_newint(&R[A], ~R[B]._i64); return true; }
-            if(!pk_callmagic(__invert__, 1, &R[B])) return false;
+            if(!tinypy_callmagic(__invert__, 1, &R[B])) return false;
             R[A] = self->last_retval;
             return true;
         case RBC_NEG:
-            if(!pk_callmagic(__neg__, 1, &R[B])) return false;
+            if(!tinypy_callmagic(__neg__, 1, &R[B])) return false;
             R[A] = self->last_retval;
             return true;
         case RBC_BUILD_STRING: return RegVM__slow_build_string(self, &R[A], &R[B], C);
         case RBC_FORMAT_STRING: {
             py_Ref spec = c11__at(py_TValue, &frame->co->consts, RBC_BX(inst));
-            if(!pk_format_object(self, &R[A], py_tosv(spec))) return false;
+            if(!tinypy_format_object(self, &R[A], py_tosv(spec))) return false;
             R[A] = self->last_retval;
             return true;
         }
@@ -2756,7 +2756,7 @@ int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     const unsigned A = RBC_A(inst);
     frame->ip = ip;
     int res = op == RBC_FOR_ITER ? -2 : reg_specialized_next(op, &R[A]);
-    if(res == -2) res = pk_ceval_next(&R[A]);
+    if(res == -2) res = tinypy_ceval_next(&R[A]);
     if(res < 0) return 0;
     if(res == 0) return 2;
     R[A + 1] = self->last_retval;
@@ -2790,7 +2790,7 @@ static void reg_iter_unpack_prep(py_Frame* frame, py_TValue* R, const RegBytecod
  * unpack follows (the caller stores the item), minus the distance when the
  * unpack raised.
  */
-static PK_REGVM_NOINLINE int reg_for_unpack(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
+static TINYPY_REGVM_NOINLINE int reg_for_unpack(VM* self, py_Frame* frame, RegCode* rc, py_TValue* R,
                                             int32_t for_pc, RegOpcode op, unsigned A) {
     (void)self;
     RegBytecode* code = (RegBytecode*)rc->code.data;
@@ -2825,7 +2825,7 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
         if(res != -2) return res < 0 ? 0 : res == 0 ? 2 : 1;
     }
     int res = op == RBC_FOR_ITER ? -2 : reg_specialized_next(op, &R[A]);
-    if(res == -2) res = pk_ceval_next(&R[A]);
+    if(res == -2) res = tinypy_ceval_next(&R[A]);
     if(res < 0) return 0;
     if(res == 0) return reg_slow_checks(self) ? 4 : 2;
     R[A + 1] = self->last_retval;
@@ -2853,7 +2853,7 @@ int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc)
     frame->ip = ip;
     py_TValue result;
     if(!RegVM__slow_binary(cmp, &result, lhs, rhs)) return -1;
-    const int truth = pk_ceval_bool(&result);
+    const int truth = tinypy_ceval_bool(&result);
     return truth < 0 ? -1 : truth != 0;
 }
 
@@ -2900,10 +2900,10 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
  * and exec/eval frames (is_locals_special) hold a namespace in frame->locals,
  * so their registers start at frame->p0.
  */
-static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc,
+static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, int32_t start_pc,
                                                          RegResume* resume) {
     py_Frame* frame = self->top_frame;
-    if(PK_REGVM_UNLIKELY(self->recursion_depth >= self->max_recursion_depth)) {
+    if(TINYPY_REGVM_UNLIKELY(self->recursion_depth >= self->max_recursion_depth)) {
         py_exception(tp_RecursionError, "maximum recursion depth exceeded");
         return RegVM__slow_error(self, frame, frame->ip);
     }
@@ -2919,7 +2919,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 #define REG_FUNC_DECLS ((FuncDecl_*)frame->co->func_decls.data)
     py_TValue* R = special_frame ? frame->p0 : frame->locals;
     py_TValue* frame_limit = R + rc->nregs;
-    if(PK_REGVM_UNLIKELY(frame_limit > self->stack.end)) {
+    if(TINYPY_REGVM_UNLIKELY(frame_limit > self->stack.end)) {
         py_exception(tp_RecursionError, "value stack overflow");
         return RegVM__slow_error(self, frame, frame->ip);
     }
@@ -2975,7 +2975,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             if(RegJit__enter_function(self, frame, rc, &exit)) {
                 FrameResult jit_result;
                 if(reg_apply_jit_exit(self, frame, rc, &exit, &pc, &jit_result)) return jit_result;
-                if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {
+                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) {
                     slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;
                 }
             }
@@ -2995,7 +2995,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
  */
 #define REG_FAIL()                                                                                 \
     do {                                                                                           \
-        if(PK_REGVM_LIKELY(frame->exc_stack.length == 0))                                          \
+        if(TINYPY_REGVM_LIKELY(frame->exc_stack.length == 0))                                          \
             return RegVM__slow_error(self, frame, source_ip[here]);                                \
         goto reg_fail;                                                                             \
     } while(0)
@@ -3003,8 +3003,8 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
     do {                                                                                            \
         int32_t _target_pc = (target_expr);                                                         \
         pc = _target_pc;                                                                            \
-        if(PK_REGVM_UNLIKELY(_target_pc < here)) {                                                   \
-            if(PK_REGVM_UNLIKELY(self->heap.gc_enabled &&                                           \
+        if(TINYPY_REGVM_UNLIKELY(_target_pc < here)) {                                                   \
+            if(TINYPY_REGVM_UNLIKELY(self->heap.gc_enabled &&                                           \
                                 self->heap.gc_counter >= self->heap.gc_threshold)) {               \
                 frame->ip = source_ip[here];                                                        \
                 ManagedHeap__collect_hint(&self->heap);                                            \
@@ -3013,17 +3013,17 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
                 FrameResult _jit_result;                                                            \
                 if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target_pc, &pc, &_jit_result))\
                     return _jit_result;                                                             \
-                if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {                                    \
+                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) {                                    \
                     slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;       \
                 } else profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD;          \
             }                                                                                       \
         }                                                                                           \
     } while(0)
-#if PK_REGVM_DISPATCH_THREADED
+#if TINYPY_REGVM_DISPATCH_THREADED
 #define REG_CASE(opcode) case opcode: reg_op_##opcode:
 #define REG_DISPATCH_NEXT()                                                                        \
     do {                                                                                           \
-        if(PK_REGVM_UNLIKELY(slow_checks)) goto reg_loop;                                          \
+        if(TINYPY_REGVM_UNLIKELY(slow_checks)) goto reg_loop;                                          \
         here = pc;                                                                                 \
         inst = code[pc++];                                                                         \
         op = RBC_OP(inst);                                                                         \
@@ -3054,11 +3054,11 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
  * (specialize_static_fusions): any other FOR_* only stores the item. */
 #define REG_FOR_UNPACK_ITEM()                                                                      \
     do {                                                                                           \
-        if(PK_REGVM_LIKELY(op != RBC_FOR_UNPACK && op != RBC_FOR_DICT_UNPACK)) {                   \
+        if(TINYPY_REGVM_LIKELY(op != RBC_FOR_UNPACK && op != RBC_FOR_DICT_UNPACK)) {                   \
             if(!slow_checks) REG_FOR_STORE_ITEM();                                                 \
             break;                                                                                 \
         }                                                                                          \
-        if(PK_REGVM_UNLIKELY(!slow_checks && reg_slow_checks(self))) {                            \
+        if(TINYPY_REGVM_UNLIKELY(!slow_checks && reg_slow_checks(self))) {                            \
             slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;                \
         }                                                                                          \
         if(slow_checks) break;                                                                     \
@@ -3072,7 +3072,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
             REG_FAIL();                                                                            \
         }                                                                                          \
         pc = here + _offset + 1;                                                                   \
-        if(PK_REGVM_UNLIKELY(reg_slow_checks(self))) {                                             \
+        if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) {                                             \
             slow_checks = true; pc_limit = 0; jit_enabled = profile_enabled = false;               \
         }                                                                                          \
     } while(0)
@@ -3082,7 +3082,7 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
         if(_t != tp_bool && _t != tp_int && _t != tp_float && _t != tp_NoneType) REG_SYNC_IP();    \
     } while(0)
 
-#if PK_REGVM_DISPATCH_THREADED
+#if TINYPY_REGVM_DISPATCH_THREADED
     /*
      * Direct threading: every handler that ends in REG_DISPATCH_NEXT() decodes
      * the next instruction and jumps straight to its handler, giving each one
@@ -3231,23 +3231,23 @@ static PK_REGVM_HOT PK_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc, 
 #pragma GCC diagnostic pop
 #endif
 reg_loop:
-    while(PK_REGVM_LIKELY((uint32_t)pc < (uint32_t)pc_limit)) {
+    while(TINYPY_REGVM_LIKELY((uint32_t)pc < (uint32_t)pc_limit)) {
     reg_dispatch_one:
         here = pc;
         inst = code[pc++];
         op = RBC_OP(inst);
-        PK_REGVM_ASSUME((unsigned)op < RBC__COUNT);
+        TINYPY_REGVM_ASSUME((unsigned)op < RBC__COUNT);
         A = RBC_A(inst);
         B = RBC_B(inst);
         C = RBC_C(inst);
-#if PK_REGVM_DISPATCH_THREADED
+#if TINYPY_REGVM_DISPATCH_THREADED
     reg_dispatch_switch:
 #endif
         switch(op) {
             REG_CASE(RBC_NOP) REG_DISPATCH_NEXT();
             REG_CASE(RBC_MOVE) R[A] = R[B]; REG_DISPATCH_NEXT();
             REG_CASE(RBC_CHECK_BOUND)
-                if(PK_CEVAL_UNLIKELY(py_isnil(&R[A]))) {
+                if(TINYPY_CEVAL_UNLIKELY(py_isnil(&R[A]))) {
                     py_Name name = REG_VARNAMES[A];
                     UnboundLocalError(name);
                     REG_FAIL();
@@ -3259,9 +3259,9 @@ reg_loop:
             REG_CASE(RBC_LOAD_NIL) py_newnil(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_ELLIPSIS) py_newellipsis(&R[A]); REG_DISPATCH_NEXT();
             REG_CASE(RBC_LOAD_BOOL)
-#if PK_ENABLE_HIR && !PK_ENABLE_WATCHDOG && \
-    ((PK_HIR_GLOBAL_EA && PK_HIR_ADVANCED_EA && PK_HIR_LOCAL_EA) || PK_HIR_RANGE_VERSIONING)
-                if(PK_REGVM_UNLIKELY(B==RBC_BOOL_VIRTUAL_GUARD)) {
+#if TINYPY_ENABLE_HIR && !TINYPY_ENABLE_WATCHDOG && \
+    ((TINYPY_HIR_GLOBAL_EA && TINYPY_HIR_ADVANCED_EA && TINYPY_HIR_LOCAL_EA) || TINYPY_HIR_RANGE_VERSIONING)
+                if(TINYPY_REGVM_UNLIKELY(B==RBC_BOOL_VIRTUAL_GUARD)) {
                     /* True while this invocation never ran slow (traced). The
                      * guard does not enter slow mode itself: like a backedge,
                      * it leaves that to the next call, so a guarded region
@@ -3271,9 +3271,9 @@ reg_loop:
                      * see RegVM__refresh_versioned). */
                     py_newbool(&R[A], !slow_checks && (!C || (R[C - 1].type == tp_range_iterator &&
                                                              self->reg_versioned)));
-                } else if(PK_REGVM_UNLIKELY(B==RBC_BOOL_NUMERIC_GUARD)) {
+                } else if(TINYPY_REGVM_UNLIKELY(B==RBC_BOOL_NUMERIC_GUARD)) {
                     py_newbool(&R[A], R[C - 1].type == tp_int || R[C - 1].type == tp_float);
-                } else if(PK_REGVM_UNLIKELY(B>=RBC_BOOL_TUPLE_GUARD)) {
+                } else if(TINYPY_REGVM_UNLIKELY(B>=RBC_BOOL_TUPLE_GUARD)) {
                     py_newbool(&R[A], R[C - 1].type == tp_tuple &&
                                           R[C - 1]._obj->slots == (int)(B - RBC_BOOL_TUPLE_GUARD + 1u));
                 } else
@@ -3315,7 +3315,7 @@ reg_loop:
             REG_CASE(RBC_LOAD_FUNCTION) {
                 REG_SYNC_IP();
                 FuncDecl_ decl = REG_FUNC_DECLS[RBC_BX(inst)];
-                if(PK_REGVM_UNLIKELY(decl->nested && frame->is_locals_special)) {
+                if(TINYPY_REGVM_UNLIKELY(decl->nested && frame->is_locals_special)) {
                     RuntimeError("cannot create closure from special locals");
                     REG_FAIL();
                 }
@@ -3425,7 +3425,7 @@ reg_loop:
                     p[i] = R[B + i];
                     if(p[i].is_ptr) need_track = true;
                 }
-                if(!need_track) R[A]._obj->gc_marked |= PK_GC_UNTRACKED;
+                if(!need_track) R[A]._obj->gc_marked |= TINYPY_GC_UNTRACKED;
                 REG_DISPATCH_NEXT();
             }
             REG_CASE(RBC_BUILD_LIST)
@@ -3436,7 +3436,7 @@ reg_loop:
             REG_CASE(RBC_BUILD_DICT)
                 REG_SYNC_IP();
                 py_newdict(&R[A]);
-                pk_dict_reserve(&R[A], C);
+                tinypy_dict_reserve(&R[A], C);
                 for(uint8_t i = 0; i < C; i++) {
                     if(!py_dict_setitem(&R[A], &R[B + i * 2], &R[B + i * 2 + 1]))
                         REG_FAIL();
@@ -3462,7 +3462,7 @@ reg_loop:
                 if(R[B].type == tp_int && R[C].type == tp_int && R[C]._i64 != 0) {
                     if(profile_enabled) RegProfile__record_type_pair(rc, here, tp_int, tp_int);
                     const py_i64 lhs = R[B]._i64, rhs = R[C]._i64;
-                    py_newint(&R[A], op == RBC_MOD ? pk_int_mod(lhs, rhs) : pk_int_floordiv(lhs, rhs));
+                    py_newint(&R[A], op == RBC_MOD ? tinypy_int_mod(lhs, rhs) : tinypy_int_floordiv(lhs, rhs));
                     REG_DISPATCH_NEXT();
                 }
                 {
@@ -3640,7 +3640,7 @@ reg_loop:
                     py_TValue result;
                     REG_SYNC_IP();
                     if(!RegVM__slow_binary(cmp, &result, &R[A], &R[B])) REG_FAIL();
-                    truth = pk_ceval_bool(&result);
+                    truth = tinypy_ceval_bool(&result);
                     if(truth < 0) REG_FAIL();
                 }
                 bool branch_on_true = (C & REG_CMP_BRANCH_TRUE) != 0;
@@ -3670,7 +3670,7 @@ reg_loop:
                     py_TValue result;
                     REG_SYNC_IP();
                     if(!RegVM__slow_binary(cmp, &result, &R[A], &rhs)) REG_FAIL();
-                    truth = pk_ceval_bool(&result);
+                    truth = tinypy_ceval_bool(&result);
                     if(truth < 0) REG_FAIL();
                 }
                 bool branch_on_true = (C & REG_CMP_BRANCH_TRUE) != 0;
@@ -3706,13 +3706,13 @@ reg_loop:
                 /* The operand type lets the JIT keep negations inside numeric regions. */
                 if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
                 REG_SYNC_IP();
-                if(!pk_callmagic(__neg__, 1, &R[B])) REG_FAIL();
+                if(!tinypy_callmagic(__neg__, 1, &R[B])) REG_FAIL();
                 R[A] = self->last_retval;
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_NOT) {
                 if(profile_enabled) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
                 REG_SYNC_IF_DYNAMIC_TRUTH(&R[B]);
-                int value = pk_ceval_bool(&R[B]);
+                int value = tinypy_ceval_bool(&R[B]);
                 if(value < 0) REG_FAIL();
                 py_newbool(&R[A], !value);
                 REG_DISPATCH_NEXT();
@@ -3723,7 +3723,7 @@ reg_loop:
                     py_newint(&R[A], ~R[B]._i64);
                 } else {
                     REG_SYNC_IP();
-                    if(!pk_callmagic(__invert__, 1, &R[B])) REG_FAIL();
+                    if(!tinypy_callmagic(__invert__, 1, &R[B])) REG_FAIL();
                     R[A] = self->last_retval;
                 }
                 REG_DISPATCH_NEXT();
@@ -3742,7 +3742,7 @@ reg_loop:
                     iterator_type != tp_range_iterator && iterator_type != tp_str_iterator)) {
                     REG_SYNC_IP();
                 }
-                int res = pk_ceval_next(&R[A]);
+                int res = tinypy_ceval_next(&R[A]);
                 if(res < 0) REG_FAIL();
                 if(profile_enabled) RegProfile__record_branch(rc, here, res == 0);
                 if(res) {
@@ -3769,12 +3769,12 @@ reg_loop:
              * counts the specialization miss.
              */
             REG_CASE(RBC_FOR_RANGE)
-                if(PK_REGVM_LIKELY(R[A].type == tp_range_iterator)) {
+                if(TINYPY_REGVM_LIKELY(R[A].type == tp_range_iterator)) {
                     RangeIterator* it = py_touserdata(&R[A]);
                     const py_i64 current = it->current;
                     const bool more = it->range.step > 0 ? current < it->range.stop
                                                          : current > it->range.stop;
-                    if(PK_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
+                    if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
                         it->current = RangeIterator__advance(it, current);
@@ -3787,10 +3787,10 @@ reg_loop:
                 }
                 goto reg_for_specialized;
             REG_CASE(RBC_FOR_LIST)
-                if(PK_REGVM_LIKELY(R[A].type == tp_list_iterator)) {
+                if(TINYPY_REGVM_LIKELY(R[A].type == tp_list_iterator)) {
                     list_iterator* it = py_touserdata(&R[A]);
                     const bool more = it->index < it->vec->length;
-                    if(PK_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
+                    if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
                         R[A + 1] = ((py_TValue*)it->vec->data)[it->index++];
@@ -3802,10 +3802,10 @@ reg_loop:
                 }
                 goto reg_for_specialized;
             REG_CASE(RBC_FOR_TUPLE)
-                if(PK_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {
+                if(TINYPY_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {
                     tuple_iterator* it = py_touserdata(&R[A]);
                     const bool more = it->index < it->length;
-                    if(PK_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
+                    if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
                         R[A + 1] = it->p[it->index++];
@@ -3849,7 +3849,7 @@ reg_loop:
                 if(res == -2) {
                     if(op != RBC_FOR_UNPACK) (void)reg_specialization_miss(rc, here, RBC_FOR_ITER);
                     REG_SYNC_IP();
-                    res = pk_ceval_next(&R[A]);
+                    res = tinypy_ceval_next(&R[A]);
                 } else {
                     runtime_sites[here].misses = 0;
                 }
@@ -3870,7 +3870,7 @@ reg_loop:
             REG_CASE(RBC_JUMP_IF_TRUE_OR_POP)
             REG_CASE(RBC_JUMP_IF_FALSE_OR_POP) {
                 REG_SYNC_IF_DYNAMIC_TRUTH(&R[A]);
-                int value = pk_ceval_bool(&R[A]);
+                int value = tinypy_ceval_bool(&R[A]);
                 if(value < 0) REG_FAIL();
                 bool take = op == RBC_JUMP_IF_FALSE || op == RBC_JUMP_IF_FALSE_OR_POP ? !value : value;
                 if(profile_enabled) RegProfile__record_branch(rc, here, take);
@@ -3879,7 +3879,7 @@ reg_loop:
             }
             REG_CASE(RBC_SHORTCUT_IF_FALSE_OR_POP) {
                 REG_SYNC_IF_DYNAMIC_TRUTH(&R[A + 1]);
-                int value = pk_ceval_bool(&R[A + 1]);
+                int value = tinypy_ceval_bool(&R[A + 1]);
                 if(value < 0) REG_FAIL();
                 bool take = !value;
                 if(profile_enabled) RegProfile__record_branch(rc, here, take);
@@ -3909,7 +3909,7 @@ reg_loop:
                 if(!reg_exec_call(self, rc, R, frame_limit, here, op, A, B, C, profile_enabled, true))
                     REG_FAIL();
                 /* The callee may have started tracing or armed a watchdog. */
-                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
                     slow_checks = true;
                     pc_limit = 0;
                     jit_enabled = profile_enabled = false;
@@ -3917,7 +3917,7 @@ reg_loop:
                 /* `x = f(...)`: the MOVE that stores the result usually comes
                  * next. Run it here and save its dispatch, like the FOR_*
                  * item stores (traced execution still steps it). */
-                if(PK_REGVM_LIKELY(!slow_checks)) {
+                if(TINYPY_REGVM_LIKELY(!slow_checks)) {
                     const RegBytecode _next = code[pc];
                     if(RBC_OP(_next) == RBC_MOVE && RBC_B(_next) == A) {
                         R[RBC_A(_next)] = R[A];
@@ -3949,7 +3949,7 @@ reg_loop:
             REG_CASE(RBC_FORMAT_STRING) {
                 REG_SYNC_IP();
                 py_Ref spec = (py_Ref)&REG_CONSTS[RBC_BX(inst)];
-                if(!pk_format_object(self, &R[A], py_tosv(spec))) REG_FAIL();
+                if(!tinypy_format_object(self, &R[A], py_tosv(spec))) REG_FAIL();
                 R[A] = self->last_retval;
                 REG_DISPATCH_NEXT();
             }
@@ -4037,14 +4037,14 @@ reg_loop:
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_GET_AWAITABLE)
                 REG_SYNC_IP();
-                if(!pk_getawaitable(&R[B])) REG_FAIL();
+                if(!tinypy_getawaitable(&R[B])) REG_FAIL();
                 R[A] = self->last_retval;
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_AWAIT) {
                 REG_SYNC_IP();
                 bool throwing = resume->throwing;
                 resume->throwing = false;
-                int result = pk_resume_iterator(&R[A], resume->sent, throwing);
+                int result = tinypy_resume_iterator(&R[A], resume->sent, throwing);
                 py_newnone(resume->sent);
                 if(result < 0) REG_FAIL();
                 if(result) {
@@ -4152,7 +4152,7 @@ reg_loop:
             REG_CASE(RBC_CALL_VARGS)
                 REG_SYNC_IP();
                 if(!reg_exec_call_vargs(self, R, frame_limit, A, B, C)) REG_FAIL();
-                if(PK_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
+                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self) && !slow_checks)) {
                     slow_checks = true;
                     pc_limit = 0;
                     jit_enabled = profile_enabled = false;
@@ -4218,7 +4218,7 @@ reg_unwind:
 
 FrameResult VM__run_top_frame(VM* self) {
     RegCode* code;
-    if(PK_REGVM_UNLIKELY(!RegVM__can_run_frame(self->top_frame, &code)))
+    if(TINYPY_REGVM_UNLIKELY(!RegVM__can_run_frame(self->top_frame, &code)))
         return reg_cannot_run(self, self->top_frame);
     return reg_run(self, code, -1, NULL);
 }

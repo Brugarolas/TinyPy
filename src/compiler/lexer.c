@@ -27,7 +27,7 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring);
 
 static void Lexer__ctor(Lexer* self, SourceData_ src, FrontendArena* arena) {
     self->arena = arena;
-    PK_INCREF(src);
+    TINYPY_INCREF(src);
     self->src = src;
     self->curr_char = self->token_start = src->source->data;
     self->current_line = 1;
@@ -37,7 +37,7 @@ static void Lexer__ctor(Lexer* self, SourceData_ src, FrontendArena* arena) {
 }
 
 static void Lexer__dtor(Lexer* self) {
-    PK_DECREF(self->src);
+    TINYPY_DECREF(self->src);
 }
 
 static char eatchar(Lexer* self) {
@@ -190,7 +190,7 @@ static bool is_possible_number_char(char c) {
 static Error* LexerError(Lexer* self, const char* fmt, ...) {
     Error* err = py_malloc(sizeof(Error));
     err->src = self->src;
-    PK_INCREF(self->src);
+    TINYPY_INCREF(self->src);
     err->lineno = self->current_line;
     const char* p_end = self->src->source->data + self->src->source->size;
     if(self->curr_char <= p_end && *self->curr_char == '\n') { err->lineno--; }

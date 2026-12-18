@@ -78,7 +78,7 @@ void py_list_insert(py_Ref self, int i, py_Ref val) {
 }
 
 ////////////////////////////////
-bool pk_list__len__(int argc, py_Ref argv) {
+bool tinypy_list__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_i64 res = py_list_len(py_arg(0));
     py_newint(py_retval(), res);
@@ -86,7 +86,7 @@ bool pk_list__len__(int argc, py_Ref argv) {
 }
 
 static bool list__eq__(int argc, py_Ref argv) {
-    return pk_wrapper__arrayequal(tp_list, argc, argv);
+    return tinypy_wrapper__arrayequal(tp_list, argc, argv);
 }
 
 static bool list__ne__(int argc, py_Ref argv) {
@@ -105,7 +105,7 @@ static bool list__new__(int argc, py_Ref argv) {
     }
     if(argc == 2) {
         py_TValue* p;
-        int length = pk_arrayview(py_arg(1), &p);
+        int length = tinypy_arrayview(py_arg(1), &p);
         if(length != -1) {
             py_newlistn(py_retval(), length);
             for(int i = 0; i < length; i++) {
@@ -136,22 +136,22 @@ static bool list__new__(int argc, py_Ref argv) {
     return TypeError("list() takes at most 1 argument");
 }
 
-bool pk_list__getitem__(int argc, py_Ref argv) {
+bool tinypy_list__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     List* self = py_touserdata(py_arg(0));
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
-        if(!pk__normalize_index(&index, self->length)) return false;
+        if(!tinypy__normalize_index(&index, self->length)) return false;
         *py_retval() = c11__getitem(py_TValue, self, index);
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
-        bool ok = pk__parse_int_slice(_1, self->length, &start, &stop, &step);
+        bool ok = tinypy__parse_int_slice(_1, self->length, &start, &stop, &step);
         if(!ok) return false;
         py_newlist(py_retval());
         List* list = py_touserdata(py_retval());
-        PK_SLICE_LOOP(i, start, stop, step) {
+        TINYPY_SLICE_LOOP(i, start, stop, step) {
             c11_vector__push(py_TValue, list, c11__getitem(py_TValue, self, i));
         }
         return true;
@@ -160,12 +160,12 @@ bool pk_list__getitem__(int argc, py_Ref argv) {
     }
 }
 
-bool pk_list__setitem__(int argc, py_Ref argv) {
+bool tinypy_list__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     PY_CHECK_ARG_TYPE(1, tp_int);
     List* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
-    if(!pk__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index(&index, self->length)) return false;
     PyObject__write_barrier_value(py_arg(0)->_obj, py_arg(2));
     c11__setitem(py_TValue, self, index, *py_arg(2));
     py_newnone(py_retval());
@@ -178,7 +178,7 @@ static bool list__delitem__(int argc, py_Ref argv) {
 
     if(py_istype(py_arg(1), tp_slice)) {
         int start, stop, step;
-        bool ok = pk__parse_int_slice(py_arg(1), self->length, &start, &stop, &step);
+        bool ok = tinypy__parse_int_slice(py_arg(1), self->length, &start, &stop, &step);
         if(!ok) return false;
         if(step != 1) return ValueError("slice step must be 1 for deletion");
         int n = stop - start;
@@ -195,7 +195,7 @@ static bool list__delitem__(int argc, py_Ref argv) {
 
     PY_CHECK_ARG_TYPE(1, tp_int);
     int index = py_toint(py_arg(1));
-    if(!pk__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index(&index, self->length)) return false;
     c11_vector__erase(py_TValue, self, index);
     py_newnone(py_retval());
     return true;
@@ -290,7 +290,7 @@ static bool list_extend(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     List* self = py_touserdata(py_arg(0));
     py_TValue* p;
-    int length = pk_arrayview(py_arg(1), &p);
+    int length = tinypy_arrayview(py_arg(1), &p);
     if(length >= 0) {
         PyObject__write_barrier(py_arg(0)->_obj);
         c11_vector__extend(self, p, length);
@@ -396,7 +396,7 @@ static bool list_pop(int argc, py_Ref argv) {
     }
     List* self = py_touserdata(py_arg(0));
     if(self->length == 0) return IndexError("pop from empty list");
-    if(!pk__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index(&index, self->length)) return false;
     *py_retval() = c11__getitem(py_TValue, self, index);
     c11_vector__erase(py_TValue, self, index);
     return true;
@@ -421,7 +421,7 @@ static int lt_with_key(const void* a_, const void* b_, void* extra) {
     py_TValue* b = (py_TValue*)b_;
     py_TValue* key = (py_TValue*)extra;
     if(!key) return py_less(a, b);
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     // project a
     py_push(key);
     py_pushnil();
@@ -435,7 +435,7 @@ static int lt_with_key(const void* a_, const void* b_, void* extra) {
     if(!py_vectorcall(1, 0)) return -1;
     py_push(py_retval());
     // binary op
-    bool ok = pk_stack_binaryop(vm, __lt__, __gt__);
+    bool ok = tinypy_stack_binaryop(vm, __lt__, __gt__);
     if(!ok) return -1;
     py_shrink(2);
     return py_bool(py_retval());
@@ -462,7 +462,7 @@ static bool list_sort(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_list__iter__(int argc, py_Ref argv) {
+bool tinypy_list__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     list_iterator* ud = py_newobject(py_retval(), tp_list_iterator, 1, sizeof(list_iterator));
     ud->vec = py_touserdata(argv);
@@ -473,25 +473,25 @@ bool pk_list__iter__(int argc, py_Ref argv) {
 
 static bool list__contains__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    return pk_arraycontains(py_arg(0), py_arg(1));
+    return tinypy_arraycontains(py_arg(0), py_arg(1));
 }
 
-py_Type pk_list__register() {
+py_Type tinypy_list__register() {
     py_Type type =
-        pk_newtype("list", tp_object, NULL, (void (*)(void*))c11_vector__dtor, false, true);
+        tinypy_newtype("list", tp_object, NULL, (void (*)(void*))c11_vector__dtor, false, true);
 
-    py_bindmagic(type, __len__, pk_list__len__);
+    py_bindmagic(type, __len__, tinypy_list__len__);
     py_bindmagic(type, __eq__, list__eq__);
     py_bindmagic(type, __ne__, list__ne__);
     py_bindmagic(type, __new__, list__new__);
-    py_bindmagic(type, __getitem__, pk_list__getitem__);
-    py_bindmagic(type, __setitem__, pk_list__setitem__);
+    py_bindmagic(type, __getitem__, tinypy_list__getitem__);
+    py_bindmagic(type, __setitem__, tinypy_list__setitem__);
     py_bindmagic(type, __delitem__, list__delitem__);
     py_bindmagic(type, __add__, list__add__);
     py_bindmagic(type, __mul__, list__mul__);
     py_bindmagic(type, __rmul__, list__rmul__);
     py_bindmagic(type, __repr__, list__repr__);
-    py_bindmagic(type, __iter__, pk_list__iter__);
+    py_bindmagic(type, __iter__, tinypy_list__iter__);
     py_bindmagic(type, __contains__, list__contains__);
 
     py_bindmethod(type, "append", list_append);

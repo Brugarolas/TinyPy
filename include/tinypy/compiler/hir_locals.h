@@ -2,8 +2,8 @@
 
 #include "tinypy/compiler/hir_ssa.h"
 
-#ifndef PK_HIR_LOCAL_SSA
-#define PK_HIR_LOCAL_SSA 1
+#ifndef TINYPY_HIR_LOCAL_SSA
+#define TINYPY_HIR_LOCAL_SSA 1
 #endif
 
 /* Frame-version SSA. An opaque version denotes the value currently stored in

@@ -5,20 +5,20 @@
 #include "tinypy/tinypy.h"
 
 #if defined(__GNUC__) || defined(__clang__)
-#define PK_CEVAL_LIKELY(x) __builtin_expect(!!(x), 1)
-#define PK_CEVAL_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#define PK_CEVAL_COLD __attribute__((cold, noinline))
-#define PK_CEVAL_NOINLINE __attribute__((noinline))
+#define TINYPY_CEVAL_LIKELY(x) __builtin_expect(!!(x), 1)
+#define TINYPY_CEVAL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define TINYPY_CEVAL_COLD __attribute__((cold, noinline))
+#define TINYPY_CEVAL_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
-#define PK_CEVAL_LIKELY(x) (!!(x))
-#define PK_CEVAL_UNLIKELY(x) (!!(x))
-#define PK_CEVAL_COLD __declspec(noinline)
-#define PK_CEVAL_NOINLINE __declspec(noinline)
+#define TINYPY_CEVAL_LIKELY(x) (!!(x))
+#define TINYPY_CEVAL_UNLIKELY(x) (!!(x))
+#define TINYPY_CEVAL_COLD __declspec(noinline)
+#define TINYPY_CEVAL_NOINLINE __declspec(noinline)
 #else
-#define PK_CEVAL_LIKELY(x) (!!(x))
-#define PK_CEVAL_UNLIKELY(x) (!!(x))
-#define PK_CEVAL_COLD
-#define PK_CEVAL_NOINLINE
+#define TINYPY_CEVAL_LIKELY(x) (!!(x))
+#define TINYPY_CEVAL_UNLIKELY(x) (!!(x))
+#define TINYPY_CEVAL_COLD
+#define TINYPY_CEVAL_NOINLINE
 #endif
 
 /*
@@ -26,14 +26,14 @@
  * plus a sign fix-up. INT64_MIN // -1 wraps to INT64_MIN (and % -1 is 0), as
  * TinyPy has no big integers; dividing it in hardware would trap instead.
  */
-static PK_INLINE py_i64 pk_int_floordiv(py_i64 a, py_i64 b) {
+static TINYPY_INLINE py_i64 tinypy_int_floordiv(py_i64 a, py_i64 b) {
     if(b == -1) return (py_i64)(0 - (uint64_t)a);
     py_i64 q = a / b;
     if(a % b != 0 && ((a < 0) != (b < 0))) q--;
     return q;
 }
 
-static PK_INLINE py_i64 pk_int_mod(py_i64 a, py_i64 b) {
+static TINYPY_INLINE py_i64 tinypy_int_mod(py_i64 a, py_i64 b) {
     if(b == -1) return 0;
     py_i64 r = a % b;
     if(r != 0 && ((r < 0) != (b < 0))) r += b;
@@ -47,7 +47,7 @@ static PK_INLINE py_i64 pk_int_mod(py_i64 a, py_i64 b) {
  * them inline in the interpreter avoids a C call on branch-heavy numeric code while the
  * fallback preserves the complete Python protocol (__bool__, then __len__).
  */
-static PK_INLINE int pk_ceval_bool(py_Ref val) {
+static TINYPY_INLINE int tinypy_ceval_bool(py_Ref val) {
     switch(val->type) {
         case tp_bool: return val->_bool;
         case tp_int: return val->_i64 != 0;
@@ -64,7 +64,7 @@ static PK_INLINE int pk_ceval_bool(py_Ref val) {
  * them directly from the interpreter removes the extra py_next() call/switch layer. The
  * fallback handles user-defined iterators and preserves StopIteration semantics.
  */
-static PK_INLINE int pk_ceval_next(py_Ref val) {
+static TINYPY_INLINE int tinypy_ceval_next(py_Ref val) {
     switch(val->type) {
         case tp_generator: return generator__iternext(val);
         case tp_array2d_like_iterator: return array2d_like_iterator__iternext(val);

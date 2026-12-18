@@ -10,7 +10,7 @@
 
 /*
  * XXH3 inlined here (namespaced by XXH_INLINE_ALL): up to 240 bytes it never
- * uses SIMD, so this gives exactly the dispatched hash (pk_hash_bytes) without
+ * uses SIMD, so this gives exactly the dispatched hash (tinypy_hash_bytes) without
  * its two calls and CPU-feature dispatch, which dominated hashing short
  * strings (dict keys). Longer strings keep the vectorized dispatch.
  */
@@ -32,7 +32,7 @@ c11_string* c11_string__new3(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     // c11_sbuf__write_vfmt(&buf, fmt, args);
-    pk_vsprintf(&buf, fmt, args);
+    tinypy_vsprintf(&buf, fmt, args);
     va_end(args);
     return c11_sbuf__submit(&buf);
 }
@@ -215,7 +215,7 @@ bool c11_sv__endswith(c11_sv self, c11_sv suffix) {
 
 uint64_t c11__hash_bytes(const char* data, int size) {
     if(size <= C11_SV_HASH_INLINE_MAX) return XXH3_64bits(data, (size_t)size);
-    return pk_hash_bytes(data, (size_t)size);
+    return tinypy_hash_bytes(data, (size_t)size);
 }
 
 uint64_t c11_sv__hash(c11_sv self) { return c11__hash_bytes(self.data, self.size); }

@@ -40,14 +40,14 @@ void(py_newbool)(py_OutRef out, bool val) {
 void py_newstr(py_OutRef out, const char* data) { py_newstrv(out, (c11_sv){data, strlen(data)}); }
 
 char* py_newstrn(py_OutRef out, int size) {
-    if(size <= PK_INLINE_STR_MAX) {
+    if(size <= TINYPY_INLINE_STR_MAX) {
         out->type = tp_str;
         out->is_ptr = false;
         c11_string* ud = (c11_string*)(&out->extra);
         c11_string__ctor3(ud, size);
         return ud->data;
     }
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     int total_size = sizeof(c11_string) + size + 1;
     PyObject* obj = ManagedHeap__gcnew(heap, tp_str, 0, total_size);
     c11_string* ud = PyObject__userdata(obj);
@@ -68,13 +68,13 @@ void py_newfstr(py_OutRef out, const char* fmt, ...) {
     c11_sbuf__ctor(&buf);
     va_list args;
     va_start(args, fmt);
-    pk_vsprintf(&buf, fmt, args);
+    tinypy_vsprintf(&buf, fmt, args);
     va_end(args);
     c11_sbuf__py_submit(&buf, out);
 }
 
 unsigned char* py_newbytes(py_OutRef out, int size) {
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     // 4 bytes size + data
     PyObject* obj = ManagedHeap__gcnew(heap, tp_bytes, 0, sizeof(c11_bytes) + size);
     c11_bytes* ud = PyObject__userdata(obj);
@@ -121,7 +121,7 @@ py_Name py_newfunction(py_OutRef out,
     // fn(a, b, *c, d=1) -> None
     CodeObject code;
     SourceData_ source = SourceData__rcnew(buffer, "<bind>", EXEC_MODE, false);
-    Error* err = pk_compile(source, &code);
+    Error* err = tinypy_compile(source, &code);
     if(err || code.func_decls.length != 1) {
         c11__abort("py_newfunction(): invalid signature '%s'", sig);
     }
@@ -132,7 +132,7 @@ py_Name py_newfunction(py_OutRef out,
     Function__ctor(ud, decl, NULL, NULL);
     ud->cfunc = f;
     CodeObject__dtor(&code);
-    PK_DECREF(source);
+    TINYPY_DECREF(source);
     assert(decl->rc.count == 1);
     py_Name decl_name = py_name(ud->decl->code.name->data);
     if(decl_name == __new__ || decl_name == __init__) {
@@ -150,7 +150,7 @@ void py_newboundmethod(py_OutRef out, py_Ref self, py_Ref func) {
 }
 
 void* py_newobject(py_OutRef out, py_Type type, int slots, int udsize) {
-    ManagedHeap* heap = &pk_current_vm->heap;
+    ManagedHeap* heap = &tinypy_current_vm->heap;
     PyObject* obj = ManagedHeap__gcnew(heap, type, slots, udsize);
     out->type = type;
     out->is_ptr = true;

@@ -75,7 +75,7 @@ static bool Enum__value(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_enum() {
+void tinypy__add_module_enum() {
     py_Ref mod = py_newmodule("enum");
     py_Type type = py_newtype("Enum", tp_object, mod, NULL);
 
@@ -86,5 +86,5 @@ void pk__add_module_enum() {
     py_bindproperty(type, "name", Enum__name, NULL);
     py_bindproperty(type, "value", Enum__value, NULL);
 
-    pk_typeinfo(type)->on_end_subclass = Enum__on_end_subclass;
+    tinypy_typeinfo(type)->on_end_subclass = Enum__on_end_subclass;
 }

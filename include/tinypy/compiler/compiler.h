@@ -5,4 +5,4 @@
 #include "tinypy/objects/sourcedata.h"
 #include "tinypy/objects/codeobject.h"
 
-Error* pk_compile(SourceData_ src, CodeObject* out);
+Error* tinypy_compile(SourceData_ src, CodeObject* out);

@@ -39,8 +39,8 @@ static bool property_fset(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_property__register() {
-    py_Type type = pk_newtype("property", tp_object, NULL, NULL, false, true);
+py_Type tinypy_property__register() {
+    py_Type type = tinypy_newtype("property", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, property__new__);
     py_bindmethod(type, "setter", property_setter);

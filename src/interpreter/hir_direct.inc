@@ -83,7 +83,7 @@ static bool direct_supported(Opcode op) {
 }
 static bool direct_candidate(const PyHirCfg* cfg, const PyHirRewrite* plan) {
     const CodeObject* co=cfg->source;
-    if(co->source_words.length<1 || co->source_words.length>PK_HIR_DIRECT_MAX_OPS ||
+    if(co->source_words.length<1 || co->source_words.length>TINYPY_HIR_DIRECT_MAX_OPS ||
        PyHirSource__count(co)<0) return false;
 
     for(int32_t ip=0;ip<co->source_words.length;++ip) {
@@ -956,7 +956,7 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
             uint16_t src=opcode==OP_LOAD_SELF_ATTR?0:r[0];
             if(opcode==OP_LOAD_SELF_ATTR && (!b->co->nlocals || (!PyHirCfg__read_bound(&b->analysis,b->source_ip) && !emit_raw(b,RBC_ABC(RBC_CHECK_BOUND,0,0,0))))) return false;
             const uint16_t width=opcode==OP_LOAD_METHOD?2:1;
-#if PK_REG_THREE_ADDRESS
+#if TINYPY_REG_THREE_ADDRESS
             /* Name a live or local object directly instead of copying it into
              * the in-place operand. Unlike the in-place form, the result of
              * LOAD_ATTR can then be retargeted by a following STORE_FAST. */
@@ -1014,7 +1014,7 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
                 if(!PyHirCfg__read_bound(&b->analysis,b->source_ip) && !emit_raw(b,RBC_ABC(RBC_CHECK_BOUND,0,0,0))) return false;
                 r[1]=0;
             }
-#if PK_REG_THREE_ADDRESS
+#if TINYPY_REG_THREE_ADDRESS
             /* Value in A, object named by C: no contiguous window to build. */
             if(op->arg<=RBC_ATTR3_MAX_NAME && r[1]<=RBC_ATTR3_MAX_OBJECT)
                 return emit_raw(b,RBC_ATTR3(RBC_STORE_ATTR,r[0],op->arg,r[1]));
@@ -1362,7 +1362,7 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
  * Do not rebuild the SSA graph or retain failed emission scratch. */
 static bool try_direct_lower(RegBuilder* b,const PyHirRewrite* plan,const uint8_t* live_blocks,const uint8_t* live_params,const PyHirSsa* graph,const PyHirHoist* hoist, bool regions, bool eligible) {
     if(!eligible) {
-#if PK_HIR_DIRECT_DIAGNOSTICS
+#if TINYPY_HIR_DIRECT_DIAGNOSTICS
         fprintf(stderr,"[TinyPy HIR fallback] %s: eligibility or budget (%d operations)\n",b->co->name?b->co->name->data:"?",b->co->source_words.length);
 #endif
         return false;
@@ -1371,7 +1371,7 @@ static bool try_direct_lower(RegBuilder* b,const PyHirRewrite* plan,const uint8_
     if(!graph->cfg) {
         if(!PyHirSsa__build_structural(&s,&graph_scratch,&b->analysis)) {
             FrontendArena__destroy(&graph_scratch);
-#if PK_HIR_DIRECT_DIAGNOSTICS
+#if TINYPY_HIR_DIRECT_DIAGNOSTICS
             fprintf(stderr,"[TinyPy HIR fallback] %s: structural SSA rejected (%d operations)\n",b->co->name?b->co->name->data:"?",b->co->source_words.length);
 #endif
             return false;
@@ -1387,7 +1387,7 @@ static bool try_direct_lower(RegBuilder* b,const PyHirRewrite* plan,const uint8_
             FrontendArena__destroy(&graph_scratch);
             return true;
         }
-#if PK_HIR_DIRECT_DIAGNOSTICS
+#if TINYPY_HIR_DIRECT_DIAGNOSTICS
         fprintf(stderr,"[TinyPy HIR %s] %s: emission at source %d (%d operations)\n",
                 regions && !attempt?"retry":"fallback",b->co->name?b->co->name->data:"?",trial.source_ip,b->co->source_words.length);
 #endif

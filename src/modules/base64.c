@@ -195,7 +195,7 @@ static bool base64_b64decode(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_base64(){
+void tinypy__add_module_base64(){
     py_GlobalRef mod = py_newmodule("base64");
 
     py_bindfunc(mod, "b64encode", base64_b64encode);

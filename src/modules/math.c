@@ -178,7 +178,7 @@ static bool math_factorial(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_math() {
+void tinypy__add_module_math() {
     py_Ref mod = py_newmodule("math");
 
     py_newfloat(py_emplacedict(mod, py_name("pi")), DMATH_PI);

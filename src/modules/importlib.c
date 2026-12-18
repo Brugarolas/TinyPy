@@ -7,7 +7,7 @@ static bool importlib_reload(int argc, py_Ref argv) {
     return py_importlib_reload(argv);
 }
 
-void pk__add_module_importlib() {
+void tinypy__add_module_importlib() {
     py_Ref mod = py_newmodule("importlib");
 
     py_bindfunc(mod, "reload", importlib_reload);

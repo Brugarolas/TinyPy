@@ -30,5 +30,5 @@ void c11_sbuf__write_ptr(c11_sbuf* self, void*);
 c11_string* c11_sbuf__submit(c11_sbuf* self);
 void c11_sbuf__py_submit(c11_sbuf* self, py_Ref out);
 
-void pk_vsprintf(c11_sbuf* ss, const char* fmt, va_list args);
-void pk_sprintf(c11_sbuf* ss, const char* fmt, ...);
+void tinypy_vsprintf(c11_sbuf* ss, const char* fmt, va_list args);
+void tinypy_sprintf(c11_sbuf* ss, const char* fmt, ...);

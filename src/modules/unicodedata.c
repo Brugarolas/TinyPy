@@ -1047,7 +1047,7 @@ static bool unicodedata_east_asian_width(int argc, py_Ref argv) {
     return true;
 }
 
-void pk__add_module_unicodedata() {
+void tinypy__add_module_unicodedata() {
     py_Ref mod = py_newmodule("unicodedata");
 
     py_bindfunc(mod, "east_asian_width", unicodedata_east_asian_width);

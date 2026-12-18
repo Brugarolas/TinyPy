@@ -20,8 +20,8 @@
 #include <stdbool.h>
 #include <assert.h>
 
-static char* pk_default_importfile(const char* path, int* data_size) {
-#if PK_ENABLE_OS
+static char* tinypy_default_importfile(const char* path, int* data_size) {
+#if TINYPY_ENABLE_OS
     FILE* f = fopen(path, "rb");
     if(f == NULL) return NULL;
     fseek(f, 0, SEEK_END);
@@ -38,32 +38,32 @@ static char* pk_default_importfile(const char* path, int* data_size) {
 #endif
 }
 
-static void pk_default_print(const char* data) { printf("%s", data); }
+static void tinypy_default_print(const char* data) { printf("%s", data); }
 
-static void pk_default_flush() { fflush(stdout); }
+static void tinypy_default_flush() { fflush(stdout); }
 
-static int pk_default_getchr() { return getchar(); }
+static int tinypy_default_getchr() { return getchar(); }
 
 void py_profiler_begin() {
-    LineProfiler* lp = &pk_current_vm->line_profiler;
-    TraceInfo* trace_info = &pk_current_vm->trace_info;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
+    TraceInfo* trace_info = &tinypy_current_vm->trace_info;
     if(trace_info->func == NULL) py_sys_settrace(LineProfiler_tracefunc, true);
     c11__rtassert(trace_info->func == LineProfiler_tracefunc);
     LineProfiler__begin(lp);
 }
 
 void py_profiler_end() {
-    LineProfiler* lp = &pk_current_vm->line_profiler;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
     LineProfiler__end(lp);
 }
 
 void py_profiler_reset() {
-    LineProfiler* lp = &pk_current_vm->line_profiler;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
     LineProfiler__reset(lp);
 }
 
 char* py_profiler_report() {
-    LineProfiler* lp = &pk_current_vm->line_profiler;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
     if(lp->enabled) LineProfiler__end(lp);
     c11_string* s = LineProfiler__get_report(lp);
     char* s_dup = c11_strdup(s->data);
@@ -72,7 +72,7 @@ char* py_profiler_report() {
 }
 
 void LineProfiler_tracefunc(py_Frame* frame, enum py_TraceEvent event) {
-    LineProfiler* lp = &pk_current_vm->line_profiler;
+    LineProfiler* lp = &tinypy_current_vm->line_profiler;
     if(lp->enabled) LineProfiler__tracefunc_internal(lp, frame, event);
 }
 
@@ -98,11 +98,11 @@ void VM__ctor(VM* self) {
     self->builtins = NULL;
     self->main = NULL;
 
-    self->callbacks.importfile = pk_default_importfile;
+    self->callbacks.importfile = tinypy_default_importfile;
     self->callbacks.lazyimport = NULL;
-    self->callbacks.print = pk_default_print;
-    self->callbacks.flush = pk_default_flush;
-    self->callbacks.getchr = pk_default_getchr;
+    self->callbacks.print = tinypy_default_print;
+    self->callbacks.flush = tinypy_default_flush;
+    self->callbacks.getchr = tinypy_default_getchr;
 
     self->last_retval = *py_NIL();
     self->unhandled_exc = *py_NIL();
@@ -133,7 +133,7 @@ void VM__ctor(VM* self) {
 
     ManagedHeap__ctor(&self->heap);
     self->stack.sp = self->stack.begin;
-    self->stack.end = self->stack.begin + PK_VM_STACK_SIZE;
+    self->stack.end = self->stack.begin + TINYPY_VM_STACK_SIZE;
 
     CachedNames__ctor(&self->cached_names);
 
@@ -146,62 +146,62 @@ void VM__ctor(VM* self) {
 #define validate(t, expr)                                                                          \
     if(t != (expr)) abort()
 
-    validate(tp_object, pk_newtype("object", tp_nil, NULL, NULL, true, false));
-    validate(tp_type, pk_newtype("type", tp_object, NULL, NULL, false, true));
-    pk_object__register();
+    validate(tp_object, tinypy_newtype("object", tp_nil, NULL, NULL, true, false));
+    validate(tp_type, tinypy_newtype("type", tp_object, NULL, NULL, false, true));
+    tinypy_object__register();
 
-    validate(tp_int, pk_newtype("int", tp_object, NULL, NULL, false, true));
-    validate(tp_float, pk_newtype("float", tp_object, NULL, NULL, false, true));
-    validate(tp_bool, pk_newtype("bool", tp_object, NULL, NULL, false, true));
-    pk_number__register();
+    validate(tp_int, tinypy_newtype("int", tp_object, NULL, NULL, false, true));
+    validate(tp_float, tinypy_newtype("float", tp_object, NULL, NULL, false, true));
+    validate(tp_bool, tinypy_newtype("bool", tp_object, NULL, NULL, false, true));
+    tinypy_number__register();
 
-    validate(tp_str, pk_str__register());
-    validate(tp_str_iterator, pk_str_iterator__register());
+    validate(tp_str, tinypy_str__register());
+    validate(tp_str_iterator, tinypy_str_iterator__register());
 
-    validate(tp_list, pk_list__register());
-    validate(tp_tuple, pk_tuple__register());
-    validate(tp_list_iterator, pk_list_iterator__register());
-    validate(tp_tuple_iterator, pk_tuple_iterator__register());
+    validate(tp_list, tinypy_list__register());
+    validate(tp_tuple, tinypy_tuple__register());
+    validate(tp_list_iterator, tinypy_list_iterator__register());
+    validate(tp_tuple_iterator, tinypy_tuple_iterator__register());
 
-    validate(tp_slice, pk_slice__register());
-    validate(tp_range, pk_range__register());
-    validate(tp_range_iterator, pk_range_iterator__register());
-    validate(tp_module, pk_module__register());
+    validate(tp_slice, tinypy_slice__register());
+    validate(tp_range, tinypy_range__register());
+    validate(tp_range_iterator, tinypy_range_iterator__register());
+    validate(tp_module, tinypy_module__register());
 
-    validate(tp_function, pk_function__register());
-    validate(tp_nativefunc, pk_nativefunc__register());
-    validate(tp_boundmethod, pk_boundmethod__register());
+    validate(tp_function, tinypy_function__register());
+    validate(tp_nativefunc, tinypy_nativefunc__register());
+    validate(tp_boundmethod, tinypy_boundmethod__register());
 
-    validate(tp_super, pk_super__register());
-    validate(tp_BaseException, pk_BaseException__register());
-    validate(tp_Exception, pk_Exception__register());
-    validate(tp_bytes, pk_bytes__register());
-    validate(tp_bytes_iterator, pk_bytes_iterator__register());
-    validate(tp_namedict, pk_namedict__register());
-    validate(tp_locals, pk_newtype("locals", tp_object, NULL, NULL, false, true));
-    validate(tp_code, pk_code__register());
+    validate(tp_super, tinypy_super__register());
+    validate(tp_BaseException, tinypy_BaseException__register());
+    validate(tp_Exception, tinypy_Exception__register());
+    validate(tp_bytes, tinypy_bytes__register());
+    validate(tp_bytes_iterator, tinypy_bytes_iterator__register());
+    validate(tp_namedict, tinypy_namedict__register());
+    validate(tp_locals, tinypy_newtype("locals", tp_object, NULL, NULL, false, true));
+    validate(tp_code, tinypy_code__register());
 
-    validate(tp_dict, pk_dict__register());
-    validate(tp_dict_iterator, pk_dict_items__register());
+    validate(tp_dict, tinypy_dict__register());
+    validate(tp_dict_iterator, tinypy_dict_items__register());
 
-    validate(tp_property, pk_property__register());
-    validate(tp_star_wrapper, pk_newtype("star_wrapper", tp_object, NULL, NULL, false, true));
+    validate(tp_property, tinypy_property__register());
+    validate(tp_star_wrapper, tinypy_newtype("star_wrapper", tp_object, NULL, NULL, false, true));
 
-    validate(tp_staticmethod, pk_staticmethod__register());
-    validate(tp_classmethod, pk_classmethod__register());
+    validate(tp_staticmethod, tinypy_staticmethod__register());
+    validate(tp_classmethod, tinypy_classmethod__register());
 
-    validate(tp_NoneType, pk_newtype("NoneType", tp_object, NULL, NULL, false, true));
+    validate(tp_NoneType, tinypy_newtype("NoneType", tp_object, NULL, NULL, false, true));
     validate(tp_NotImplementedType,
-             pk_newtype("NotImplementedType", tp_object, NULL, NULL, false, true));
-    validate(tp_ellipsis, pk_newtype("ellipsis", tp_object, NULL, NULL, false, true));
-    validate(tp_generator, pk_generator__register());
+             tinypy_newtype("NotImplementedType", tp_object, NULL, NULL, false, true));
+    validate(tp_ellipsis, tinypy_newtype("ellipsis", tp_object, NULL, NULL, false, true));
+    validate(tp_generator, tinypy_generator__register());
 
-    self->builtins = pk_builtins__register();
+    self->builtins = tinypy_builtins__register();
 
     // inject some builtin exceptions
 #define INJECT_BUILTIN_EXC(name, TBase)                                                            \
     do {                                                                                           \
-        py_Type type = pk_newtype(#name, TBase, self->builtins, NULL, false, true);                \
+        py_Type type = tinypy_newtype(#name, TBase, self->builtins, NULL, false, true);                \
         py_setdict(self->builtins, py_name(#name), py_tpobject(type));                             \
         validate(tp_##name, type);                                                                 \
     } while(0)
@@ -209,7 +209,7 @@ void VM__ctor(VM* self) {
     INJECT_BUILTIN_EXC(SystemExit, tp_BaseException);
     INJECT_BUILTIN_EXC(KeyboardInterrupt, tp_BaseException);
 
-    validate(tp_StopIteration, pk_StopIteration__register());
+    validate(tp_StopIteration, tinypy_StopIteration__register());
     py_setdict(self->builtins, py_name("StopIteration"), py_tpobject(tp_StopIteration));
 
     INJECT_BUILTIN_EXC(SyntaxError, tp_Exception);
@@ -254,21 +254,21 @@ void VM__ctor(VM* self) {
     };
 
     for(int i = 0; i < c11__count_array(public_types); i++) {
-        py_TypeInfo* ti = pk_typeinfo(public_types[i]);
+        py_TypeInfo* ti = tinypy_typeinfo(public_types[i]);
         py_setdict(self->builtins, ti->name, &ti->self);
     }
 
     py_newnotimplemented(py_emplacedict(self->builtins, py_name("NotImplemented")));
     ManagedHeap__init_barriered_types();
 
-    pk__add_module_stdc();
-    pk__add_module_vmath();
-    pk__add_module_array2d();
+    tinypy__add_module_stdc();
+    tinypy__add_module_vmath();
+    tinypy__add_module_array2d();
 
-    validate(tp_coroutine, pk_coroutine__register());
-    validate(tp_coroutine_wrapper, pk_coroutine_wrapper__register());
-    validate(tp_async_generator, pk_async_generator__register());
-    validate(tp_async_generator_asend, pk_async_generator_asend__register());
+    validate(tp_coroutine, tinypy_coroutine__register());
+    validate(tp_coroutine_wrapper, tinypy_coroutine_wrapper__register());
+    validate(tp_async_generator, tinypy_async_generator__register());
+    validate(tp_async_generator_asend, tinypy_async_generator_asend__register());
     INJECT_BUILTIN_EXC(StopAsyncIteration, tp_Exception);
     INJECT_BUILTIN_EXC(GeneratorExit, tp_BaseException);
 
@@ -276,26 +276,26 @@ void VM__ctor(VM* self) {
 #undef validate
 
     // add modules
-    pk__add_module_os();
-    pk__add_module_sys();
-    pk__add_module_io();
-    pk__add_module_math();
-    pk__add_module_dis();
-    pk__add_module_random();
-    pk__add_module_json();
-    pk__add_module_gc();
-    pk__add_module_time();
-    pk__add_module_easing();
-    pk__add_module_traceback();
-    pk__add_module_enum();
-    pk__add_module_inspect();
-    pk__add_module_pickle();
-    pk__add_module_base64();
-    pk__add_module_importlib();
-    pk__add_module_unicodedata();
+    tinypy__add_module_os();
+    tinypy__add_module_sys();
+    tinypy__add_module_io();
+    tinypy__add_module_math();
+    tinypy__add_module_dis();
+    tinypy__add_module_random();
+    tinypy__add_module_json();
+    tinypy__add_module_gc();
+    tinypy__add_module_time();
+    tinypy__add_module_easing();
+    tinypy__add_module_traceback();
+    tinypy__add_module_enum();
+    tinypy__add_module_inspect();
+    tinypy__add_module_pickle();
+    tinypy__add_module_base64();
+    tinypy__add_module_importlib();
+    tinypy__add_module_unicodedata();
 
     py__add_module_periphery();  // optional
-    pk__add_module_tinypy();
+    tinypy__add_module_tinypy();
 
     // add python builtins
     do {
@@ -314,7 +314,7 @@ void VM__ctor(VM* self) {
     self->reg_versioned_ready = true;
     RegVM__refresh_versioned(self, 0);
 
-#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
     TinyJit__attach(self);
 #endif
     RegVM__opstats_init();
@@ -326,7 +326,7 @@ void VM__ctor(VM* self) {
 }
 
 void VM__dtor(VM* self) {
-#if defined(PK_ENABLE_JIT) && PK_ENABLE_JIT
+#if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
     TinyJit__detach(self);
 #endif
     RegVM__opstats_report();
@@ -375,14 +375,14 @@ static void _clip_int(int* value, int min, int max) {
     if(*value > max) *value = max;
 }
 
-bool pk__parse_int_slice(py_Ref slice,
+bool tinypy__parse_int_slice(py_Ref slice,
                          int length,
                          int* restrict start,
                          int* restrict stop,
                          int* restrict step) {
     if(py_isint(slice)) {
         int index = py_toint(slice);
-        bool ok = pk__normalize_index(&index, length);
+        bool ok = tinypy__normalize_index(&index, length);
         if(!ok) return false;
         *start = index;
         *stop = index + 1;
@@ -390,7 +390,7 @@ bool pk__parse_int_slice(py_Ref slice,
         return true;
     }
 
-    if(!py_istype(slice, tp_slice)) c11__abort("pk__parse_int_slice(): not a slice object");
+    if(!py_istype(slice, tp_slice)) c11__abort("tinypy__parse_int_slice(): not a slice object");
 
     py_Ref s_start = py_getslot(slice, 0);
     py_Ref s_stop = py_getslot(slice, 1);
@@ -442,7 +442,7 @@ bool pk__parse_int_slice(py_Ref slice,
     return true;
 }
 
-bool pk__normalize_index(int* index, int length) {
+bool tinypy__normalize_index(int* index, int length) {
     if(*index < 0) *index += length;
     if(*index < 0 || *index >= length) return IndexError("%d not in [0, %d)", *index, length);
     return true;
@@ -532,7 +532,7 @@ static bool
  * Run a Python function whose parameters are bound at argv, through its memo
  * table (interpreter/memo.h). The frame runs to completion on the C stack.
  */
-static PK_REGVM_NOINLINE FrameResult vm_run_memoized(VM* self, Function* fn, py_StackRef p0, py_StackRef argv) {
+static TINYPY_REGVM_NOINLINE FrameResult vm_run_memoized(VM* self, Function* fn, py_StackRef p0, py_StackRef argv) {
     MemoCall call;
     const int probe = Memo__probe(self, fn, argv, &call, &self->last_retval);
     if(probe == MEMO_HIT) {
@@ -589,8 +589,8 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
          * builtin, including first-operand ties and unordered NaNs. All other
          * call shapes and operand types retain the ordinary dispatch below. */
         if(kwargc == 0 && p1 - argv == 2 &&
-           (fn->cfunc == pk_builtins_min || fn->cfunc == pk_builtins_max) &&
-           pk_builtins_minmax2(argv, argv + 1, fn->cfunc == pk_builtins_max)) {
+           (fn->cfunc == tinypy_builtins_min || fn->cfunc == tinypy_builtins_max) &&
+           tinypy_builtins_minmax2(argv, argv + 1, fn->cfunc == tinypy_builtins_max)) {
             self->stack.sp = p0;
             return RES_RETURN;
         }
@@ -664,7 +664,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
                 }
                 /* Generator owns this frame after the call returns; it must escape. */
                 py_Frame* frame = Frame__new(co, p0, fn->module, &fn->globals, argv, false);
-                pk_newgenerator(py_retval(), frame, p0, self->stack.sp);
+                tinypy_newgenerator(py_retval(), frame, p0, self->stack.sp);
                 self->stack.sp = p0;  // reset the stack
                 return RES_RETURN;
             }
@@ -676,7 +676,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
     }
 
     if(p0->type == tp_nativefunc) {
-        if(kwargc && p0->_cfunc != pk__object_new) {
+        if(kwargc && p0->_cfunc != tinypy__object_new) {
             TypeError("nativefunc does not accept keyword arguments");
             return RES_ERROR;
         }
@@ -687,13 +687,13 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
 
     if(p0->type == tp_type) {
         py_Type p0_type = py_totype(p0);
-        py_TypeInfo* p0_ti = pk_typeinfo(p0_type);
-        if(p0_ti->magics_version != self->type_version) pk_tpresolvemagics(p0_ti);
+        py_TypeInfo* p0_ti = tinypy_typeinfo(p0_type);
+        if(p0_ti->magics_version != self->type_version) tinypy_tpresolvemagics(p0_ti);
         // [cls, NULL, args..., kwargs...]
         py_Ref new_f = &p0_ti->cached_new;
         assert(py_isnil(p0 + 1));
-        bool is_default_new = new_f->type == tp_nativefunc && new_f->_cfunc == pk__object_new;
-#if PK_ENABLE_JIT
+        bool is_default_new = new_f->type == tp_nativefunc && new_f->_cfunc == tinypy__object_new;
+#if TINYPY_ENABLE_JIT
         if(kwargc == 0 && is_default_new && RegJit__construct(self, p0_type, argc, argv)) {
             self->stack.sp = p0;
             return RES_RETURN;
@@ -738,7 +738,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
     }
 
     // handle `__call__` overload
-    if(pk_loadmethod(p0, __call__)) {
+    if(tinypy_loadmethod(p0, __call__)) {
         // [__call__, self, args..., kwargs...]
         return VM__vectorcall(self, argc, kwargc);
     }
@@ -752,14 +752,14 @@ void FuncDecl__gc_mark(const FuncDecl* self, c11_vector* p_stack) {
     CodeObject__gc_mark(&self->code, p_stack);
     for(int j = 0; j < self->kwargs.length; j++) {
         FuncDeclKwArg* kw = c11__at(FuncDeclKwArg, &self->kwargs, j);
-        pk__mark_value(&kw->value);
+        tinypy__mark_value(&kw->value);
     }
 }
 
 void CodeObject__gc_mark(const CodeObject* self, c11_vector* p_stack) {
     for(int i = 0; i < self->consts.length; i++) {
         py_TValue* p = c11__at(py_TValue, &self->consts, i);
-        pk__mark_value(p);
+        tinypy__mark_value(p);
     }
     for(int i = 0; i < self->func_decls.length; i++) {
         FuncDecl_ decl = c11__getitem(FuncDecl_, &self->func_decls, i);
@@ -767,9 +767,9 @@ void CodeObject__gc_mark(const CodeObject* self, c11_vector* p_stack) {
     }
 }
 
-static void pk__mark_value_func(py_Ref val, void* ctx) {
+static void tinypy__mark_value_func(py_Ref val, void* ctx) {
     c11_vector* p_stack = ctx;
-    pk__mark_value(val);
+    tinypy__mark_value(val);
 }
 
 /* Lists often hold many small Python instances. Trace those fields while the
@@ -780,19 +780,19 @@ static void pk__mark_value_func(py_Ref val, void* ctx) {
 static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
     if(!val->is_ptr) return 0;
     if(((PkGcMarker*)p_stack)->special) {
-        pk__mark_value(val); /* may move the item: the generic path updates al */
+        tinypy__mark_value(val); /* may move the item: the generic path updates al */
         return 0;
     }
     PyObject* obj = val->_obj;
     if(!PyObject__gc_mark(obj, p_stack)) return 0;
-    if((obj->gc_marked & PK_GC_UNTRACKED) || !PyObject__gc_has_children(obj)) return 0;
+    if((obj->gc_marked & TINYPY_GC_UNTRACKED) || !PyObject__gc_has_children(obj)) return 0;
     assert(obj->type > 0 && obj->type < vm->types.length);
-    if(obj->slots == PK_OBJ_SHAPED_SLOTS &&
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS &&
        c11__getitem(TypePointer, &vm->types, obj->type).ti->is_python) {
         ShapeStorage* storage = *(ShapeStorage**)obj->flex;
         const uint16_t count = ShapeStorage__slot_count(storage);
         for(uint16_t i = 0; i < count; i++) {
-            pk__mark_value(&storage->values[i]);
+            tinypy__mark_value(&storage->values[i]);
         }
         return 1 + (size_t)count;
     }
@@ -804,8 +804,8 @@ static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
 static size_t scan_values(PkGcMarker* marker, py_TValue* p, int start, int end) {
     c11_vector* p_stack = &marker->stack;
     for(int i = start; i < end; i++) {
-        if(i + PK_GC_PREFETCH_DISTANCE < end) pk__gc_prefetch_value(p + i + PK_GC_PREFETCH_DISTANCE);
-        pk__mark_value(p + i);
+        if(i + TINYPY_GC_PREFETCH_DISTANCE < end) tinypy__gc_prefetch_value(p + i + TINYPY_GC_PREFETCH_DISTANCE);
+        tinypy__mark_value(p + i);
     }
     return (size_t)(end - start);
 }
@@ -814,7 +814,7 @@ static size_t scan_list_items(VM* vm, PkGcMarker* marker, py_TValue* items, int 
     c11_vector* p_stack = &marker->stack;
     size_t work = (size_t)(end - start);
     for(int i = start; i < end; i++) {
-        if(i + PK_GC_PREFETCH_DISTANCE < end) pk__gc_prefetch_value(items + i + PK_GC_PREFETCH_DISTANCE);
+        if(i + TINYPY_GC_PREFETCH_DISTANCE < end) tinypy__gc_prefetch_value(items + i + TINYPY_GC_PREFETCH_DISTANCE);
         work += mark_list_value(vm, items + i, p_stack);
     }
     return work;
@@ -823,32 +823,32 @@ static size_t scan_list_items(VM* vm, PkGcMarker* marker, py_TValue* items, int 
 static size_t scan_dict_entries(PkGcMarker* marker, DictEntry* entries, int start, int end) {
     c11_vector* p_stack = &marker->stack;
     for(int i = start; i < end; i++) {
-        if(i + PK_GC_PREFETCH_DISTANCE / 2 < end) {
-            DictEntry* ahead = entries + i + PK_GC_PREFETCH_DISTANCE / 2;
-            pk__gc_prefetch_value(&ahead->key);
-            pk__gc_prefetch_value(&ahead->val);
+        if(i + TINYPY_GC_PREFETCH_DISTANCE / 2 < end) {
+            DictEntry* ahead = entries + i + TINYPY_GC_PREFETCH_DISTANCE / 2;
+            tinypy__gc_prefetch_value(&ahead->key);
+            tinypy__gc_prefetch_value(&ahead->val);
         }
         DictEntry* entry = entries + i;
         if(py_isnil(&entry->key)) continue;
-        pk__mark_value(&entry->key);
-        pk__mark_value(&entry->val);
+        tinypy__mark_value(&entry->key);
+        tinypy__mark_value(&entry->val);
     }
     return (size_t)(end - start) * 2;
 }
 
-void pk__gc_scan_range(PkGcMarker* marker, const PkGcRange* range) {
+void tinypy__gc_scan_range(PkGcMarker* marker, const PkGcRange* range) {
     PyObject* obj = range->owner;
     marker->scanning = obj;
     switch(range->kind) {
-        case PK_GC_RANGE_SLOTS:
+        case TINYPY_GC_RANGE_SLOTS:
             marker->work += scan_values(marker, (py_TValue*)obj->flex, range->start, range->end);
             break;
-        case PK_GC_RANGE_LIST: {
+        case TINYPY_GC_RANGE_LIST: {
             List* list = PyObject__userdata(obj);
-            marker->work += scan_list_items(pk_current_vm, marker, list->data, range->start, range->end);
+            marker->work += scan_list_items(tinypy_current_vm, marker, list->data, range->start, range->end);
             break;
         }
-        case PK_GC_RANGE_DICT: {
+        case TINYPY_GC_RANGE_DICT: {
             Dict* dict = PyObject__userdata(obj);
             marker->work += scan_dict_entries(marker, dict->entries.data, range->start, range->end);
             break;
@@ -860,25 +860,25 @@ void pk__gc_scan_range(PkGcMarker* marker, const PkGcRange* range) {
 /* Parallel marking: scan the first chunk of a big container now and offer
  * the rest to the other markers. Returns where scanning stops. */
 static int split_container(PkGcMarker* marker, bool parallel, PyObject* obj, int kind, int n) {
-    if(!parallel || n <= 2 * PK_GC_RANGE_CHUNK) return n;
-    pk__gc_publish_range(marker, obj, kind, PK_GC_RANGE_CHUNK, n);
-    return PK_GC_RANGE_CHUNK;
+    if(!parallel || n <= 2 * TINYPY_GC_RANGE_CHUNK) return n;
+    tinypy__gc_publish_range(marker, obj, kind, TINYPY_GC_RANGE_CHUNK, n);
+    return TINYPY_GC_RANGE_CHUNK;
 }
 
 /*
  * When tracing alone, continue in parallel only for a big pass: waking the
  * workers costs tens of microseconds, and the objects of a small pass are hot
  * in this core's cache (young ones just allocated), cold in theirs. A pass
- * goes parallel after PK_GC_PARALLEL_MIN_WORK values with work still queued,
- * or at a container with more than PK_GC_PARALLEL_BIG references.
+ * goes parallel after TINYPY_GC_PARALLEL_MIN_WORK values with work still queued,
+ * or at a container with more than TINYPY_GC_PARALLEL_BIG references.
  */
-#ifndef PK_GC_PARALLEL_MIN_WORK
-#define PK_GC_PARALLEL_MIN_WORK (128u * 1024u)
+#ifndef TINYPY_GC_PARALLEL_MIN_WORK
+#define TINYPY_GC_PARALLEL_MIN_WORK (128u * 1024u)
 #endif
-#define PK_GC_PARALLEL_BIG (128 * PK_GC_RANGE_CHUNK)
+#define TINYPY_GC_PARALLEL_BIG (128 * TINYPY_GC_RANGE_CHUNK)
 
-void pk__gc_drain(PkGcMarker* marker) {
-    VM* vm = pk_current_vm;
+void tinypy__gc_drain(PkGcMarker* marker) {
+    VM* vm = tinypy_current_vm;
     c11_vector* p_stack = &marker->stack;
     const bool parallel = marker->parallel;
     size_t work = 0;
@@ -887,19 +887,19 @@ void pk__gc_drain(PkGcMarker* marker) {
      * an object popped from at or below the floor is one. */
     int seed_floor = marker->seeds;
     unsigned tick = 0;
-    if(!parallel && (pk__gc_parallel_eager || marker->parallel_hint) && p_stack->length > 0 &&
-       pk__gc_parallel_ready(marker)) {
-        pk__gc_go_parallel(marker);
+    if(!parallel && (tinypy__gc_parallel_eager || marker->parallel_hint) && p_stack->length > 0 &&
+       tinypy__gc_parallel_ready(marker)) {
+        tinypy__gc_go_parallel(marker);
         seed_floor = marker->seeds;
     }
     while(p_stack->length > 0) {
         if((++tick & 31u) == 0) {
             if(parallel) {
                 marker->seeds = seed_floor;
-                pk__gc_share(marker);
+                tinypy__gc_share(marker);
                 seed_floor = marker->seeds;
-            } else if((tick & 4095u) == 0 && p_stack->length >= 64 && marker->work + work >= PK_GC_PARALLEL_MIN_WORK &&
-                      pk__gc_parallel_ready(marker)) {
+            } else if((tick & 4095u) == 0 && p_stack->length >= 64 && marker->work + work >= TINYPY_GC_PARALLEL_MIN_WORK &&
+                      tinypy__gc_parallel_ready(marker)) {
                 goto go_parallel;
             }
         }
@@ -908,14 +908,14 @@ void pk__gc_drain(PkGcMarker* marker) {
         PyObject* obj = c11_vector__back(PyObject*, p_stack);
         c11_vector__pop(p_stack);
 
-        assert(marker->special >= PK_GC_SPECIAL_CENSUS || PyObject__gc_is_marked(obj, marker->mark_state));
+        assert(marker->special >= TINYPY_GC_SPECIAL_CENSUS || PyObject__gc_is_marked(obj, marker->mark_state));
         marker->scanning = obj;
         work++;
 
         if(obj->slots > 0) {
             const int n = obj->slots;
-            if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
-            const int m = split_container(marker, parallel, obj, PK_GC_RANGE_SLOTS, n);
+            if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
+            const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_SLOTS, n);
             work += scan_values(marker, (py_TValue*)obj->flex, 0, m);
         } else if(obj->slots == -1) {
             NameDict* dict = (NameDict*)obj->flex;
@@ -923,15 +923,15 @@ void pk__gc_drain(PkGcMarker* marker) {
             for(int i = 0; i < dict->capacity; i++) {
                 NameDict_KV* kv = &dict->items[i];
                 if(kv->key == NULL) continue;
-                pk__mark_value(&kv->value);
+                tinypy__mark_value(&kv->value);
             }
-        } else if(obj->slots == PK_OBJ_SHAPED_SLOTS) {
+        } else if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
             ShapeStorage* storage = *(ShapeStorage**)obj->flex;
             uint16_t count = ShapeStorage__slot_count(storage);
             work += count;
             for(uint16_t i = 0; i < count; i++) {
                 py_Ref value = &storage->values[i];
-                pk__mark_value(value);
+                tinypy__mark_value(value);
             }
         }
 
@@ -953,20 +953,20 @@ void pk__gc_drain(PkGcMarker* marker) {
                 case tp_list: {
                     List* self = ud;
                     const int n = self->length;
-                    if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
+                    if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
                     if(!seed) external += (size_t)self->capacity * sizeof(py_TValue);
-                    const int m = split_container(marker, parallel, obj, PK_GC_RANGE_LIST, n);
+                    const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_LIST, n);
                     work += scan_list_items(vm, marker, self->data, 0, m);
                     break;
                 }
                 case tp_dict: {
                     Dict* self = ud;
                     const int n = self->entries.length;
-                    if(!parallel && n > PK_GC_PARALLEL_BIG && pk__gc_parallel_ready(marker)) goto requeue;
+                    if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
                     if(!seed)
                         external += (size_t)self->entries.capacity * sizeof(DictEntry) +
                                     (size_t)self->capacity * (self->index_is_short ? 2u : 4u);
-                    const int m = split_container(marker, parallel, obj, PK_GC_RANGE_DICT, n);
+                    const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_DICT, n);
                     work += scan_dict_entries(marker, self->entries.data, 0, m);
                     break;
                 }
@@ -1000,11 +1000,11 @@ void pk__gc_drain(PkGcMarker* marker) {
                 }
                 case tp_BaseException: {
                     BaseException* self = ud;
-                    pk__mark_value(&self->args);
-                    pk__mark_value(&self->inner_exc);
+                    tinypy__mark_value(&self->args);
+                    tinypy__mark_value(&self->inner_exc);
                     c11__foreach(BaseExceptionFrame, &self->stacktrace, frame) {
-                        pk__mark_value(&frame->locals);
-                        pk__mark_value(&frame->globals);
+                        tinypy__mark_value(&frame->locals);
+                        tinypy__mark_value(&frame->globals);
                     }
                     break;
                 }
@@ -1031,7 +1031,7 @@ void pk__gc_drain(PkGcMarker* marker) {
         marker->work += work;
         marker->external_bytes += external;
         work = external = 0;
-        pk__gc_go_parallel(marker);
+        tinypy__gc_go_parallel(marker);
         seed_floor = marker->seeds;
     }
     marker->work += work;
@@ -1043,7 +1043,7 @@ void pk__gc_drain(PkGcMarker* marker) {
 /* Trace every object reachable from the roots, with the heap's current mark
  * state and line epoch (set by the caller). */
 void ManagedHeap__mark(ManagedHeap* self) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     c11_vector* p_stack = &self->marker.stack;
     /* A minor collection has already queued its remembered and rescanned objects. */
     self->marker.scanning = NULL;
@@ -1052,24 +1052,24 @@ void ManagedHeap__mark(ManagedHeap* self) {
     // mark value stack
     for(py_TValue* p = vm->stack.begin; p < vm->stack.sp; p++) {
         // assert(p->type != tp_nil);
-        pk__mark_value(p);
+        tinypy__mark_value(p);
     }
     // mark modules
     BinTree__apply_mark(&vm->modules, p_stack);
     // mark cached names
     for(int i = 0; i < vm->cached_names.entries.length; i++) {
         CachedNames_KV* kv = c11_chunkedvector__at(&vm->cached_names.entries, i);
-        pk__mark_value(&kv->val);
+        tinypy__mark_value(&kv->val);
     }
     // mark types
     int types_length = vm->types.length;
     // 0-th type is placeholder
     for(py_Type i = 1; i < types_length; i++) {
         py_TypeInfo* ti = c11__getitem(TypePointer, &vm->types, i).ti;
-        pk__mark_value(&ti->self);
-        pk__mark_value(&ti->cached_new);
-        pk__mark_value(&ti->cached_init);
-        pk__mark_value(&ti->annotations);
+        tinypy__mark_value(&ti->self);
+        tinypy__mark_value(&ti->cached_new);
+        tinypy__mark_value(&ti->cached_init);
+        tinypy__mark_value(&ti->annotations);
     }
     // mark frame
     for(py_Frame* frame = vm->top_frame; frame; frame = frame->f_back) {
@@ -1077,22 +1077,22 @@ void ManagedHeap__mark(ManagedHeap* self) {
     }
     // mark values held by active native code (JIT save areas)
     for(py_JitRoots* roots = vm->jit_roots; roots; roots = roots->prev) {
-        for(int i = 0; i < roots->count; i++) pk__mark_value(&roots->values[i]);
+        for(int i = 0; i < roots->count; i++) tinypy__mark_value(&roots->values[i]);
     }
     // mark vm's registers
-    pk__mark_value(&vm->last_retval);
-    pk__mark_value(&vm->unhandled_exc);
+    tinypy__mark_value(&vm->last_retval);
+    tinypy__mark_value(&vm->unhandled_exc);
     for(int i = 0; i < c11__count_array(vm->reg); i++) {
-        pk__mark_value(&vm->reg[i]);
+        tinypy__mark_value(&vm->reg[i]);
     }
     // mark gc debug callback
-    pk__mark_value(&vm->heap.debug_callback);
+    tinypy__mark_value(&vm->heap.debug_callback);
     // mark user func
-    if(vm->callbacks.gc_mark) vm->callbacks.gc_mark(pk__mark_value_func, p_stack);
+    if(vm->callbacks.gc_mark) vm->callbacks.gc_mark(tinypy__mark_value_func, p_stack);
     /*****************************/
-    pk__gc_drain(&self->marker);
+    tinypy__gc_drain(&self->marker);
     self->last_mark_work = self->marker.work;
     /* Side-table traversals leave the marks alone: nothing to check. */
-    if(self->marker.special < PK_GC_SPECIAL_CENSUS) Memo__after_mark(vm);
+    if(self->marker.special < TINYPY_GC_SPECIAL_CENSUS) Memo__after_mark(vm);
 }
 

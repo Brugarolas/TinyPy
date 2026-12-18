@@ -2,14 +2,14 @@
 
 #include "tinypy/compiler/hir_cfg.h"
 
-#ifndef PK_HIR_GLOBAL_SSA
-#define PK_HIR_GLOBAL_SSA 1
+#ifndef TINYPY_HIR_GLOBAL_SSA
+#define TINYPY_HIR_GLOBAL_SSA 1
 #endif
-#ifndef PK_HIR_SPECIAL_SCCP
-#define PK_HIR_SPECIAL_SCCP 1
+#ifndef TINYPY_HIR_SPECIAL_SCCP
+#define TINYPY_HIR_SPECIAL_SCCP 1
 #endif
-#ifndef PK_HIR_OPTIMIZE
-#define PK_HIR_OPTIMIZE 1
+#ifndef TINYPY_HIR_OPTIMIZE
+#define TINYPY_HIR_OPTIMIZE 1
 #endif
 
 /* Structural cursors are not physical register windows. Optional analyses

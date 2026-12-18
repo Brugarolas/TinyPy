@@ -9,8 +9,8 @@
 #include <assert.h>
 #include <ctype.h>
 
-py_Type pk_code__register() {
-    py_Type type = pk_newtype("code", tp_object, NULL, (py_Dtor)CodeObject__dtor, false, true);
+py_Type tinypy_code__register() {
+    py_Type type = tinypy_newtype("code", tp_object, NULL, (py_Dtor)CodeObject__dtor, false, true);
     return type;
 }
 
@@ -19,24 +19,24 @@ static bool _py_compile(CodeObject* out,
                  const char* filename,
                  enum py_CompileMode mode,
                  bool is_dynamic) {
-    VM* vm = pk_current_vm;
+    VM* vm = tinypy_current_vm;
     SourceData_ src = SourceData__rcnew(source, filename, mode, is_dynamic);
-    Error* err = pk_compile(src, out);
+    Error* err = tinypy_compile(src, out);
     if(err) {
         py_exception(tp_SyntaxError, "%s", err->msg);
         py_BaseException__stpush(NULL, &vm->unhandled_exc, err->src, err->lineno, NULL);
-        PK_DECREF(src);
+        TINYPY_DECREF(src);
 
-        PK_DECREF(err->src);
+        TINYPY_DECREF(err->src);
         py_free(err);
         return false;
     }
-    PK_DECREF(src);
+    TINYPY_DECREF(src);
     return true;
 }
 
-bool pk_exec(CodeObject* co, py_Ref module) {
-    VM* vm = pk_current_vm;
+bool tinypy_exec(CodeObject* co, py_Ref module) {
+    VM* vm = tinypy_current_vm;
     if(!module) module = vm->main;
     assert(module->type == tp_module);
 
@@ -49,8 +49,8 @@ bool pk_exec(CodeObject* co, py_Ref module) {
     return true;
 }
 
-bool pk_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals) {
-    VM* vm = pk_current_vm;
+bool tinypy_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals) {
+    VM* vm = tinypy_current_vm;
     if(!module) module = vm->main;
     assert(module->type == tp_module);
 
@@ -81,9 +81,9 @@ bool pk_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals) {
 }
 
 static bool
-    pk_smartexec(const char* source, py_Ref module, enum py_CompileMode mode, va_list args) {
-    if(module == NULL) module = pk_current_vm->main;
-    pk_mappingproxy__namedict(py_pushtmp(), module);  // globals
+    tinypy_smartexec(const char* source, py_Ref module, enum py_CompileMode mode, va_list args) {
+    if(module == NULL) module = tinypy_current_vm->main;
+    tinypy_mappingproxy__namedict(py_pushtmp(), module);  // globals
     py_newdict(py_pushtmp());                         // locals
     bool ok = py_compile(source, "<string>", mode, true);
     if(!ok) return false;
@@ -125,7 +125,7 @@ static bool
             py_dict_setitem_by_str(locals, "_", val);
         }
     }
-    ok = pk_execdyn(co, module, py_peek(-3), locals);
+    ok = tinypy_execdyn(co, module, py_peek(-3), locals);
     if(!ok) return false;
     py_shrink(3);
     return true;
@@ -148,7 +148,7 @@ bool py_compile(const char* source,
 bool py_exec(const char* source, const char* filename, enum py_CompileMode mode, py_Ref module) {
     CodeObject co;
     if(!_py_compile(&co, source, filename, mode, false)) return false;
-    bool ok = pk_exec(&co, module);
+    bool ok = tinypy_exec(&co, module);
     CodeObject__dtor(&co);
     return ok;
 }
@@ -159,7 +159,7 @@ bool py_execo(const void* data, int size, const char* filename, py_Ref module) {
     if(err == NULL) {
         c11__rtassert(co.src->mode == EXEC_MODE);
         c11__rtassert(co.src->is_dynamic == false);
-        bool ok = pk_exec(&co, module);
+        bool ok = tinypy_exec(&co, module);
         CodeObject__dtor(&co);
         return ok;
     } else {
@@ -176,7 +176,7 @@ bool py_eval(const char* source, py_Ref module) {
 bool py_smartexec(const char* source, py_Ref module, ...) {
     va_list args;
     va_start(args, module);
-    bool ok = pk_smartexec(source, module, EXEC_MODE, args);
+    bool ok = tinypy_smartexec(source, module, EXEC_MODE, args);
     va_end(args);
     return ok;
 }
@@ -184,7 +184,7 @@ bool py_smartexec(const char* source, py_Ref module, ...) {
 bool py_smarteval(const char* source, py_Ref module, ...) {
     va_list args;
     va_start(args, module);
-    bool ok = pk_smartexec(source, module, EVAL_MODE, args);
+    bool ok = tinypy_smartexec(source, module, EVAL_MODE, args);
     va_end(args);
     return ok;
 }

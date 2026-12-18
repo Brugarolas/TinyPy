@@ -6,7 +6,7 @@
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/objects/iterator.h"
 
-bool pk_range__new__(int argc, py_Ref argv) {
+bool tinypy_range__new__(int argc, py_Ref argv) {
     Range* ud = py_newobject(py_retval(), tp_range, 0, sizeof(Range));
     switch(argc - 1) {  // skip cls
         case 1: {
@@ -37,7 +37,7 @@ bool pk_range__new__(int argc, py_Ref argv) {
     return true;
 }
 
-bool pk_range__iter__(int argc, py_Ref argv) {
+bool tinypy_range__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     RangeIterator* ud = py_newobject(py_retval(), tp_range_iterator, 0, sizeof(RangeIterator));
     ud->range = *(Range*)py_touserdata(argv);
@@ -45,11 +45,11 @@ bool pk_range__iter__(int argc, py_Ref argv) {
     return true;
 }
 
-py_Type pk_range__register() {
-    py_Type type = pk_newtype("range", tp_object, NULL, NULL, false, true);
+py_Type tinypy_range__register() {
+    py_Type type = tinypy_newtype("range", tp_object, NULL, NULL, false, true);
 
-    py_bindmagic(type, __new__, pk_range__new__);
-    py_bindmagic(type, __iter__, pk_range__iter__);
+    py_bindmagic(type, __new__, tinypy_range__new__);
+    py_bindmagic(type, __iter__, tinypy_range__iter__);
     return type;
 }
 
@@ -62,7 +62,7 @@ static bool range_iterator__new__(int argc, py_Ref argv) {
     return true;
 }
 
-PK_DEFINE_NEXT_WRAPPER(range_iterator)
+TINYPY_DEFINE_NEXT_WRAPPER(range_iterator)
 
 int range_iterator__iternext(py_Ref self) {
     RangeIterator* ud = py_touserdata(self);
@@ -77,11 +77,11 @@ int range_iterator__iternext(py_Ref self) {
     return 1;
 }
 
-py_Type pk_range_iterator__register() {
-    py_Type type = pk_newtype("range_iterator", tp_object, NULL, NULL, false, true);
+py_Type tinypy_range_iterator__register() {
+    py_Type type = tinypy_newtype("range_iterator", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, range_iterator__new__);
-    py_bindmagic(type, __iter__, pk_wrapper__self);
+    py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, range_iterator__next__);
     return type;
 }

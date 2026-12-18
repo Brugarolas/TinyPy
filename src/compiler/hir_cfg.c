@@ -531,7 +531,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
                 source_shape(co, source, last).opcode == OP_BEGIN_TRY ? PY_HIR_EDGE_HANDLER_ENTRY : PY_HIR_EDGE_BRANCH};
     }
     cfg.opaque_control = opaque ? 2 : 1;
-    if(PK_HIR_VERIFY && !PyHirCfg__verify(&cfg)) return fail(error, PY_HIR_CFG_INVALID, -1, "HIR CFG verification failed");
+    if(TINYPY_HIR_VERIFY && !PyHirCfg__verify(&cfg)) return fail(error, PY_HIR_CFG_INVALID, -1, "HIR CFG verification failed");
     /* A handler can observe a deletion at any point in its try body. Until
      * exceptional edges are modeled per effect, retain the original safe
      * conservative behavior: no definite binding facts in such functions. */

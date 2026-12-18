@@ -215,7 +215,7 @@ wuffs_base__ieee_754_bit_representation__from_u64_to_f64(uint64_t u) {
  * `wuffs_private_impl__high_prec_dec__render_*` calls an `e_threshold` of 16.
  * See `format_float_short` in CPython's Python/pystrtod.c.
  */
-#define PK_FLOATCONV_REPR_E_THRESHOLD 16
+#define TINYPY_FLOATCONV_REPR_E_THRESHOLD 16
 
 /* [tinypy] Deviation 4.
  *
@@ -228,9 +228,9 @@ wuffs_base__ieee_754_bit_representation__from_u64_to_f64(uint64_t u) {
  * those inputs instead; the answer is the same, just a few ns slower.
  */
 #if !defined(FLT_EVAL_METHOD) || (FLT_EVAL_METHOD == 0)
-#define PK_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC 1
+#define TINYPY_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC 1
 #else
-#define PK_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC 0
+#define TINYPY_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC 0
 #endif
 
 /* ---------------- end of the [tinypy] shim ---------------- */
@@ -970,7 +970,7 @@ static const uint64_t wuffs_private_impl__powers_of_10[596][2] = {
     {0x73832EEC6FFF3111, 0xD226FC195C6A2F8C},  // 1e288
 };
 
-#if PK_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC  // [tinypy] Deviation 4.
+#if TINYPY_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC  // [tinypy] Deviation 4.
 // wuffs_private_impl__f64_powers_of_10 holds powers of 10 that can be exactly
 // represented by a float64 (what C calls a double).
 static const double wuffs_private_impl__f64_powers_of_10[23] = {
@@ -2473,7 +2473,7 @@ wuffs_base__parse_number_f64(wuffs_base__slice_u8 s, uint32_t options) {
       goto fallback;
     }
 
-#if PK_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC  // [tinypy] Deviation 4.
+#if TINYPY_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC  // [tinypy] Deviation 4.
     // If both man and (10 ** exp10) are exactly representable by a double, we
     // don't need to run the Eisel-Lemire algorithm.
     if ((-22 <= exp10) && (exp10 <= 22) && ((man >> 53) == 0)) {
@@ -2783,7 +2783,7 @@ wuffs_base__render_number_f64(wuffs_base__slice_u8 dst,
   if (options & WUFFS_BASE__RENDER_NUMBER_FXX__JUST_ENOUGH_PRECISION) {
     wuffs_private_impl__high_prec_dec__round_just_enough(&h, exp2, man);
     precision = h.num_digits;
-    e_threshold = PK_FLOATCONV_REPR_E_THRESHOLD;  // [tinypy] Deviation 3; was 6.
+    e_threshold = TINYPY_FLOATCONV_REPR_E_THRESHOLD;  // [tinypy] Deviation 3; was 6.
   } else {
     if (precision == 0) {
       precision = 1;
@@ -2827,13 +2827,13 @@ wuffs_base__render_number_f64(wuffs_base__slice_u8 dst,
  * Infinities and NaNs stay accepted, so `float("nan")` keeps working and
  * `1e999` keeps overflowing to `inf` the way CPython does, rather than raising.
  */
-#define PK_FLOATCONV_PARSE_OPTIONS (WUFFS_BASE__PARSE_NUMBER_XXX__ALLOW_MULTIPLE_LEADING_ZEROES)
+#define TINYPY_FLOATCONV_PARSE_OPTIONS (WUFFS_BASE__PARSE_NUMBER_XXX__ALLOW_MULTIPLE_LEADING_ZEROES)
 
-static bool pk_floatconv__is_digit(char c) { return ('0' <= c) && (c <= '9'); }
+static bool tinypy_floatconv__is_digit(char c) { return ('0' <= c) && (c <= '9'); }
 
 // Whether the NUL-terminated `p` starts with `word`, which must be lowercase
 // ASCII. Case insensitive.
-static bool pk_floatconv__starts_with(const char* p, const char* word) {
+static bool tinypy_floatconv__starts_with(const char* p, const char* word) {
     for(; *word != '\0'; word++, p++) {
         if((*p | 0x20) != *word) return false;
     }
@@ -2845,7 +2845,7 @@ bool c11__parse_f64(const char* data, int size, double* out) {
     wuffs_base__slice_u8 s;
     s.ptr = (uint8_t*)data;  // The vendored parser only reads through this.
     s.len = (size_t)size;
-    wuffs_base__result_f64 res = wuffs_base__parse_number_f64(s, PK_FLOATCONV_PARSE_OPTIONS);
+    wuffs_base__result_f64 res = wuffs_base__parse_number_f64(s, TINYPY_FLOATCONV_PARSE_OPTIONS);
     if(res.status.repr != NULL) return false;
     *out = res.value;
     return true;
@@ -2865,19 +2865,19 @@ double strtod1(const char* s, char** p_end) {
     // whole slices, so the scanning strtod() does implicitly happens here.
     const char* end;
     if((*p | 0x20) == 'i') {
-        if(!pk_floatconv__starts_with(p, "inf")) goto fail;
+        if(!tinypy_floatconv__starts_with(p, "inf")) goto fail;
         end = p + 3;
-        if(pk_floatconv__starts_with(end, "inity")) end += 5;
+        if(tinypy_floatconv__starts_with(end, "inity")) end += 5;
     } else if((*p | 0x20) == 'n') {
-        if(!pk_floatconv__starts_with(p, "nan")) goto fail;
+        if(!tinypy_floatconv__starts_with(p, "nan")) goto fail;
         end = p + 3;
     } else {
         int digits = 0;
-        for(; pk_floatconv__is_digit(*p); p++)
+        for(; tinypy_floatconv__is_digit(*p); p++)
             digits++;
         if(*p == '.') {
             p++;
-            for(; pk_floatconv__is_digit(*p); p++)
+            for(; tinypy_floatconv__is_digit(*p); p++)
                 digits++;
         }
         if(digits == 0) goto fail;
@@ -2887,8 +2887,8 @@ double strtod1(const char* s, char** p_end) {
         if((*p | 0x20) == 'e') {
             const char* q = p + 1;
             if(*q == '+' || *q == '-') q++;
-            if(pk_floatconv__is_digit(*q)) {
-                for(; pk_floatconv__is_digit(*q); q++) {}
+            if(tinypy_floatconv__is_digit(*q)) {
+                for(; tinypy_floatconv__is_digit(*q); q++) {}
                 end = q;
             }
         }
@@ -2910,7 +2910,7 @@ int c11__f64_to_shortest(char* dst, int dst_size, double x) {
     s.ptr = (uint8_t*)dst;
     s.len = (size_t)dst_size;
     // Neither EXPONENT_ABSENT nor EXPONENT_PRESENT means "%g", which with
-    // PK_FLOATCONV_REPR_E_THRESHOLD is CPython's repr() notation.
+    // TINYPY_FLOATCONV_REPR_E_THRESHOLD is CPython's repr() notation.
     return (int)wuffs_base__render_number_f64(s, x, 0,
                                               WUFFS_BASE__RENDER_NUMBER_FXX__JUST_ENOUGH_PRECISION);
 }
@@ -2939,11 +2939,11 @@ int c11__f64_to_fixed(char* dst, int dst_size, double x, int precision) {
 #undef WUFFS_BASE__RENDER_NUMBER_FXX__DECIMAL_SEPARATOR_IS_A_COMMA
 #undef WUFFS_BASE__PARSE_NUMBER_FXX__REJECT_INF_AND_NAN
 #undef WUFFS_BASE__RENDER_NUMBER_FXX__EXPONENT_ABSENT
-#undef PK_FLOATCONV_PARSE_OPTIONS
+#undef TINYPY_FLOATCONV_PARSE_OPTIONS
 #undef WUFFS_BASE__RENDER_NUMBER_FXX__EXPONENT_PRESENT
 #undef WUFFS_BASE__RENDER_NUMBER_XXX__ALIGN_RIGHT
-#undef PK_FLOATCONV_REPR_E_THRESHOLD
-#undef PK_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC
+#undef TINYPY_FLOATCONV_REPR_E_THRESHOLD
+#undef TINYPY_FLOATCONV_HAS_EXACT_DOUBLE_ARITHMETIC
 #undef WUFFS_BASE__MAYBE_STATIC
 #undef WUFFS_BASE__RENDER_NUMBER_FXX__JUST_ENOUGH_PRECISION
 #undef WUFFS_BASE__RENDER_NUMBER_XXX__LEADING_PLUS_SIGN

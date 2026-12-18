@@ -2,7 +2,7 @@
 #include "tinypy/compiler/buffer.h"
 #include "tinypy/compiler/hir_parser.h"
 #include "tinypy/interpreter/memo.h"
-#if PK_HIR_PARSER_EAGER
+#if TINYPY_HIR_PARSER_EAGER
 #include "tinypy/interpreter/regvm.h"
 #endif
 #include "tinypy/common/vector.h"
@@ -453,12 +453,12 @@ typedef struct SequenceExpr {
  * slot to one of 256 registers, so a large literal is built in chunks instead
  * of pushing all its items before a single BUILD_*.
  */
-#define PK_LITERAL_CHUNK 64
+#define TINYPY_LITERAL_CHUNK 64
 
 static void SequenceExpr__emit_(Expr* self_, Ctx* ctx) {
     SequenceExpr* self = (SequenceExpr*)self_;
     /* A dict item pushes two values. */
-    const int chunk = self->opcode == OP_BUILD_DICT ? PK_LITERAL_CHUNK / 2 : PK_LITERAL_CHUNK;
+    const int chunk = self->opcode == OP_BUILD_DICT ? TINYPY_LITERAL_CHUNK / 2 : TINYPY_LITERAL_CHUNK;
     if(self->itemCount <= chunk || self->opcode == OP_BUILD_STRING) {
         for(int i = 0; i < self->itemCount; i++) vtemit_(self->items[i], ctx);
         Ctx__emit_(ctx, self->opcode, self->itemCount, self->line);
@@ -1135,7 +1135,7 @@ CallExpr* CallExpr__new(FrontendArena* arena, int line, Expr* callable) {
 /* context.c */
 static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self) {
     self->arena = arena;
-    PyHirParser__init(&self->hir, PK_HIR_PARSER_EAGER && func &&
+    PyHirParser__init(&self->hir, TINYPY_HIR_PARSER_EAGER && func &&
                       strcmp(co->src->filename->data, "<bind>") != 0);
     self->co = co;
     self->func = func;
@@ -1253,7 +1253,7 @@ static void Ctx__emit_jump(Ctx* self, int target, int line) {
 }
 
 static int Ctx__add_varname(Ctx* self, py_Name name) {
-    // PK_MAX_CO_VARNAMES will be checked when pop_context(), not here
+    // TINYPY_MAX_CO_VARNAMES will be checked when pop_context(), not here
     return CodeObject__add_varname(self->co, name);
 }
 
@@ -1421,7 +1421,7 @@ static bool in_async_function(Compiler* self) {
 Error* SyntaxError(Compiler* self, const char* fmt, ...) {
     Error* err = py_malloc(sizeof(Error));
     err->src = self->src;
-    PK_INCREF(self->src);
+    TINYPY_INCREF(self->src);
     Token* t = self->i == self->tokens_length ? prev() : curr();
     err->lineno = t->line;
     va_list args;
@@ -1582,7 +1582,7 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
     co->end_line = tk(j)->line;
 
     // some check here
-    if(co->nlocals > PK_MAX_CO_VARNAMES) {
+    if(co->nlocals > TINYPY_MAX_CO_VARNAMES) {
         return SyntaxError(self, "maximum number of local variables exceeded");
     }
     if(co->consts.length > 65530) {
@@ -1640,7 +1640,7 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
     if(!PyHirParser__project(&ctx()->hir, co))
         return SyntaxError(self, "invalid or out-of-range control flow in code object");
     if(func) Memo__analyze_source(func, source_ops, codes_length);
-#if PK_HIR_PARSER_EAGER
+#if TINYPY_HIR_PARSER_EAGER
     if(func && !co->is_outline && strcmp(co->src->filename->data, "<bind>") != 0)
         RegVM__try_parser_code(func, &ctx()->hir);
 #endif
@@ -2204,7 +2204,7 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
         bool paren = curr()->type == TK_LPAREN;
         TokenIndex close = paren ? TK_RPAREN : TK_RBRACKET;
         advance();
-        p = pattern_new(self, PK_PATTERN_SEQUENCE);
+        p = pattern_new(self, TINYPY_PATTERN_SEQUENCE);
         bool comma = false;
         while(curr()->type != close) {
             bool star = match(TK_MUL);
@@ -2212,7 +2212,7 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
             if(star) p->index = p->children.length;
             MatchPattern* child;
             check(parse_pattern(self, captures, true, depth + 1, &child));
-            if(star && child->kind != PK_PATTERN_CAPTURE && child->kind != PK_PATTERN_WILDCARD)
+            if(star && child->kind != TINYPY_PATTERN_CAPTURE && child->kind != TINYPY_PATTERN_WILDCARD)
                 return SyntaxError(self, "starred pattern must be a name or '_'");
             FrontendArena__push(MatchPattern*, self->arena, &p->children, child);
             if(!match(TK_COMMA)) break;
@@ -2224,7 +2224,7 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
             p = c11__getitem(MatchPattern*, &p->children, 0);
         }
     } else if(match(TK_LBRACE)) {
-        p = pattern_new(self, PK_PATTERN_MAPPING);
+        p = pattern_new(self, TINYPY_PATTERN_MAPPING);
         while(curr()->type != TK_RBRACE) {
             if(match(TK_POW)) {
                 consume(TK_ID);
@@ -2257,19 +2257,19 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
         }
         consume(TK_RBRACE);
     } else if(match_id_by_str(self, "_")) {
-        p = pattern_new(self, PK_PATTERN_WILDCARD);
+        p = pattern_new(self, TINYPY_PATTERN_WILDCARD);
     } else {
         check(parse_expression(self, PREC_TERNARY + 1, false));
         Expr* value = Ctx__s_popx(ctx());
-        p = pattern_new(self, nested && value->vt->is_name ? PK_PATTERN_CAPTURE : PK_PATTERN_VALUE);
+        p = pattern_new(self, nested && value->vt->is_name ? TINYPY_PATTERN_CAPTURE : TINYPY_PATTERN_VALUE);
         p->value = value;
         if(nested && value->vt->emit_ == Literal0Expr__emit_ &&
-           ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = PK_PATTERN_SINGLETON;
-        if(p->kind == PK_PATTERN_CAPTURE)
+           ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
+        if(p->kind == TINYPY_PATTERN_CAPTURE)
             check(pattern_capture(self, captures, (NameExpr*)value, &p->index));
     }
     if(match(TK_AS)) {
-        MatchPattern* alias = pattern_new(self, PK_PATTERN_AS);
+        MatchPattern* alias = pattern_new(self, TINYPY_PATTERN_AS);
         consume(TK_ID);
         check(exprName(self));
         check(pattern_capture(self, captures, (NameExpr*)Ctx__s_popx(ctx()), &alias->index));
@@ -2311,28 +2311,28 @@ static bool pattern_literal(const Expr* expr, py_OutRef out) {
 
 static bool constant_pattern(const MatchPattern* p, py_OutRef out) {
     if(out == NULL) {
-        if((p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) && !pattern_literal(p->value, NULL)) return false;
+        if((p->kind == TINYPY_PATTERN_VALUE || p->kind == TINYPY_PATTERN_SINGLETON) && !pattern_literal(p->value, NULL)) return false;
         for(int i = 0; i < p->children.length; i++) {
-            if(p->kind == PK_PATTERN_MAPPING && !pattern_literal(c11__getitem(Expr*, &p->keys, i), NULL)) return false;
+            if(p->kind == TINYPY_PATTERN_MAPPING && !pattern_literal(c11__getitem(Expr*, &p->keys, i), NULL)) return false;
             if(!constant_pattern(c11__getitem(MatchPattern*, &p->children, i), NULL)) return false;
         }
         return true;
     }
-    int count = p->kind == PK_PATTERN_WILDCARD ? 1 : 2;
-    count += p->children.length * (p->kind == PK_PATTERN_MAPPING ? 2 : 1);
+    int count = p->kind == TINYPY_PATTERN_WILDCARD ? 1 : 2;
+    count += p->children.length * (p->kind == TINYPY_PATTERN_MAPPING ? 2 : 1);
     py_newtuple(out, count);
     py_Ref item = py_pushtmp();
     py_newint(item, p->kind);
     py_tuple_setitem(out, 0, item);
-    if(p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) {
+    if(p->kind == TINYPY_PATTERN_VALUE || p->kind == TINYPY_PATTERN_SINGLETON) {
         pattern_literal(p->value, item);
         py_tuple_setitem(out, 1, item);
-    } else if(p->kind != PK_PATTERN_WILDCARD) {
+    } else if(p->kind != TINYPY_PATTERN_WILDCARD) {
         py_newint(item, p->index);
         py_tuple_setitem(out, 1, item);
         int at = 2;
         for(int i = 0; i < p->children.length; i++) {
-            if(p->kind == PK_PATTERN_MAPPING) {
+            if(p->kind == TINYPY_PATTERN_MAPPING) {
                 pattern_literal(c11__getitem(Expr*, &p->keys, i), item);
                 py_tuple_setitem(out, at++, item);
             }
@@ -2347,14 +2347,14 @@ static bool constant_pattern(const MatchPattern* p, py_OutRef out) {
 static void emit_pattern(Ctx* context, const MatchPattern* p) {
     Ctx__emit_int(context, p->kind, p->line);
     int count = 1;
-    if(p->kind == PK_PATTERN_VALUE || p->kind == PK_PATTERN_SINGLETON) {
+    if(p->kind == TINYPY_PATTERN_VALUE || p->kind == TINYPY_PATTERN_SINGLETON) {
         vtemit_(p->value, context);
         count++;
-    } else if(p->kind != PK_PATTERN_WILDCARD) {
+    } else if(p->kind != TINYPY_PATTERN_WILDCARD) {
         Ctx__emit_int(context, p->index, p->line);
         count++;
         for(int i = 0; i < p->children.length; i++) {
-            if(p->kind == PK_PATTERN_MAPPING) {
+            if(p->kind == TINYPY_PATTERN_MAPPING) {
                 vtemit_(c11__getitem(Expr*, &p->keys, i), context);
                 count++;
             }
@@ -2388,14 +2388,14 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
             MatchPattern* pattern;
             check(parse_pattern(self, &captures, false, 0, &pattern));
             bool guard = match(TK_IF);
-            is_case_default = pattern->kind == PK_PATTERN_WILDCARD && !guard;
+            is_case_default = pattern->kind == TINYPY_PATTERN_WILDCARD && !guard;
             int failed = -1, guard_failed = -1;
-            if(pattern->kind == PK_PATTERN_VALUE) {
+            if(pattern->kind == TINYPY_PATTERN_VALUE) {
                 /* Preserve TinyPy's existing expression-valued cases. */
                 Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
                 vtemit_(pattern->value, ctx());
                 failed = Ctx__emit_(ctx(), OP_POP_JUMP_IF_NOT_MATCH, BC_NOARG, prev()->line);
-            } else if(pattern->kind != PK_PATTERN_WILDCARD) {
+            } else if(pattern->kind != TINYPY_PATTERN_WILDCARD) {
                 Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
                 if(constant_pattern(pattern, NULL)) {
                     py_Ref recipe = py_pushtmp();
@@ -2431,7 +2431,7 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
             FrontendArena__push(int, self->arena, patches, done);
             if(failed >= 0) {
                 Ctx__patch_jump(ctx(), failed);
-                if(pattern->kind != PK_PATTERN_VALUE)
+                if(pattern->kind != TINYPY_PATTERN_VALUE)
                     Ctx__emit_(ctx(), OP_POP_TOP, 0, pattern->line); /* unmatched None */
             }
             if(guard_failed >= 0) Ctx__patch_jump(ctx(), guard_failed);
@@ -3435,7 +3435,7 @@ Error* Compiler__compile(Compiler* self, CodeObject* out) {
     return NULL;
 }
 
-Error* pk_compile(SourceData_ src, CodeObject* out) {
+Error* tinypy_compile(SourceData_ src, CodeObject* out) {
     FrontendArena arena = {0};
     Token* tokens;
     int tokens_length;

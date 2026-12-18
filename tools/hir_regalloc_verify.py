@@ -22,7 +22,7 @@ def run(executable, script, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('reference', type=Path, help='Phase 6 or PK_HIR_REGALLOC=0 build')
+    parser.add_argument('reference', type=Path, help='Phase 6 or TINYPY_HIR_REGALLOC=0 build')
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--no-canonical-reuse', action='store_true',
                         help='Expect the JIT build (canonical reuse disabled by default)')
