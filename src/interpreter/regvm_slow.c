@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/regvm_slow.h"
 
 #include "tinypy/common/sstream.h"
@@ -103,8 +104,14 @@ TINYPY_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8
             break;
         case tp_list:
             length = py_list_len(src);
-            p = py_list_data(src);
-            break;
+            if(length != expected) break;
+            /* The destination can overlap the source register. */
+            {
+                py_TValue source = *src;
+                for(int i = 0; i < length; i++)
+                    tinypy_list_read(&source, i, &dst[i]);
+            }
+            return true;
         case tp_vec2i: {
             length = 2;
             if(expected != length) break;
@@ -146,7 +153,9 @@ TINYPY_CEVAL_COLD bool RegVM__slow_unpack_sequence(py_Ref src, py_Ref dst, uint8
             if(ok) {
                 length = py_list_len(items);
                 if(length != expected) ok = ValueError("expected %d values to unpack, got %d", expected, length);
-                else for(int i = 0; i < length; i++) dst[i] = py_list_data(items)[i];
+                else
+                    for(int i = 0; i < length; i++)
+                        tinypy_list_read(items, i, &dst[i]);
             }
             py_pop();
             return ok;

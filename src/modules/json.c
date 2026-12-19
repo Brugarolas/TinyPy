@@ -5,6 +5,7 @@
 #include "tinypy/objects/object.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/common/floatconv.h"
 #include "tinypy/common/str.h"
 
@@ -55,7 +56,12 @@ static void json__write_indent(c11_sbuf* buf, int n_spaces) {
     }
 }
 
-static bool json__write_array(c11_sbuf* buf, py_TValue* arr, int length, int indent, int depth) {
+static bool json__write_array(c11_sbuf* buf,
+                              py_TValue* arr,
+                              List* list,
+                              int length,
+                              int indent,
+                              int depth) {
     c11_sbuf__write_char(buf, '[');
     if(length == 0) {
         c11_sbuf__write_char(buf, ']');
@@ -67,7 +73,12 @@ static bool json__write_array(c11_sbuf* buf, py_TValue* arr, int length, int ind
     for(int i = 0; i < length; i++) {
         if(i != 0) c11_sbuf__write_cstr(buf, sep);
         json__write_indent(buf, n_spaces);
-        bool ok = json__write_object(buf, arr + i, indent, depth);
+        py_TValue value;
+        if(list)
+            List__load(list, i, &value);
+        else
+            value = arr[i];
+        bool ok = json__write_object(buf, &value, indent, depth);
         if(!ok) return false;
     }
     if(indent > 0) {
@@ -126,10 +137,20 @@ static bool json__write_object(c11_sbuf* buf, py_TValue* obj, int indent, int de
             return true;
         }
         case tp_list: {
-            return json__write_array(buf, py_list_data(obj), py_list_len(obj), indent, depth + 1);
+            return json__write_array(buf,
+                                     NULL,
+                                     py_touserdata(obj),
+                                     py_list_len(obj),
+                                     indent,
+                                     depth + 1);
         }
         case tp_tuple: {
-            return json__write_array(buf, py_tuple_data(obj), py_tuple_len(obj), indent, depth + 1);
+            return json__write_array(buf,
+                                     py_tuple_data(obj),
+                                     NULL,
+                                     py_tuple_len(obj),
+                                     indent,
+                                     depth + 1);
         }
         case tp_dict: {
             c11_sbuf__write_char(buf, '{');

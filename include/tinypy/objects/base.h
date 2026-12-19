@@ -11,8 +11,9 @@ extern TINYPY_THREAD_LOCAL VM* tinypy_current_vm;
 
 /*
  * 16 bytes: an 8-byte header (type, is_ptr, `extra`) and an 8-byte payload.
- * Lists, tuples, dict entries, instance slots and frames are arrays of these,
- * so the size dominates the memory of most programs. Wider payloads use the
+ * General list storage, tuples, dict entries, instance slots and frames use
+ * arrays of these. Homogeneous primitive lists store raw payloads instead
+ * (interpreter/types.h). Wider payloads use the
  * bytes from `extra` on: inline strings (str.h: size in `extra`, up to
  * TINYPY_INLINE_STR_MAX bytes from offset 8) and vec3/vec3i (12 bytes from
  * offset 4, vmath.c). vec4i is a heap object.

@@ -557,8 +557,7 @@ void RegVM__force_frame(VM* self, py_Frame* frame) {
             }
             if(cls) RegVM__class_build(cls, &parts[2], slot);
             else if(state->banks[j].list) {
-                py_newlistn(slot, (int)outer);
-                for(unsigned i = 0; i < outer; ++i) py_list_setitem(slot, (int)i, &parts[i]);
+                tinypy_list_from_values(slot, parts, (int)outer);
             } else {
                 py_TValue* items = py_newtuple(slot, (int)outer);
                 for(unsigned i = 0; i < outer; ++i) items[i] = parts[i];
@@ -568,8 +567,7 @@ void RegVM__force_frame(VM* self, py_Frame* frame) {
             /* As constructed (by a class that may have changed since). */
             RegVM__class_build(cls, &R[bank + 2u], slot);
         } else if(state->banks[j].list) {
-            py_newlistn(slot, (int)width);
-            for(unsigned i = 0; i < width; ++i) py_list_setitem(slot, (int)i, &R[bank + i]);
+            tinypy_list_from_values(slot, &R[bank], (int)width);
         } else {
             py_TValue* items = py_newtuple(slot, (int)width);
             for(unsigned i = 0; i < width; ++i) items[i] = R[bank + i];
@@ -592,7 +590,7 @@ static TINYPY_INLINE bool reg_fast_getitem(VM* self, py_Ref object, py_Ref key, 
         py_i64 index = key->_i64;
         if(index < 0) index += list->length;
         if((uint64_t)index >= (uint64_t)list->length) return false; /* IndexError */
-        *out = ((py_TValue*)list->data)[index];
+        List__load(list, (int)index, out);
         return true;
     }
     if(type == tp_tuple) {
@@ -660,8 +658,7 @@ static TINYPY_INLINE bool reg_exec_store_subscr(VM* self, py_Ref object, py_Ref 
         py_i64 index = key->_i64;
         if(index < 0) index += list->length;
         if((uint64_t)index < (uint64_t)list->length) {
-            PyObject__write_barrier_value(object->_obj, value);
-            ((py_TValue*)list->data)[index] = *value;
+            py_list_setitem(object, (int)index, value);
             return true;
         }
     } else if(type == tp_dict && (reg_builtins(self) & REG_BUILTIN_DICT_SET)) {
@@ -2660,8 +2657,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* fra
         if(!need_track) R[A]._obj->gc_marked |= TINYPY_GC_UNTRACKED;
         return true;
     }
-    py_newlistn(&R[A], (int)count);
-    for(unsigned i = 0; i < count; i++) py_list_setitem(&R[A], (int)i, &R[B + i]);
+    tinypy_list_from_values(&R[A], &R[B], (int)count);
     return true;
 }
 
@@ -3430,8 +3426,7 @@ reg_loop:
             }
             REG_CASE(RBC_BUILD_LIST)
                 REG_SYNC_IP();
-                py_newlistn(&R[A], C);
-                for(uint8_t i = 0; i < C; i++) py_list_setitem(&R[A], i, &R[B + i]);
+                tinypy_list_from_values(&R[A], &R[B], C);
                 REG_DISPATCH_NEXT();
             REG_CASE(RBC_BUILD_DICT)
                 REG_SYNC_IP();
@@ -3793,7 +3788,7 @@ reg_loop:
                     if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
                     if(profile_enabled) RegProfile__record_branch(rc, here, !more);
                     if(more) {
-                        R[A + 1] = ((py_TValue*)it->vec->data)[it->index++];
+                        List__load((List*)it->vec, it->index++, &R[A + 1]);
                         REG_FOR_STORE_ITEM();
                     } else {
                         REG_BRANCH_TO(here + RBC_SBX(inst));

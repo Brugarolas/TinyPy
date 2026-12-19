@@ -28,7 +28,52 @@ typedef struct {
     int mode; /* 0: keys, 1: values, 2: items */
 } DictIterator;
 
-typedef c11_vector List;
+/* The vector prefix keeps length/data offsets shared with native list
+ * iterators. Only general storage contains TValues; compact storage contains
+ * exact bool/int/float payloads. Exposing a mutable C-API pointer permanently
+ * selects general storage for this list. */
+typedef struct List {
+    union {
+        c11_vector vector;
+
+        struct {
+            void* data;
+            int length;
+            int capacity;
+            int elem_size;
+        };
+    };
+
+    py_Type item_type; /* 0: general, otherwise tp_bool/tp_int/tp_float */
+    bool exposed;
+} List;
+
+inline static void List__load(const List* self, int index, py_TValue* out) {
+    switch(self->item_type) {
+        case tp_bool: py_newbool(out, ((const uint8_t*)self->data)[index] != 0); break;
+        case tp_int: py_newint(out, ((const int64_t*)self->data)[index]); break;
+        case tp_float: py_newfloat(out, ((const double*)self->data)[index]); break;
+        default: *out = ((const py_TValue*)self->data)[index]; break;
+    }
+}
+
+/* No allocation or Python callbacks. False means generalization is needed. */
+inline static bool List__store(List* self, int index, const py_TValue* value) {
+    if(self->item_type == 0) {
+        ((py_TValue*)self->data)[index] = *value;
+        return true;
+    }
+    if(value->type != self->item_type || value->is_ptr) return false;
+    if(self->item_type == tp_bool)
+        ((uint8_t*)self->data)[index] = value->_bool;
+    else
+        memcpy((char*)self->data + (size_t)index * 8, &value->_i64, 8);
+    return true;
+}
+
+void tinypy_list_read(py_Ref self, int index, py_OutRef out);
+void tinypy_list_from_values(py_OutRef out, const py_TValue* values, int count);
+void tinypy_list_generalize(List* self);
 
 /* Canonical methods, also used to guard the JIT's builtin fast paths. */
 bool tinypy_int__neg__(int argc, py_Ref argv);

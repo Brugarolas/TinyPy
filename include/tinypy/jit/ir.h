@@ -273,7 +273,8 @@ typedef enum JitOpcode {
      * aux & 0x100. */
     JIT_OP_MATERIALIZE,
     /* An iterator heading an active native region, iterated in registers.
-     * RANGE_LOAD: kind imm.u32 >> 8 and field imm.u32 & 0xFF, in register aux.
+     * RANGE_LOAD: kind (imm.u32 >> 8) & 0xFF and field imm.u32 & 0xFF, in
+     * register aux; bits 20-21 carry the guarded compact list storage.
      * Fields 0/2/3: range current/step/count, sequence index/items/length, or
      * dict entry/key-or-value-offset/end. Loads guard the iterator layout and
      * mode; dict field 0 also checks the full Dict backup for mutation.
@@ -286,11 +287,14 @@ typedef enum JitOpcode {
      * exactly of type imm.u32 & 0xFFFF at the compile-time type_version (bits
      * 16/17: the type/the version was checked on entry into the region
      * instead; bit 18: the list is operand 1, its object pointer, from a
-     * typed field read); exits when out of range. ITEM_LOAD: the item at the
+     * typed field read); bits 20-21 guard storage 0/TValue, 1/bool, 2/int64,
+     * 3/float64 and select its element stride; exits when out of range.
+     * ITEM_LOAD: the item at the
      * operand address as imm.u32 (tp_int, tp_bool, or tp_float also taking
      * ints), exiting on other types; imm 0 copies the
      * whole value into register aux instead (no result). With imm bit 16 the
-     * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value. */
+     * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value.
+     * Bits 20-21 carry ITEM_ADDR's storage for decoding the payload. */
     JIT_OP_ITEM_ADDR,
     JIT_OP_ITEM_LOAD,
     /* ITEM_STORE: a value into the list item at operand 0 (ITEM_ADDR's):
@@ -298,7 +302,8 @@ typedef enum JitOpcode {
      * bit 8 the value in register aux >> 16. A heap reference stored into an
      * old list not yet in the remembered set exits instead (the interpreter
      * stores it with the write barrier). aux & 0xFFFF: the list's register
-     * (0x100 | k: global slot k). */
+     * (0x100 | k: global slot k). Bits 20-21 carry ITEM_ADDR's storage;
+     * a store changing the element type exits before mutation. */
     JIT_OP_ITEM_STORE,
     /* TRUTH: the truth of the value in register aux as a bool, decided
      * without Python code: bool, int, float, None, and a list, tuple, dict

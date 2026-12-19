@@ -718,6 +718,8 @@ TINYPY_API void py_newlist(py_OutRef);
 /// Create a `list` with `n` UNINITIALIZED elements.
 /// You should initialize all elements before using it.
 TINYPY_API void py_newlistn(py_OutRef, int n);
+/// Mutable TValue access materializes general storage; this list then keeps
+/// that storage format even if all its elements are primitives.
 TINYPY_API py_ItemRef py_list_data(py_Ref self);
 TINYPY_API py_ItemRef py_list_getitem(py_Ref self, int i);
 TINYPY_API void py_list_setitem(py_Ref self, int i, py_Ref val);

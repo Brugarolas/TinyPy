@@ -3,6 +3,7 @@
 #include "tinypy/objects/iterator.h"
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 
 int tinypy_arrayview(py_Ref self, py_TValue** p) {
     if(self->type == tp_list) {
@@ -22,16 +23,23 @@ bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv) {
         py_newnotimplemented(py_retval());
         return true;
     }
-    py_TValue *p0, *p1;
-    int lhs_length = tinypy_arrayview(py_arg(0), &p0);
-    int rhs_length = tinypy_arrayview(py_arg(1), &p1);
+    int lhs_length = type == tp_list ? py_list_len(py_arg(0)) : py_tuple_len(py_arg(0));
+    int rhs_length = type == tp_list ? py_list_len(py_arg(1)) : py_tuple_len(py_arg(1));
     assert(lhs_length != -1 && rhs_length != -1);
     if(lhs_length != rhs_length) {
         py_newbool(py_retval(), false);
         return true;
     }
     for(int i = 0; i < lhs_length; i++) {
-        int res = py_equal(p0 + i, p1 + i);
+        py_TValue a, b;
+        if(type == tp_list) {
+            tinypy_list_read(py_arg(0), i, &a);
+            tinypy_list_read(py_arg(1), i, &b);
+        } else {
+            a = *py_tuple_getitem(py_arg(0), i);
+            b = *py_tuple_getitem(py_arg(1), i);
+        }
+        int res = py_equal(&a, &b);
         if(res == -1) return false;
         if(!res) {
             py_newbool(py_retval(), false);
@@ -43,11 +51,17 @@ bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv) {
 }
 
 bool tinypy_arraycontains(py_Ref self, py_Ref val) {
-    py_TValue* p;
-    int length = tinypy_arrayview(self, &p);
-    if(length == -1) return TypeError("expected list or tuple, got %t", self->type);
+    bool list = self->type == tp_list;
+    if(!list && self->type != tp_tuple)
+        return TypeError("expected list or tuple, got %t", self->type);
+    int length = list ? py_list_len(self) : py_tuple_len(self);
     for(int i = 0; i < length; i++) {
-        int res = py_equal(p + i, val);
+        py_TValue value;
+        if(list)
+            tinypy_list_read(self, i, &value);
+        else
+            value = *py_tuple_getitem(self, i);
+        int res = py_equal(&value, val);
         if(res == -1) return false;
         if(res) {
             py_newbool(py_retval(), true);
@@ -63,8 +77,7 @@ TINYPY_DEFINE_NEXT_WRAPPER(list_iterator)
 int list_iterator__iternext(py_Ref self) {
     list_iterator* ud = py_touserdata(self);
     if(ud->index < ud->vec->length) {
-        py_TValue* res = c11__at(py_TValue, ud->vec, ud->index);
-        py_assign(py_retval(), res);
+        List__load((List*)ud->vec, ud->index, py_retval());
         ud->index++;
         return 1;
     }

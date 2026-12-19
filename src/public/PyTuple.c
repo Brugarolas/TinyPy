@@ -6,6 +6,7 @@
 #include "tinypy/objects/object.h"
 #include "tinypy/objects/iterator.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 
 py_ObjectRef py_newtuple(py_OutRef out, int n) {
     VM* vm = tinypy_current_vm;
@@ -82,7 +83,7 @@ static bool tuple__new__(int argc, py_Ref argv) {
         int length = py_list_len(tmp);
         py_Ref p = py_newtuple(py_retval(), length);
         for(int i = 0; i < py_tuple_len(py_retval()); i++) {
-            p[i] = *py_list_getitem(tmp, i);
+            tinypy_list_read(tmp, i, &p[i]);
         }
         py_pop();
         return true;
@@ -109,7 +110,7 @@ bool tinypy_tuple__getitem__(int argc, py_Ref argv) {
         // convert list to tuple
         py_Ref p = py_newtuple(py_retval(), py_list_len(tmp));
         for(int i = 0; i < py_tuple_len(py_retval()); i++) {
-            p[i] = *py_list_getitem(tmp, i);
+            tinypy_list_read(tmp, i, &p[i]);
         }
         py_pop();
         return true;

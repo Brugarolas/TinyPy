@@ -1,5 +1,54 @@
 # TinyPy lightweight tracing-region JIT
 
+## Homogeneous primitive list storage (2026-12-19)
+
+Lists can now store exact booleans in one byte and exact `int64`/`float64`
+values in eight bytes per element. The element type lives in the list's
+metadata; `py_TValue` remains 16 bytes. No NaN boxing, integer range reduction
+or float precision reduction is involved. Bool, int and float stay distinct:
+mixing them, adding an object or storing a different type generalizes the
+buffer to TValues. An unexposed empty list may select a new format on its
+next insertion.
+
+Literal construction and virtual-list materialization select storage from
+the initial values. Appends/comprehensions select it on their first value.
+Copy, slicing, repetition, concatenation of matching formats, iteration,
+reversal and sorting preserve compact storage. Sort keeps its working buffer
+in a separate rooted list while callbacks see an empty original, preventing
+a key function from freeing that buffer by changing the original's format;
+mutation is reported after restoring the sorted contents.
+
+The public mutable-pointer APIs (`py_list_data`, `py_list_getitem`,
+`py_list_emplace`) materialize general storage and permanently keep that
+format for the list. Exposed lists join the GC's rescan set, including when
+first exposed after promotion, so later raw C writes remain visible to minor
+collections. `py_newlistn` retains general storage for its C caller's
+uninitialized cells. Internal readers use value copies instead of exposing
+mutable pointers, including JIT sampling, tuple conversion, JSON and pickle.
+
+GC pacing charges actual buffer widths; compact payloads contain no references
+and need no element tracing. The RegVM and native JIT handle compact reads,
+writes and iteration. Native address calculations guard the storage format
+and use its stride; changing format exits before a mismatched store. General
+TValue access paths guard their layout too.
+
+Validation: 215 Python/JIT tests pass both with and without JIT; all 40
+benchmarks and the complete RegVM C suite pass. New Python and C tests cover
+storage widths, exact types, integer limits, signed zero/NaNs, growth,
+aliases, mutation, sorting callbacks, representation changes in hot loops,
+and raw C writes after promotion. Four focused Python tests and the C storage
+smoke also pass with `TINYPY_GC_STRESS=64`, `TINYPY_GC_VERIFY=1`, forced
+evacuation/young copying and two GC threads.
+
+On macOS ARM64, release Clang/mimalloc/JIT without PGO or LTO, comparing with
+the pre-change executable at `f6af37a`:
+
+- `primes.py` maximum RSS (`/usr/bin/time -l`): 239,452,160 -> 165,462,016
+  bytes, or 228.4 -> 157.8 MiB (-30.9%). Its sieve payload is now 4.8 MiB
+  instead of 76.3 MiB.
+- Seven alternating process-time samples: median 254.6 -> 214.1 ms (-15.9%).
+- `sort.py` process-time medians: 20.0 -> 19.8 ms (approximately unchanged).
+
 ## Primes memory and known-size dict reservation (2026-12-19)
 
 `benchmarks/primes.py` passes its assertions. An independent Eratosthenes

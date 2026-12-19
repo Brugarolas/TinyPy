@@ -5,6 +5,7 @@
 #include "tinypy/common/utils.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 #include <stdint.h>
 
 typedef enum {
@@ -299,7 +300,12 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
                 // re-read `data` each time: writing an item may run python code
                 // (e.g. `__reduce__`) which can reallocate the list
                 if(i >= py_list_len(obj)) return ValueError("list changed size during pickling");
-                if(!pkl__write_object(buf, py_list_data(obj) + i)) return false;
+                py_TValue value;
+                tinypy_list_read(obj, i, &value);
+                py_push(&value);
+                bool ok = pkl__write_object(buf, py_peek(-1));
+                py_pop();
+                if(!ok) return false;
             }
             pkl__emit_op(buf, PKL_FILL_LIST);
             pkl__emit_int(buf, length);

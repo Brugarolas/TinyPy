@@ -7,37 +7,111 @@
 #include "tinypy/common/sstream.h"
 #include <limits.h>
 
+static py_Type compact_type(const py_TValue* value) {
+    return !value->is_ptr &&
+                   (value->type == tp_bool || value->type == tp_int || value->type == tp_float)
+               ? value->type
+               : 0;
+}
+
+static void list_select_type(List* self, py_Type type) {
+    self->item_type = type;
+    self->elem_size = type == tp_bool                      ? 1
+                      : type == tp_int || type == tp_float ? 8
+                                                           : sizeof(py_TValue);
+}
+
+void tinypy_list_generalize(List* self) {
+    if(self->item_type == 0) return;
+    size_t bytes = (size_t)self->capacity * sizeof(py_TValue);
+    py_TValue* data = bytes ? py_malloc(bytes) : NULL;
+    if(bytes && data == NULL) c11__abort("list generalization: out of memory");
+    for(int i = 0; i < self->length; i++)
+        List__load(self, i, &data[i]);
+    if(c11__vector_growth_hook != NULL)
+        c11__vector_growth_hook(bytes - (size_t)self->capacity * (size_t)self->elem_size);
+    py_free(self->data);
+    self->data = data;
+    list_select_type(self, 0);
+}
+
+/* Select storage before the first append; exact types remain distinct. */
+static void list_prepare_value(List* self, const py_TValue* value) {
+    py_Type type = compact_type(value);
+    if(self->length == 0 && !self->exposed && self->item_type != type) {
+        c11_vector__dtor(&self->vector);
+        list_select_type(self, type);
+    } else if(self->item_type != 0 && self->item_type != type) {
+        tinypy_list_generalize(self);
+    }
+}
+
+void tinypy_list_read(py_Ref self, int index, py_OutRef out) {
+    List__load(py_touserdata(self), index, out);
+}
+
 void py_newlist(py_OutRef out) {
     List* ud = py_newobject(out, tp_list, 0, sizeof(List));
-    c11_vector__ctor(ud, sizeof(py_TValue));
+    c11_vector__ctor(&ud->vector, sizeof(py_TValue));
+    ud->item_type = 0;
+    ud->exposed = false;
 }
 
 void py_newlistn(py_OutRef out, int n) {
     py_newlist(out);
     List* ud = py_touserdata(out);
-    c11_vector__reserve(ud, n);
+    c11_vector__reserve(&ud->vector, n);
     ud->length = n;
+    ud->exposed = true; /* The C caller initializes the general-value cells. */
+}
+
+void tinypy_list_from_values(py_OutRef out, const py_TValue* values, int count) {
+    /* A register destination may overlap one of the source values. */
+    py_TValue result;
+    py_newlist(&result);
+    List* list = py_touserdata(&result);
+    py_Type type = count ? compact_type(&values[0]) : 0;
+    for(int i = 1; type && i < count; i++)
+        if(compact_type(&values[i]) != type) type = 0;
+    list_select_type(list, type);
+    if(count) c11_vector__reserve(&list->vector, count);
+    for(int i = 0; i < count; i++)
+        List__store(list, i, &values[i]);
+    list->length = count;
+    *out = result;
 }
 
 py_Ref py_list_data(py_Ref self) {
     List* ud = py_touserdata(self);
+    tinypy_list_generalize(ud);
+    ud->exposed = true;
+    /* A caller may retain this mutable pointer across collections. */
+    PyObject* obj = self->_obj;
+    if(!(obj->gc_marked & TINYPY_GC_RESCAN)) {
+        obj->gc_marked |= TINYPY_GC_RESCAN;
+        if(obj->gc_marked & TINYPY_GC_MARK_MASK)
+            c11_vector__push(PyObject*, &tinypy_current_vm->heap.marker.rescan, obj);
+    }
     return ud->data;
 }
 
-py_Ref py_list_getitem(py_Ref self, int i) {
-    List* ud = py_touserdata(self);
-    return c11__at(py_TValue, ud, i);
-}
+py_Ref py_list_getitem(py_Ref self, int i) { return py_list_data(self) + i; }
 
 void py_list_setitem(py_Ref self, int i, py_Ref val) {
     List* ud = py_touserdata(self);
+    py_TValue value = *val; /* val may point into the buffer being replaced. */
     PyObject__write_barrier_value(self->_obj, val);
-    c11__setitem(py_TValue, ud, i, *val);
+    if(!List__store(ud, i, &value)) {
+        tinypy_list_generalize(ud);
+        List__store(ud, i, &value);
+    }
 }
 
 void py_list_delitem(py_Ref self, int i) {
     List* ud = py_touserdata(self);
-    c11_vector__erase(py_TValue, ud, i);
+    char* at = (char*)ud->data + (size_t)i * ud->elem_size;
+    memmove(at, at + ud->elem_size, (size_t)(ud->length - i - 1) * ud->elem_size);
+    ud->length--;
 }
 
 int py_list_len(py_Ref self) {
@@ -46,35 +120,50 @@ int py_list_len(py_Ref self) {
 }
 
 void py_list_swap(py_Ref self, int i, int j) {
-    py_TValue* data = py_list_data(self);
-    py_TValue tmp = data[i];
-    data[i] = data[j];
-    data[j] = tmp;
+    List* list = py_touserdata(self);
+    char tmp[sizeof(py_TValue)];
+    char* a = (char*)list->data + (size_t)i * list->elem_size;
+    char* b = (char*)list->data + (size_t)j * list->elem_size;
+    memcpy(tmp, a, list->elem_size);
+    memcpy(a, b, list->elem_size);
+    memcpy(b, tmp, list->elem_size);
 }
 
 void py_list_append(py_Ref self, py_Ref val) {
     List* ud = py_touserdata(self);
+    py_TValue value = *val;
     PyObject__write_barrier_value(self->_obj, val);
-    c11_vector__push(py_TValue, ud, *val);
+    list_prepare_value(ud, &value);
+    if(ud->length == ud->capacity)
+        c11_vector__reserve(&ud->vector, c11_vector__nextcap(&ud->vector));
+    List__store(ud, ud->length++, &value);
 }
 
 py_ItemRef py_list_emplace(py_Ref self) {
     List* ud = py_touserdata(self);
+    py_list_data(self);
     /* The caller stores into the new item. */
     PyObject__write_barrier(self->_obj);
-    c11_vector__emplace(ud);
+    c11_vector__emplace(&ud->vector);
     return &c11_vector__back(py_TValue, ud);
 }
 
 void py_list_clear(py_Ref self) {
     List* ud = py_touserdata(self);
-    c11_vector__clear(ud);
+    c11_vector__clear(&ud->vector);
 }
 
 void py_list_insert(py_Ref self, int i, py_Ref val) {
     List* ud = py_touserdata(self);
+    py_TValue value = *val;
     PyObject__write_barrier_value(self->_obj, val);
-    c11_vector__insert(py_TValue, ud, i, *val);
+    list_prepare_value(ud, &value);
+    if(ud->length == ud->capacity)
+        c11_vector__reserve(&ud->vector, c11_vector__nextcap(&ud->vector));
+    char* at = (char*)ud->data + (size_t)i * ud->elem_size;
+    memmove(at + ud->elem_size, at, (size_t)(ud->length - i) * ud->elem_size);
+    List__store(ud, i, &value);
+    ud->length++;
 }
 
 ////////////////////////////////
@@ -104,13 +193,18 @@ static bool list__new__(int argc, py_Ref argv) {
         return true;
     }
     if(argc == 2) {
+        if(py_arg(1)->type == tp_list) {
+            List* source = py_touserdata(py_arg(1));
+            py_newlist(py_retval());
+            List* target = py_touserdata(py_retval());
+            list_select_type(target, source->item_type);
+            c11_vector__extend(&target->vector, source->data, source->length);
+            return true;
+        }
         py_TValue* p;
         int length = tinypy_arrayview(py_arg(1), &p);
         if(length != -1) {
-            py_newlistn(py_retval(), length);
-            for(int i = 0; i < length; i++) {
-                py_list_setitem(py_retval(), i, p + i);
-            }
+            tinypy_list_from_values(py_retval(), p, length);
             return true;
         }
 
@@ -143,7 +237,7 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
         if(!tinypy__normalize_index(&index, self->length)) return false;
-        *py_retval() = c11__getitem(py_TValue, self, index);
+        List__load(self, index, py_retval());
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
@@ -151,8 +245,9 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
         if(!ok) return false;
         py_newlist(py_retval());
         List* list = py_touserdata(py_retval());
+        list_select_type(list, self->item_type);
         TINYPY_SLICE_LOOP(i, start, stop, step) {
-            c11_vector__push(py_TValue, list, c11__getitem(py_TValue, self, i));
+            c11_vector__extend(&list->vector, (char*)self->data + (size_t)i * self->elem_size, 1);
         }
         return true;
     } else {
@@ -166,8 +261,7 @@ bool tinypy_list__setitem__(int argc, py_Ref argv) {
     List* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
     if(!tinypy__normalize_index(&index, self->length)) return false;
-    PyObject__write_barrier_value(py_arg(0)->_obj, py_arg(2));
-    c11__setitem(py_TValue, self, index, *py_arg(2));
+    py_list_setitem(py_arg(0), index, py_arg(2));
     py_newnone(py_retval());
     return true;
 }
@@ -183,10 +277,10 @@ static bool list__delitem__(int argc, py_Ref argv) {
         if(step != 1) return ValueError("slice step must be 1 for deletion");
         int n = stop - start;
         if(n > 0) {
-            py_TValue* p = self->data;
-            for(int i = stop; i < self->length; i++) {
-                p[start + i - stop] = p[i];
-            }
+            char* p = self->data;
+            memmove(p + (size_t)start * self->elem_size,
+                    p + (size_t)stop * self->elem_size,
+                    (size_t)(self->length - stop) * self->elem_size);
             self->length -= n;
         }
         py_newnone(py_retval());
@@ -196,7 +290,7 @@ static bool list__delitem__(int argc, py_Ref argv) {
     PY_CHECK_ARG_TYPE(1, tp_int);
     int index = py_toint(py_arg(1));
     if(!tinypy__normalize_index(&index, self->length)) return false;
-    c11_vector__erase(py_TValue, self, index);
+    py_list_delitem(py_arg(0), index);
     py_newnone(py_retval());
     return true;
 }
@@ -210,8 +304,21 @@ static bool list__add__(int argc, py_Ref argv) {
         List* list_1 = py_touserdata(_1);
         py_newlist(py_retval());
         List* list = py_touserdata(py_retval());
-        c11_vector__extend(list, list_0->data, list_0->length);
-        c11_vector__extend(list, list_1->data, list_1->length);
+        if(list_0->item_type == list_1->item_type) {
+            list_select_type(list, list_0->item_type);
+            c11_vector__extend(&list->vector, list_0->data, list_0->length);
+            c11_vector__extend(&list->vector, list_1->data, list_1->length);
+        } else {
+            py_TValue value;
+            for(int i = 0; i < list_0->length; i++) {
+                List__load(list_0, i, &value);
+                py_list_append(py_retval(), &value);
+            }
+            for(int i = 0; i < list_1->length; i++) {
+                List__load(list_1, i, &value);
+                py_list_append(py_retval(), &value);
+            }
+        }
     } else {
         py_newnotimplemented(py_retval());
     }
@@ -229,25 +336,25 @@ static bool list__mul__(int argc, py_Ref argv) {
         List* list_0 = py_touserdata(_0);
         if(n <= 0 || list_0->length == 0) return true;
         if(n > INT_MAX / list_0->length ||
-           (uint64_t)n > SIZE_MAX / sizeof(py_TValue) / (unsigned)list_0->length)
+           (uint64_t)n > SIZE_MAX / (unsigned)list_0->elem_size / (unsigned)list_0->length)
             return ValueError("repeated list is too long");
         const int length = (int)n * list_0->length;
-        c11_vector__reserve(list, length);
+        list_select_type(list, list_0->item_type);
+        c11_vector__reserve(&list->vector, length);
         /* Reserve once and double the initialized prefix. This preserves
          * shallow references without a call/growth check for every repeat.
          * Raw buffer allocation/copying cannot execute Python or collect. */
-        py_TValue* data = list->data;
-        if(list_0->length == 1) {
-            const py_TValue value = *(py_TValue*)list_0->data;
-            for(int i = 0; i < length; i++) data[i] = value;
+        char* data = list->data;
+        if(list_0->length == 1 && list->item_type == tp_bool) {
+            memset(data, *(uint8_t*)list_0->data, (size_t)length);
             list->length = length;
             return true;
         }
         int copied = list_0->length;
-        memcpy(data, list_0->data, (size_t)copied * sizeof(py_TValue));
+        memcpy(data, list_0->data, (size_t)copied * list->elem_size);
         while(copied < length) {
             const int chunk = copied < length - copied ? copied : length - copied;
-            memcpy(data + copied, data, (size_t)chunk * sizeof(py_TValue));
+            memcpy(data + (size_t)copied * list->elem_size, data, (size_t)chunk * list->elem_size);
             copied += chunk;
         }
         list->length = length;
@@ -272,13 +379,15 @@ static bool list__repr__(int argc, py_Ref argv) {
     c11_sbuf__ctor(&buf);
     c11_sbuf__write_char(&buf, '[');
     for(int i = 0; i < self->length; i++) {
-        py_TValue* val = c11__at(py_TValue, self, i);
-        bool ok = py_repr(val);
+        py_TValue val;
+        List__load(self, i, &val);
+        bool ok = py_repr(&val);
         if(!ok) {
             c11_sbuf__dtor(&buf);
             return false;
         }
         c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
+        self = py_touserdata(py_arg(0)); /* __repr__ may have collected. */
         if(i != self->length - 1) c11_sbuf__write_cstr(&buf, ", ");
     }
     c11_sbuf__write_char(&buf, ']');
@@ -289,24 +398,48 @@ static bool list__repr__(int argc, py_Ref argv) {
 static bool list_extend(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     List* self = py_touserdata(py_arg(0));
-    py_TValue* p;
-    int length = tinypy_arrayview(py_arg(1), &p);
-    if(length >= 0) {
+    if(py_arg(1)->type == tp_list) {
+        List* source = py_touserdata(py_arg(1));
+        int length = source->length;
+        if(length > INT_MAX - self->length) return ValueError("extended list is too long");
         PyObject__write_barrier(py_arg(0)->_obj);
-        c11_vector__extend(self, p, length);
+        if(self->length == 0 && !self->exposed && self->item_type != source->item_type) {
+            c11_vector__dtor(&self->vector);
+            list_select_type(self, source->item_type);
+        }
+        if(self->item_type == source->item_type) {
+            c11_vector__reserve(&self->vector, self->length + length);
+            /* Re-read source->data after reserve: extend(self) may realloc. */
+            if(length)
+                memcpy((char*)self->data + (size_t)self->length * self->elem_size,
+                       source->data,
+                       (size_t)length * self->elem_size);
+            self->length += length;
+        } else {
+            for(int i = 0; i < length; i++) {
+                py_TValue value;
+                List__load(source, i, &value);
+                py_list_append(py_arg(0), &value);
+            }
+        }
+    } else if(py_arg(1)->type == tp_tuple) {
+        int length = py_tuple_len(py_arg(1));
+        for(int i = 0; i < length; i++)
+            py_list_append(py_arg(0), py_tuple_getitem(py_arg(1), i));
     } else {
-        // get iterator
         if (!py_iter(py_arg(1))) return false;
         py_StackRef tmp_iter = py_pushtmp();
         py_assign(tmp_iter, py_retval());
         while(true) {
             int res = py_next(tmp_iter);
             if (res == 0) break;
-            if (res == -1) return false;
+            if(res == -1) {
+                py_pop();
+                return false;
+            }
             assert(res == 1);
             /* py_next may have collected: log the list again if needed. */
-            PyObject__write_barrier_value(py_arg(0)->_obj, py_retval());
-            c11_vector__push(py_TValue, self, *py_retval());
+            py_list_append(py_arg(0), py_retval());
         }
         py_pop();
     }
@@ -318,7 +451,9 @@ static bool list_count(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     int count = 0;
     for(int i = 0; i < py_list_len(py_arg(0)); i++) {
-        int res = py_equal(py_list_getitem(py_arg(0), i), py_arg(1));
+        py_TValue value;
+        tinypy_list_read(py_arg(0), i, &value);
+        int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) count++;
     }
@@ -338,7 +473,8 @@ static bool list_copy(int argc, py_Ref argv) {
     py_newlist(py_retval());
     List* self = py_touserdata(py_arg(0));
     List* list = py_touserdata(py_retval());
-    c11_vector__extend(list, self->data, self->length);
+    list_select_type(list, self->item_type);
+    c11_vector__extend(&list->vector, self->data, self->length);
     return true;
 }
 
@@ -352,7 +488,9 @@ static bool list_index(int argc, py_Ref argv) {
         if(start < 0) start = 0;
     }
     for(int i = start; i < py_list_len(py_arg(0)); i++) {
-        int res = py_equal(py_list_getitem(py_arg(0), i), py_arg(1));
+        py_TValue value;
+        tinypy_list_read(py_arg(0), i, &value);
+        int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) {
             py_newint(py_retval(), i);
@@ -364,8 +502,9 @@ static bool list_index(int argc, py_Ref argv) {
 
 static bool list_reverse(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    List* self = py_touserdata(py_arg(0));
-    c11__reverse(py_TValue, self);
+    int n = py_list_len(py_arg(0));
+    for(int i = 0; i < n / 2; i++)
+        py_list_swap(py_arg(0), i, n - i - 1);
     py_newnone(py_retval());
     return true;
 }
@@ -373,7 +512,9 @@ static bool list_reverse(int argc, py_Ref argv) {
 static bool list_remove(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     for(int i = 0; i < py_list_len(py_arg(0)); i++) {
-        int res = py_equal(py_list_getitem(py_arg(0), i), py_arg(1));
+        py_TValue value;
+        tinypy_list_read(py_arg(0), i, &value);
+        int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) {
             py_list_delitem(py_arg(0), i);
@@ -397,8 +538,8 @@ static bool list_pop(int argc, py_Ref argv) {
     List* self = py_touserdata(py_arg(0));
     if(self->length == 0) return IndexError("pop from empty list");
     if(!tinypy__normalize_index(&index, self->length)) return false;
-    *py_retval() = c11__getitem(py_TValue, self, index);
-    c11_vector__erase(py_TValue, self, index);
+    List__load(self, index, py_retval());
+    py_list_delitem(py_arg(0), index);
     return true;
 }
 
@@ -410,8 +551,7 @@ static bool list_insert(int argc, py_Ref argv) {
     if(index < 0) index += self->length;
     if(index < 0) index = 0;
     if(index > self->length) index = self->length;
-    PyObject__write_barrier_value(py_arg(0)->_obj, py_arg(2));
-    c11_vector__insert(py_TValue, self, index, *py_arg(2));
+    py_list_insert(py_arg(0), index, py_arg(2));
     py_newnone(py_retval());
     return true;
 }
@@ -441,23 +581,66 @@ static int lt_with_key(const void* a_, const void* b_, void* extra) {
     return py_bool(py_retval());
 }
 
+typedef struct {
+    py_Type type;
+    py_Ref key;
+} CompactSort;
+
+static int lt_compact(const void* a, const void* b, void* extra) {
+    CompactSort* sort = extra;
+    List view = {.data = (void*)a, .item_type = sort->type};
+    py_TValue va, vb;
+    List__load(&view, 0, &va);
+    view.data = (void*)b;
+    List__load(&view, 0, &vb);
+    return lt_with_key(&va, &vb, sort->key);
+}
+
 // sort(self, key=None, reverse=False)
 static bool list_sort(int argc, py_Ref argv) {
+    PY_CHECK_ARG_TYPE(2, tp_bool);
     List* self = py_touserdata(py_arg(0));
-
     py_Ref key = py_arg(1);
     if(py_isnone(key)) key = NULL;
 
-    bool ok = c11__stable_sort(self->data,
-                               self->length,
-                               sizeof(py_TValue),
-                               lt_with_key,
-                               key);
-    if(!ok) return false;
+    /* A key/comparison callback may mutate the list and change its storage.
+     * Keep the sorting buffer in a separate GC-rooted list, exposing an empty
+     * original during callbacks, then restore it even if comparison fails. */
+    py_Ref work = py_pushtmp();
+    py_newlist(work);
+    List* working = py_touserdata(work);
+    *working = *self;
+    if(working->exposed) work->_obj->gc_marked |= TINYPY_GC_RESCAN;
+    c11_vector__ctor(&self->vector, sizeof(py_TValue));
+    self->item_type = 0;
+    CompactSort sort = {working->item_type, key};
+    bool ok = c11__stable_sort(working->data,
+                               working->length,
+                               working->elem_size,
+                               working->item_type ? lt_compact : lt_with_key,
+                               working->item_type ? (void*)&sort : (void*)key);
 
-    PY_CHECK_ARG_TYPE(2, tp_bool);
+    self = py_touserdata(py_arg(0));
+    working = py_touserdata(work);
+    bool modified = self->length != 0 || self->capacity != 0;
+    bool exposed = self->exposed || working->exposed;
+    c11_vector__dtor(&self->vector);
+    *self = *working;
+    self->exposed = exposed;
+    c11_vector__ctor(&working->vector, sizeof(py_TValue));
+    working->item_type = 0;
+    if(exposed) tinypy_list_generalize(self);
+    PyObject__write_barrier(py_arg(0)->_obj);
+    py_pop();
+    if(!ok) return false;
+    if(modified) return ValueError("list modified during sort");
+
     bool reverse = py_tobool(py_arg(2));
-    if(reverse) c11__reverse(py_TValue, self);
+    if(reverse) {
+        int n = py_list_len(py_arg(0));
+        for(int i = 0; i < n / 2; i++)
+            py_list_swap(py_arg(0), i, n - i - 1);
+    }
     py_newnone(py_retval());
     return true;
 }
@@ -465,7 +648,7 @@ static bool list_sort(int argc, py_Ref argv) {
 bool tinypy_list__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     list_iterator* ud = py_newobject(py_retval(), tp_list_iterator, 1, sizeof(list_iterator));
-    ud->vec = py_touserdata(argv);
+    ud->vec = &((List*)py_touserdata(argv))->vector;
     ud->index = 0;
     py_setslot(py_retval(), 0, argv);  // keep a reference to the object
     return true;

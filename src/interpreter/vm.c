@@ -953,6 +953,10 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                 case tp_list: {
                     List* self = ud;
                     const int n = self->length;
+                    if(self->item_type != 0) {
+                        if(!seed) external += (size_t)self->capacity * (size_t)self->elem_size;
+                        break; /* Unboxed primitives have no GC edges. */
+                    }
                     if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
                     if(!seed) external += (size_t)self->capacity * sizeof(py_TValue);
                     const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_LIST, n);

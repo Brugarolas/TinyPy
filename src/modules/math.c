@@ -1,4 +1,5 @@
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/common/dmath.h"
 #include "tinypy/interpreter/vm.h"
 
@@ -60,9 +61,10 @@ static bool math_fsum(int argc, py_Ref argv) {
     double sum = 0;
     double c = 0;
     for(int i = 0; i < py_list_len(list); i++) {
-        py_Ref item = py_list_getitem(list, i);
+        py_TValue item;
+        tinypy_list_read(list, i, &item);
         double x;
-        if(!py_castfloat(item, &x)) return false;
+        if(!py_castfloat(&item, &x)) return false;
         double y = x - c;
         double t = sum + y;
         c = (t - sum) - y;
