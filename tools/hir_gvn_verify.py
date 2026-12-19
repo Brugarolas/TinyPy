@@ -41,13 +41,16 @@ def main():
     check('hir_gvn_signed_zero', 'LOAD_CONST', 2, 4)
     check('hir_gvn_dynamic', 'NOT', 2, 4)
     check('hir_ea_single', 'UNPACK_SEQUENCE', 0, 6)
-    check('hir_licm_loop', 'LOAD_I16', 4 if args.no_licm else 3, 9)
-    check('hir_licm_float', 'LOAD_CONST', 4 if args.no_licm else 3, 9)
+    # LICM loads each hoisted literal once in the prologue, into a register
+    # pinned for the whole function (one more than the loop needed), and
+    # hoists the literals of every loop (hir_licm_reentry: two).
+    check('hir_licm_loop', 'LOAD_I16', 4 if args.no_licm else 3, 10)
+    check('hir_licm_float', 'LOAD_CONST', 4 if args.no_licm else 3, 10)
     check('hir_licm_calls', 'LOAD_I16', 3 if args.no_licm else 2, 11)
-    check('hir_licm_nested', 'LOAD_I16', 4 if args.no_licm else 3, 12)
-    check('hir_licm_reentry', 'LOAD_I16', 5 if args.no_licm else 4, 9)
-    check('hir_licm_control', 'LOAD_I16', 4 if args.no_licm else 3, 9)
-    check('hir_licm_dynamic', 'LOAD_I16', 2 if args.no_licm else 1, 8)
+    check('hir_licm_nested', 'LOAD_I16', 4 if args.no_licm else 3, 13)
+    check('hir_licm_reentry', 'LOAD_I16', 5 if args.no_licm else 3, 11)
+    check('hir_licm_control', 'LOAD_I16', 4 if args.no_licm else 3, 10)
+    check('hir_licm_dynamic', 'LOAD_I16', 2 if args.no_licm else 1, 9)
     print('HIR phase-6 bytecode and semantic verification: ok')
 
 

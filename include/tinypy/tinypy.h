@@ -733,6 +733,9 @@ TINYPY_API void py_list_insert(py_Ref self, int i, py_Ref val);
 
 /// Create an empty `dict`.
 TINYPY_API void py_newdict(py_OutRef);
+/* The py_dict_* functions take a dict or an instance of a dict subclass, whose
+ * native storage they read and write directly (overridden methods such as
+ * __getitem__ or __missing__ are not called). */
 /// -1: error, 0: not found, 1: found
 TINYPY_API int py_dict_getitem(py_Ref self, py_Ref key) PY_RAISE PY_RETURN;
 /// true: success, false: error

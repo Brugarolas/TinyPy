@@ -1246,12 +1246,15 @@ static const PyHirRewrite* hir_opt_plan(FrontendArena* arena, const PyHirCfg* cf
 #else
             (void)allow_extra;
 #endif
-            PyHirHoist candidate = {.insertion_ip=-1,.literal_ip=-1};
+            PyHirHoist candidate = {0};
             if(allow_extra) {
                 FrontendArena__destroy(&pass);
                 PyHirGvn__plan(&ssa,&pass,tmp,live,params);
-                if(!width && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + 17u < REG_MAX_REGISTERS)
-                    (void)PyHirLicm__plan(&ssa,tmp,live,&candidate);
+                if(!width && (uint32_t)cfg->source->nlocals + (uint32_t)cfg->max_stack + 16u + PY_HIR_HOIST_MAX <
+                                 REG_MAX_REGISTERS) {
+                    FrontendArena__destroy(&pass);
+                    (void)PyHirLicm__plan(&ssa,&pass,tmp,live,&candidate);
+                }
             }
             bool changed = banks.state;
             for(size_t ip=0; ip<n; ++ip) changed |= tmp[ip].kind != PY_HIR_KEEP;
@@ -1303,9 +1306,9 @@ static bool hir_apply_rewrite(RegBuilder* b, const Bytecode* bc, PyHirRewrite r)
         return vpush(b,source);
     }
     if(r.kind == PY_HIR_REUSE_HOIST) {
-        if(b->hoist_reg >= b->alloc_base) return false;
+        if(r.immediate < 0 || b->hoist_reg + (unsigned)r.immediate >= b->alloc_base) return false;
         b->last_def_retargetable=false;
-        return vpush(b,b->hoist_reg);
+        return vpush(b,(uint16_t)(b->hoist_reg + (unsigned)r.immediate));
     }
     if(r.kind == PY_HIR_VIRTUAL_BUILD) {
         unsigned width = r.inputs;
@@ -1556,7 +1559,7 @@ static bool lower_impl(RegCode* out,
     uint32_t param_offset = 0;
 #endif
     uint8_t virtual_width = 0;
-    PyHirHoist hoist = {.insertion_ip=-1,.literal_ip=-1};
+    PyHirHoist hoist = {0};
     FrontendArena graph_arena={0};
     PyHirSsa graph={0};
     const bool parser_graph = seed && allow_extra &&
@@ -1573,14 +1576,17 @@ static bool lower_impl(RegCode* out,
         b.temp_base = (uint16_t)(b.temp_base + 1u + hoist.banks.count);
         b.alloc_base = b.temp_base;
     }
-    if(hoist.insertion_ip >= 0) b.hoist_reg=b.temp_base;
-    else b.hoist_reg=HIR_DEAD_REG;
+    if(hoist.count) {
+        /* LICM's pinned literals (PyHirHoist): below the allocator's base,
+         * loaded by the prologue. */
+        b.hoist_reg = b.temp_base;
+        b.temp_base = (uint16_t)(b.temp_base + hoist.count);
+        b.alloc_base = b.temp_base;
+    } else b.hoist_reg=HIR_DEAD_REG;
     b.virtual_base = b.temp_base;
     b.temp_base = (uint16_t)(b.temp_base + virtual_width);
     b.max_reg_plus_one = b.temp_base;
-    /* The pin is a stable register for bytecode/JIT analysis, but the
-     * emitter can reuse it before entering or after leaving the loop. */
-    out->temp_base = (uint16_t)(b.temp_base + (hoist.insertion_ip >= 0));
+    out->temp_base = b.temp_base;
 #else
     const uint8_t* truth_plan = hir_truth_plan(arena, &analysis, &live_blocks);
 #endif
@@ -1659,11 +1665,6 @@ static bool lower_impl(RegCode* out,
     for(int32_t id = 0; !direct_lowered && ok && id < analysis.block_count; ++id) {
         const PyHirBlock* block = &analysis.blocks[id];
 #if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA && TINYPY_HIR_OPTIMIZE
-        if(hoist.insertion_ip >= 0) {
-            bool inside=block->start>=hoist.loop_start && block->start<hoist.loop_end;
-            b.alloc_base=b.temp_base=(uint16_t)(b.hoist_reg+inside);
-        }
-
         const uint8_t* incoming_live = live_params ? live_params + param_offset : NULL;
         param_offset += (uint32_t)block->parameter_count;
 #endif
@@ -1691,16 +1692,14 @@ static bool lower_impl(RegCode* out,
 
 #if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
 #if TINYPY_HIR_OPTIMIZE
-            if(ip == hoist.insertion_ip) {
-                /* Reuse the preheader's existing register bank. If the pin
-                 * still holds an operand, snapshot it before overwriting. */
-                b.alloc_base=b.temp_base=(uint16_t)(b.hoist_reg+1);
-                /* Compiler-generated scalar moves have no Python line event. */
+            if(ip == 0 && hoist.count) {
+                /* The prologue: LICM's literals into their pinned registers
+                 * (PyHirLicm__plan proved no edge returns to the entry). */
                 b.source_ip=-1;
-                if(!snapshot_stack_aliases(&b,b.hoist_reg) ||
-                   !emit_def(&b,hir_literal_word(PyHirSource__header(co, hoist.literal_ip),b.hoist_reg),b.hoist_reg,false)) {
-                    ok=false; break;
-                }
+                for(unsigned j=0; ok && j<hoist.count; ++j)
+                    ok=emit_def(&b,hir_literal_word(PyHirSource__header(co, hoist.literal_ip[j]),
+                                                    (uint16_t)(b.hoist_reg+j)),(uint16_t)(b.hoist_reg+j),false);
+                if(!ok) break;
                 b.source_ip=ip;
             }
             if(opt_plan && opt_plan[ip].kind != PY_HIR_KEEP) {

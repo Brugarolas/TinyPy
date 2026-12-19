@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <stdio.h>
 
+/* A synthetic code object in the dense source format (source_packed false):
+ * one BytecodeEx per word, all on line 1 of the root block. */
 static void init_co(CodeObject* co, int nlocals) {
     memset(co, 0, sizeof(*co));
     c11_vector__ctor(&co->source_words, sizeof(Bytecode));
@@ -9,9 +11,12 @@ static void init_co(CodeObject* co, int nlocals) {
     c11_vector__ctor(&co->consts, sizeof(py_TValue));
     c11_vector__ctor(&co->varnames, sizeof(py_Name));
     c11_vector__ctor(&co->names, sizeof(py_Name));
-    c11_vector__ctor(&co->blocks, 1);
+    c11_vector__ctor(&co->blocks, sizeof(CodeBlock));
     c11_vector__ctor(&co->func_decls, sizeof(void*));
+    CodeBlock root = {CodeBlockType_NO_BLOCK, -1, 0, -1, -1};
+    c11_vector__push(CodeBlock, &co->blocks, root);
     co->nlocals = nlocals;
+    co->start_line = co->end_line = 1;
 }
 
 static void free_co(CodeObject* co) {
@@ -26,7 +31,9 @@ static void free_co(CodeObject* co) {
 
 static void emit(CodeObject* co, Opcode op, uint16_t arg) {
     Bytecode bc = {(uint16_t)op, arg};
+    BytecodeEx ex = {1, 0};
     c11_vector__push(Bytecode, &co->source_words, bc);
+    c11_vector__push(BytecodeEx, &co->source_locations, ex);
 }
 
 static void test_add_store_fuses(void) {
@@ -113,7 +120,8 @@ static void test_loop(void) {
     free_co(&co);
 }
 
-static void test_unsupported_falls_back(void) {
+/* Malformed bytecode (a handler outside the code) is rejected, emitting nothing. */
+static void test_invalid_rejected(void) {
     CodeObject co;
     init_co(&co, 0);
     emit(&co, OP_BEGIN_TRY, 0);
@@ -123,7 +131,7 @@ static void test_unsupported_falls_back(void) {
     RegCode__ctor(&rc);
     RegLowerError error;
     assert(!RegCode__lower(&rc, &co, &error));
-    assert(error.status == REG_LOWER_UNSUPPORTED);
+    assert(error.status != REG_LOWER_OK);
     assert(rc.code.length == 0);
 
     RegCode__dtor(&rc);
@@ -210,12 +218,13 @@ static void test_immediate_superinstruction(void) {
     RegCode__ctor(&rc);
     RegLowerError error;
     assert(RegCode__lower_function(&rc, &decl, &error));
-    assert(rc.code.length == 3);
-    assert(RBC_OP(c11__getitem(RegBytecode, &rc.code, 0)) == RBC_NOP);
-    RegBytecode add = c11__getitem(RegBytecode, &rc.code, 1);
+    /* The literal folds into the add (NOPs are compacted away). */
+    assert(rc.code.length == 2);
+    RegBytecode add = c11__getitem(RegBytecode, &rc.code, 0);
     assert(RBC_OP(add) == RBC_ADD_I8);
     assert(RBC_B(add) == 0);
     assert(RBC_I8(add) == 1);
+    assert(RBC_OP(c11__getitem(RegBytecode, &rc.code, 1)) == RBC_RETURN);
     assert(rc.superinstruction_count >= 1);
     assert(rc.runtime_sites.length == rc.code.length);
 
@@ -341,7 +350,7 @@ static void test_compare_branch_superinstruction(void) {
 int main(void) {
     test_add_store_fuses();
     test_loop();
-    test_unsupported_falls_back();
+    test_invalid_rejected();
     test_local_alias_snapshot();
     test_unbound_check();
     test_immediate_superinstruction();

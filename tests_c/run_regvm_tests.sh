@@ -1,147 +1,59 @@
 #!/usr/bin/env sh
+# The RegVM's C tests, built against a real build of the library (its flags
+# come from that build's compile_commands.json, so the VM layout matches):
+#
+#   tests_c/run_regvm_tests.sh [BUILD_DIR]
+#
+# BUILD_DIR defaults to build-ts-mimalloc/release-clang-arm64 (a no-JIT
+# release); a JIT build (build-ts-mimalloc-jit/...) works too. The standalone
+# HIR tests that link only compiler sources are in run_hir_tests.sh.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+BUILD="${1:-$ROOT/build-ts-mimalloc/release-clang-arm64}"
 CC="${CC:-cc}"
-CFLAGS="${CFLAGS:--std=c11 -O2 -Wall -Wextra -Werror}"
-OUT="${TMPDIR:-/tmp}/tinypy_regvm_tests"
-mkdir -p "$OUT"
+if [ ! -f "$BUILD/lib/libtinypy.a" ] || [ ! -f "$BUILD/compile_commands.json" ]; then
+    echo "error: $BUILD is not a library build (lib/libtinypy.a, compile_commands.json)" >&2
+    exit 2
+fi
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/tinypy_regvm.XXXXXXXX")"
+trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
-"$CC" $CFLAGS \
-    -I"$ROOT/tests/stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/regbytecode.c" \
-    "$ROOT/src/compiler/hir.c" \
-    "$ROOT/src/compiler/hir_cfg.c" \
-    "$ROOT/src/compiler/hir_source.c" \
-    "$ROOT/src/compiler/hir_ssa.c" \
-    "$ROOT/src/compiler/hir_parser.c" \
-    "$ROOT/src/compiler/hir_opt.c" \
-    "$ROOT/src/compiler/hir_locals.c" \
-    "$ROOT/src/compiler/hir_ea.c" \
-    "$ROOT/src/compiler/hir_gvn.c" \
-    "$ROOT/src/compiler/hir_control.c" \
-    "$ROOT/src/interpreter/regprofile.c" \
-    "$ROOT/tests/vector_stub.c" \
-    "$ROOT/tests/reglower_smoke.c" \
-    -o "$OUT/reglower_smoke"
-"$OUT/reglower_smoke"
+# The library's own -D/-I/-std flags (NDEBUG included: some inline APIs depend on it).
+FLAGS="$(python3 - "$BUILD/compile_commands.json" <<'EOF'
+import json, shlex, sys
+entries = json.load(open(sys.argv[1]))
+entry = next(e for e in entries if e['file'].endswith('src/interpreter/regvm.c'))
+args = entry.get('arguments') or shlex.split(entry['command'])
+print(' '.join(shlex.quote(a) for a in args if a.startswith(('-D', '-I', '-std'))))
+EOF
+)"
+LIBS="$BUILD/lib/libtinypy.a $BUILD/lib/libmimalloc.a $BUILD/lib/libxxhash.a"
+[ -f "$BUILD/lib/libsljit.a" ] && LIBS="$LIBS $BUILD/lib/libsljit.a"
+SYSLIBS="-lm"
+[ "$(uname)" = Linux ] && SYSLIBS="$SYSLIBS -pthread -ldl"
 
-"$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/regvm.c"
+# The VM's translation units stay warning-free on their own.
+for unit in regvm regvm_slow regprofile jitbridge; do
+    eval "$CC $FLAGS -fsyntax-only -Wall -Wextra -Werror \"$ROOT/src/interpreter/$unit.c\""
+done
 
-"$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/regvm_slow.c"
+# Every *_smoke.c that runs on the library (run_hir_tests.sh has the others).
+# The tests' asserts always run (-UNDEBUG), except in adaptive_smoke, which
+# includes regvm.c and must see the library's NDEBUG (it re-enables assert).
+for test in "$ROOT"/tests_c/*_smoke.c; do
+    name="$(basename "$test" .c)"
+    case "$name" in
+        hir_smoke|hir_cfg_smoke|hir_ssa_smoke|hir_regalloc_smoke) continue ;;
+        adaptive_smoke) undef= ;;
+        *) undef=-UNDEBUG ;;
+    esac
+    eval "$CC $FLAGS $undef -O1 -Wall -Wextra -Werror \"$test\" $LIBS $SYSLIBS -o \"$OUT/$name\""
+    (cd "$ROOT/tests_c" && "$OUT/$name")
+done
 
-"$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/regprofile.c"
-
-"$CC" -std=c11 -fsyntax-only -Wall -Wextra -Werror \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/jitbridge.c"
-
-"$CC" $CFLAGS -ffunction-sections -fdata-sections \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/tests/adaptive_smoke.c" \
-    "$ROOT/src/interpreter/regbytecode.c" \
-    "$ROOT/src/compiler/hir.c" \
-    "$ROOT/src/compiler/hir_cfg.c" \
-    "$ROOT/src/compiler/hir_source.c" \
-    "$ROOT/src/compiler/hir_ssa.c" \
-    "$ROOT/src/compiler/hir_parser.c" \
-    "$ROOT/src/compiler/hir_opt.c" \
-    "$ROOT/src/compiler/hir_locals.c" \
-    "$ROOT/src/compiler/hir_ea.c" \
-    "$ROOT/src/compiler/hir_gvn.c" \
-    "$ROOT/src/compiler/hir_control.c" \
-    "$ROOT/src/interpreter/regprofile.c" \
-    "$ROOT/src/interpreter/shape.c" \
-    "$ROOT/tests/vector_stub.c" \
-    -Wl,--gc-sections \
-    -o "$OUT/adaptive_smoke"
-"$OUT/adaptive_smoke"
-
-"$CC" $CFLAGS \
-    -I"$ROOT/tests/namedict_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/objects/namedict.c" \
-    "$ROOT/tests/namedict_smoke.c" \
-    -o "$OUT/namedict_smoke"
-"$OUT/namedict_smoke"
-
-"$CC" $CFLAGS \
-    -I"$ROOT/tests/shape_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/shape.c" \
-    "$ROOT/tests/shape_smoke.c" \
-    -o "$OUT/shape_smoke"
-"$OUT/shape_smoke"
-
-"$CC" $CFLAGS \
-    -I"$ROOT/tests/shape_stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/src/interpreter/shape.c" \
-    "$ROOT/tests/shape_ic_smoke.c" \
-    -o "$OUT/shape_ic_smoke"
-"$OUT/shape_ic_smoke"
-
-
-"$CC" $CFLAGS -ffunction-sections -fdata-sections \
-    -I"$ROOT/tests/stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/tests/profile_smoke.c" \
-    "$ROOT/src/interpreter/regbytecode.c" \
-    "$ROOT/src/compiler/hir.c" \
-    "$ROOT/src/compiler/hir_cfg.c" \
-    "$ROOT/src/compiler/hir_source.c" \
-    "$ROOT/src/compiler/hir_ssa.c" \
-    "$ROOT/src/compiler/hir_parser.c" \
-    "$ROOT/src/compiler/hir_opt.c" \
-    "$ROOT/src/compiler/hir_locals.c" \
-    "$ROOT/src/compiler/hir_ea.c" \
-    "$ROOT/src/compiler/hir_gvn.c" \
-    "$ROOT/src/compiler/hir_control.c" \
-    "$ROOT/src/interpreter/regprofile.c" \
-    "$ROOT/tests/vector_stub.c" \
-    -Wl,--gc-sections \
-    -o "$OUT/profile_smoke"
-"$OUT/profile_smoke"
-
-"$CC" $CFLAGS -ffunction-sections -fdata-sections \
-    -I"$ROOT/tests/regvm_stubs" \
-    -I"$ROOT/tests/stubs" \
-    -I"$ROOT/include" \
-    "$ROOT/tests/jitbridge_smoke.c" \
-    "$ROOT/src/interpreter/jitbridge.c" \
-    "$ROOT/src/interpreter/regprofile.c" \
-    "$ROOT/src/interpreter/regbytecode.c" \
-    "$ROOT/src/compiler/hir.c" \
-    "$ROOT/src/compiler/hir_cfg.c" \
-    "$ROOT/src/compiler/hir_source.c" \
-    "$ROOT/src/compiler/hir_ssa.c" \
-    "$ROOT/src/compiler/hir_parser.c" \
-    "$ROOT/src/compiler/hir_opt.c" \
-    "$ROOT/src/compiler/hir_locals.c" \
-    "$ROOT/src/compiler/hir_ea.c" \
-    "$ROOT/src/compiler/hir_gvn.c" \
-    "$ROOT/src/compiler/hir_control.c" \
-    "$ROOT/tests/vector_stub.c" \
-    -Wl,--gc-sections \
-    -o "$OUT/jitbridge_smoke"
-"$OUT/jitbridge_smoke"
-
-"$CC" -std=c11 -O3 -Wall -Wextra -Werror \
-    "$ROOT/tools/dispatch_probe.c" \
-    -o "$OUT/dispatch_probe"
+"$CC" -std=c11 -O3 -Wall -Wextra -Werror "$ROOT/tools/dispatch_probe.c" -o "$OUT/dispatch_probe"
 "$OUT/dispatch_probe"
 
-python3 "$ROOT/tests/hotloop_layout_smoke.py"
+python3 "$ROOT/tests_c/hotloop_layout_smoke.py"
 
-echo "regvm phase 13-14 tests: ok"
+echo "regvm C tests: ok"

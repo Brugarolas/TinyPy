@@ -1,9 +1,14 @@
 #include "tinypy/interpreter/shape.h"
+#include "tinypy/tinypy.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 
-typedef struct py_OpaqueName { int id; } FakeName;
+static py_TValue integer(py_i64 value) {
+    py_TValue v;
+    py_newint(&v, value);
+    return v;
+}
 
 static bool count_cb(py_Name name, py_Ref value, void* ctx) {
     (void)name;
@@ -13,32 +18,32 @@ static bool count_cb(py_Name name, py_Ref value, void* ctx) {
 }
 
 int main(void) {
-    FakeName a0={1}, b0={2}, c0={3}, d0={4}, e0={5};
-    py_Name a=(py_Name)&a0, b=(py_Name)&b0, c=(py_Name)&c0, d=(py_Name)&d0, e=(py_Name)&e0;
+    py_initialize();
+    py_Name a=py_name("a"), b=py_name("b"), c=py_name("c"), d=py_name("d"), e=py_name("e");
     ShapeArena* arena = ShapeArena__new();
     ShapeStorage* s1 = ShapeStorage__new(ShapeArena__root(arena));
     ShapeStorage* s2 = ShapeStorage__new(ShapeArena__root(arena));
-    py_TValue va={1,10}, vb={1,20}, vc={1,30}, vd={1,40}, ve={1,50};
+    py_TValue va=integer(10), vb=integer(20), vc=integer(30), vd=integer(40), ve=integer(50);
 
     ShapeStorage__set(arena, &s1, a, &va);
     ShapeStorage__set(arena, &s1, b, &vb);
     ShapeStorage__set(arena, &s2, a, &va);
     ShapeStorage__set(arena, &s2, b, &vb);
     assert(ShapeStorage__shape(s1) == ShapeStorage__shape(s2));
-    assert(ShapeStorage__try_get(s1, a)->payload == 10);
-    assert(ShapeStorage__try_get(s1, b)->payload == 20);
+    assert(py_toint(ShapeStorage__try_get(s1, a)) == 10);
+    assert(py_toint(ShapeStorage__try_get(s1, b)) == 20);
 
     /* Force storage growth while keeping the object-level Shape* contract stable. */
     ShapeStorage__set(arena, &s1, c, &vc);
     ShapeStorage__set(arena, &s1, d, &vd);
     ShapeStorage__set(arena, &s1, e, &ve);
     assert(ShapeStorage__slot_count(s1) == 5);
-    assert(ShapeStorage__try_get(s1, e)->payload == 50);
+    assert(py_toint(ShapeStorage__try_get(s1, e)) == 50);
 
     assert(ShapeStorage__del(s1, c));
     assert(ShapeStorage__try_get(s1, c) == NULL);
     ShapeStorage__set(arena, &s1, c, &vc);
-    assert(ShapeStorage__try_get(s1, c)->payload == 30);
+    assert(py_toint(ShapeStorage__try_get(s1, c)) == 30);
 
     int count=0;
     assert(ShapeStorage__apply(s1, count_cb, &count));
@@ -51,6 +56,7 @@ int main(void) {
     ShapeStorage__delete(s1);
     ShapeStorage__delete(s2);
     ShapeArena__delete(arena);
+    py_finalize();
     puts("shape smoke: ok");
     return 0;
 }

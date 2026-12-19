@@ -780,7 +780,7 @@ py_Type tinypy_dict_items__register() {
 //////////////////////////
 
 int py_dict_getitem(py_Ref self, py_Ref key) {
-    assert(py_isdict(self));
+    assert(py_isinstance(self, tp_dict)); /* a subclass: its native storage */
     Dict* ud = py_touserdata(self);
     DictEntry* entry;
     if(!Dict__try_get(ud, key, &entry)) return -1;
@@ -792,13 +792,13 @@ int py_dict_getitem(py_Ref self, py_Ref key) {
 }
 
 bool py_dict_setitem(py_Ref self, py_Ref key, py_Ref val) {
-    assert(py_isdict(self));
+    assert(py_isinstance(self, tp_dict)); /* a subclass: its native storage */
     Dict* ud = py_touserdata(self);
     return Dict__set(self->_obj, ud, key, val);
 }
 
 int py_dict_delitem(py_Ref self, py_Ref key) {
-    assert(py_isdict(self));
+    assert(py_isinstance(self, tp_dict)); /* a subclass: its native storage */
     Dict* ud = py_touserdata(self);
     return Dict__pop(ud, key);
 }
@@ -846,7 +846,7 @@ int py_dict_delitem_by_int(py_Ref self, py_i64 key) {
 }
 
 int py_dict_len(py_Ref self) {
-    assert(py_isdict(self));
+    assert(py_isinstance(self, tp_dict)); /* a subclass: its native storage */
     Dict* ud = py_touserdata(self);
     return ud->length;
 }

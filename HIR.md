@@ -2094,3 +2094,38 @@ too).
   carried over from before the loop are not virtual.
 * Module-level code (`vec.py`) and methods that build and return instances
   (`__add__`) need inlining.
+
+## Phase 21: loop optimizations, step 1 — LICM of every loop's literals (16, 2026-12-19)
+
+Roadmap 16, exact optimizations only: no new speculation. Phase 6's LICM
+hoisted one literal per function, and only one that appeared at least twice
+in a single contiguous loop with an anchoring preheader. `float_arithmetic`
+reloaded `0.5` and `2.0`, and `values[i & 255]` loaded `255`, on every
+iteration.
+
+`PyHirLicm__plan` (`hir_gvn.c`) now chooses up to `PY_HIR_HOIST_MAX` (4)
+distinct literals. Candidates are int and float constants that are not small
+immediates and that feed a binary operation on the same line, inside any
+loop (a block within a backedge's header..latch interval). They are ranked by
+uses weighted by loop depth. Each goes into its own pinned register
+(`hoist_reg + k`, `PY_HIR_REUSE_HOIST` immediate k), loaded by the
+function's prologue with no source location. A literal is invariant
+everywhere, so the loop's shape does not matter: while loops (whose
+preheader ends in a store, not an anchor), nested loops and several loops
+are covered. The only condition is that no edge returns to the entry block,
+so the prologue runs once. The pins sit below the allocator's base for the
+whole function, which costs one frame register per literal outside the
+loops too (`hir_licm_loop` 9 -> 10). Still interpreter-only
+(`TINYPY_HIR_LICM`): the JIT keeps literals as immediates.
+
+No-JIT clang release against the previous build: the 10 benchmarks whose
+register code changed improved. `tuple_index` 0.81, `float_arithmetic`
+0.86, `comprehension_build` 0.90, `dict_lookup` 0.90, `nested_loops` 0.92,
+`negation_float` 0.93, `inline_branches` 0.94 and `inline_expressions` 0.95
+(geomean of the 10: 0.92). The 30 with identical code moved within noise
+(geomean 0.98). `tools/hir_gvn_verify.py` expects the new counts and frames.
+It had been stale since range-loop versioning duplicated loops.
+
+Not exact, so not done: `i // divisor` in `numeric_redundancy` cannot be
+reused when `divisor` may be a float, because TinyPy lets `float.__floordiv__`
+be replaced. Only int // int and int % int take the dispatch-free fast path.

@@ -71,7 +71,8 @@ static void force_cb(VM* vm, py_Frame* frame, void* userdata) {
 int main(void) {
     VM vm;
     memset(&vm, 0, sizeof(vm));
-    RegJitHooks hooks = {compile_cb, enter_function_cb, enter_loop_cb, release_cb, force_cb};
+    RegJitHooks hooks = {.compile = compile_cb, .enter_function = enter_function_cb, .enter_loop = enter_loop_cb,
+                         .release = release_cb, .force = force_cb};
     RegJit__set_hooks(&vm, &hooks, (void*)0x1234);
 
     FuncDecl decl;

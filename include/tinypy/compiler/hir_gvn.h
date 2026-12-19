@@ -11,12 +11,17 @@
 #define TINYPY_HIR_LICM (!TINYPY_ENABLE_JIT)
 #endif
 
+/* Literals LICM keeps in pinned registers (PY_HIR_REUSE_HOIST immediate). */
+#define PY_HIR_HOIST_MAX 4u
+
 /* Side information of a lowering plan beyond the per-operation rewrites:
- * LICM's hoisted literal and escape analysis's scalar banks. */
+ * LICM's hoisted literals and escape analysis's scalar banks. */
 typedef struct PyHirHoist {
-    int32_t insertion_ip; /* before the preheader's last operation */
-    int32_t literal_ip;
-    int32_t loop_start, loop_end; /* source interval, end exclusive */
+    /* The function's prologue loads literal_ip[k]'s literal into pinned
+     * register hoist_reg + k (below the allocator's base everywhere); uses
+     * inside loops read it there instead of loading it every iteration. */
+    uint8_t count;
+    int32_t literal_ip[PY_HIR_HOIST_MAX];
     PyHirBanks banks;
     /* [source op] in a block SCCP proved clean (hir_sccp.inc: after a range
      * guard, no call since): no line event can happen there, so the late
@@ -29,5 +34,5 @@ void PyHirGvn__plan(const PyHirSsa* s, FrontendArena* scratch,
                     PyHirRewrite* plan, const uint8_t* live_blocks,
                     const uint8_t* live_params);
 bool PyHirLicm__candidate(const PyHirCfg* cfg);
-bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan,
+bool PyHirLicm__plan(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* plan,
                      const uint8_t* live_blocks, PyHirHoist* out);

@@ -254,91 +254,93 @@ static bool literal_use(const CodeObject* co, int32_t ip, int32_t end) {
 
 bool PyHirLicm__candidate(const PyHirCfg* cfg) {
 #if TINYPY_HIR_LICM && !TINYPY_ENABLE_WATCHDOG
-    bool loop=false, repeated=false; NumberKey recent[8]; unsigned count=0,cursor=0;
-    for(int32_t b=0;b<cfg->block_count && !loop;++b) {
+    /* A hoistable literal anywhere and a loop: the plan decides the rest. */
+    bool loop=false, literal_seen=false;
+    for(int32_t b=0;b<cfg->block_count && !(loop && literal_seen);++b) {
         const PyHirBlock* block=&cfg->blocks[b];
         for(unsigned e=0;e<block->successor_count;++e) if(block->successors[e].block<=b) loop=true;
+        for(int32_t ip=block->start;ip<block->end && !literal_seen;++ip)
+            literal_seen=invariant_literal(cfg->source,PyHirSource__header(cfg->source, ip)) &&
+                         literal_use(cfg->source,ip,block->end);
     }
-    if(!loop) return false;
-    for(int32_t b=0;b<cfg->block_count;++b) {
-        const PyHirBlock* block=&cfg->blocks[b];
-        for(int32_t ip=block->start;ip<block->end;++ip)
-            if(invariant_literal(cfg->source,PyHirSource__header(cfg->source, ip)) && literal_use(cfg->source,ip,block->end)) {
-                NumberKey key=literal_key(cfg->source,PyHirSource__header(cfg->source, ip));
-                for(unsigned j=0;j<count;++j) if(key_equal(recent[j],key)) repeated=true;
-                recent[cursor]=key; cursor=(cursor+1)%8; if(count<8) ++count;
-            }
-        if(repeated) return true;
-    }
+    return loop && literal_seen;
 #else
     (void)cfg;
-#endif
     return false;
+#endif
 }
 
-bool PyHirLicm__plan(const PyHirSsa* s, PyHirRewrite* plan, const uint8_t* live_blocks, PyHirHoist* out) {
-    *out=(PyHirHoist){.insertion_ip=-1,.literal_ip=-1};
+/*
+ * LICM of literals: int and float constants (not the small ones the
+ * superinstructions take as immediates) that loops feed to binary operations
+ * are loaded once, by the function's prologue, into pinned registers; each use
+ * reads its register. A literal is invariant everywhere, so the loop's shape
+ * does not matter (while loops, nested loops, several loops): only that the
+ * prologue runs once (no edge returns to the entry block). The literals with
+ * the most uses, weighted by loop depth, get the PY_HIR_HOIST_MAX registers.
+ */
+bool PyHirLicm__plan(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* plan, const uint8_t* live_blocks,
+                     PyHirHoist* out) {
+    out->count=0;
 #if TINYPY_HIR_LICM && !TINYPY_ENABLE_WATCHDOG
     if(s->opaque_control || !PyHirLicm__candidate(s->cfg)) return false;
     const PyHirCfg* cfg=s->cfg; const CodeObject* co=cfg->source;
-    unsigned attempts=0;
-    for(int32_t latch=0;latch<cfg->block_count && attempts<8;++latch) {
-        const PyHirBlock* lb=&cfg->blocks[latch];
+    for(int32_t b=0;b<cfg->block_count;++b)
+        for(unsigned e=0;e<cfg->blocks[b].successor_count;++e)
+            if(cfg->blocks[b].successors[e].block==0) return false;
+    uint8_t* depth=FrontendArena__calloc(scratch,(size_t)cfg->block_count,1);
+    if(!depth) return false;
+    /* Blocks are in source order: a backedge latch -> header encloses
+     * header..latch. */
+    for(int32_t latch=0;latch<cfg->block_count;++latch) {
         if(!live_blocks[latch]) continue;
-        for(unsigned e=0;e<lb->successor_count && attempts<8;++e) {
-            int32_t header=lb->successors[e].block;
-            if(header<=0 || header>latch || !live_blocks[header]) continue;
-            ++attempts;
-            int32_t pre=-1; bool valid=true;
-            /* A single entry dominates the entire contiguous loop region.
-             * Include every original edge, even if SCCP pruned it. */
-            for(int32_t b=0;b<cfg->block_count && valid;++b) {
-                if(b>=header && b<=latch) continue;
-                const PyHirBlock* block=&cfg->blocks[b];
-                /* A versioned range loop's guard also enters the generic copy,
-                 * which lies after the fast copy: still a single entry. */
-                const bool guard=block->end>block->start &&
-                    PyHirSource__header(co,block->end-1).opcode==OP_GUARD_RANGE_LOOP;
-                for(unsigned j=0;j<block->successor_count;++j) {
-                    int32_t t=block->successors[j].block;
-                    if(t<header || t>latch) continue;
-                    if(t!=header || b>=header || (block->successor_count!=1 && !guard) || (pre>=0 && pre!=b)) { valid=false; break; }
-                    pre=b;
-                }
-            }
-            if(!valid || pre<0 || !live_blocks[pre]) continue;
-            const PyHirBlock* pb=&cfg->blocks[pre];
-            int32_t insertion=pb->end-1;
-            if(insertion<pb->start || plan[insertion].kind!=PY_HIR_KEEP) continue;
-            Opcode anchor=(Opcode)PyHirSource__header(co, insertion).opcode;
-            /* Insert before an instruction that always emits at its own
-             * location. Do not invent a source line at an alias-only op. */
-            if(anchor!=OP_JUMP_FORWARD && anchor!=OP_GET_ITER && anchor!=OP_LOOP_CONTINUE &&
-               anchor!=OP_GUARD_RANGE_LOOP && !(anchor>=OP_BINARY_ADD && anchor<=OP_COMPARE_GE)) continue;
-            int32_t candidates[16]; unsigned nc=0;
-            for(int32_t b=header;b<=latch && nc<16;++b) {
-                if(!live_blocks[b]) continue;
-                const PyHirBlock* block=&cfg->blocks[b];
-                for(int32_t ip=block->start;ip<block->end && nc<16;++ip) {
-                    if(plan[ip].kind==PY_HIR_KEEP && plan[ip+1 < block->end ? ip+1 : ip].kind==PY_HIR_KEEP &&
-                       invariant_literal(co,PyHirSource__header(co, ip)) && literal_use(co,ip,block->end)) candidates[nc++]=ip;
-                }
-            }
-            for(unsigned j=0;j<nc;++j) {
-                unsigned matches=0;
-                NumberKey key=literal_key(co,PyHirSource__header(co, candidates[j]));
-                for(unsigned k=0;k<nc;++k) if(key_equal(key,literal_key(co,PyHirSource__header(co, candidates[k])))) ++matches;
-                if(matches<2) continue;
-                out->insertion_ip=insertion; out->literal_ip=candidates[j];
-                out->loop_start=cfg->blocks[header].start; out->loop_end=lb->end;
-                for(unsigned k=0;k<nc;++k) if(key_equal(key,literal_key(co,PyHirSource__header(co, candidates[k]))))
-                    plan[candidates[k]]=(PyHirRewrite){.kind=PY_HIR_REUSE_HOIST};
-                return true;
-            }
+        const PyHirBlock* lb=&cfg->blocks[latch];
+        for(unsigned e=0;e<lb->successor_count;++e) {
+            const int32_t header=lb->successors[e].block;
+            if(header<0 || header>latch) continue;
+            for(int32_t b=header;b<=latch;++b) if(depth[b]<15) ++depth[b];
         }
     }
+    enum { KEYS=16 };
+    NumberKey keys[KEYS]; uint32_t score[KEYS]; int32_t first[KEYS]; unsigned nk=0;
+    for(int32_t b=0;b<cfg->block_count;++b) {
+        if(!live_blocks[b] || !depth[b]) continue;
+        const PyHirBlock* block=&cfg->blocks[b];
+        for(int32_t ip=block->start;ip+1<block->end;++ip) {
+            if(plan[ip].kind!=PY_HIR_KEEP || plan[ip+1].kind!=PY_HIR_KEEP ||
+               !invariant_literal(co,PyHirSource__header(co, ip)) || !literal_use(co,ip,block->end)) continue;
+            const NumberKey key=literal_key(co,PyHirSource__header(co, ip));
+            unsigned j=0;
+            while(j<nk && !key_equal(keys[j],key)) ++j;
+            if(j==nk) {
+                if(nk==KEYS) continue;
+                keys[nk]=key; score[nk]=0; first[nk]=ip; ++nk;
+            }
+            score[j]+=UINT32_C(1)<<(depth[b]>8 ? 8 : depth[b]);
+        }
+    }
+    bool chosen[KEYS]={false};
+    for(unsigned k=0;k<PY_HIR_HOIST_MAX;++k) {
+        unsigned best=KEYS;
+        for(unsigned j=0;j<nk;++j)
+            if(!chosen[j] && (best==KEYS || score[j]>score[best])) best=j;
+        if(best==KEYS) break;
+        chosen[best]=true;
+        out->literal_ip[out->count]=first[best];
+        for(int32_t b=0;b<cfg->block_count;++b) {
+            if(!live_blocks[b] || !depth[b]) continue;
+            const PyHirBlock* block=&cfg->blocks[b];
+            for(int32_t ip=block->start;ip+1<block->end;++ip)
+                if(plan[ip].kind==PY_HIR_KEEP && plan[ip+1].kind==PY_HIR_KEEP &&
+                   invariant_literal(co,PyHirSource__header(co, ip)) && literal_use(co,ip,block->end) &&
+                   key_equal(keys[best],literal_key(co,PyHirSource__header(co, ip))))
+                    plan[ip]=(PyHirRewrite){.kind=PY_HIR_REUSE_HOIST,.immediate=(int16_t)out->count};
+        }
+        ++out->count;
+    }
+    return out->count!=0;
 #else
-    (void)s;(void)plan;(void)live_blocks;
-#endif
+    (void)s;(void)scratch;(void)plan;(void)live_blocks;
     return false;
+#endif
 }

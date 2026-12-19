@@ -16,8 +16,8 @@ TinyPy should work on any platform with a C11 compiler.
 These platforms are officially tested.
 
 + Windows x86_64
-+ Linux x86_64
-+ macOS x86_64 / ARM64
++ Linux x86_64 / ARM64
++ macOS ARM64
 
 ## Installation
 

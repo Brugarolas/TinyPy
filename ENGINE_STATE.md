@@ -1,5 +1,38 @@
 # TinyPy lightweight tracing-region JIT
 
+## C test runners repaired (2026-12-19)
+
+The C tests had drifted from the code. Hand-written stub headers
+(`tests_c/*stubs`) stood in for the runtime, the runners pointed at old
+`tests/` paths, and smoke tests compiled with the library's `-DNDEBUG` had
+their asserts compiled out (the shape tests read a stub-only field inside
+`assert`). Now:
+
+- `tests_c/run_regvm_tests.sh [BUILD_DIR]` builds every `tests_c/*_smoke.c`
+  that runs on the library against a real build (default
+  `build-ts-mimalloc/release-clang-arm64`, JIT builds too), with that build's
+  flags from `compile_commands.json`, `-Wall -Wextra -Werror` and asserts
+  enabled. It also syntax-checks the VM's units and runs `dispatch_probe` and
+  `hotloop_layout_smoke.py`. `run_hir_tests.sh` keeps the standalone HIR
+  tests.
+- `adaptive_smoke`, `namedict_smoke`, `shape_smoke` and `shape_ic_smoke` run
+  on the real VM (real modules, classes, names and values) instead of fakes.
+  `adaptive_smoke` still includes `regvm.c` for its static helpers, compiled
+  with the library's NDEBUG; it re-enables `assert` afterwards. The name
+  dictionary test follows the current contract: rebinding a name keeps its
+  slot and version.
+- `reglower_smoke` builds dense synthetic code objects (a location per
+  word, a root block); the fused immediate no longer leaves a NOP, and
+  malformed code is rejected as invalid.
+- `tests/run_mir_tests.sh [JIT_BUILD_DIR]` (was `run_frontend_tests.sh`) runs
+  the MIR/LIR/register-allocation examples against a JIT build. The
+  stack-bytecode frontend tests (`examples/frontend_smoke.c`,
+  `frontend_edgecases.c`) were removed: the library no longer builds that
+  frontend. The stub directories are gone.
+- `tests/155_match_patterns.py` passes in debug builds: the `py_dict_*` C
+  API asserted an exact dict, but mapping patterns (and the API's contract)
+  take dict subclasses, whose native storage they use.
+
 ## Callees with control flow inlined into regions (2026-12-19)
 
 The region inliner (`region_callee`) took branch-free numeric callees only:
@@ -3486,21 +3519,13 @@ function prologue.
 
 ## Tests
 
-`tests/run_frontend_tests.sh` builds all compiler translation units under strict C11 with:
+`tests/run_mir_tests.sh [JIT_BUILD_DIR]` builds the JIT's C tests (examples/)
+against a JIT build of the library (default
+`build-ts-mimalloc-jit/release-clang-arm64`), with that build's flags and
+`-O2 -Wall -Wextra -Werror`, asserts enabled. (The stack-bytecode frontend
+tests, `frontend_smoke.c` and `frontend_edgecases.c`, were removed on
+2026-12-19: the library no longer builds that frontend.) It runs:
 
-```text
--std=c11 -O2 -Wall -Wextra -Werror
-```
-
-The suite now runs:
-
-- `frontend_smoke.c`
-  - whole-function and natural-loop bytecode -> MIR lowering;
-- `frontend_edgecases.c`
-  - edge-dependent stack heights;
-  - `FOR_ITER`;
-  - `LOAD_METHOD` + `CALL`;
-  - full MIR -> LIR -> graph-color -> physical rewrite for those cases;
 - `mir_smoke.c`
   - optimized typed MIR -> LIR -> physical allocation;
 - `backend_phi_smoke.c`
@@ -3514,7 +3539,7 @@ The suite now runs:
 - `parallel_copy_cycle.c`
   - cyclic Phi/parallel-copy resolution.
 
-The same suite has also been run successfully with AddressSanitizer + UndefinedBehaviorSanitizer:
+An earlier version of this suite (with stub headers) also ran under AddressSanitizer + UndefinedBehaviorSanitizer:
 
 ```text
 -fsanitize=address,undefined -fno-omit-frame-pointer

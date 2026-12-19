@@ -244,15 +244,21 @@ static bool direct_bank_pinned(const HirDirect* d) {
 static bool direct_prologue(HirDirect* d) {
     const PyHirBanks* k=&d->hoist->banks;
     const PyHirCfg* cfg=d->s->cfg;
-    if(!k->state) return true;
+    if(!k->state && !d->hoist->count) return true;
     /* The prologue runs once: nothing may jump back to the entry block. */
     for(int32_t j=0;j<cfg->block_count;++j)
         for(unsigned e=0;e<cfg->blocks[j].successor_count;++e)
             if(cfg->blocks[j].successors[e].block==0) return false;
     const int32_t ip=d->b->source_ip;
     d->b->source_ip=-1;
-    bool ok=direct_set_bool(d,k->state_base,true);
-    for(unsigned j=0;ok && j<k->count;++j) {
+    bool ok=true;
+    /* LICM's literals into their pinned registers (no line event, cannot raise). */
+    for(unsigned j=0;ok && j<d->hoist->count;++j) {
+        const uint16_t pin=(uint16_t)(d->b->hoist_reg+j);
+        ok=emit_def(d->b,hir_literal_word(PyHirSource__header(d->b->co,d->hoist->literal_ip[j]),pin),pin,false);
+    }
+    if(k->state) ok=ok && direct_set_bool(d,k->state_base,true);
+    for(unsigned j=0;ok && k->state && j<k->count;++j) {
         const uint16_t flag=direct_bank_flag(d,j);
         if(flag) ok=direct_set_bool(d,flag,true);
     }
@@ -710,8 +716,9 @@ static bool direct_rewrite(HirDirect* d,int32_t k,const PyHirSsaOp* op,PyHirRewr
         case PY_HIR_PEA_START: case PY_HIR_PEA_SKIP: case PY_HIR_PEA_PROJECT:
             return direct_partial(d,op,r,regs);
         case PY_HIR_REUSE_HOIST:
-            return d->hoist->insertion_ip>=0 && b->hoist_reg<b->alloc_base &&
-                op->result_count==1 && direct_bind(d,op->result_base,b->hoist_reg);
+            return r.immediate>=0 && (unsigned)r.immediate<d->hoist->count &&
+                b->hoist_reg+d->hoist->count<=b->alloc_base && op->result_count==1 &&
+                direct_bind(d,op->result_base,(uint16_t)(b->hoist_reg+(unsigned)r.immediate));
         case PY_HIR_VIRTUAL_BUILD: {
             unsigned width=r.inputs;
             if(!d->virtuals || d->virtual_live || !width || width>PY_HIR_EA_MAX_WIDTH ||
@@ -787,15 +794,6 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
         (bank&PY_HIR_BANK_PIN)?d->hoist->banks.width[bank&PY_HIR_BANK_INDEX]:0;
     if(d->local_virtual_live && d->virtual_live) return false;
     direct_reset(d);
-    if(b->source_ip==d->hoist->insertion_ip) {
-        b->alloc_base=b->temp_base=(uint16_t)(b->hoist_reg+1);
-        int32_t ip=b->source_ip; b->source_ip=-1;
-
-        if(!direct_snapshot(d,b->hoist_reg) ||
-           !emit_def(b,hir_literal_word(PyHirSource__header(b->co, d->hoist->literal_ip),b->hoist_reg),b->hoist_reg,false)) return false;
-        b->source_ip=ip;
-        direct_reset(d);
-    }
     if(d->s->control) {
         const PyHirControlOp* state=&d->s->control->ops[b->source_ip];
         if(state->resume_ip>=0) {
@@ -1165,7 +1163,7 @@ static bool direct_regions(HirDirect* d,FrontendArena* scratch) {
                (inst[0].op==PY_HIR_LITERAL || inst[0].op==PY_HIR_TUPLE || inst[0].op==PY_HIR_LIST)) {
                 for(int32_t at=ip;at<b->end && count<PY_HIR_MAX_INSTRUCTIONS;++at) {
                     /* Regions bypass direct_op: none may cross a reserved scalar bank. */
-                    if(at==d->hoist->insertion_ip || (d->plan && d->plan[at].kind!=PY_HIR_KEEP) ||
+                    if((d->plan && d->plan[at].kind!=PY_HIR_KEEP) ||
                        (d->hoist->banks.ops && d->hoist->banks.ops[at]) || PyHirSource__location(co, at).lineno!=PyHirSource__location(co, ip).lineno ||
                        PyHirSource__location(co, at).iblock!=PyHirSource__location(co, ip).iblock || !hir_instruction(co,PyHirSource__header(co, at),&inst[count])) break;
                     reduce|=inst[count].op==PY_HIR_DROP || inst[count].op==PY_HIR_UNPACK;
@@ -1317,10 +1315,6 @@ static bool direct_emit(RegBuilder* b,const PyHirSsa* s,FrontendArena* scratch,
         memset(d.refs,0,(size_t)b->max_reg_plus_one*sizeof(d.refs[0])); b->last_def_retargetable=false;
         memset(d.live,0,sizeof(d.live));
         d.virtual_live=d.local_virtual_live=0;
-        if(hoist->insertion_ip>=0) {
-            bool inside=block->start>=hoist->loop_start && block->start<hoist->loop_end;
-            b->alloc_base=b->temp_base=(uint16_t)(b->hoist_reg+inside);
-        }
         if(d.virtuals) for(int32_t i=0;i<block->parameter_count;++i) {
             unsigned width=d.virtuals[sb->parameter_base+(unsigned)i];
             if(width) { if(d.virtual_live) return false; d.virtual_live=(uint8_t)width; }
