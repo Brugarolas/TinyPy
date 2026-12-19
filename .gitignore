@@ -51,3 +51,7 @@ node_modules/
 package-lock.json
 
 perf-results/
+
+/dist-npm/
+/.clank-cache/
+/*.clank-lock/

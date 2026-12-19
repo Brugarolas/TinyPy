@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
         if(profile) printf("Warning: --profile is ignored in REPL mode.\n");
         if(debug) printf("Warning: --debug is ignored in REPL mode.\n");
 
-        printf("tinypy " TINYPY_VERSION " (" __DATE__ ", " __TIME__ ") ");
+        printf("tinypy " TINYPY_VERSION " ");
         printf("[%d bit] on %s", (int)(sizeof(void*) * 8), PY_SYS_PLATFORM_STRING);
 #ifndef NDEBUG
         printf(" (DEBUG)");

@@ -2926,6 +2926,61 @@ static bool region_call_from_start(const RegCode* code, const CodeObject* source
 /* `header`: pc is the region's first PC or an inner loop header (FOR only there). */
 /* Whether `reg` at `pc` was last written, in straight-line code before it, by
  * a BUILD_LIST (list) or a LOAD_I16 (!list: a constant index). */
+/* Where the container a subscript at `pc` names in `reg` comes from: a
+ * local register, read directly or through an attribute (`name`, else -1),
+ * moved into temporaries in straight-line code. */
+static bool subscript_origin(const RegCode* code, int pc, unsigned reg, unsigned* local, int* name) {
+    *name = -1;
+    for(int p = pc - 1; reg >= (unsigned)code->temp_base; p--) {
+        if(p < 0 || pc - p > 12 || region_targets_between(code, p, pc)) return false;
+        const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
+        const RegOpcode op = RBC_OP(w);
+        if(op == RBC_SUPER_DATA || RBC_A(w) != reg) continue;
+        if(op == RBC_MOVE) {
+            reg = RBC_B(w);
+        } else if(is_load_attr(op) && *name < 0) {
+            *name = (int)RBC_B(w); /* in place: the object was in `reg` before */
+        } else {
+            return false;
+        }
+    }
+    *local = reg;
+    return true;
+}
+
+/* The frame of the loop being compiled (a loop request runs on it), while
+ * compile_function() runs; NULL for other compilations. */
+static _Thread_local const py_Frame* tinyjit_compile_frame;
+
+/* Is the container of STORE_SUBSCR `pc` a list? The interpreter does not
+ * profile stores. Either one of the function's profiled list reads
+ * (LOAD_SUBSCR) indexes the same container (the same local, or the same
+ * attribute of it), or the container that local (or its attribute) holds now
+ * in the frame running the hot loop is one. A guess: ITEM_ADDR checks it. */
+static bool region_store_list_site(const RegCode* code, const CodeObject* source, int pc) {
+    const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
+    unsigned local, other;
+    int name, other_name;
+    if(!subscript_origin(code, pc, RBC_B(word), &local, &name)) return false;
+    for(int p = 0; p < code->code.length; p++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
+        if(!is_load_subscr(RBC_OP(w)) || region_item_type(code, p) != tp_list) continue;
+        if(subscript_origin(code, p, RBC_B(w), &other, &other_name) && other == local && other_name == name) return true;
+    }
+    const py_Frame* frame = tinyjit_compile_frame;
+    if(frame == NULL || source == NULL || frame->co != source || frame->is_locals_special || frame->locals == NULL ||
+       local >= (unsigned)code->nregs)
+        return false;
+    py_TValue* value = &frame->locals[local];
+    if(name >= 0) {
+        /* An attribute stored in the instance itself (no descriptor runs). */
+        if(name >= source->names.length || !value->is_ptr || value->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return false;
+        value = py_getdict(value, c11__getitem(py_Name, &source->names, name));
+        if(value == NULL) return false;
+    }
+    return value->type == tp_list;
+}
+
 static bool region_seq_defined(const RegCode* code, int pc, unsigned reg, bool list) {
     for(int p = pc - 1; p >= 0 && p >= pc - TINYJIT_REGION_CALL_WINDOW; p--) {
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
@@ -2991,9 +3046,12 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
         return n >= 1 && n <= TINYJIT_VIRTUAL_FIELDS && a < nregs && b + n <= nregs && !reg_may_alias_virtual(ea, a);
     }
     if(op == RBC_STORE_SUBSCR) {
-        /* An item of a list built just before (straight-line), at a constant index. */
-        const unsigned b = RBC_B(word), c = RBC_C(word);
-        return region_seq_defined(code, pc, b, true) && region_seq_defined(code, pc, c, false);
+        /* An item of a list built just before (straight-line), at a constant
+         * index; or of a real list at an int index (region_list_store). */
+        const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word), nregs = (unsigned)code->nregs;
+        if(region_seq_defined(code, pc, b, true) && region_seq_defined(code, pc, c, false)) return true;
+        return a < nregs && b < nregs && c < nregs && !reg_may_alias_virtual(ea, b) &&
+               region_store_list_site(code, source, pc);
     }
     if(is_load_subscr(op)) {
         /* list/tuple[int] (see JIT_OP_ITEM_ADDR). */
@@ -3360,6 +3418,7 @@ static void region_store_set(RegionBuild* rb, RegionReg* st, const bool* mask) {
  * the home of is settled first while other states still name it (their copy
  * needs the home's memory). */
 static void region_retire(RegionBuild* rb, unsigned reg);
+static bool region_entry_item(RegionBuild* rb, unsigned reg, py_Type type);
 static void region_flush(RegionBuild* rb, unsigned reg) {
     if(!rb->st[reg].pending) return;
     if(rb->st[reg].type == RT_VOBJ) {
@@ -4024,6 +4083,53 @@ static bool region_seq_store(RegionBuild* rb, int pc, RegBytecode word) {
     rb->vrec[rec] = v;
     for(unsigned reg = 0; reg < rb->nstate; reg++)
         if(rb->st[reg].type == RT_VOBJ && (int)rb->st[reg].ival == old) rb->st[reg].ival = (JitValueId)rec;
+    return true;
+}
+
+/*
+ * list[int] = value in a region: ITEM_ADDR's checked item address (as for
+ * a read: its type and version checks once per entry when they can be),
+ * then ITEM_STORE writes a number from its register or copies a value from
+ * memory. False (nothing emitted) unless region_store_list_site said so.
+ */
+static bool region_list_store(RegionBuild* rb, int pc, RegBytecode word) {
+    const unsigned a = RBC_A(word), b = RBC_B(word), c = RBC_C(word), nregs = (unsigned)rb->code->nregs;
+    if(a >= nregs || b >= nregs || c >= nregs || !region_store_list_site(rb->code, rb->source, pc)) return false;
+    if(!region_seq_access(rb, tp_list, true, pc)) return false; /* the builtin __setitem__ */
+    if(rb->st[b].type == RT_VOBJ) region_flush(rb, b); /* stored into for real */
+    const RegionReg* v = &rb->st[a];
+    const bool number = (v->type == RT_INT || v->type == RT_FLOAT || v->type == RT_BOOL) &&
+                        region_value(v) != JIT_INVALID_VALUE;
+    unsigned value_reg = a;
+    if(!number) {
+        value_reg = region_source(rb, a);
+        if(value_reg >= nregs) value_reg = a; /* a global: copied from its register */
+        region_flush(rb, value_reg);
+    }
+    const JitValueId index = region_int(rb, c, pc);
+    const unsigned container = region_source(rb, b);
+    region_flush(rb, container);
+    JitBuilder* builder = rb->builder;
+    const JitStateId state = region_state(rb, rb->st, pc);
+    JitImmediate type = {.u32 = (uint32_t)tp_list};
+    if(rb->no_python) {
+        rb->entry_version = true;
+        type.u32 |= TINYJIT_ITEM_VERSION_CHECKED;
+        if(region_entry_item(rb, container, tp_list)) type.u32 |= TINYJIT_ITEM_TYPE_CHECKED;
+    }
+    const uint32_t list_reg = region_operand_reg(rb, container);
+    const JitValueId addr = jit_builder_emit_value(builder, JIT_OP_ITEM_ADDR, region_type(RT_INT), &index, 1, type,
+                                                   list_reg);
+    region_def(rb, addr)->resume_state = state;
+    JitValueId operands[2] = {addr, JIT_INVALID_VALUE};
+    JitImmediate kind = {.u32 = 0x100u};
+    if(number) {
+        operands[1] = region_value(v);
+        kind.u32 = v->type == RT_INT ? 0u : v->type == RT_BOOL ? 1u : 2u;
+    }
+    const JitInstId store = jit_builder_emit(builder, JIT_OP_ITEM_STORE, jit_type_unknown(JIT_TYPE_VOID), operands,
+                                             number ? 2u : 1u, kind, list_reg | (number ? 0u : value_reg << 16));
+    jit_region_inst(rb->region, store)->resume_state = state;
     return true;
 }
 
@@ -5142,7 +5248,8 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     }
     if(is_load_subscr(op)) return region_subscript(rb, pc, word) ? 0 : -1;
     if(op == RBC_BUILD_LIST || op == RBC_BUILD_TUPLE) return region_build_seq(rb, word) ? 0 : -1;
-    if(op == RBC_STORE_SUBSCR) return region_seq_store(rb, pc, word) ? 0 : -1;
+    if(op == RBC_STORE_SUBSCR)
+        return region_seq_store(rb, pc, word) || region_list_store(rb, pc, word) ? 0 : -1;
     if(op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) return region_dict_contains(rb, pc, word) ? 0 : -1;
     if(op == RBC_UNPACK_SEQUENCE)
         /* After a dict items step in registers: already done (region_range_body). */
@@ -5601,7 +5708,9 @@ static void region_choose_hoists(RegionBuild* rb) {
                         } else if(op == RBC_STORE_SUBSCR) {
                             reads[nreads++] = a;
                             reads[nreads++] = x;
-                            reads[nreads++] = y;
+                            reads[nreads] = y;
+                            if(region_store_list_site(code, rb->source, pc)) read_types[nreads] = RT_INT;
+                            nreads++;
                         } else if(is_load_subscr(op)) {
                             /* Container (any value) and int index; the item as its consumer uses it. */
                             const py_Type use = region_use_type(code, rb->kind, pc + 1, a);
@@ -8610,6 +8719,45 @@ static bool emit_region_dict_find(TinyJitEmitter* out, const JitLirFunction* lir
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* ITEM_STORE (see ir.h): a number written as a whole value, or a value
+ * copied from a register. Only a heap reference can create an old-to-young
+ * edge: one stored into a list that is old and not yet remembered
+ * (TINYPY_GC_UNLOGGED) leaves first, and the interpreter's store logs the
+ * list, so later ones stay here until the next collection. */
+static bool emit_region_item_store(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned list_reg = inst->aux & 0xFFFFu, value_reg = inst->aux >> 16;
+    const bool copy = (inst->imm.u32 & 0x100u) != 0;
+    const bool global = (list_reg & 0x100u) != 0;
+    if(inst->defs.count != 0 || inst->uses.count != (copy ? 1u : 2u) ||
+       (global ? (list_reg & 0xFFu) >= TINYJIT_REGION_MAX_GLOBALS || list_reg > 0x1FFu : list_reg >= TINYJIT_MAX_REGS) ||
+       (copy && value_reg >= TINYJIT_MAX_REGS) || (!copy && inst->imm.u32 > 2u))
+        return false;
+    sljit_s32 addr;
+    sljit_sw addrw;
+    if(!lir_source(lir, jit_lir_inst_uses(lir, inst)[0], &addr, &addrw)) return false;
+    if(!copy) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, addr, addrw);
+        if(!emit_value_write(out, lir, jit_lir_inst_uses(lir, inst)[1], SLJIT_R1, 0, inst->imm.u32)) return false;
+        return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(value_reg, offsetof(py_TValue, is_ptr)));
+    struct sljit_jump* scalar = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    emit_receiver_load(c, SLJIT_MOV, list_reg, offsetof(py_TValue, _obj)); /* R1 = the list */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(PyObject, gc_marked));
+    emit_guard_exit(out, sljit_emit_bit_jump(c, SLJIT_NOT_ZERO | SLJIT_32, SLJIT_R0, 0,
+                                             __builtin_ctz((unsigned)TINYPY_GC_UNLOGGED)), pc);
+    struct sljit_label* store = sljit_emit_label(c);
+    if(scalar == NULL || store == NULL) return false;
+    sljit_set_label(scalar, store);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, addr, addrw);
+    for(size_t i = 0; i < sizeof(py_TValue); i += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(value_reg, i));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), (sljit_sw)i, SLJIT_R0, 0);
+    }
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* ITEM_LOAD: the item at the address operand, as a number or copied into a register. */
 static bool emit_region_item_load(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
     struct sljit_compiler* c = out->compiler;
@@ -9258,6 +9406,8 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_item_addr(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_LOAD) {
                 if(!emit_region_item_load(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_STORE) {
+                if(!emit_region_item_store(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_DICT_NEXT) {
                 if(!emit_region_dict_next(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_DICT_FIND) {
@@ -15719,7 +15869,6 @@ static uint64_t code_signature(const FuncDecl* decl, const RegCode* code) {
 }
 
 static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* userdata) {
-    (void)vm;
     TinyJitContext* context = userdata;
     if(context == NULL || request == NULL || request->decl == NULL || request->code == NULL)
         return false;
@@ -15756,7 +15905,11 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
 
     RegVM__prepare_jit_caches(request->code);
     const int64_t compile_t0 = time_monotonic_ns();
+    /* A loop request runs on the frame executing it: its values are evidence
+     * for sites the interpreter does not profile (region_store_list_site). */
+    tinyjit_compile_frame = request->kind == REG_JIT_COMPILE_LOOP && vm != NULL ? vm->top_frame : NULL;
     TinyJitCode* compiled = compile_function(request->decl, request->code);
+    tinyjit_compile_frame = NULL;
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
     context->compile_requests++;
     if(compiled == NULL) return false;

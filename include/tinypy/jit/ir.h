@@ -291,6 +291,13 @@ typedef enum JitOpcode {
      * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value. */
     JIT_OP_ITEM_ADDR,
     JIT_OP_ITEM_LOAD,
+    /* ITEM_STORE: a value into the list item at operand 0 (ITEM_ADDR's):
+     * operand 1, an int / bool / float (imm.u32 kind 0 / 1 / 2), or with imm
+     * bit 8 the value in register aux >> 16. A heap reference stored into an
+     * old list not yet in the remembered set exits instead (the interpreter
+     * stores it with the write barrier). aux & 0xFFFF: the list's register
+     * (0x100 | k: global slot k). */
+    JIT_OP_ITEM_STORE,
     /* operand 1 when operand 0 (a bool) is true, else operand 2 (I64 or F64):
      * the two arms of a branching inlined callee, both computed. */
     JIT_OP_SELECT,
