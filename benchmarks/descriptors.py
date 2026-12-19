@@ -1,6 +1,3 @@
-import time
-
-
 class Field:
     def __get__(self, obj, owner):
         return obj._value
@@ -26,6 +23,5 @@ def run(obj, n):
 
 obj = Box()
 run(obj, 100)
-start = time.perf_counter()
+
 assert run(obj, 500000) == 124999750000
-print(f"Time = {time.perf_counter() - start:.6f} s")
