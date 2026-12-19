@@ -67,8 +67,10 @@ bool tinypy_dict_lookup_primitive(py_Ref self, py_Ref key, DictEntry** out);
  * and requires ordinary dispatch (including KeyError for a missing deletion).
  * May resize buffers and pace GC, but never collect, call Python or raise. */
 bool tinypy_dict_setitem_primitive(py_Ref self, py_Ref key, py_Ref value);
-/* An empty exact dict about to receive `count` keys (a literal): size its
- * entries and indices once. No effect on a non-empty dict. */
+/* An empty exact dict about to receive `count` keys (a literal): reserve that
+ * known entry count without the minimum used for unknown-size growth, and size
+ * its indices once. Never shrinks an existing entry buffer. No effect on a
+ * non-empty dict. */
 void tinypy_dict_reserve(py_Ref self, int count);
 bool tinypy_dict_delitem_primitive(py_Ref self, py_Ref key);
 

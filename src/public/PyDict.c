@@ -414,7 +414,15 @@ static bool dict__new__(int argc, py_Ref argv) {
 void tinypy_dict_reserve(py_Ref object, int count) {
     Dict* self = py_touserdata(object);
     if(count <= 0 || self->length != 0 || self->entries.length != 0) return;
-    c11_vector__reserve(&self->entries, count); /* at least four, as every vector */
+    /* A literal already knows its pair count. Reserve exactly that many;
+     * insertion into a dict of unknown size still starts with four entries. */
+    if(count > self->entries.capacity) {
+        self->entries.data = py_realloc(self->entries.data, (size_t)count * sizeof(DictEntry));
+        if(self->entries.data == NULL) c11__abort("dict entries allocation failed");
+        if(c11__vector_growth_hook != NULL)
+            c11__vector_growth_hook((size_t)(count - self->entries.capacity) * sizeof(DictEntry));
+        self->entries.capacity = count;
+    }
     /* Index slots for `count` keys under the short load limit (2/5). */
     uint32_t capacity = Dict__INITIAL_CAPACITY;
     while((uint32_t)count > capacity * 2 / 5 && capacity < (UINT32_C(1) << 15)) capacity *= 2;

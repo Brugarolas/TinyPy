@@ -1,5 +1,43 @@
 # TinyPy lightweight tracing-region JIT
 
+## Primes memory and known-size dict reservation (2026-12-19)
+
+`benchmarks/primes.py` passes its assertions. An independent Eratosthenes
+check confirms 348,513 primes up to 5,000,000 and all nine prefix matches.
+Single-run maximum RSS on macOS ARM64, measured with `/usr/bin/time -l`:
+228.5 MiB for the release mimalloc/JIT build, 227.5 MiB without JIT, and
+197.6 MiB for the installed CPython 3.15.3. The JIT is not responsible for
+the large footprint.
+
+The live structures explain most of the peak:
+
+- The sieve list holds 5,000,001 16-byte TValues: 76.3 MiB, versus 38.1 MiB
+  of 8-byte references in CPython. It remains alive while the trie is built.
+- The trie has 613,782 nodes and as many children dictionaries. Together
+  with transient objects they occupy about 82 MiB of committed Immix blocks.
+- Dictionary entry buffers reserve 52.5 MiB (29.1 MiB unused), with another
+  5.7 MiB of index buffers. There are 322,824 empty dictionaries, 182,393
+  with one child and 52,252 with two children.
+- The prime list buffer adds 6.5 MiB; finalizer pointer buffers about 4.7 MiB.
+
+A full collection after `find()` returns reclaims the large lists and trie;
+the population returns to a few hundred objects. Finalizer buffer capacity
+and allocator caches can remain resident. `tinypy.memory_usage()` and
+`memory_usage_info()` count VM/managed heap storage, omitting the external
+list/dict buffers, so they substantially underreport this workload.
+
+Dynamic dictionaries keep their four-entry initial allocation. Only
+`tinypy_dict_reserve()` (called by `RBC_BUILD_DICT` with a literal's known
+pair count) now reserves that exact count, saving 120/80/40 bytes for
+one/two/three-pair literals. Growth beyond the reservation follows the normal
+vector policy. This does not reduce `primes.py`'s peak: its children
+dictionaries start as `{}` and their eventual size is unknown.
+
+Validation: the full `tests_c/run_regvm_tests.sh` suite, including the new
+`dict_reserve_smoke` checks for dynamic capacity, literal capacity, growth,
+order and GC edges; 19 dictionary/GC/JIT Python tests; and `primes.py`.
+The final benchmark still peaks at 239,550,464 bytes (228.5 MiB).
+
 ## C test runners repaired (2026-12-19)
 
 The C tests had drifted from the code. Hand-written stub headers
