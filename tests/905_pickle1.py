@@ -83,3 +83,27 @@ assert pkl.loads(pkl.dumps({})) == {}
 class Empty:
 	pass
 assert isinstance(pkl.loads(pkl.dumps(Empty())), Empty)
+
+# Redefining several classes forces the load-time type remapping table to
+# grow beyond inline storage. Both successful loads and lookup errors free it.
+definitions = "\n".join(["class Remapped" + str(i) + ":\n    pass\n" for i in range(24)])
+exec(definitions)
+objects = []
+for i in range(24):
+	obj = globals()["Remapped" + str(i)]()
+	obj.value = i
+	objects.append(obj)
+data = pkl.dumps(objects)
+exec(definitions)
+restored = pkl.loads(data)
+for i in range(24):
+	assert type(restored[i]) is globals()["Remapped" + str(i)]
+	assert restored[i].value == i
+del globals()["Remapped23"]
+try:
+	pkl.loads(data)
+	assert False
+except ImportError:
+	pass
+exec(definitions)
+assert len(pkl.loads(data)) == 24

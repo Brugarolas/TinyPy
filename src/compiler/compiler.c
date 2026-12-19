@@ -6,6 +6,7 @@
 #include "tinypy/interpreter/regvm.h"
 #endif
 #include "tinypy/common/vector.h"
+#include "tinypy/common/small_map.h"
 #include "tinypy/common/name.h"
 #include "tinypy/compiler/lexer.h"
 #include "tinypy/objects/base.h"
@@ -56,6 +57,17 @@ typedef struct Expr {
 } Expr;
 
 /* context.h */
+static uint64_t const_string_hash(const void* key, uint64_t seed) {
+    const c11_sv* sv = key;
+    return small_map_hash_bytes(sv->data, sv->size, seed);
+}
+
+static bool const_string_equal(const void* a, const void* b) {
+    return c11__sveq(*(const c11_sv*)a, *(const c11_sv*)b);
+}
+
+SMALL_MAP_DEFINE_EX(ConstStringMap, c11_sv, int, 4, 16, const_string_hash, const_string_equal);
+
 typedef struct Ctx {
     FrontendArena* arena;
     PyHirParser hir;
@@ -69,7 +81,7 @@ typedef struct Ctx {
     bool is_outline;
     c11_vector /*T=Expr_p*/ s_expr;
     c11_smallmap_n2d global_names;
-    c11_smallmap_v2d co_consts_string_dedup_map;  // this stores 0-based index instead of pointer
+    ConstStringMap co_consts_string_dedup_map;  // constant index; keys live in the frontend arena
 } Ctx;
 
 typedef struct Expr Expr;
@@ -1146,7 +1158,7 @@ static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl*
     self->is_outline = false;
     c11_vector__ctor(&self->s_expr, sizeof(Expr*));
     c11_vector__ctor(&self->global_names, sizeof(c11_smallmap_n2d_KV));
-    c11_vector__ctor(&self->co_consts_string_dedup_map, sizeof(c11_smallmap_v2d_KV));
+    ConstStringMap_init(&self->co_consts_string_dedup_map);
 }
 
 
@@ -1269,7 +1281,7 @@ static int Ctx__add_const_string(Ctx* self, c11_sv key) {
         int index = self->co->consts.length - 1;
         return index;
     }
-    int* val = c11_smallmap_v2d__try_get(&self->co_consts_string_dedup_map, key);
+    const int* val = ConstStringMap_get(&self->co_consts_string_dedup_map, key);
     if(val) {
         return *val;
     } else {
@@ -1280,10 +1292,9 @@ static int Ctx__add_const_string(Ctx* self, c11_sv key) {
         char* new_buf = FrontendArena__alloc_or_abort(self->arena, (size_t)key.size + 1);
         memcpy(new_buf, key.data, key.size);
         new_buf[key.size] = 0;
-        FrontendArena__ensure_spare(self->arena, &self->co_consts_string_dedup_map);
-        c11_smallmap_v2d__set(&self->co_consts_string_dedup_map,
-                              (c11_sv){new_buf, key.size},
-                              index);
+        if(ConstStringMap_insert(&self->co_consts_string_dedup_map,
+                                 (c11_sv){new_buf, key.size}, index, NULL) == SMALL_MAP_OOM)
+            c11__abort("constant string map: out of memory");
         return index;
     }
 }
@@ -1645,6 +1656,7 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
         RegVM__try_parser_code(func, &ctx()->hir);
 #endif
     PyHirParser__destroy(&ctx()->hir);
+    ConstStringMap_destroy(&ctx()->co_consts_string_dedup_map);
     c11_vector__pop(&self->contexts);
     return NULL;
 }
@@ -3470,8 +3482,11 @@ Error* tinypy_compile(SourceData_ src, CodeObject* out) {
     CodeObject__ctor(out, src, c11_string__sv(src->filename));
     err = Compiler__compile(&compiler, out);
     if(err) {
-        for(int i=0; i<compiler.contexts.length; ++i)
-            PyHirParser__destroy(&c11__at(Ctx, &compiler.contexts, i)->hir);
+        for(int i=0; i<compiler.contexts.length; ++i) {
+            Ctx* context = c11__at(Ctx, &compiler.contexts, i);
+            PyHirParser__destroy(&context->hir);
+            ConstStringMap_destroy(&context->co_consts_string_dedup_map);
+        }
         // dispose the code object if error occurs
         CodeObject__dtor(out);
     }

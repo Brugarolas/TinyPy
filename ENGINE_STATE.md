@@ -1,5 +1,80 @@
 # TinyPy lightweight tracing-region JIT
 
+## Selective small_map adoption (2026-12-19)
+
+The new typed `small_map` now also backs short-string constant deduplication
+in the compiler, `chunked_array2d` coordinates, and pickle's load-time type
+remapping. These use four inline entries. The baseline already includes the
+user's new pickle memo map; its speedup is separate from the changes below.
+
+Compiler string keys compare and hash their contents, including embedded
+NULs, rather than their pointers or struct padding. Key bytes remain in the
+frontend arena. Heap storage is destroyed on both successful context pops
+and parse errors, including errors with several live nested contexts.
+
+Chunk payloads keep their existing allocations and one-chunk access cache.
+GC marking, destruction, clear, removal, movement and copying use the typed
+map API. Copies reserve their known entry count and own separate payload
+buffers. Public iteration preserves the previous signed `_i64` coordinate
+order by sorting a temporary array; hash-table iteration order stays internal.
+Every potentially allocating map insertion/reservation checks for OOM.
+
+macOS ARM64, release Clang/mimalloc/JIT, ARM AES/NEON enabled, PGO/LTO off;
+13 alternating trials after a warmup, median workload times in milliseconds:
+
+| Workload | Previous map | New map |
+| --- | ---: | ---: |
+| Compile 256 distinct strings, 200 times | 14.639 | 7.808 |
+| Compile 16,384 distinct strings, 5 times | 40.125 | 13.098 |
+| Build 16,384 chunks, twice | 30.153 | 3.053 |
+| Read 212,992 cells across 16,384 chunks | 14.864 | 7.200 |
+| Load a small pickle, 100,000 times | 6.897 | 6.212 |
+
+The chunk change has tradeoffs. Building 256 chunks 128 times takes
+2.449 -> 2.877 ms (+17.5%). Copying 16,384 chunks twice takes
+0.329 -> 0.935 ms (2.84x), since it rebuilds a hash index instead of pushing
+sorted entries. Iterating those chunks twice takes 0.866 -> 2.620 ms (3.03x),
+including sorting to retain public order. With four chunks, construction
+improves 2.385 -> 2.159 ms and reads 5.071 -> 4.874 ms; iteration/copy cost
+1.109 -> 1.340 ms and 0.645 -> 0.677 ms. The chunk migration favors growing
+and querying worlds over workloads dominated by copying or enumeration.
+
+Maps retained after investigation:
+
+- Code-object name indexes, argument indexes and compiler global-name maps:
+  integer/pointer binary search remains faster at common intermediate sizes.
+  An experimental conversion of `names_inv` and `kw_to_index` made small
+  function compilation 11% slower, compilation with 16 names 27% slower,
+  and calls with 16 default arguments 13% slower. It was reverted.
+- Line profiler: an experimental conversion did not improve real profiled
+  workloads with 1, 4 or 64 source files. It was reverted.
+- Debugger scope cache: one-entry lookup improves about 0.9 -> 0.4 ns in the
+  focused benchmark, four entries take about 1.6 -> 1.8 ns, and 16 entries
+  regress about 2.8 -> 12.4 ns. This does not justify changing the cache.
+- `NameDict`: its cached name hash gives roughly 1.8--3.2 ns lookups across
+  16--16,384 entries versus 11--13 ns for a direct new-map substitution.
+  Its versioned inline caches and four-entry initial capacity remain intact.
+- Python dictionaries retain their equality/error, insertion-order and JIT/GC
+  contracts. The new map's raw-key defaults and non-reentrant callbacks are
+  not a direct replacement. The generic `hashmap` has no active callers.
+
+Reproduce the application workloads with
+`python3 tools/small_map_compare.py BASELINE CANDIDATE --runs 13 --output results.json`.
+`tools/small_map_bench.c` contains the focused old/new lookup benchmark and
+links with the same release-library flags/dependencies as
+`tests_c/run_regvm_tests.sh`. Build times below a microsecond in its CSV need
+repeated measurements; application timings above decide the migrations.
+
+Validation: all 215 Python/JIT cases pass with and without JIT, and the
+complete RegVM C suite passes. Regression coverage includes string-content
+deduplication and lifetime, nested-context error cleanup, inline/heap chunk
+growth, order, independent copies, removal/movement/reuse, and pickle type
+remapping/error cleanup beyond inline capacity. The four compiler/chunk/pickle
+cases also pass with GC stress/verification, forced evacuation/young copying
+and two GC threads in both builds. All 40 general benchmarks pass; seven
+alternating trials give a candidate/baseline geometric mean of 1.0013
+(approximately unchanged).
+
 ## Homogeneous primitive list storage (2026-12-19)
 
 Lists can now store exact booleans in one byte and exact `int64`/`float64`

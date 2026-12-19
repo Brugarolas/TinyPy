@@ -1003,18 +1003,19 @@ static void register_array2d_view(py_Ref mod) {
 }
 
 /* chunked_array2d */
-#define SMALLMAP_T__SOURCE
-#define K c11_vec2i
-#define V py_TValue*
-#define NAME c11_chunked_array2d_chunks
-#define less(a, b) (a._i64 < b._i64)
-#define equal(a, b) (a._i64 == b._i64)
-#include "tinypy/xmacros/smallmap.h"
-#undef SMALLMAP_T__SOURCE
+static py_TValue* chunk_get(const c11_chunked_array2d_chunks* chunks, c11_vec2i pos) {
+    py_TValue* const* value = c11_chunked_array2d_chunks_get(chunks, pos);
+    return value ? *value : NULL;
+}
+
+static void chunk_set(c11_chunked_array2d_chunks* chunks, c11_vec2i pos, py_TValue* data) {
+    if(c11_chunked_array2d_chunks_insert(chunks, pos, data, NULL) == SMALL_MAP_OOM)
+        c11__abort("chunk map: out of memory");
+}
 
 static py_TValue*
     c11_chunked_array2d__new_chunk(c11_chunked_array2d* self, c11_vec2i pos, py_Ref context) {
-    bool exists = c11_chunked_array2d_chunks__contains(&self->chunks, pos);
+    bool exists = c11_chunked_array2d_chunks_contains(&self->chunks, pos);
     if(exists) {
         ValueError("chunk already exists at pos (%d, %d)", pos.x, pos.y);
         return NULL;
@@ -1023,7 +1024,7 @@ static py_TValue*
     py_TValue* data = py_malloc(sizeof(py_TValue) * chunk_numel);
     data[0] = *context;
     memset(&data[1], 0, sizeof(py_TValue) * (chunk_numel - 1));
-    c11_chunked_array2d_chunks__set(&self->chunks, pos, data);
+    chunk_set(&self->chunks, pos, data);
     self->last_visited.key = pos;
     self->last_visited.value = data;
     // init data with default value
@@ -1071,7 +1072,7 @@ static py_TValue* c11_chunked_array2d__parse_col_row(c11_chunked_array2d* self,
     if(self->last_visited.value != NULL && chunk_pos->_i64 == self->last_visited.key._i64) {
         data = self->last_visited.value;
     } else {
-        data = c11_chunked_array2d_chunks__get(&self->chunks, *chunk_pos, NULL);
+        data = chunk_get(&self->chunks, *chunk_pos);
     }
     if(data != NULL) {
         self->last_visited.key = *chunk_pos;
@@ -1111,7 +1112,7 @@ static bool chunked_array2d__new__(int argc, py_Ref argv) {
     int chunk_size = py_toint(&argv[1]);
     self->default_T = argv[2];
     self->auto_add_chunk = py_tobool(&argv[3]);
-    c11_chunked_array2d_chunks__ctor(&self->chunks);
+    c11_chunked_array2d_chunks_init(&self->chunks);
     self->chunk_size = chunk_size;
     switch(chunk_size) {
         case 2: self->chunk_size_log2 = 1; break;
@@ -1129,7 +1130,7 @@ static bool chunked_array2d__new__(int argc, py_Ref argv) {
         default: return ValueError("invalid chunk_size: %d, not power of 2", chunk_size);
     }
     self->chunk_size_mask = chunk_size - 1;
-    memset(&self->last_visited, 0, sizeof(c11_chunked_array2d_chunks_KV));
+    memset(&self->last_visited, 0, sizeof(c11_chunked_array2d_chunks_entry));
     return true;
 }
 
@@ -1162,17 +1163,32 @@ static bool chunked_array2d__setitem__(int argc, py_Ref argv) {
     return true;
 }
 
+static int chunk_order(const void* a, const void* b) {
+    int64_t x = ((const c11_chunked_array2d_chunks_entry*)a)->key._i64;
+    int64_t y = ((const c11_chunked_array2d_chunks_entry*)b)->key._i64;
+    return (x > y) - (x < y);
+}
+
 static bool chunked_array2d__iter__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_chunked_array2d* self = py_touserdata(argv);
-    py_Ref data = py_newtuple(py_pushtmp(), self->chunks.length);
-    for(int i = 0; i < self->chunks.length; i++) {
-        c11_chunked_array2d_chunks_KV* kv =
-            c11__at(c11_chunked_array2d_chunks_KV, &self->chunks, i);
+    py_Ref data = py_newtuple(py_pushtmp(), c11_chunked_array2d_chunks_len(&self->chunks));
+    /* Preserve the coordinate order exposed by the previous sorted map. */
+    size_t count = c11_chunked_array2d_chunks_len(&self->chunks);
+    c11_chunked_array2d_chunks_entry* ordered = py_malloc(count * sizeof(*ordered));
+    size_t cursor = 0, i = 0;
+    const c11_vec2i* key;
+    py_TValue* const* value;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, &key, &value))
+        ordered[i++] = (c11_chunked_array2d_chunks_entry){*key, *value};
+    if(count > 1) qsort(ordered, count, sizeof(*ordered), chunk_order);
+    for(i = 0; i < count; i++) {
+        const c11_chunked_array2d_chunks_entry* kv = &ordered[i];
         py_Ref p = py_newtuple(&data[i], 2);
         py_newvec2i(&p[0], kv->key);  // pos
         p[1] = kv->value[0];          // context
     }
+    py_free(ordered);
     bool ok = py_iter(py_peek(-1));
     if(!ok) return false;
     py_pop();
@@ -1182,15 +1198,17 @@ static bool chunked_array2d__iter__(int argc, py_Ref argv) {
 static bool chunked_array2d__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_chunked_array2d* self = py_touserdata(argv);
-    py_newint(py_retval(), self->chunks.length);
+    py_newint(py_retval(), c11_chunked_array2d_chunks_len(&self->chunks));
     return true;
 }
 
 static bool chunked_array2d_clear(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_chunked_array2d* self = py_touserdata(argv);
-    c11__foreach(c11_chunked_array2d_chunks_KV, &self->chunks, p_kv) py_free(p_kv->value);
-    c11_chunked_array2d_chunks__clear(&self->chunks);
+    size_t cursor = 0;
+    py_TValue* const* value;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, NULL, &value)) py_free(*value);
+    c11_chunked_array2d_chunks_clear(&self->chunks);
     self->last_visited.value = NULL;
     py_newnone(py_retval());
     return true;
@@ -1201,25 +1219,24 @@ static bool chunked_array2d_copy(int argc, py_Ref argv) {
     c11_chunked_array2d* self = py_touserdata(argv);
     c11_chunked_array2d* res =
         py_newobject(py_retval(), tp_chunked_array2d, 0, sizeof(c11_chunked_array2d));
-    // copy basic data
-    memcpy(res, self, sizeof(c11_chunked_array2d));
-    // invalidate last_visited cache
-    self->last_visited.value = NULL;
+    res->chunk_size = self->chunk_size;
+    res->chunk_size_log2 = self->chunk_size_log2;
+    res->chunk_size_mask = self->chunk_size_mask;
+    res->default_T = self->default_T;
+    res->auto_add_chunk = self->auto_add_chunk;
+    res->last_visited.value = NULL;
     // copy chunks
-    memset(&res->chunks, 0, sizeof(c11_chunked_array2d_chunks));
-    c11_chunked_array2d_chunks__ctor(&res->chunks);
-    c11_vector__reserve(&res->chunks, self->chunks.capacity);
-    for(int i = 0; i < self->chunks.length; i++) {
-        c11_chunked_array2d_chunks_KV* kv =
-            c11__at(c11_chunked_array2d_chunks_KV, &self->chunks, i);
+    c11_chunked_array2d_chunks_init(&res->chunks);
+    if(!c11_chunked_array2d_chunks_reserve(&res->chunks, c11_chunked_array2d_chunks_len(&self->chunks)))
+        c11__abort("chunk map copy: out of memory");
+    size_t cursor = 0;
+    const c11_vec2i* key;
+    py_TValue* const* value;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, &key, &value)) {
         int chunk_numel = self->chunk_size * self->chunk_size + 1;
         py_TValue* data = py_malloc(sizeof(py_TValue) * chunk_numel);
-        memcpy(data, kv->value, sizeof(py_TValue) * chunk_numel);
-        // construct new KV
-        c11_chunked_array2d_chunks_KV new_kv;
-        new_kv.key = kv->key;
-        new_kv.value = data;
-        c11_vector__push(c11_chunked_array2d_chunks_KV, &res->chunks, new_kv);
+        memcpy(data, *value, sizeof(py_TValue) * chunk_numel);
+        chunk_set(&res->chunks, *key, data);
     }
     return true;
 }
@@ -1253,10 +1270,10 @@ static bool chunked_array2d_remove_chunk(int argc, py_Ref argv) {
     PY_CHECK_ARG_TYPE(1, tp_vec2i);
     c11_chunked_array2d* self = py_touserdata(argv);
     c11_vec2i pos = py_tovec2i(&argv[1]);
-    py_TValue* data = c11_chunked_array2d_chunks__get(&self->chunks, pos, NULL);
+    py_TValue* data = chunk_get(&self->chunks, pos);
     if(data != NULL) {
         py_free(data);
-        bool ok = c11_chunked_array2d_chunks__del(&self->chunks, pos);
+        bool ok = c11_chunked_array2d_chunks_remove(&self->chunks, pos, NULL);
         assert(ok);
         self->last_visited.value = NULL;
         py_newbool(py_retval(), ok);
@@ -1273,14 +1290,14 @@ static bool chunked_array2d_move_chunk(int argc, py_Ref argv) {
     c11_chunked_array2d* self = py_touserdata(argv);
     c11_vec2i src = py_tovec2i(&argv[1]);
     c11_vec2i dst = py_tovec2i(&argv[2]);
-    py_TValue* src_data = c11_chunked_array2d_chunks__get(&self->chunks, src, NULL);
-    py_TValue* dst_data = c11_chunked_array2d_chunks__get(&self->chunks, dst, NULL);
+    py_TValue* src_data = chunk_get(&self->chunks, src);
+    py_TValue* dst_data = chunk_get(&self->chunks, dst);
     if(src_data == NULL || dst_data != NULL) {
         py_newbool(py_retval(), false);
         return true;
     }
-    c11_chunked_array2d_chunks__del(&self->chunks, src);
-    c11_chunked_array2d_chunks__set(&self->chunks, dst, src_data);
+    c11_chunked_array2d_chunks_remove(&self->chunks, src, NULL);
+    chunk_set(&self->chunks, dst, src_data);
     self->last_visited.value = NULL;
     py_newbool(py_retval(), true);
     return true;
@@ -1291,7 +1308,7 @@ static bool chunked_array2d_get_context(int argc, py_Ref argv) {
     PY_CHECK_ARG_TYPE(1, tp_vec2i);
     c11_chunked_array2d* self = py_touserdata(argv);
     c11_vec2i pos = py_tovec2i(&argv[1]);
-    py_TValue* data = c11_chunked_array2d_chunks__get(&self->chunks, pos, NULL);
+    py_TValue* data = chunk_get(&self->chunks, pos);
     if(data == NULL) {
         return IndexError("no chunk found at (%d, %d)", pos.x, pos.y);
     } else {
@@ -1301,16 +1318,20 @@ static bool chunked_array2d_get_context(int argc, py_Ref argv) {
 }
 
 void c11_chunked_array2d__dtor(c11_chunked_array2d* self) {
-    c11__foreach(c11_chunked_array2d_chunks_KV, &self->chunks, p_kv) py_free(p_kv->value);
-    c11_chunked_array2d_chunks__dtor(&self->chunks);
+    size_t cursor = 0;
+    py_TValue* const* value;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, NULL, &value)) py_free(*value);
+    c11_chunked_array2d_chunks_destroy(&self->chunks);
 }
 
 void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack) {
     c11_chunked_array2d* self = ud;
     tinypy__mark_value(&self->default_T);
     int chunk_numel = self->chunk_size * self->chunk_size + 1;
-    for(int i = 0; i < self->chunks.length; i++) {
-        py_TValue* data = c11__getitem(c11_chunked_array2d_chunks_KV, &self->chunks, i).value;
+    size_t cursor = 0;
+    py_TValue* const* value;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, NULL, &value)) {
+        py_TValue* data = *value;
         for(int j = 0; j < chunk_numel; j++) {
             tinypy__mark_value(data + j);
         }
@@ -1320,13 +1341,15 @@ void c11_chunked_array2d__mark(void* ud, c11_vector* p_stack) {
 static bool chunked_array2d_view(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_chunked_array2d* self = py_touserdata(&argv[0]);
-    if(self->chunks.length == 0) { return ValueError("chunked_array2d is empty"); }
+    if(c11_chunked_array2d_chunks_len(&self->chunks) == 0) { return ValueError("chunked_array2d is empty"); }
     int min_chunk_x = INT_MAX;
     int min_chunk_y = INT_MAX;
     int max_chunk_x = INT_MIN;
     int max_chunk_y = INT_MIN;
-    for(int i = 0; i < self->chunks.length; i++) {
-        c11_vec2i chunk_pos = c11__getitem(c11_chunked_array2d_chunks_KV, &self->chunks, i).key;
+    size_t cursor = 0;
+    const c11_vec2i* key;
+    while(c11_chunked_array2d_chunks_next(&self->chunks, &cursor, &key, NULL)) {
+        c11_vec2i chunk_pos = *key;
         min_chunk_x = c11__min(min_chunk_x, chunk_pos.x);
         min_chunk_y = c11__min(min_chunk_y, chunk_pos.y);
         max_chunk_x = c11__max(max_chunk_x, chunk_pos.x);

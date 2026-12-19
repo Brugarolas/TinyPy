@@ -1,7 +1,7 @@
 #pragma once
 
 #include "tinypy/tinypy.h"
-#include "tinypy/common/smallmap.h"
+#include "tinypy/common/small_map.h"
 #include "tinypy/objects/base.h"
 
 typedef struct c11_array2d_like {
@@ -34,21 +34,14 @@ typedef struct c11_array2d_view {
 c11_array2d* c11_newarray2d(py_OutRef out, int n_cols, int n_rows);
 
 /* chunked_array2d */
-#define SMALLMAP_T__HEADER
-#define K c11_vec2i
-#define V py_TValue*
-#define NAME c11_chunked_array2d_chunks
-#define less(a, b) (a._i64 < b._i64)
-#define equal(a, b) (a._i64 == b._i64)
-#include "tinypy/xmacros/smallmap.h"
-#undef SMALLMAP_T__HEADER
+SMALL_MAP_DEFINE(c11_chunked_array2d_chunks, c11_vec2i, py_TValue*, 4);
 
 typedef struct c11_chunked_array2d {
     c11_chunked_array2d_chunks chunks;
     int chunk_size;
     int chunk_size_log2;
     int chunk_size_mask;
-    c11_chunked_array2d_chunks_KV last_visited;
+    c11_chunked_array2d_chunks_entry last_visited;
 
     py_TValue default_T;
     bool auto_add_chunk;

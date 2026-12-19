@@ -1,4 +1,5 @@
 #include "tinypy/common/vector.h"
+#include "tinypy/common/small_map.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/tinypy.h"
 
@@ -36,10 +37,14 @@ typedef enum {
     // clang-format on
 } PickleOp;
 
+/* Object address -> memo index. A hash map: pickles of many containers memoize
+ * each of them, and a sorted vector's O(n) insertions made that quadratic. */
+SMALL_MAP_DEFINE(pkl_memo, PyObject*, int, 8);
+
 typedef struct {
     bool* used_types;
     int used_types_length;
-    c11_smallmap_p2i memo;
+    pkl_memo memo;
     c11_vector /*T=char*/ codes;
 } PickleObject;
 
@@ -47,13 +52,13 @@ static void PickleObject__ctor(PickleObject* self) {
     self->used_types_length = tinypy_current_vm->types.length;
     self->used_types = py_malloc(self->used_types_length);
     memset(self->used_types, 0, self->used_types_length);
-    c11_smallmap_p2i__ctor(&self->memo);
+    pkl_memo_init(&self->memo);
     c11_vector__ctor(&self->codes, sizeof(char));
 }
 
 static void PickleObject__dtor(PickleObject* self) {
     py_free(self->used_types);
-    c11_smallmap_p2i__dtor(&self->memo);
+    pkl_memo_destroy(&self->memo);
     c11_vector__dtor(&self->codes);
 }
 
@@ -207,10 +212,10 @@ static bool pkl__write_dict_kv(py_Ref k, py_Ref v, void* ctx) {
 }
 
 static bool pkl__try_memo(PickleObject* buf, PyObject* memo_key) {
-    int index = c11_smallmap_p2i__get(&buf->memo, memo_key, -1);
-    if(index != -1) {
+    const int* index = pkl_memo_get(&buf->memo, memo_key);
+    if(index != NULL) {
         pkl__emit_op(buf, PKL_MEMO_GET);
-        pkl__emit_int(buf, index);
+        pkl__emit_int(buf, *index);
         return true;
     }
     return false;
@@ -219,8 +224,8 @@ static bool pkl__try_memo(PickleObject* buf, PyObject* memo_key) {
 static void pkl__store_memo(PickleObject* buf, PyObject* memo_key) {
     /* The memo is keyed by address, and pickling may run Python (and collect). */
     PyObject__pin(memo_key);
-    int index = buf->memo.length;
-    c11_smallmap_p2i__set(&buf->memo, memo_key, index);
+    const int index = (int)pkl_memo_len(&buf->memo);
+    if(pkl_memo_insert(&buf->memo, memo_key, index, NULL) == SMALL_MAP_OOM) c11__abort("pickle: out of memory");
     pkl__emit_op(buf, PKL_MEMO_SET);
     pkl__emit_int(buf, index);
 }
@@ -527,7 +532,9 @@ static py_i64 pkl__header_read_int(const unsigned char** p, char sep) {
     return out;
 }
 
-bool py_pickle_loads_body(const unsigned char* p, int memo_length, c11_smallmap_d2d* type_mapping);
+SMALL_MAP_DEFINE(PickleTypeMap, int, int, 4);
+
+bool py_pickle_loads_body(const unsigned char* p, int memo_length, PickleTypeMap* type_mapping);
 
 bool py_pickle_loads(const unsigned char* data, int size) {
     const unsigned char* p = data;
@@ -537,8 +544,8 @@ bool py_pickle_loads(const unsigned char* data, int size) {
         return ValueError("invalid pickle data");
     p += 2;
 
-    c11_smallmap_d2d type_mapping;
-    c11_smallmap_d2d__ctor(&type_mapping);
+    PickleTypeMap type_mapping;
+    PickleTypeMap_init(&type_mapping);
 
     while(true) {
         if(*p == '\n') {
@@ -549,25 +556,28 @@ bool py_pickle_loads(const unsigned char* data, int size) {
         c11_sv path = pkl__header_read_sv(&p, ')');
         py_Type new_type = pkl__header_find_type(path);
         if(new_type == 0) {
-            c11_smallmap_d2d__dtor(&type_mapping);
+            PickleTypeMap_destroy(&type_mapping);
             return ImportError("cannot find type '%v'", path);
         }
-        if(type != new_type) c11_smallmap_d2d__set(&type_mapping, type, new_type);
+        if(type != new_type &&
+           PickleTypeMap_insert(&type_mapping, type, new_type, NULL) == SMALL_MAP_OOM)
+            c11__abort("pickle type map: out of memory");
     }
 
     int memo_length = pkl__header_read_int(&p, '\n');
     bool ok = py_pickle_loads_body(p, memo_length, &type_mapping);
-    c11_smallmap_d2d__dtor(&type_mapping);
+    PickleTypeMap_destroy(&type_mapping);
     return ok;
 }
 
-static py_Type pkl__fix_type(py_Type type, c11_smallmap_d2d* type_mapping) {
-    int new_type = c11_smallmap_d2d__get(type_mapping, type, -1);
+static py_Type pkl__fix_type(py_Type type, PickleTypeMap* type_mapping) {
+    const int* mapped = PickleTypeMap_get(type_mapping, type);
+    int new_type = mapped ? *mapped : -1;
     if(new_type != -1) return (py_Type)new_type;
     return type;
 }
 
-bool py_pickle_loads_body(const unsigned char* p, int memo_length, c11_smallmap_d2d* type_mapping) {
+bool py_pickle_loads_body(const unsigned char* p, int memo_length, PickleTypeMap* type_mapping) {
     py_StackRef p0 = py_peek(0);
     py_Ref p_memo = py_newtuple(py_pushtmp(), memo_length);
     while(true) {
@@ -812,7 +822,7 @@ static bool PickleObject__py_submit(PickleObject* self, py_OutRef out) {
     }
     c11_sbuf__write_char(&cleartext, '\n');
     // line 2: memo length
-    c11_sbuf__write_int(&cleartext, self->memo.length);
+    c11_sbuf__write_int(&cleartext, (int)pkl_memo_len(&self->memo));
     c11_sbuf__write_char(&cleartext, '\n');
     // -------------------------------------------------- //
     c11_string* header = c11_sbuf__submit(&cleartext);
