@@ -184,6 +184,10 @@ typedef enum JitLirFlags {
     JIT_LIR_FLAG_RAISE = 1u << 1,
     JIT_LIR_FLAG_BARRIER = 1u << 2,
     JIT_LIR_FLAG_COLD = 1u << 3,
+    /* An add or subtract whose first operand its guard exit recomputes from
+     * the result (the inverse operation): the result may take that operand's
+     * register although the resume state still reads the operand. */
+    JIT_LIR_FLAG_RESTORABLE = 1u << 4,
 } JitLirFlags;
 
 typedef struct JitLirInst {

@@ -1,5 +1,149 @@
 # TinyPy lightweight tracing-region JIT
 
+## Callees with control flow inlined into regions (2026-12-19)
+
+The region inliner (`region_callee`) took branch-free numeric callees only:
+both arms of an `if` computed, then a select. A callee that indexes or
+stores into a list, or reads an attribute after its first branch
+(`callee_needs_blocks`, `plan->cfg`), is now built as a DAG of MIR blocks
+(`callee_dag`):
+
+- Blocks start at the callee's entry, at branch targets and after each
+  branch or return. Callee code jumps forward only, so PC order is a
+  topological order. `callee_walk` runs one block up to its branch
+  (`CV_BRANCH`), jump (`CV_GOTO`), the next block (`CV_JOIN`) or a return.
+  `and`/`or` chains whose jumps share targets need no duplicated code.
+- Joins (`callee_merge`): equal abstract values stay; numbers of one type,
+  or list pointers of one field, meet in a phi (up to 8 predecessors;
+  `CalleePhi` operands are ordered once the region's CFG is rebuilt);
+  anything else is unusable after the join. The parameters the plan reads
+  as numbers are converted (and checked) once at the callee's entry, so a
+  parameter reassigned in one arm meets the other arm's value in a phi.
+- Returns meet in one block, with a phi for numbers. Every path must return
+  the same kind: None, a number of one type, or the same object.
+- Every block starts from the caller's register states as they were at the
+  call, and so does the code after it.
+- List fields: `region_load_list_field` loads the list pointer
+  (LOAD_FIELD of type list; the instance's class and shape checked once per
+  entry when the receiver is invariant). ITEM_ADDR's pointer mode
+  (`TINYJIT_ITEM_POINTER`) indexes it. ITEM_LOAD reads items typed by a
+  sample of the list the frame holds (`list_item_type`: bool, int or float;
+  guarded). ITEM_STORE stores numbers. `not` of a bool is `NOT_BOOL`
+  (`xor 1`).
+- After a heap write only instructions that cannot leave may run on that
+  path (`callee_quiet_op`; the flag is ORed at joins): an exit inside the
+  callee resumes at the call's window start and would run the call again.
+  Exits after the callee resume after the call.
+- Sides that never ran: a callee compiled before one side of a branch was
+  taken has no feedback there (`primes`' `step3` under `x > y`, false for
+  every `y` while `x == 1`, when `loop_y` gets hot). An empty attribute
+  cache takes the slot from the object the frame holds
+  (`callee_frame_field`, the rules of `reg_attr_cache_fill`; class and shape
+  are checked as for a profiled site), an unprofiled use takes that value's
+  type, and an unprofiled numeric op its operands' known types (else int; a
+  wrong guess is a guard).
+
+`primes`' `loop_y` is now one region with `step1`..`step3` inlined (2
+blocks, no side entries). Its code then showed what every call still
+repeated, fixed next:
+
+- Load forwarding (`jit_opt_load_forwarding`, a MIR pass after
+  redundant-guards): a LOAD_FIELD or ITEM_ADDR repeating a dominating
+  identical one reuses its result when no path between them may change what
+  it reads. Item stores never do (one list item: not an instance slot, a
+  frame register, a list's length or items pointer); a STORE_REG or copying
+  ITEM_LOAD only for its own register; any other write, call or allocation
+  (the collector may move objects) ends it. `self.limit` is read once per
+  iteration instead of four times, and `self.prime[n] = not self.prime[n]`
+  computes its item address once. `guard_invalidates` lets GUARDED_REG
+  checks cross item stores too.
+- A pending copy read as a number (`region_int`/`region_exact_float` on an
+  `RT_COPY`, such as an argument MOVEd into a call window) checks and reads
+  its source instead of copying the value through memory first, and the
+  copy keeps that number, unwritten.
+- What the callee's entry block loaded or checked in the caller's registers
+  stays known in its other blocks and after the call (the entry block
+  dominates them): `x` is checked once per iteration, not per call.
+- Callee blocks are created in PC order (`RegionCallPlan::reached` from
+  planning), so layout keeps the source order and `n % 12 == 1 or n % 12 ==
+  5` fuses into `cmp; ccmp; b.ne`.
+- ITEM_ADDR tests `0 <= index < length` with one unsigned compare and uses
+  the index and container registers in place; a negative index takes a
+  second path (the old code moved both into temporaries and tested the sign
+  first).
+
+Against 7a40561 (JIT release): `primes`' `loop_x` phase 167-190 -> 52 ms
+(3.4x), `benchmarks/primes.py` 374 -> 250 ms (0.67), `jb_index` 0.86,
+`jb_store` 0.63; the rest of the suite unchanged.
+Tests: `tests/jit/region_inline_cfg.py` (shared `and`/`or` targets, an arm
+that never ran at compile time, a parameter reassigned in one arm, several
+returns, a field's list replaced and its item type changed, a guard failing
+right after an inlined call that toggled a flag),
+`tests/jit/region_load_forwarding.py` (an attribute stored, a list replaced
+or grown, a register rebound between two reads; item stores between reads;
+negative and out-of-range indices).
+
+## List stores in regions and backedge copies (2026-12-19)
+
+**List stores.** `xs[i] = v` inside a loop was a hole: the region left and
+re-entered through a side entry at every store. Now a region stores into a
+real list (`region_list_store`): ITEM_ADDR's checked item address (its type
+and version checks once per entry when the list's register is unwritten),
+then the new `ITEM_STORE` writes a number from its register (int, bool,
+float) or copies any value from memory.
+
+- The write barrier: only a heap reference can create an old-to-young edge.
+  One stored into an old list not yet in the remembered set
+  (`TINYPY_GC_UNLOGGED`) leaves through the guard, and the interpreter's
+  store logs the list, so the following stores stay native until the next
+  collection.
+- The interpreter does not profile stores (an inline handler in `reg_run`,
+  left alone). A store is speculated on a list when a profiled list read
+  (LOAD_SUBSCR) of the function indexes the same container (the same local,
+  or the same attribute of it), or when that container is a list in the
+  frame running the hot loop (`tinyjit_compile_frame`, loop requests only).
+  ITEM_ADDR checks the guess.
+- `region_form` counts subscripts as work, and `LOAD_BOOL True/False` is a
+  region constant, so `for j in range(...): flags[j] = False` is a whole
+  region iterating the range in registers.
+
+**Backedge copies.** A checked `x += 1` kept the old value alive in its
+guard's resume state, so the result could not take x's register and every
+iteration copied it back (`mov x6, x2`), the paths that skip the add
+copying it the other way. Checked adds and subtracts are now
+`JIT_LIR_FLAG_RESTORABLE`: the allocator lets the result share the first
+operand's register when only the state still reads the operand, and the exit
+stub recomputes it (`sub x6, x6, #1`) before writing the state. `jb_cond`'s
+loop counter is one `adds x6, x6, #1`.
+
+Against 7a40561 (JIT release): list stores (`jb_store`: a counting loop and
+a sieve) 46.4 -> 30.3 ms (0.65), `jb_cond` 0.85. The production suite is
+unchanged (no benchmark stores into lists in a loop; the renamed registers
+measure as noise).
+Tests: `tests/jit/region_list_stores.py` (also under GC stress with
+evacuation, an old list storing young objects), `tests/jit/overflow_restore.py`.
+
+**Truth of values in memory.** `if flags[i]:`, `while node:` or `if
+o.items:` ended a region (generic truthiness). `JIT_OP_TRUTH` decides it
+inline without Python code, as `py_bool` would: bool, int, float (NaN true,
+-0.0 false) and None by value; list, tuple, dict and str (inline or heap) by
+length; instances of classes without `__bool__` / `__len__` are always true
+(their lack checked by type_version). Any other type exits, and the
+interpreter runs `__bool__` / `__len__`. The instance types and the decision
+to emit it come from the frame running the hot loop (the value itself, its
+attribute, or a sample of the list or tuple it is an item of,
+`region_truth_plan`); when one of them has a Python `__bool__` / `__len__`,
+or there is no such frame, the test stays a hole as before.
+`jb_truth` (a list of bools, a linked list, an attribute): 76.2 -> 23.8 ms.
+`tests/jit/region_truth.py`.
+
+**`primes`** stayed where it was: its sieve calls `step1`..`step3` from
+`loop_y`; the island inliner expands them, but each call keeps ~80
+instructions of call checks (method cache, argument copies, callable and
+recursion checks) that a region would hoist, and the region inliner only
+inlined branch-free numeric callees (both arms computed, then a select).
+Done the same day: see "Callees with control flow inlined into regions".
+
 ## Attribute reads in regions and region block layout (2026-12-18)
 
 **Attribute reads.** A loop reading attributes (`self.step + self.data[i]`)

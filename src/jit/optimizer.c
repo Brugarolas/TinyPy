@@ -158,6 +158,7 @@ static const JitOptimizationPass default_pipeline[] = {
     {"gvn", jit_opt_gvn},
     {"licm", jit_opt_licm},
     {"redundant-guards", jit_opt_redundant_guards},
+    {"load-forwarding", jit_opt_load_forwarding},
     {"branch-fold", jit_opt_branch_fold},
     {"cfg-cleanup", jit_opt_cfg_cleanup},
     {"dce", jit_opt_dce},
@@ -1034,7 +1035,8 @@ bool jit_opt_licm(JitRegion* region) {
 }
 
 static bool guard_invalidates(const JitInst* inst) {
-    if(inst->removed) return false;
+    /* A list item store never writes a frame register. */
+    if(inst->removed || inst->op == JIT_OP_ITEM_STORE) return false;
     const uint32_t writes = JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_WRITE_HEAP |
                             JIT_EFFECT_CALL | JIT_EFFECT_ALLOCATE;
     return (inst->effects & writes) != 0 ||
@@ -1129,6 +1131,112 @@ bool jit_opt_redundant_guards(JitRegion* region) {
                        !jit_type_equal(prev->type, inst->type) || guard_invalidates(prev))
                         continue;
                     if(guard_paths_clean(region, (JitBlockId)b, j, block->id, i)) {
+                        changed |= replace_and_remove(region, inst, prev->result);
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+/*
+ * Load forwarding in active native regions: a LOAD_FIELD (an instance slot of
+ * the object in register aux) or ITEM_ADDR (a list or tuple item's address,
+ * bounds-checked) that repeats a dominating identical one reads the same
+ * memory, unless something on a path between them may change it. ITEM_STORE
+ * writes one list item: never an instance slot, a frame register, a list's
+ * length or its items pointer. Allocations and calls may move objects (the
+ * collector evacuates), so they end it like any other write.
+ */
+static bool load_forwardable(const JitInst* inst) {
+    return !inst->removed && inst->result != JIT_INVALID_VALUE &&
+           (inst->op == JIT_OP_LOAD_FIELD || inst->op == JIT_OP_ITEM_ADDR);
+}
+
+static bool load_clobbered(const JitInst* inst, uint32_t reg) {
+    if(inst->removed || inst->op == JIT_OP_ITEM_STORE) return false;
+    if(inst->op == JIT_OP_STORE_REG) return inst->aux == reg;
+    /* ITEM_LOAD without a result copies the item into register aux. */
+    if(inst->op == JIT_OP_ITEM_LOAD && inst->result == JIT_INVALID_VALUE) return inst->aux == reg;
+    return (inst->effects & (JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_WRITE_HEAP | JIT_EFFECT_CALL |
+                             JIT_EFFECT_ALLOCATE)) != 0;
+}
+
+/* No path from instruction source_index of `source` to target_index of
+ * `target` runs a clobber of register `reg`'s loads after the source. */
+static bool load_paths_clean(const JitRegion* region, JitBlockId source, int source_index, JitBlockId target,
+                             int target_index, uint32_t reg) {
+    bool visited[JIT_OPT_MAX_BLOCKS][2] = {{false}};
+    JitBlockId queue_block[JIT_OPT_MAX_BLOCKS * 2];
+    bool queue_dirty[JIT_OPT_MAX_BLOCKS * 2];
+    int front = 0, back = 0;
+    bool dirty = false;
+    const JitBlock* first = jit_region_block_const(region, source);
+    for(int i = source_index + 1; i < first->insts.length; i++)
+        dirty |= load_clobbered(jit_region_inst_const(region, c11__getitem(JitInstId, &first->insts, i)), reg);
+    c11__foreach(JitBlockId, &first->successors, succ) {
+        if(!visited[*succ][dirty]) {
+            visited[*succ][dirty] = true;
+            queue_block[back] = *succ;
+            queue_dirty[back++] = dirty;
+        }
+    }
+    while(front < back) {
+        const JitBlockId id = queue_block[front];
+        dirty = queue_dirty[front++];
+        const JitBlock* block = jit_region_block_const(region, id);
+        for(int i = 0; i < block->insts.length; i++) {
+            if(id == source && i == source_index) dirty = false;
+            if(id == target && i == target_index && dirty) return false;
+            dirty |= load_clobbered(jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, i)), reg);
+        }
+        c11__foreach(JitBlockId, &block->successors, succ) {
+            if(!visited[*succ][dirty]) {
+                visited[*succ][dirty] = true;
+                queue_block[back] = *succ;
+                queue_dirty[back++] = dirty;
+            }
+        }
+    }
+    return true;
+}
+
+bool jit_opt_load_forwarding(JitRegion* region) {
+    bool changed = false;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* inst = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(!load_forwardable(inst)) continue;
+            for(int j = i - 1; j >= 0; j--) {
+                const JitInst* prev = jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, j));
+                if(load_forwardable(prev) && same_expression(region, inst, prev)) {
+                    changed |= replace_and_remove(region, inst, prev->result);
+                    break;
+                }
+                if(load_clobbered(prev, inst->aux)) break;
+            }
+        }
+    }
+    if(region->blocks.length <= 1) return changed;
+    JitOptFlow flow;
+    if(!opt_flow_init(region, &flow)) return changed;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        if(!flow.reachable[block->id]) continue;
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* inst = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(!load_forwardable(inst)) continue;
+            bool replaced = false;
+            for(int b = 0; b < region->blocks.length && !replaced; b++) {
+                if((JitBlockId)b == block->id || !flow.reachable[b] || !opt_dominates(&flow, (JitBlockId)b, block->id))
+                    continue;
+                const JitBlock* dom = jit_region_block_const(region, (JitBlockId)b);
+                for(int j = 0; j < dom->insts.length; j++) {
+                    const JitInst* prev = jit_region_inst_const(region, c11__getitem(JitInstId, &dom->insts, j));
+                    if(!load_forwardable(prev) || !same_expression(region, inst, prev)) continue;
+                    if(load_paths_clean(region, (JitBlockId)b, j, block->id, i, inst->aux)) {
                         changed |= replace_and_remove(region, inst, prev->result);
                         replaced = true;
                         break;

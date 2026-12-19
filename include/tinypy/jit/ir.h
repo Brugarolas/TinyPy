@@ -285,8 +285,10 @@ typedef enum JitOpcode {
      * container in register aux (0x100 | k: global slot k), which must be
      * exactly of type imm.u32 & 0xFFFF at the compile-time type_version (bits
      * 16/17: the type/the version was checked on entry into the region
-     * instead); exits when out of range. ITEM_LOAD: the item at the operand address as imm.u32 (tp_int,
-     * or tp_float also taking ints), exiting on other types; imm 0 copies the
+     * instead; bit 18: the list is operand 1, its object pointer, from a
+     * typed field read); exits when out of range. ITEM_LOAD: the item at the
+     * operand address as imm.u32 (tp_int, tp_bool, or tp_float also taking
+     * ints), exiting on other types; imm 0 copies the
      * whole value into register aux instead (no result). With imm bit 16 the
      * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value. */
     JIT_OP_ITEM_ADDR,
@@ -298,6 +300,12 @@ typedef enum JitOpcode {
      * stores it with the write barrier). aux & 0xFFFF: the list's register
      * (0x100 | k: global slot k). */
     JIT_OP_ITEM_STORE,
+    /* TRUTH: the truth of the value in register aux as a bool, decided
+     * without Python code: bool, int, float, None, and a list, tuple, dict
+     * or str by its length; imm.u64 holds up to four more types (16 bits
+     * each) whose instances are always true (no __bool__ nor __len__ at the
+     * compile-time type_version). Exits on any other type. */
+    JIT_OP_TRUTH,
     /* operand 1 when operand 0 (a bool) is true, else operand 2 (I64 or F64):
      * the two arms of a branching inlined callee, both computed. */
     JIT_OP_SELECT,

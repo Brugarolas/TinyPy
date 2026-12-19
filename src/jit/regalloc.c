@@ -456,7 +456,14 @@ static bool build_interference(JitLirFunction* lir,
 
             /* A guard can leave after the instruction has written its result
              * (e.g. an overflowing add): resume-state values must survive the
-             * definition, so they interfere with it. */
+             * definition, so they interfere with it. Except the first operand
+             * of a RESTORABLE instruction kept alive by the state alone: its
+             * exit recomputes it from the result. */
+            JitVRegId restorable = JIT_INVALID_VREG;
+            if((inst->flags & JIT_LIR_FLAG_RESTORABLE) != 0u && inst->defs.count == 1u && inst->uses.count == 2u &&
+               operand_allocatable(lir, uses[0]) && operand_allocatable(lir, defs[0]) &&
+               !bitset_test(current, uses[0].as.vreg))
+                restorable = uses[0].as.vreg;
             add_state_to_live(lir, inst->state, current, graph);
 
             /* Multiple results are simultaneously live after the instruction. */
@@ -488,7 +495,7 @@ static bool build_interference(JitLirFunction* lir,
                         uint32_t bit = ctz64(bits);
                         JitVRegId other = (w << 6) + bit;
                         if(other < graph->n && graph->allocatable[other] &&
-                           !(def == copy_dst && other == copy_src))
+                           !(def == copy_dst && other == copy_src) && other != restorable)
                             graph_add_edge(graph, def, other);
                         bits &= bits - 1u;
                     }
