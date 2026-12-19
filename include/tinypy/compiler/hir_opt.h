@@ -37,7 +37,10 @@ typedef enum PyHirRewriteKind {
     PY_HIR_SCALAR_STORE,   /* STORE_SUBSCR p[immediate] = v (STORE_ATTR p.f = v): moves v into the bank */
     PY_HIR_SCALAR_CLASS,   /* the class a virtual construction calls: loaded into bank register 0 */
     PY_HIR_SCALAR_INNER,   /* BUILD_TUPLE of a nested tuple: its items into the bank from register immediate */
-    PY_HIR_REWRITE_LAST = PY_HIR_SCALAR_INNER,
+    /* GVN: the value fast local `value` holds (it was stored there and is
+     * unchanged): its register, like LOAD_FAST. The operands are not read. */
+    PY_HIR_REUSE_LOCAL,
+    PY_HIR_REWRITE_LAST = PY_HIR_REUSE_LOCAL,
 } PyHirRewriteKind;
 
 typedef struct PyHirRewrite {

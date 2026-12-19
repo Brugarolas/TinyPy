@@ -63,12 +63,15 @@ static int64_t sccp_mod(int64_t a, int64_t b) {
  * specialized/superinstruction forms test these types first): never calls
  * Python, never raises. Exact ints for every integer operator, divisions only
  * by a known nonzero int; int/float mixes for + - *, comparisons and true
- * division. Integers wrap as RegVM's int64 arithmetic does; shifts fold only
+ * division (by a nonzero int, or a float known truthy: nonzero, as a float
+ * literal other than 0.0 is). Integers wrap as RegVM's int64 arithmetic does; shifts fold only
  * for counts in [0, 63]. Bools are a separate type: they dispatch.
  */
 static bool sccp_numeric(Opcode op, PyHirFact a, PyHirFact b, PyHirFact* out) {
     const bool known = a.integer_known && b.integer_known;
     const bool nonzero_int = sccp_int(b) && b.integer_known && b.integer != 0;
+    /* reg_binary divides by a float other than 0.0 without dispatch (NaN included). */
+    const bool nonzero_float = b.defined && b.exact && b.type == tp_float && b.truth == PY_HIR_TRUTH_TRUE;
     if(sccp_int(a) && sccp_int(b)) {
         const uint64_t x = (uint64_t)a.integer, y = (uint64_t)b.integer;
         const PyHirFact any = exact(tp_int, PY_HIR_TRUTH_UNKNOWN);
@@ -117,8 +120,8 @@ static bool sccp_numeric(Opcode op, PyHirFact a, PyHirFact b, PyHirFact* out) {
                                               ((a.types | b.types) & PY_HIR_T_FLOAT)));
                 return true;
             case OP_BINARY_TRUEDIV:
-                /* Float values are not tracked: only an int divisor is known nonzero. */
-                if(!nonzero_int) return false;
+                /* Float values are not tracked, but a literal's truth says it is nonzero. */
+                if(!nonzero_int && !nonzero_float) return false;
                 *out = exact(tp_float, PY_HIR_TRUTH_UNKNOWN); return true;
             case OP_COMPARE_LT: case OP_COMPARE_LE: case OP_COMPARE_EQ:
             case OP_COMPARE_NE: case OP_COMPARE_GT: case OP_COMPARE_GE:

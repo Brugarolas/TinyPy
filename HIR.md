@@ -2129,3 +2129,63 @@ It had been stale since range-loop versioning duplicated loops.
 Not exact, so not done: `i // divisor` in `numeric_redundancy` cannot be
 reused when `divisor` may be a float, because TinyPy lets `float.__floordiv__`
 be replaced. Only int // int and int % int take the dispatch-free fast path.
+
+## Phase 21b: value numbering across statements and algebraic identities (16, 2026-12-19)
+
+Phase 6's GVN numbered literals and pure operators. It reused a value only
+while it was still on the operand stack, and never equated two reads of a
+local: in RegVM a `LOAD_FAST` is a frame alias, and a line event may rebind
+it. In a *quiet* block (SCCP's `traced[b] == 0`: a fast copy after its range
+guard, until a call, so no line event and no call can rebind a local),
+`PyHirGvn__plan` now also follows what each fast local holds:
+
+- A `STORE_FAST` the plan keeps records its value's number in the slot (a
+  scalar bank's store, or one DSE dropped, writes nothing and forgets it).
+  A `LOAD_FAST` takes the slot's number, so two reads with no store between
+  them are one value. A call, a suspension or another frame write forgets
+  every slot (generation counter, no clearing), and makes the rest of the
+  block non-quiet.
+- An operation whose number a local already holds becomes
+  `PY_HIR_REUSE_LOCAL` (new rewrite kind): its result is that local's
+  register, bound like a `LOAD_FAST` (the direct emitter snapshots the alias
+  if the local is overwritten while it is live). `b = i * w + 3` after
+  `a = i * w + 3` is `MOVE b, a`.
+- Algebraic identities of operations SCCP proved dispatch-free:
+  - int x with an int constant: `x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x`,
+    `x // 1`, `x | 0`, `x ^ 0`, `x & -1`, `x << 0`, `x >> 0`;
+  - float x: `x * 1`, `x * 1.0`, `x / 1`, `x / 1.0`, `x - 0` and `x - 0.0`
+    (`x + 0` changes `-0.0`, so it stays).
+
+  These become `PY_HIR_REUSE_VALUE` of x. Bools, and ints with float
+  constants, are excluded (the result's type differs).
+- Inputs a rewrite leaves without a consumer are dropped (`DROP_VALUE`),
+  recursively: literals, pure operations, and reads of a local the block
+  already read or stored (so they cannot raise UnboundLocalError). Use
+  counts are computed only when a rewrite first needs them.
+
+Outside quiet blocks nothing changes. SCCP knows the types of locals only
+in functions with versioned loops, and outside their fast copies only
+within a line, so nothing would be gained there; JIT builds, which do not
+version, have no quiet blocks.
+
+SCCP now also treats `x / c` by a float `c` known truthy (a float literal
+other than 0.0) as dispatch-free: `reg_binary` divides by any float but 0.0
+without dispatch.
+
+Not exact, so not done: `int // int` and `int % int` with an unknown
+divisor. `reg_binary` sends a zero divisor to the generic path, where a
+replaced `int.__floordiv__` would run (float dunders, and int ones on that
+path, can be replaced in TinyPy).
+
+Results (no-JIT clang release): no repository benchmark has these patterns
+(their register code is unchanged). A loop with a repeated `i * c + d` and
+identities runs 97.7 -> 84.5 ms (0.86). Lowering cost: on 3000 functions
+with versioned loops, all optimized (the worst case), +1-2% after layout
+noise. The same source with a padding function moved that workload by 8%
+(a slow alignment of the lowering code), so single measurements of
+lowering-heavy workloads need a padded control. The `tools/hir_frontend_bench.py`
+workloads are unchanged.
+Tests: `tests/hir_cse.py` (reuse in range loops; a local rebound, a holder
+overwritten, and `exec` between two equal expressions; identities on ints
+and floats with -0.0, inf, NaN and ints; bools; multi-line expressions; all
+again under the line profiler).

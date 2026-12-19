@@ -751,6 +751,9 @@ static bool direct_rewrite(HirDirect* d,int32_t k,const PyHirSsaOp* op,PyHirRewr
             return op->result_count==1 && direct_read(d,source,&reg) &&
                 direct_bind(d,op->result_base,reg) && direct_consume(d,source);
         }
+        case PY_HIR_REUSE_LOCAL:
+            return op->result_count==1 && r.value<(unsigned)b->co->nlocals &&
+                direct_bind(d,op->result_base,r.value);
         case PY_HIR_FOLD_BRANCH: {
             const PyHirBlock* block=&d->s->cfg->blocks[k];
             for(unsigned e=0;e<block->successor_count;++e) {
