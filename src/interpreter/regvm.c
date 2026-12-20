@@ -16,26 +16,43 @@
  * Tail-call dispatch (perf.h): every instruction handler is a preserve_none
  * function taking the activation's hot state as arguments and the rest
  * through a RegExec (regvm_handlers.inc; the dispatch region below).
+ *
+ * The code is threaded: RegCode::handlers holds one RegEntry per instruction
+ * (the handler, a copy of the instruction word and its source ip), `ip`
+ * points at the entry being executed and `base` at the array it lives in
+ * (the slow-mode array once tracing started). Going to the next instruction
+ * is `ip + 1`: no index scaling, no opcode extraction, no table lookup.
  */
 typedef struct RegExec RegExec;
-#if TINYPY_REGVM_TC_DIRECT == 2
+typedef struct RegEntry RegEntry;
 #define REG_HANDLER_PARAMS                                                                         \
-    RegExec *ex, VM *self, py_Frame *frame, py_TValue *R, RegBytecode *code,                      \
-        void *const *handlers, int32_t pc, RegBytecode inst
-#define REG_HANDLER_ARGS ex, self, frame, R, code, handlers, pc, inst
-#elif TINYPY_REGVM_TC_DIRECT == 1
-#define REG_HANDLER_PARAMS                                                                         \
-    RegExec *ex, VM *self, py_Frame *frame, py_TValue *R, RegBytecode *code,                      \
-        const void *const *dispatch, int32_t pc, RegBytecode inst
-#define REG_HANDLER_ARGS ex, self, frame, R, code, dispatch, pc, inst
-#else
-#define REG_HANDLER_PARAMS                                                                         \
-    RegExec *ex, VM *self, py_Frame *frame, py_TValue *R, RegBytecode *code, int32_t pc,           \
-        RegBytecode inst
-#define REG_HANDLER_ARGS ex, self, frame, R, code, pc, inst
-#endif
+    RegExec *ex, VM *self, py_Frame *frame, py_TValue *R, const RegEntry *ip, RegBytecode inst,    \
+        const RegEntry *ipbase
+#define REG_HANDLER_ARGS ex, self, frame, R, ip, inst, ipbase
 typedef FrameResult (TINYPY_REGVM_PRESERVE_NONE* RegHandler)(REG_HANDLER_PARAMS);
+struct RegEntry {
+    RegHandler fn;
+    RegBytecode inst; /* == code[pc]; reg_rewrite_opcode() keeps it in step */
+    int32_t source;   /* source_ip[pc], or -1 */
+};
 static const RegHandler reg_tc_table[RBC__COUNT];
+#if TINYPY_REGVM_REPLICAS >= 2
+/* Replica k (1-based) of each replicated handler, NULL where there is none. */
+static const RegHandler reg_tc_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT];
+#endif
+/* The handler for `op` at instruction `pc`: the primary one or one of its replicas. */
+static TINYPY_INLINE RegHandler reg_tc_copy(RegOpcode op, int32_t pc) {
+#if TINYPY_REGVM_REPLICAS >= 2
+    const unsigned k = (unsigned)pc % (unsigned)TINYPY_REGVM_REPLICAS;
+    if(k != 0) {
+        RegHandler fn = reg_tc_replica[k - 1][op];
+        if(fn != NULL) return fn;
+    }
+#else
+    (void)pc;
+#endif
+    return reg_tc_table[op];
+}
 #endif
 
 #include "tinypy/common/sstream.h"
@@ -185,8 +202,13 @@ static TINYPY_INLINE RegRuntimeSite* reg_runtime_site(RegCode* code, int32_t pc)
 static TINYPY_INLINE void reg_rewrite_opcode(RegCode* code, int32_t pc, RegOpcode op) {
     RegBytecode* word = c11__at(RegBytecode, &code->code, pc);
     *word = (*word & ~UINT32_C(0xFF)) | (uint32_t)op;
-#if TINYPY_REGVM_DISPATCH_TAILCALL && TINYPY_REGVM_TC_DIRECT == 2
-    if(code->handlers) code->handlers[pc] = (void*)reg_tc_table[op];
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    if(code->handlers) {
+        RegEntry* entry = (RegEntry*)code->handlers + pc;
+        entry->fn = reg_tc_copy(op, pc);
+        entry->inst = *word;
+    }
+    if(code->slow_handlers) ((RegEntry*)code->slow_handlers)[pc].inst = *word;
 #endif
 }
 
@@ -2957,6 +2979,9 @@ static TINYPY_INLINE const int32_t* reg_code_ips(const RegCode* body) {
     return (const int32_t*)body->source_ip.data;
 }
 static TINYPY_INLINE bool reg_code_has_ips(const RegCode* body) { return body->source_ip.length > 0; }
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+static TINYPY_INLINE int32_t reg_code_nips(const RegCode* body) { return body->source_ip.length; }
+#endif
 static TINYPY_INLINE RegRuntimeSite* reg_code_sites(RegCode* body) {
     return (RegRuntimeSite*)body->runtime_sites.data;
 }
@@ -2964,9 +2989,6 @@ static TINYPY_INLINE RegRuntimeSite* reg_code_sites(RegCode* body) {
 #if TINYPY_REGVM_DISPATCH_TAILCALL
 /* State a handler reads rarely; the hot values are arguments. */
 struct RegExec {
-#if TINYPY_REGVM_TC_DIRECT == 0
-    const RegHandler* dispatch; /* reg_tc_table, or reg_tc_slow_table in slow mode */
-#endif
     RegCode* regcode;
     py_TValue* limit;
     const int32_t* ips;
@@ -2975,7 +2997,8 @@ struct RegExec {
     const py_TValue* consts; /* frame->co->consts.data */
     const py_Name* names;    /* frame->co->names.data */
     int32_t length;
-    int32_t branch_here; /* the instruction that took a backedge (reg_h_backedge) */
+    const RegEntry* next_ip; /* target of the backedge being taken (reg_h_backedge) */
+    int32_t branch_here;     /* the instruction that took it */
     bool slow;
     bool jit;
     bool profile;
@@ -2997,14 +3020,33 @@ struct RegExec {
 #define REG_CURRENT_FN (frame->is_locals_special ? NULL : (Function*)py_touserdata(frame->p0))
 #define REG_CONSTS (ex->consts)
 #define REG_NAMES (ex->names)
-#define REG_SET_BRANCH_HERE() (ex->branch_here = here)
-#define REG_LOAD_BRANCH_HERE() (here = ex->branch_here)
+#define REG_SET_BRANCH_HERE() (ex->branch_here = here, ex->next_ip = nip)
+#define REG_LOAD_BRANCH_HERE() (here = ex->branch_here, nip = ex->next_ip)
+/* Instruction stream access: `ip` is the current entry, `nip` the next one to run. */
+#define REG_PEEK_WORD() (nip->inst)
+#define REG_FETCH_WORD() ((nip++)->inst)
+#define REG_SKIP(n) (nip += (n))
+#define REG_SET_NEXT_FROM_HERE(n) (nip = ip + (n))
+#define REG_WORD_HERE() (ip->inst)
+#define REG_NEXT_INDEX() ((int32_t)(nip - ipbase))
+#define REG_JUMP_ABS(index) (nip = ipbase + (index))
+#define REG_SOURCE_IP() (ip->source)
+#define REG_SYNC_IP() (frame->ip = ip->source)
 #else
 #define REG_CURRENT_FN (special_frame ? NULL : (Function*)py_touserdata(frame->p0))
 #define REG_CONSTS ((const py_TValue*)frame->co->consts.data)
 #define REG_NAMES ((const py_Name*)frame->co->names.data)
 #define REG_SET_BRANCH_HERE() ((void)0)
 #define REG_LOAD_BRANCH_HERE() ((void)0)
+#define REG_PEEK_WORD() (code[pc])
+#define REG_FETCH_WORD() (code[pc++])
+#define REG_SKIP(n) (pc += (n))
+#define REG_SET_NEXT_FROM_HERE(n) (pc = here + (n))
+#define REG_WORD_HERE() (code[here])
+#define REG_NEXT_INDEX() (pc)
+#define REG_JUMP_ABS(index) (pc = (index))
+#define REG_SOURCE_IP() (source_ip[here])
+#define REG_SYNC_IP() (frame->ip = source_ip[here])
 #endif
 #define REG_DECL (REG_CURRENT_FN == NULL ? NULL : REG_CURRENT_FN->decl)
 #define REG_VARNAMES ((const py_Name*)frame->co->varnames.data)
@@ -3026,7 +3068,6 @@ struct RegExec {
 #define REG_REFRESH_PROFILE() ((void)0)
 #endif
 
-#define REG_SYNC_IP() do { frame->ip = source_ip[here]; } while(0)
 /* Attribute operands: three-address forms only exist without the JIT,
  * where these fold to the in-place decoding. */
 #define REG_ATTR_OBJECT(inst, in_place) RBC_ATTR_OBJECT(inst, in_place)
@@ -3037,11 +3078,11 @@ struct RegExec {
  * work lives in the `backedge` handler (regvm_handlers.inc), reached by a
  * dispatch so the branching handlers stay call-free.
  */
-#define REG_BRANCH_TO(target_expr)                                                                 \
+#define REG_BRANCH_REL(offset_expr)                                                                \
     do {                                                                                           \
-        int32_t _target_pc = (target_expr);                                                        \
-        pc = _target_pc;                                                                           \
-        if(TINYPY_REGVM_UNLIKELY(_target_pc < here) && (REG_JIT_ACTIVE || REG_GC_DUE())) {            \
+        const int32_t _offset = (offset_expr);                                                     \
+        REG_SET_NEXT_FROM_HERE(_offset);                                                           \
+        if(TINYPY_REGVM_UNLIKELY(_offset < 0) && (REG_JIT_ACTIVE || REG_GC_DUE())) {                  \
             REG_SET_BRANCH_HERE();                                                                 \
             REG_GOTO(backedge);                                                                    \
         }                                                                                          \
@@ -3053,10 +3094,10 @@ struct RegExec {
  */
 #define REG_FOR_STORE_ITEM()                                                                       \
     do {                                                                                           \
-        const RegBytecode _next = code[pc];                                                        \
+        const RegBytecode _next = REG_PEEK_WORD();                                                 \
         if(RBC_OP(_next) == RBC_MOVE && RBC_B(_next) == A + 1u) {                                  \
             R[RBC_A(_next)] = R[A + 1];                                                            \
-            pc++;                                                                                  \
+            REG_SKIP(1);                                                                           \
         }                                                                                          \
     } while(0)
 /* FOR_ITER followed by an unpack of its item became FOR_UNPACK at preparation
@@ -3078,19 +3119,26 @@ struct RegExec {
             here -= _offset; /* the unpack raised */                                               \
             REG_FAIL();                                                                            \
         }                                                                                          \
-        pc = here + _offset + 1;                                                                   \
+        REG_SET_NEXT_FROM_HERE(_offset + 1);                                                       \
         if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) REG_ENTER_SLOW_MODE();                        \
     } while(0)
-/* Truth of bool/int/float/None inline; anything else goes to the named slow handler. */
+/*
+ * Truth of bool/int/float/None inline; anything else goes to the named slow
+ * handler. A bool (the result of a comparison) is by far the most common
+ * operand of a conditional jump: one test, then the others.
+ */
 #define REG_FAST_TRUTH(out, v, slow_handler)                                                       \
     do {                                                                                           \
         const py_TValue* _v = (v);                                                                 \
-        switch(_v->type) {                                                                         \
-            case tp_bool: (out) = _v->_bool; break;                                                \
-            case tp_int: (out) = _v->_i64 != 0; break;                                             \
-            case tp_float: (out) = _v->_f64 != 0.0; break;                                         \
-            case tp_NoneType: (out) = 0; break;                                                    \
-            default: REG_GOTO(slow_handler);                                                       \
+        if(TINYPY_REGVM_LIKELY(_v->type == tp_bool)) {                                                \
+            (out) = _v->_bool;                                                                     \
+        } else {                                                                                   \
+            switch(_v->type) {                                                                     \
+                case tp_int: (out) = _v->_i64 != 0; break;                                         \
+                case tp_float: (out) = _v->_f64 != 0.0; break;                                     \
+                case tp_NoneType: (out) = 0; break;                                                \
+                default: REG_GOTO(slow_handler);                                                   \
+            }                                                                                      \
         }                                                                                          \
     } while(0)
 /*
@@ -3104,9 +3152,9 @@ struct RegExec {
         const bool _take = ((truth) != 0) == _branch_on_true;                                      \
         if(REG_PROFILING) RegProfile__record_branch(rc, here, _take);                              \
         if(_take) {                                                                                \
-            REG_BRANCH_TO((here + 1) + RBC_SBX(ext));                                              \
+            REG_BRANCH_REL(1 + RBC_SBX(ext));                                                      \
         } else {                                                                                   \
-            pc += RBC_A(ext);                                                                      \
+            REG_SKIP(RBC_A(ext));                                                                  \
         }                                                                                          \
         REG_DISPATCH_NEXT();                                                                       \
     }
@@ -3121,51 +3169,38 @@ struct RegExec {
     do {                                                                                           \
         if(TINYPY_REGVM_LIKELY(frame->exc_stack.length == 0))                                          \
             return RegVM__slow_error(self, frame, source_ip[here]);                                \
-        pc = here + 1;                                                                             \
+        ip = ipbase + here; /* `here` may have been moved (REG_FOR_UNPACK_ITEM) */                 \
         TINYPY_REGVM_MUSTTAIL return reg_tc_fail(REG_HANDLER_ARGS);                                 \
     } while(0)
 #define REG_UNWIND() TINYPY_REGVM_MUSTTAIL return reg_tc_unwind(REG_HANDLER_ARGS)
+#define REG_DISPATCH_NEXT()                                                                        \
+    do {                                                                                           \
+        ip = nip;                                                                                  \
+        inst = ip->inst;                                                                           \
+        TINYPY_REGVM_MUSTTAIL return ip->fn(REG_HANDLER_ARGS);                                     \
+    } while(0)
 /*
- * Slow mode (tracing, watchdog) swaps the dispatch table for one whose every
- * entry is reg_tc_slow: the fast path tests no flag.
+ * Slow mode (tracing, watchdog) moves the activation into the body's slow
+ * entry array, whose every handler is reg_tc_slow: the fast path tests no flag.
  */
-#if TINYPY_REGVM_TC_DIRECT == 2
-#define REG_UNUSED_EXTRA() ((void)handlers)
-#define REG_SLOW_DISPATCH() (handlers = reg_tc_slow_handlers_for(rc))
-#define REG_DISPATCH_NEXT()                                                                        \
-    do {                                                                                           \
-        inst = code[pc];                                                                           \
-        TINYPY_REGVM_MUSTTAIL return ((RegHandler)handlers[pc])(ex, self, frame, R, code, handlers,   \
-                                                               pc + 1, inst);                      \
-    } while(0)
-#elif TINYPY_REGVM_TC_DIRECT == 1
-#define REG_UNUSED_EXTRA() ((void)dispatch)
-#define REG_SLOW_DISPATCH() (dispatch = (const void* const*)reg_tc_slow_table)
-#define REG_DISPATCH_NEXT()                                                                        \
-    do {                                                                                           \
-        inst = code[pc];                                                                           \
-        TINYPY_REGVM_MUSTTAIL return ((RegHandler)dispatch[RBC_OP(inst)])(ex, self, frame, R, code,   \
-                                                                         dispatch, pc + 1, inst);  \
-    } while(0)
-#else
-#define REG_UNUSED_EXTRA() ((void)0)
-#define REG_SLOW_DISPATCH() (ex->dispatch = reg_tc_slow_table)
-#define REG_DISPATCH_NEXT()                                                                        \
-    do {                                                                                           \
-        inst = code[pc];                                                                           \
-        TINYPY_REGVM_MUSTTAIL return ex->dispatch[RBC_OP(inst)](ex, self, frame, R, code, pc + 1, inst); \
-    } while(0)
-#endif
 #define REG_ENTER_SLOW_MODE()                                                                      \
     do {                                                                                           \
         slow_checks = true; REG_JIT_OFF();                                                         \
-        REG_SLOW_DISPATCH();                                                                       \
+        const RegEntry* _slow = reg_tc_slow_entries_for(rc);                                       \
+        nip = _slow + (nip - ipbase);                                                              \
+        ip = _slow + (ip - ipbase);                                                                \
+        ipbase = _slow;                                                                            \
     } while(0)
+/* reg_run's prologue: no instruction pointer yet, the arrays are chosen after it. */
+#define REG_ENTER_SLOW_MODE_PROLOGUE() do { slow_checks = true; REG_JIT_OFF(); } while(0)
+#define REG_TC_PROLOGUE()                                                                          \
+    int32_t here = (int32_t)(ip - ipbase);                                                         \
+    const RegEntry* nip = ip + 1;                                                                  \
+    (void)here; (void)nip; (void)ex; (void)self; (void)frame; (void)R; (void)inst
 #define REG_HANDLER_BEGIN(name)                                                                    \
-    REG_TC_FUNC(reg_h_##name) {                                                                    \
-        int32_t here = pc - 1;                                                                     \
-        (void)here; (void)ex; (void)self; (void)frame; (void)R; (void)code; (void)pc; (void)inst;        \
-        REG_UNUSED_EXTRA();
+    static TINYPY_REGVM_PRESERVE_NONE TINYPY_REGVM_HANDLER_ALIGNED FrameResult reg_h_##name(           \
+        REG_HANDLER_PARAMS) {                                                                      \
+        REG_TC_PROLOGUE();
 #define REG_HANDLES(opcode)
 #define REG_HANDLER_BODY
 #define REG_LABEL(label)
@@ -3173,48 +3208,76 @@ struct RegExec {
 #define REG_GOTO(label) TINYPY_REGVM_MUSTTAIL return reg_h_##label(REG_HANDLER_ARGS)
 /* Shared entry points (REG_LABEL) are the handlers that contain them. */
 #define reg_h_generic_binary reg_h_ADD
-#define reg_h_i8 reg_h_ADD_I8
 #define reg_h_for_specialized reg_h_FOR_GENERATOR
 /* A handler without opcodes, reached only through REG_GOTO(): the slow part of a hot one. */
+#if TINYPY_REGVM_COLD_HANDLERS
+#define REG_COLD_ATTR TINYPY_REGVM_COLD
+#else
+#define REG_COLD_ATTR TINYPY_REGVM_NOINLINE
+#endif
 #define REG_COLD_BEGIN(name)                                                                       \
-    static TINYPY_REGVM_PRESERVE_NONE TINYPY_REGVM_NOINLINE FrameResult reg_h_##name(REG_HANDLER_PARAMS) { \
-        int32_t here = pc - 1;                                                                     \
-        (void)here; (void)ex; (void)self; (void)frame; (void)R; (void)code; (void)pc; (void)inst;        \
-        REG_UNUSED_EXTRA();
+    static TINYPY_REGVM_PRESERVE_NONE REG_COLD_ATTR FrameResult reg_h_##name(REG_HANDLER_PARAMS) {     \
+        REG_TC_PROLOGUE();
 #define REG_SET_OP(newop) (inst = (inst & ~UINT32_C(0xFF)) | (uint32_t)(newop))
+/* Run the current instruction as `newop` (a constant): its handler, directly. */
+#define REG_REDISPATCH_AS(newop)                                                                   \
+    do {                                                                                           \
+        REG_SET_OP(newop);                                                                         \
+        TINYPY_REGVM_MUSTTAIL return reg_tc_table[(newop)](REG_HANDLER_ARGS);                      \
+    } while(0)
 #define REG_DECLARE_ONE(name) REG_TC_FUNC(reg_h_##name);
-#define REG_HANDLERS_DECLARE() REG_HANDLER_NAMES(REG_DECLARE_ONE) REG_COLD_NAMES(REG_DECLARE_ONE)
+#if TINYPY_REGVM_REPLICAS >= 2
+#define REG_DECLARE_R1() REG_REPLICA_NAMES(REG_DECLARE_ONE, 1)
+#else
+#define REG_DECLARE_R1()
+#endif
+#if TINYPY_REGVM_REPLICAS >= 3
+#define REG_DECLARE_R2() REG_REPLICA_NAMES(REG_DECLARE_ONE, 2)
+#else
+#define REG_DECLARE_R2()
+#endif
+#if TINYPY_REGVM_REPLICAS >= 4
+#define REG_DECLARE_R3() REG_REPLICA_NAMES(REG_DECLARE_ONE, 3)
+#else
+#define REG_DECLARE_R3()
+#endif
+#if TINYPY_REGVM_REPLICAS > 4
+#error "TINYPY_REGVM_REPLICAS supports at most 4 copies"
+#endif
+#define REG_HANDLERS_DECLARE()                                                                     \
+    REG_HANDLER_NAMES(REG_DECLARE_ONE) REG_COLD_NAMES(REG_DECLARE_ONE)                             \
+    REG_DECLARE_R1() REG_DECLARE_R2() REG_DECLARE_R3()
 REG_TC_FUNC(reg_tc_slow);
 REG_TC_FUNC(reg_tc_fail);
 REG_TC_FUNC(reg_tc_unwind);
 REG_TC_FUNC(reg_tc_unreachable);
-#if TINYPY_REGVM_TC_DIRECT != 2
-static const RegHandler reg_tc_slow_table[RBC__COUNT];
-#endif
-#if TINYPY_REGVM_TC_DIRECT == 2
 /*
- * Direct threading: one handler address per instruction, built on the first
- * entry and kept in step by reg_rewrite_opcode(); the slow-mode array (every
- * entry reg_tc_slow) is built when tracing first starts in this body.
+ * The threaded code of a body: built on its first execution and kept in step
+ * by reg_rewrite_opcode(); the slow-mode array (every handler reg_tc_slow) is
+ * built when tracing first starts in it. RegCode__reset_runtime() drops both.
  */
-static void** reg_tc_handlers_build(RegCode* body, bool slow) {
+static RegEntry* reg_tc_entries_build(RegCode* body, bool slow) {
     const int32_t n = body->code.length;
-    void** table = py_malloc((size_t)(n > 0 ? n : 1) * sizeof(void*));
-    if(table == NULL) c11__abort("out of memory building the dispatch table");
+    RegEntry* entries = py_malloc((size_t)(n > 0 ? n : 1) * sizeof(RegEntry));
+    if(entries == NULL) c11__abort("out of memory building the dispatch entries");
     const RegBytecode* words = (const RegBytecode*)body->code.data;
-    for(int32_t i = 0; i < n; i++)
-        table[i] = (void*)(slow ? reg_tc_slow : reg_tc_table[RBC_OP(words[i])]);
-    return table;
+    const int32_t* ips = reg_code_ips(body);
+    const int32_t nips = reg_code_nips(body);
+    for(int32_t i = 0; i < n; i++) {
+        entries[i].fn = slow ? reg_tc_slow : reg_tc_copy(RBC_OP(words[i]), i);
+        entries[i].inst = words[i];
+        entries[i].source = i < nips ? ips[i] : -1;
+    }
+    return entries;
 }
-static TINYPY_INLINE void* const* reg_tc_handlers_for(RegCode* body) {
-    if(TINYPY_REGVM_UNLIKELY(body->handlers == NULL)) body->handlers = reg_tc_handlers_build(body, false);
-    return body->handlers;
+static TINYPY_INLINE const RegEntry* reg_tc_entries_for(RegCode* body) {
+    if(TINYPY_REGVM_UNLIKELY(body->handlers == NULL)) body->handlers = reg_tc_entries_build(body, false);
+    return (const RegEntry*)body->handlers;
 }
-static TINYPY_REGVM_COLD void* const* reg_tc_slow_handlers_for(RegCode* body) {
-    if(body->slow_handlers == NULL) body->slow_handlers = reg_tc_handlers_build(body, true);
-    return body->slow_handlers;
+static TINYPY_REGVM_COLD const RegEntry* reg_tc_slow_entries_for(RegCode* body) {
+    if(body->slow_handlers == NULL) body->slow_handlers = reg_tc_entries_build(body, true);
+    return (const RegEntry*)body->slow_handlers;
 }
-#endif
 #else /* switch / threaded */
 #define REG_FAIL()                                                                                 \
     do {                                                                                           \
@@ -3223,6 +3286,7 @@ static TINYPY_REGVM_COLD void* const* reg_tc_slow_handlers_for(RegCode* body) {
         goto reg_fail;                                                                             \
     } while(0)
 #define REG_UNWIND() goto reg_unwind
+#define REG_ENTER_SLOW_MODE_PROLOGUE() REG_ENTER_SLOW_MODE()
 #define REG_HANDLES(opcode) case opcode:
 #define REG_HANDLER_BODY {
 #define REG_LABEL(label) reg_##label:;
@@ -3230,6 +3294,12 @@ static TINYPY_REGVM_COLD void* const* reg_tc_slow_handlers_for(RegCode* body) {
 #define REG_COLD_BEGIN(name) REG_LABEL(name)
 #define REG_GOTO(label) goto reg_##label
 #define REG_SET_OP(newop) (op = (RegOpcode)(newop))
+#define REG_REDISPATCH_AS(newop)                                                                   \
+    do {                                                                                           \
+        inst = (inst & ~UINT32_C(0xFF)) | (uint32_t)(newop);                                       \
+        op = (RegOpcode)(newop);                                                                   \
+        goto reg_redispatch;                                                                       \
+    } while(0)
 #define REG_HANDLERS_DECLARE()
 #if TINYPY_REGVM_LAZY_DECODE
 #define REG_DECODE_OPERANDS() ((void)0)
@@ -3274,23 +3344,23 @@ static TINYPY_REGVM_COLD void* const* reg_tc_slow_handlers_for(RegCode* body) {
 #include "regvm_handlers.inc"
 
 REG_TC_FUNC(reg_tc_unreachable) {
-    (void)ex; (void)self; (void)frame; (void)R; (void)code; (void)pc; (void)inst;
-    REG_UNUSED_EXTRA();
+    REG_TC_PROLOGUE();
     c11__unreachable();
 }
 REG_TC_FUNC(reg_tc_fail) {
-    const int32_t here = pc - 1;
-    reg_push_traceback(self, frame, source_ip[here]);
+    REG_TC_PROLOGUE();
+    reg_push_traceback(self, frame, ip->source);
     REG_UNWIND();
 }
 /* The exception is recorded in the traceback (or re-raised): find a handler. */
 REG_TC_FUNC(reg_tc_unwind) {
+    REG_TC_PROLOGUE();
     self->curr_function = NULL;
     if(frame->exc_stack.length > 0) {
         int32_t handler = Frame__find_handler(frame, &self->unhandled_exc);
         if(handler >= 0) {
             self->stack.sp = frame_limit;
-            pc = handler;
+            REG_JUMP_ABS(handler);
             REG_DISPATCH_NEXT();
         }
     }
@@ -3298,7 +3368,7 @@ REG_TC_FUNC(reg_tc_unwind) {
 }
 /* Slow mode: trace/watchdog step, then the instruction through the fast table. */
 REG_TC_FUNC(reg_tc_slow) {
-    int32_t here = pc - 1;
+    REG_TC_PROLOGUE();
     if(TINYPY_REGVM_UNLIKELY((uint32_t)here >= (uint32_t)code_length))
         c11__abort("register bytecode fell off the end without RETURN");
     switch(reg_slow_prelude(self, frame, rc, R, here)) {
@@ -3314,10 +3384,20 @@ REG_TC_FUNC(reg_tc_slow) {
 static const RegHandler reg_tc_table[RBC__COUNT] = {[0 ... RBC__COUNT - 1] = reg_tc_unreachable,
                                                     REG_HANDLER_LIST(X)};
 #undef X
-#pragma GCC diagnostic pop
-#if TINYPY_REGVM_TC_DIRECT != 2
-static const RegHandler reg_tc_slow_table[RBC__COUNT] = {[0 ... RBC__COUNT - 1] = reg_tc_slow};
+#if TINYPY_REGVM_REPLICAS >= 2
+#define X(opcode, base, replica) [opcode] = reg_h_##replica,
+static const RegHandler reg_tc_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT] = {
+    {REG_HANDLER_REPLICAS(X, 1)},
+#if TINYPY_REGVM_REPLICAS >= 3
+    {REG_HANDLER_REPLICAS(X, 2)},
 #endif
+#if TINYPY_REGVM_REPLICAS >= 4
+    {REG_HANDLER_REPLICAS(X, 3)},
+#endif
+};
+#undef X
+#endif
+#pragma GCC diagnostic pop
 #endif
 
 /*
@@ -3402,14 +3482,6 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
     int32_t pc = start_pc < 0 ? 0 : start_pc;
     int32_t here = pc;
 #if TINYPY_REGVM_DISPATCH_TAILCALL
-#if TINYPY_REGVM_TC_DIRECT == 2
-    void* const* handlers = slow_checks ? reg_tc_slow_handlers_for(rc) : reg_tc_handlers_for(rc);
-#elif TINYPY_REGVM_TC_DIRECT == 1
-    const void* const* dispatch =
-        slow_checks ? (const void* const*)reg_tc_slow_table : (const void* const*)reg_tc_table;
-#else
-    ex->dispatch = slow_checks ? reg_tc_slow_table : reg_tc_table;
-#endif
     (void)here;
 #else
     int32_t pc_limit = slow_checks ? 0 : code_length;
@@ -3457,9 +3529,9 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
         reg_push_traceback(self, frame, pc > 0 ? source_ip[pc - 1] : -1);
 #if TINYPY_REGVM_DISPATCH_TAILCALL
         {
-            RegBytecode inst = code[pc];
-            pc += 1;
-            return reg_tc_unwind(REG_HANDLER_ARGS);
+            const RegEntry* ipbase = slow_checks ? reg_tc_slow_entries_for(rc) : reg_tc_entries_for(rc);
+            const RegEntry* ip = ipbase + pc;
+            return reg_tc_unwind(ex, self, frame, R, ip, ip->inst, ipbase);
         }
 #else
         goto reg_unwind;
@@ -3475,7 +3547,7 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
             if(RegJit__enter_function(self, frame, rc, &exit)) {
                 FrameResult jit_result;
                 if(reg_apply_jit_exit(self, frame, rc, &exit, &pc, &jit_result)) return jit_result;
-                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) REG_ENTER_SLOW_MODE();
+                if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) REG_ENTER_SLOW_MODE_PROLOGUE();
             }
         }
         if(REG_JIT_ACTIVE) REG_REFRESH_PROFILE();
@@ -3485,16 +3557,9 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
 #if TINYPY_REGVM_DISPATCH_TAILCALL
     {
         /* A normal call: this frame (and `ex`) outlives the handler chain. */
-        const RegBytecode inst = code[pc];
-#if TINYPY_REGVM_TC_DIRECT == 2
-        RegHandler first = (RegHandler)handlers[pc];
-#elif TINYPY_REGVM_TC_DIRECT == 1
-        RegHandler first = (RegHandler)dispatch[RBC_OP(inst)];
-#else
-        RegHandler first = ex->dispatch[RBC_OP(inst)];
-#endif
-        pc += 1;
-        return first(REG_HANDLER_ARGS);
+        const RegEntry* ipbase = slow_checks ? reg_tc_slow_entries_for(rc) : reg_tc_entries_for(rc);
+        const RegEntry* ip = ipbase + pc;
+        return ip->fn(ex, self, frame, R, ip, ip->inst, ipbase);
     }
 #else
 #if TINYPY_REGVM_DISPATCH_THREADED
@@ -3513,6 +3578,7 @@ reg_loop:
 #if TINYPY_REGVM_DISPATCH_THREADED
     reg_dispatch_switch:
 #endif
+    reg_redispatch:
         switch(op) {
 #include "regvm_handlers.inc"
             default: c11__unreachable();
@@ -3570,16 +3636,27 @@ reg_unwind:
 #undef B
 #undef C
 #undef REG_TC_FUNC
-#undef REG_SLOW_DISPATCH
-#undef REG_UNUSED_EXTRA
+#undef REG_TC_PROLOGUE
+#undef REG_COLD_ATTR
 #undef reg_h_generic_binary
-#undef reg_h_i8
 #undef reg_h_for_specialized
 #undef REG_DECLARE_ONE
+#undef REG_DECLARE_R1
+#undef REG_DECLARE_R2
+#undef REG_DECLARE_R3
 #endif
 #undef REG_CURRENT_FN
 #undef REG_SET_BRANCH_HERE
 #undef REG_LOAD_BRANCH_HERE
+#undef REG_PEEK_WORD
+#undef REG_FETCH_WORD
+#undef REG_SKIP
+#undef REG_SET_NEXT_FROM_HERE
+#undef REG_WORD_HERE
+#undef REG_NEXT_INDEX
+#undef REG_JUMP_ABS
+#undef REG_SOURCE_IP
+#undef REG_ENTER_SLOW_MODE_PROLOGUE
 #undef REG_DECL
 #undef REG_CONSTS
 #undef REG_NAMES
@@ -3594,6 +3671,7 @@ reg_unwind:
 #undef REG_HANDLER_END
 #undef REG_GOTO
 #undef REG_SET_OP
+#undef REG_REDISPATCH_AS
 #undef REG_HANDLERS_DECLARE
 #undef REG_DISPATCH_NEXT
 #undef REG_ENTER_SLOW_MODE
@@ -3602,7 +3680,7 @@ reg_unwind:
 #undef REG_CMP_BRANCH_TAKE
 #undef REG_FOR_STORE_ITEM
 #undef REG_FOR_UNPACK_ITEM
-#undef REG_BRANCH_TO
+#undef REG_BRANCH_REL
 #undef REG_FAIL
 #undef REG_SYNC_IP
 #undef REG_JIT_ACTIVE

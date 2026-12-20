@@ -18,7 +18,8 @@ assert "TINYPY_REGVM_ASSUME((unsigned)op < RBC__COUNT);" in regvm
 # The handlers are written once (regvm_handlers.inc) for the switch, threaded
 # and tail-call dispatch modes; the opcode tables come from the X-macro lists.
 handlers = (root / "src/interpreter/regvm_handlers.inc").read_text()
-assert "REG_HANDLER_BEGIN(MOVE)" in handlers and "REG_HANDLES(RBC_MOVE)" in handlers
+assert "REG_MOVE_HANDLER(MOVE)" in handlers and "REG_HANDLES(RBC_MOVE)" in handlers
+assert "REG_REPLICA_SET(1)" in handlers and "REG_BINARY_SPEC_HANDLER(ADD_INT, RBC_ADD_INT)" in handlers
 assert "#define REG_HANDLER_LIST(X)" in (root / "src/interpreter/regvm_handlers_table.inc").read_text()
 assert '#include "regvm_handlers.inc"' in regvm
 assert "TINYPY_REGVM_MUSTTAIL return" in regvm and "TINYPY_REGVM_PRESERVE_NONE" in regvm

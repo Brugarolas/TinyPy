@@ -43,10 +43,13 @@
  *    handler is a function with the preserve_none calling convention and
  *    REG_DISPATCH_NEXT() is a guaranteed tail call (musttail) into the next
  *    one. The hot state travels in registers, every handler gets its own
- *    register allocation and (with TINYPY_REGVM_TC_DIRECT == 2) the next
- *    handler's address is read straight from a per-instruction table: direct
- *    threading. Measured on Clang 23 / Apple M3 Max, no JIT, release: the
- *    benchmark suite's geometric mean fell to 0.73 of the switch loop.
+ *    register allocation and the code is threaded: a per-instruction array
+ *    of {handler, word, source ip} entries (RegCode::handlers, 16 bytes per
+ *    instruction) addressed by pointer, so the next handler is one load away
+ *    (direct threading, no opcode decode or table lookup). Measured on Clang
+ *    23 / Apple M3 Max, no JIT, release: the benchmark suite's geometric mean
+ *    fell to about 0.70 of the switch loop (an opcode table reached through
+ *    the RegExec gave 0.81, the table in a register 0.77).
  *  - Switch (the fallback for GCC and MSVC): one `switch(op)` in reg_run's
  *    loop; REG_DISPATCH_NEXT() is a `break` back to it.
  *  - Threaded (-DTINYPY_REGVM_DISPATCH_THREADED=1, GCC/Clang only): the same
@@ -90,14 +93,29 @@
         #error "TINYPY_REGVM_DISPATCH_TAILCALL requires the musttail and preserve_none attributes"
     #endif
     /*
-     * How a tail-call handler finds the next one: 0 = opcode table reached
-     * through the RegExec, 1 = opcode table carried in an argument register,
-     * 2 = direct threading (a handler address per instruction, RegCode::handlers,
-     * 8 bytes per instruction). Suite geomeans, no JIT: 1 is 0.958 of 0, 2 is
-     * 0.947 of 0.
+     * Copies of each hot handler (1 = none). Instruction i of a body runs copy
+     * i % TINYPY_REGVM_REPLICAS, so the indirect branch that ends a copy sees
+     * fewer distinct targets (regvm_handlers.inc REG_REPLICA_SET).
      */
-    #ifndef TINYPY_REGVM_TC_DIRECT
-        #define TINYPY_REGVM_TC_DIRECT 2
+    #ifndef TINYPY_REGVM_REPLICAS
+        #define TINYPY_REGVM_REPLICAS 2
+    #endif
+    /*
+     * Handler alignment. Benchmarks moved up to 10% from code placement alone
+     * (indirect-branch prediction and fetch); 64-byte aligned handlers made
+     * those moves go away. 0 leaves placement to the compiler.
+     */
+    #ifndef TINYPY_REGVM_HANDLER_ALIGN
+        #define TINYPY_REGVM_HANDLER_ALIGN 64
+    #endif
+    #if TINYPY_REGVM_HANDLER_ALIGN > 0
+        #define TINYPY_REGVM_HANDLER_ALIGNED __attribute__((aligned(TINYPY_REGVM_HANDLER_ALIGN)))
+    #else
+        #define TINYPY_REGVM_HANDLER_ALIGNED
+    #endif
+    /* Slow handlers: TINYPY_REGVM_COLD_HANDLERS=1 also marks them cold (size-optimized, moved away). */
+    #ifndef TINYPY_REGVM_COLD_HANDLERS
+        #define TINYPY_REGVM_COLD_HANDLERS 0
     #endif
     #define TINYPY_REGVM_PRESERVE_NONE __attribute__((preserve_none))
     #define TINYPY_REGVM_MUSTTAIL __attribute__((musttail))

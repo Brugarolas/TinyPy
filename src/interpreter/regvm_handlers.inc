@@ -21,11 +21,13 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(MOVE)
-REG_HANDLES(RBC_MOVE)
-REG_HANDLER_BODY
-    R[A] = R[B]; REG_DISPATCH_NEXT();
+#define REG_MOVE_HANDLER(NAME)                                                              \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_MOVE)                                                                       \
+REG_HANDLER_BODY                                                                            \
+    R[A] = R[B]; REG_DISPATCH_NEXT();                                                       \
 REG_HANDLER_END
+REG_MOVE_HANDLER(MOVE)
 
 REG_HANDLER_BEGIN(CHECK_BOUND)
 REG_HANDLES(RBC_CHECK_BOUND)
@@ -38,17 +40,21 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(LOAD_CONST)
-REG_HANDLES(RBC_LOAD_CONST)
-REG_HANDLER_BODY
-    R[A] = REG_CONSTS[RBC_BX(inst)]; REG_DISPATCH_NEXT();
+#define REG_LOAD_CONST_HANDLER(NAME)                                                        \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_LOAD_CONST)                                                                 \
+REG_HANDLER_BODY                                                                            \
+    R[A] = REG_CONSTS[RBC_BX(inst)]; REG_DISPATCH_NEXT();                                   \
 REG_HANDLER_END
+REG_LOAD_CONST_HANDLER(LOAD_CONST)
 
-REG_HANDLER_BEGIN(LOAD_NONE)
-REG_HANDLES(RBC_LOAD_NONE)
-REG_HANDLER_BODY
-    py_newnone(&R[A]); REG_DISPATCH_NEXT();
+#define REG_LOAD_NONE_HANDLER(NAME)                                                         \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_LOAD_NONE)                                                                  \
+REG_HANDLER_BODY                                                                            \
+    py_newnone(&R[A]); REG_DISPATCH_NEXT();                                                 \
 REG_HANDLER_END
+REG_LOAD_NONE_HANDLER(LOAD_NONE)
 
 REG_HANDLER_BEGIN(LOAD_NIL)
 REG_HANDLES(RBC_LOAD_NIL)
@@ -88,11 +94,13 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(LOAD_I16)
-REG_HANDLES(RBC_LOAD_I16)
-REG_HANDLER_BODY
-    py_newint(&R[A], RBC_SBX(inst)); REG_DISPATCH_NEXT();
+#define REG_LOAD_I16_HANDLER(NAME)                                                          \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_LOAD_I16)                                                                   \
+REG_HANDLER_BODY                                                                            \
+    py_newint(&R[A], RBC_SBX(inst)); REG_DISPATCH_NEXT();                                   \
 REG_HANDLER_END
+REG_LOAD_I16_HANDLER(LOAD_I16)
 
 REG_HANDLER_BEGIN(LOAD_NAME_INT)
 REG_HANDLES(RBC_LOAD_NAME_INT)
@@ -263,17 +271,19 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(LOAD_SUBSCR)
-REG_HANDLES(RBC_LOAD_SUBSCR)
-REG_HANDLES(RBC_LOAD_SUBSCR_OP)
-REG_HANDLES(RBC_LOAD_SUBSCR_BRANCH)
-REG_HANDLER_BODY
-    /* Container and key types: native regions index lists and tuples inline. */
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
-    if(R[B].type == tp_dict) REG_GOTO(subscr_dict);
-    if(reg_fast_getitem(self, &R[B], &R[C], &R[A])) REG_DISPATCH_NEXT();
-    REG_GOTO(subscr_slow);
+#define REG_LOAD_SUBSCR_HANDLER(NAME)                                                       \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_LOAD_SUBSCR)                                                                \
+REG_HANDLES(RBC_LOAD_SUBSCR_OP)                                                             \
+REG_HANDLES(RBC_LOAD_SUBSCR_BRANCH)                                                         \
+REG_HANDLER_BODY                                                                            \
+    /* Container and key types: native regions index lists and tuples inline. */            \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);         \
+    if(R[B].type == tp_dict) REG_GOTO(subscr_dict);                                         \
+    if(reg_fast_getitem(self, &R[B], &R[C], &R[A])) REG_DISPATCH_NEXT();                    \
+    REG_GOTO(subscr_slow);                                                                  \
 REG_HANDLER_END
+REG_LOAD_SUBSCR_HANDLER(LOAD_SUBSCR)
 /* dict[key]: the primitive-key probe is a call, kept out of the indexing handler. */
 REG_COLD_BEGIN(subscr_dict)
 REG_HANDLER_BODY
@@ -300,7 +310,7 @@ REG_HANDLER_BEGIN(STORE_ATTR)
 REG_HANDLES(RBC_STORE_ATTR)
 REG_HANDLES(RBC_STORE_ATTR_IC)
 REG_HANDLER_BODY
-    if(!reg_exec_store_attr(self, frame, rc, R, here, source_ip[here], op, A,
+    if(!reg_exec_store_attr(self, frame, rc, R, here, REG_SOURCE_IP(), op, A,
                             REG_ATTR_OBJECT(inst, A + 1u), REG_NAMES[REG_ATTR_NAME(inst)]))
         REG_FAIL();
     REG_DISPATCH_NEXT();
@@ -501,114 +511,112 @@ REG_HANDLER_BODY
     py_Type lhs_type = R[B].type;
     py_Type rhs_type = R[C].type;
     if(REG_PROFILING) RegProfile__record_type_pair(rc, here, lhs_type, rhs_type);
-    if(!reg_binary(self, frame, source_ip[here], op, &R[A], &R[B], &R[C])) REG_FAIL();
+    if(!reg_binary(self, frame, REG_SOURCE_IP(), op, &R[A], &R[B], &R[C])) REG_FAIL();
     reg_maybe_quicken_binary(rc, here, op, lhs_type, rhs_type);
     REG_DISPATCH_NEXT();
 }
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(ADD_INT)
-REG_HANDLES(RBC_ADD_INT)
-REG_HANDLES(RBC_SUB_INT)
-REG_HANDLES(RBC_MUL_INT)
-REG_HANDLES(RBC_ADD_NUM)
-REG_HANDLES(RBC_SUB_NUM)
-REG_HANDLES(RBC_MUL_NUM)
-REG_HANDLES(RBC_CMP_LT_INT)
-REG_HANDLES(RBC_CMP_LE_INT)
-REG_HANDLES(RBC_CMP_EQ_INT)
-REG_HANDLES(RBC_CMP_NE_INT)
-REG_HANDLES(RBC_CMP_GT_INT)
-REG_HANDLES(RBC_CMP_GE_INT)
-REG_HANDLES(RBC_CMP_LT_NUM)
-REG_HANDLES(RBC_CMP_LE_NUM)
-REG_HANDLES(RBC_CMP_EQ_NUM)
-REG_HANDLES(RBC_CMP_NE_NUM)
-REG_HANDLES(RBC_CMP_GT_NUM)
-REG_HANDLES(RBC_CMP_GE_NUM)
-REG_HANDLER_BODY
-    {
-    RegOpcode base = reg_specialized_base(op);
-    bool handled = false;
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
-
-    if(reg_is_int_specialization(op) && R[B].type == tp_int && R[C].type == tp_int) {
-        py_i64 lhs = R[B]._i64;
-        py_i64 rhs = R[C]._i64;
-        switch(base) {
-            case RBC_ADD: py_newint(&R[A], lhs + rhs); break;
-            case RBC_SUB: py_newint(&R[A], lhs - rhs); break;
-            case RBC_MUL: py_newint(&R[A], lhs * rhs); break;
-            default: py_newbool(&R[A], reg_compare_i64(base, lhs, rhs)); break;
-        }
-        handled = true;
-    } else if(reg_is_num_specialization(op) && reg_isnum(&R[B]) && reg_isnum(&R[C]) &&
-              (R[B].type == tp_float || R[C].type == tp_float)) {
-        py_f64 lhs = reg_tof64(&R[B]);
-        py_f64 rhs = reg_tof64(&R[C]);
-        switch(base) {
-            case RBC_ADD: py_newfloat(&R[A], lhs + rhs); break;
-            case RBC_SUB: py_newfloat(&R[A], lhs - rhs); break;
-            case RBC_MUL: py_newfloat(&R[A], lhs * rhs); break;
-            default: py_newbool(&R[A], reg_compare_f64(base, lhs, rhs)); break;
-        }
-        handled = true;
-    }
-
-    if(handled) {
-        runtime_sites[here].misses = 0;
-        REG_DISPATCH_NEXT();
-    }
-    REG_GOTO(binary_spec_slow);
-}
+/*
+ * One handler per specialized arithmetic/compare opcode: OPC is a constant in
+ * each expansion, so neither the kind of operation nor the int/num flavour
+ * needs a runtime switch (the shared handler compiled that into a second
+ * indirect branch). A type miss goes to binary_spec_slow.
+ */
+#define REG_BINARY_SPEC_HANDLER(NAME, OPC)                                                         \
+REG_HANDLER_BEGIN(NAME)                                                                            \
+REG_HANDLES(OPC)                                                                                   \
+REG_HANDLER_BODY                                                                                   \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);              \
+    if(reg_is_int_specialization(OPC) && R[B].type == tp_int && R[C].type == tp_int) {           \
+        const py_i64 lhs = R[B]._i64, rhs = R[C]._i64;                                            \
+        switch(reg_specialized_base(OPC)) {                                                        \
+            case RBC_ADD: py_newint(&R[A], lhs + rhs); break;                                     \
+            case RBC_SUB: py_newint(&R[A], lhs - rhs); break;                                     \
+            case RBC_MUL: py_newint(&R[A], lhs * rhs); break;                                     \
+            default: py_newbool(&R[A], reg_compare_i64(OPC, lhs, rhs)); break;                   \
+        }                                                                                          \
+        runtime_sites[here].misses = 0;                                                            \
+        REG_DISPATCH_NEXT();                                                                       \
+    }                                                                                              \
+    if(reg_is_num_specialization(OPC) && reg_isnum(&R[B]) && reg_isnum(&R[C]) &&                  \
+       (R[B].type == tp_float || R[C].type == tp_float)) {                                        \
+        const py_f64 lhs = reg_tof64(&R[B]), rhs = reg_tof64(&R[C]);                              \
+        switch(reg_specialized_base(OPC)) {                                                        \
+            case RBC_ADD: py_newfloat(&R[A], lhs + rhs); break;                                   \
+            case RBC_SUB: py_newfloat(&R[A], lhs - rhs); break;                                   \
+            case RBC_MUL: py_newfloat(&R[A], lhs * rhs); break;                                   \
+            default: py_newbool(&R[A], reg_compare_f64(OPC, lhs, rhs)); break;                   \
+        }                                                                                          \
+        runtime_sites[here].misses = 0;                                                            \
+        REG_DISPATCH_NEXT();                                                                       \
+    }                                                                                              \
+    REG_GOTO(binary_spec_slow);                                                                    \
 REG_HANDLER_END
+REG_BINARY_SPEC_HANDLER(ADD_INT, RBC_ADD_INT)
+REG_BINARY_SPEC_HANDLER(SUB_INT, RBC_SUB_INT)
+REG_BINARY_SPEC_HANDLER(MUL_INT, RBC_MUL_INT)
+REG_BINARY_SPEC_HANDLER(ADD_NUM, RBC_ADD_NUM)
+REG_BINARY_SPEC_HANDLER(SUB_NUM, RBC_SUB_NUM)
+REG_BINARY_SPEC_HANDLER(MUL_NUM, RBC_MUL_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_LT_INT, RBC_CMP_LT_INT)
+REG_BINARY_SPEC_HANDLER(CMP_LE_INT, RBC_CMP_LE_INT)
+REG_BINARY_SPEC_HANDLER(CMP_EQ_INT, RBC_CMP_EQ_INT)
+REG_BINARY_SPEC_HANDLER(CMP_NE_INT, RBC_CMP_NE_INT)
+REG_BINARY_SPEC_HANDLER(CMP_GT_INT, RBC_CMP_GT_INT)
+REG_BINARY_SPEC_HANDLER(CMP_GE_INT, RBC_CMP_GE_INT)
+REG_BINARY_SPEC_HANDLER(CMP_LT_NUM, RBC_CMP_LT_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_LE_NUM, RBC_CMP_LE_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_EQ_NUM, RBC_CMP_EQ_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_NE_NUM, RBC_CMP_NE_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_GT_NUM, RBC_CMP_GT_NUM)
+REG_BINARY_SPEC_HANDLER(CMP_GE_NUM, RBC_CMP_GE_NUM)
 REG_COLD_BEGIN(binary_spec_slow)
 REG_HANDLER_BODY
     const RegOpcode base = reg_specialized_base(op);
     (void)reg_specialization_miss(rc, here, base);
-    if(!reg_binary(self, frame, source_ip[here], base, &R[A], &R[B], &R[C])) REG_FAIL();
+    if(!reg_binary(self, frame, REG_SOURCE_IP(), base, &R[A], &R[B], &R[C])) REG_FAIL();
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(ADD_I8)
-REG_HANDLES(RBC_ADD_I8)
-REG_HANDLES(RBC_SUB_I8)
-REG_HANDLES(RBC_MUL_I8)
-REG_HANDLES(RBC_CMP_LT_I8)
-REG_HANDLES(RBC_CMP_LE_I8)
-REG_HANDLES(RBC_CMP_EQ_I8)
-REG_HANDLES(RBC_CMP_NE_I8)
-REG_HANDLES(RBC_CMP_GT_I8)
-REG_HANDLES(RBC_CMP_GE_I8)
-REG_HANDLER_BODY
-    REG_LABEL(i8)
-    {
-    py_i64 imm = (py_i64)RBC_I8(inst);
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, tp_int);
-    if(R[B].type == tp_int) {
-        py_i64 lhs = R[B]._i64;
-        switch(op) {
-            case RBC_ADD_I8: py_newint(&R[A], lhs + imm); break;
-            case RBC_SUB_I8: py_newint(&R[A], lhs - imm); break;
-            case RBC_MUL_I8: py_newint(&R[A], lhs * imm); break;
-            default: py_newbool(&R[A], reg_compare_i64(op, lhs, imm)); break;
-        }
-        REG_DISPATCH_NEXT();
-    }
-    if(R[B].type == tp_float) {
-        py_f64 lhs = R[B]._f64;
-        py_f64 rhs = (py_f64)imm;
-        switch(op) {
-            case RBC_ADD_I8: py_newfloat(&R[A], lhs + rhs); break;
-            case RBC_SUB_I8: py_newfloat(&R[A], lhs - rhs); break;
-            case RBC_MUL_I8: py_newfloat(&R[A], lhs * rhs); break;
-            default: py_newbool(&R[A], reg_compare_f64(op, lhs, rhs)); break;
-        }
-        REG_DISPATCH_NEXT();
-    }
-    REG_GOTO(i8_slow);
-}
+/* Likewise for the immediate forms: OPC constant, int and float operands inline. */
+#define REG_I8_HANDLER(NAME, OPC)                                                                  \
+REG_HANDLER_BEGIN(NAME)                                                                            \
+REG_HANDLES(OPC)                                                                                   \
+REG_HANDLER_BODY                                                                                   \
+    const py_i64 imm = (py_i64)RBC_I8(inst);                                                       \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, tp_int);                 \
+    if(R[B].type == tp_int) {                                                                      \
+        const py_i64 lhs = R[B]._i64;                                                              \
+        switch(OPC) {                                                                              \
+            case RBC_ADD_I8: py_newint(&R[A], lhs + imm); break;                                  \
+            case RBC_SUB_I8: py_newint(&R[A], lhs - imm); break;                                  \
+            case RBC_MUL_I8: py_newint(&R[A], lhs * imm); break;                                  \
+            default: py_newbool(&R[A], reg_compare_i64(OPC, lhs, imm)); break;                   \
+        }                                                                                          \
+        REG_DISPATCH_NEXT();                                                                       \
+    }                                                                                              \
+    if(R[B].type == tp_float) {                                                                    \
+        const py_f64 lhs = R[B]._f64, rhs = (py_f64)imm;                                           \
+        switch(OPC) {                                                                              \
+            case RBC_ADD_I8: py_newfloat(&R[A], lhs + rhs); break;                                \
+            case RBC_SUB_I8: py_newfloat(&R[A], lhs - rhs); break;                                \
+            case RBC_MUL_I8: py_newfloat(&R[A], lhs * rhs); break;                                \
+            default: py_newbool(&R[A], reg_compare_f64(OPC, lhs, rhs)); break;                   \
+        }                                                                                          \
+        REG_DISPATCH_NEXT();                                                                       \
+    }                                                                                              \
+    REG_GOTO(i8_slow);                                                                             \
 REG_HANDLER_END
+REG_I8_HANDLER(ADD_I8, RBC_ADD_I8)
+REG_I8_HANDLER(SUB_I8, RBC_SUB_I8)
+REG_I8_HANDLER(MUL_I8, RBC_MUL_I8)
+REG_I8_HANDLER(CMP_LT_I8, RBC_CMP_LT_I8)
+REG_I8_HANDLER(CMP_LE_I8, RBC_CMP_LE_I8)
+REG_I8_HANDLER(CMP_EQ_I8, RBC_CMP_EQ_I8)
+REG_I8_HANDLER(CMP_NE_I8, RBC_CMP_NE_I8)
+REG_I8_HANDLER(CMP_GT_I8, RBC_CMP_GT_I8)
+REG_I8_HANDLER(CMP_GE_I8, RBC_CMP_GE_I8)
 REG_COLD_BEGIN(i8_slow)
 REG_HANDLER_BODY
     py_TValue rhs;
@@ -626,7 +634,7 @@ REG_HANDLER_BODY
         case RBC_CMP_GE_I8: base = RBC_CMP_GE; break;
         default: c11__unreachable();
     }
-    if(!reg_binary(self, frame, source_ip[here], base, &R[A], &R[B], &rhs)) REG_FAIL();
+    if(!reg_binary(self, frame, REG_SOURCE_IP(), base, &R[A], &R[B], &rhs)) REG_FAIL();
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
@@ -636,34 +644,39 @@ REG_HANDLES(RBC_ADD_I8_COMMIT)
 REG_HANDLES(RBC_SUB_I8_COMMIT)
 REG_HANDLES(RBC_MUL_I8_COMMIT)
 REG_HANDLER_BODY
-    REG_SET_OP(op == RBC_ADD_I8_COMMIT ? RBC_ADD_I8 : op == RBC_SUB_I8_COMMIT ? RBC_SUB_I8 : RBC_MUL_I8);
-    REG_GOTO(i8);
+    switch(op) {
+        case RBC_ADD_I8_COMMIT: REG_REDISPATCH_AS(RBC_ADD_I8);
+        case RBC_SUB_I8_COMMIT: REG_REDISPATCH_AS(RBC_SUB_I8);
+        default: REG_REDISPATCH_AS(RBC_MUL_I8);
+    }
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(CMP_BRANCH)
-REG_HANDLES(RBC_CMP_BRANCH)
-REG_HANDLER_BODY
-    {
-    RegBytecode ext = code[pc++];
-    c11__rtassert(RBC_OP(ext) == RBC_SUPER_DATA);
-    RegOpcode cmp = reg_compare_code_opcode(C);
-    int truth;
-    /* Operand types let the JIT keep compare-branches inside numeric regions. */
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[A].type, R[B].type);
-    if(R[A].type == tp_int && R[B].type == tp_int) {
-        truth = reg_compare_i64(cmp, R[A]._i64, R[B]._i64);
-    } else if(reg_isnum(&R[A]) && reg_isnum(&R[B])) {
-        truth = reg_compare_f64(cmp, reg_tof64(&R[A]), reg_tof64(&R[B]));
-    } else {
-        pc = here + 1; /* the slow handler re-reads the payload word */
-        REG_GOTO(cmp_branch_slow);
-    }
-    REG_CMP_BRANCH_TAKE(truth, ext);
-}
+#define REG_CMP_BRANCH_HANDLER(NAME)                                                        \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_CMP_BRANCH)                                                                 \
+REG_HANDLER_BODY                                                                            \
+    {                                                                                       \
+    RegBytecode ext = REG_FETCH_WORD();                                                     \
+    c11__rtassert(RBC_OP(ext) == RBC_SUPER_DATA);                                           \
+    RegOpcode cmp = reg_compare_code_opcode(C);                                             \
+    int truth;                                                                              \
+    /* Operand types let the JIT keep compare-branches inside numeric regions. */           \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[A].type, R[B].type);         \
+    if(R[A].type == tp_int && R[B].type == tp_int) {                                        \
+        truth = reg_compare_i64(cmp, R[A]._i64, R[B]._i64);                                 \
+    } else if(reg_isnum(&R[A]) && reg_isnum(&R[B])) {                                       \
+        truth = reg_compare_f64(cmp, reg_tof64(&R[A]), reg_tof64(&R[B]));                   \
+    } else {                                                                                \
+        REG_SET_NEXT_FROM_HERE(1); /* the slow handler re-reads the payload word */         \
+        REG_GOTO(cmp_branch_slow);                                                          \
+    }                                                                                       \
+    REG_CMP_BRANCH_TAKE(truth, ext);                                                        \
+}                                                                                           \
 REG_HANDLER_END
+REG_CMP_BRANCH_HANDLER(CMP_BRANCH)
 REG_COLD_BEGIN(cmp_branch_slow)
 REG_HANDLER_BODY
-    RegBytecode ext = code[pc++];
+    RegBytecode ext = REG_FETCH_WORD();
     RegOpcode cmp = reg_compare_code_opcode(C);
     py_TValue result;
     REG_SYNC_IP();
@@ -673,30 +686,32 @@ REG_HANDLER_BODY
     REG_CMP_BRANCH_TAKE(truth, ext);
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(CMP_I8_BRANCH)
-REG_HANDLES(RBC_CMP_I8_BRANCH)
-REG_HANDLER_BODY
-    {
-    RegBytecode ext = code[pc++];
-    c11__rtassert(RBC_OP(ext) == RBC_SUPER_DATA);
-    RegOpcode cmp = reg_compare_code_opcode(C);
-    py_i64 imm = (py_i64)(int8_t)B;
-    int truth;
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[A].type, tp_int);
-    if(R[A].type == tp_int) {
-        truth = reg_compare_i64(cmp, R[A]._i64, imm);
-    } else if(R[A].type == tp_float) {
-        truth = reg_compare_f64(cmp, R[A]._f64, (py_f64)imm);
-    } else {
-        pc = here + 1; /* the slow handler re-reads the payload word */
-        REG_GOTO(cmp_i8_branch_slow);
-    }
-    REG_CMP_BRANCH_TAKE(truth, ext);
-}
+#define REG_CMP_I8_BRANCH_HANDLER(NAME)                                                     \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_CMP_I8_BRANCH)                                                              \
+REG_HANDLER_BODY                                                                            \
+    {                                                                                       \
+    RegBytecode ext = REG_FETCH_WORD();                                                     \
+    c11__rtassert(RBC_OP(ext) == RBC_SUPER_DATA);                                           \
+    RegOpcode cmp = reg_compare_code_opcode(C);                                             \
+    py_i64 imm = (py_i64)(int8_t)B;                                                         \
+    int truth;                                                                              \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[A].type, tp_int);            \
+    if(R[A].type == tp_int) {                                                               \
+        truth = reg_compare_i64(cmp, R[A]._i64, imm);                                       \
+    } else if(R[A].type == tp_float) {                                                      \
+        truth = reg_compare_f64(cmp, R[A]._f64, (py_f64)imm);                               \
+    } else {                                                                                \
+        REG_SET_NEXT_FROM_HERE(1); /* the slow handler re-reads the payload word */         \
+        REG_GOTO(cmp_i8_branch_slow);                                                       \
+    }                                                                                       \
+    REG_CMP_BRANCH_TAKE(truth, ext);                                                        \
+}                                                                                           \
 REG_HANDLER_END
+REG_CMP_I8_BRANCH_HANDLER(CMP_I8_BRANCH)
 REG_COLD_BEGIN(cmp_i8_branch_slow)
 REG_HANDLER_BODY
-    RegBytecode ext = code[pc++];
+    RegBytecode ext = REG_FETCH_WORD();
     RegOpcode cmp = reg_compare_code_opcode(C);
     py_TValue rhs;
     py_newint(&rhs, (py_i64)(int8_t)B);
@@ -714,26 +729,26 @@ REG_HANDLER_BODY
     c11__abort("entered register superinstruction payload");
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(IS)
-REG_HANDLES(RBC_IS)
-REG_HANDLES(RBC_IS_NOT)
-REG_HANDLER_BODY
-    {
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);
-    /* py_isidentical() inline for the common cases; the rest (str, nativefunc, ...) out of line. */
-    const py_Type _t = R[B].type;
-    bool value;
-    if(_t != R[C].type) value = false;
-    else if(_t == tp_int) value = R[B]._i64 == R[C]._i64;
-    else if(_t == tp_NoneType) value = true;
-    else if(_t == tp_bool) value = R[B]._bool == R[C]._bool;
-    else if(_t != tp_str && _t != tp_nativefunc && R[B].is_ptr && R[C].is_ptr) value = R[B]._obj == R[C]._obj;
-    else REG_GOTO(is_slow);
-    if(op == RBC_IS_NOT) value = !value;
-    py_newbool(&R[A], value);
-    REG_DISPATCH_NEXT();
-}
+/* `is` / `is not`: py_isidentical() inline for the common cases; the rest (str, nativefunc, ...) out of line. */
+#define REG_IS_HANDLER(NAME, OPC)                                                                  \
+REG_HANDLER_BEGIN(NAME)                                                                            \
+REG_HANDLES(OPC)                                                                                   \
+REG_HANDLER_BODY                                                                                   \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);              \
+    const py_Type _t = R[B].type;                                                                  \
+    bool value;                                                                                    \
+    if(_t != R[C].type) value = false;                                                             \
+    else if(_t == tp_int) value = R[B]._i64 == R[C]._i64;                                          \
+    else if(_t == tp_NoneType) value = true;                                                       \
+    else if(_t == tp_bool) value = R[B]._bool == R[C]._bool;                                       \
+    else if(_t != tp_str && _t != tp_nativefunc && R[B].is_ptr && R[C].is_ptr)                     \
+        value = R[B]._obj == R[C]._obj;                                                            \
+    else REG_GOTO(is_slow);                                                                        \
+    py_newbool(&R[A], OPC == RBC_IS_NOT ? !value : value);                                         \
+    REG_DISPATCH_NEXT();                                                                           \
 REG_HANDLER_END
+REG_IS_HANDLER(IS, RBC_IS)
+REG_IS_HANDLER(IS_NOT, RBC_IS_NOT)
 REG_COLD_BEGIN(is_slow)
 REG_HANDLER_BODY
     bool value = py_isidentical(&R[B], &R[C]);
@@ -765,17 +780,19 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(NOT)
-REG_HANDLES(RBC_NOT)
-REG_HANDLER_BODY
-    {
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
-    int value;
-    REG_FAST_TRUTH(value, &R[B], not_slow);
-    py_newbool(&R[A], !value);
-    REG_DISPATCH_NEXT();
-}
+#define REG_NOT_HANDLER(NAME)                                                               \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_NOT)                                                                        \
+REG_HANDLER_BODY                                                                            \
+    {                                                                                       \
+    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);         \
+    int value;                                                                              \
+    REG_FAST_TRUTH(value, &R[B], not_slow);                                                 \
+    py_newbool(&R[A], !value);                                                              \
+    REG_DISPATCH_NEXT();                                                                    \
+}                                                                                           \
 REG_HANDLER_END
+REG_NOT_HANDLER(NOT)
 REG_COLD_BEGIN(not_slow)
 REG_HANDLER_BODY
     REG_SYNC_IP();
@@ -799,14 +816,16 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(GET_ITER)
-REG_HANDLES(RBC_GET_ITER)
-REG_HANDLER_BODY
-    REG_SYNC_IP();
-    if(!py_iter(&R[B])) REG_FAIL();
-    R[A] = self->last_retval;
-    REG_DISPATCH_NEXT();
+#define REG_GET_ITER_HANDLER(NAME)                                                          \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_GET_ITER)                                                                   \
+REG_HANDLER_BODY                                                                            \
+    REG_SYNC_IP();                                                                          \
+    if(!py_iter(&R[B])) REG_FAIL();                                                         \
+    R[A] = self->last_retval;                                                               \
+    REG_DISPATCH_NEXT();                                                                    \
 REG_HANDLER_END
+REG_GET_ITER_HANDLER(GET_ITER)
 
 REG_HANDLER_BEGIN(FOR_ITER)
 REG_HANDLES(RBC_FOR_ITER)
@@ -826,11 +845,11 @@ REG_HANDLER_BODY
         R[A + 1] = self->last_retval;
         REG_FOR_STORE_ITEM();
     } else {
-        REG_BRANCH_TO(here + RBC_SBX(inst));
+        REG_BRANCH_REL(RBC_SBX(inst));
     }
 
     RegOpcode specialized = reg_iterator_specialization(iterator_type);
-    if(specialized != RBC_NOP && RBC_OP(code[here]) == RBC_FOR_ITER) {
+    if(specialized != RBC_NOP && RBC_OP(REG_WORD_HERE()) == RBC_FOR_ITER) {
         RegRuntimeSite* site = &runtime_sites[here];
         if(reg_observe(site, (uint32_t)(uint16_t)iterator_type)) {
             reg_mark_quickened(rc, here, specialized);
@@ -847,65 +866,71 @@ REG_HANDLER_BODY
  */
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(FOR_RANGE)
-REG_HANDLES(RBC_FOR_RANGE)
-REG_HANDLER_BODY
-    if(TINYPY_REGVM_LIKELY(R[A].type == tp_range_iterator)) {
-        RangeIterator* it = reg_iter_userdata(&R[A], 0);
-        const py_i64 current = it->current;
-        const bool more = it->range.step > 0 ? current < it->range.stop
-                                             : current > it->range.stop;
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
-        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);
-        if(more) {
-            it->current = RangeIterator__advance(it, current);
-            py_newint(&R[A + 1], current);
-            REG_FOR_STORE_ITEM();
-        } else {
-            REG_BRANCH_TO(here + RBC_SBX(inst));
-        }
-        REG_DISPATCH_NEXT();
-    }
-    REG_GOTO(for_specialized);
+#define REG_FOR_RANGE_HANDLER(NAME)                                                           \
+REG_HANDLER_BEGIN(NAME)                                                                       \
+REG_HANDLES(RBC_FOR_RANGE)                                                                    \
+REG_HANDLER_BODY                                                                              \
+    if(TINYPY_REGVM_LIKELY(R[A].type == tp_range_iterator)) {                                 \
+        RangeIterator* it = reg_iter_userdata(&R[A], 0);                                      \
+        const py_i64 current = it->current;                                                   \
+        const bool more = it->range.step > 0 ? current < it->range.stop                       \
+                                             : current > it->range.stop;                      \
+        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
+        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
+        if(more) {                                                                            \
+            it->current = RangeIterator__advance(it, current);                                \
+            py_newint(&R[A + 1], current);                                                    \
+            REG_FOR_STORE_ITEM();                                                             \
+        } else {                                                                              \
+            REG_BRANCH_REL(RBC_SBX(inst));                                                    \
+        }                                                                                     \
+        REG_DISPATCH_NEXT();                                                                  \
+    }                                                                                         \
+    REG_GOTO(for_specialized);                                                                \
 REG_HANDLER_END
+REG_FOR_RANGE_HANDLER(FOR_RANGE)
 
-REG_HANDLER_BEGIN(FOR_LIST)
-REG_HANDLES(RBC_FOR_LIST)
-REG_HANDLER_BODY
-    if(TINYPY_REGVM_LIKELY(R[A].type == tp_list_iterator)) {
-        list_iterator* it = reg_iter_userdata(&R[A], 1);
-        const bool more = it->index < it->vec->length;
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
-        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);
-        if(more) {
-            List__load((List*)it->vec, it->index++, &R[A + 1]);
-            REG_FOR_STORE_ITEM();
-        } else {
-            REG_BRANCH_TO(here + RBC_SBX(inst));
-        }
-        REG_DISPATCH_NEXT();
-    }
-    REG_GOTO(for_specialized);
+#define REG_FOR_LIST_HANDLER(NAME)                                                            \
+REG_HANDLER_BEGIN(NAME)                                                                       \
+REG_HANDLES(RBC_FOR_LIST)                                                                     \
+REG_HANDLER_BODY                                                                              \
+    if(TINYPY_REGVM_LIKELY(R[A].type == tp_list_iterator)) {                                  \
+        list_iterator* it = reg_iter_userdata(&R[A], 1);                                      \
+        const bool more = it->index < it->vec->length;                                        \
+        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
+        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
+        if(more) {                                                                            \
+            List__load((List*)it->vec, it->index++, &R[A + 1]);                               \
+            REG_FOR_STORE_ITEM();                                                             \
+        } else {                                                                              \
+            REG_BRANCH_REL(RBC_SBX(inst));                                                    \
+        }                                                                                     \
+        REG_DISPATCH_NEXT();                                                                  \
+    }                                                                                         \
+    REG_GOTO(for_specialized);                                                                \
 REG_HANDLER_END
+REG_FOR_LIST_HANDLER(FOR_LIST)
 
-REG_HANDLER_BEGIN(FOR_TUPLE)
-REG_HANDLES(RBC_FOR_TUPLE)
-REG_HANDLER_BODY
-    if(TINYPY_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {
-        tuple_iterator* it = reg_iter_userdata(&R[A], 1);
-        const bool more = it->index < it->length;
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0;
-        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);
-        if(more) {
-            R[A + 1] = it->p[it->index++];
-            REG_FOR_STORE_ITEM();
-        } else {
-            REG_BRANCH_TO(here + RBC_SBX(inst));
-        }
-        REG_DISPATCH_NEXT();
-    }
-    REG_GOTO(for_specialized);
+#define REG_FOR_TUPLE_HANDLER(NAME)                                                           \
+REG_HANDLER_BEGIN(NAME)                                                                       \
+REG_HANDLES(RBC_FOR_TUPLE)                                                                    \
+REG_HANDLER_BODY                                                                              \
+    if(TINYPY_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {                                 \
+        tuple_iterator* it = reg_iter_userdata(&R[A], 1);                                     \
+        const bool more = it->index < it->length;                                             \
+        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
+        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
+        if(more) {                                                                            \
+            R[A + 1] = it->p[it->index++];                                                    \
+            REG_FOR_STORE_ITEM();                                                             \
+        } else {                                                                              \
+            REG_BRANCH_REL(RBC_SBX(inst));                                                    \
+        }                                                                                     \
+        REG_DISPATCH_NEXT();                                                                  \
+    }                                                                                         \
+    REG_GOTO(for_specialized);                                                                \
 REG_HANDLER_END
+REG_FOR_TUPLE_HANDLER(FOR_TUPLE)
 
 REG_HANDLER_BEGIN(FOR_GENERATOR)
 REG_HANDLES(RBC_FOR_GENERATOR)
@@ -924,7 +949,7 @@ REG_HANDLER_BODY
        R[A].type == tp_dict_iterator && !slow_checks && !reg_slow_checks(self)) {
         /* `for k, v in d.items()`: the unpack that consumes the item
          * temporary receives key and value directly, no pair tuple. */
-        const RegBytecode next = code[pc];
+        const RegBytecode next = REG_PEEK_WORD();
         if(RBC_OP(next) == RBC_UNPACK_SEQUENCE && RBC_B(next) == A + 1u && RBC_C(next) == 2) {
             const int res = dict_items__iternext2(&R[A], &R[RBC_A(next)]);
             if(res != -2) {
@@ -933,8 +958,8 @@ REG_HANDLER_BODY
                     reg_rewrite_opcode(rc, here, RBC_FOR_DICT_UNPACK);
                 runtime_sites[here].misses = 0;
                 if(REG_PROFILING) RegProfile__record_branch(rc, here, res == 0);
-                if(res) pc++; /* the unpack is done */
-                else REG_BRANCH_TO(here + RBC_SBX(inst));
+                if(res) REG_SKIP(1); /* the unpack is done */
+                else REG_BRANCH_REL(RBC_SBX(inst));
                 REG_DISPATCH_NEXT();
             }
         }
@@ -953,33 +978,36 @@ REG_HANDLER_BODY
         R[A + 1] = self->last_retval;
         REG_FOR_UNPACK_ITEM();
     } else {
-        REG_BRANCH_TO(here + RBC_SBX(inst));
+        REG_BRANCH_REL(RBC_SBX(inst));
     }
     REG_DISPATCH_NEXT();
 }
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(JUMP)
-REG_HANDLES(RBC_JUMP)
-REG_HANDLER_BODY
-    REG_BRANCH_TO(here + RBC_SBX(inst)); REG_DISPATCH_NEXT();
+#define REG_JUMP_HANDLER(NAME)                                                              \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_JUMP)                                                                       \
+REG_HANDLER_BODY                                                                            \
+    REG_BRANCH_REL(RBC_SBX(inst)); REG_DISPATCH_NEXT();                                     \
 REG_HANDLER_END
+REG_JUMP_HANDLER(JUMP)
 
-REG_HANDLER_BEGIN(JUMP_IF_FALSE)
-REG_HANDLES(RBC_JUMP_IF_FALSE)
-REG_HANDLES(RBC_JUMP_IF_TRUE)
-REG_HANDLES(RBC_JUMP_IF_TRUE_OR_POP)
-REG_HANDLES(RBC_JUMP_IF_FALSE_OR_POP)
-REG_HANDLER_BODY
-    {
-    int value;
-    REG_FAST_TRUTH(value, &R[A], jump_if_slow);
-    bool take = op == RBC_JUMP_IF_FALSE || op == RBC_JUMP_IF_FALSE_OR_POP ? !value : value;
-    if(REG_PROFILING) RegProfile__record_branch(rc, here, take);
-    if(take) REG_BRANCH_TO(here + RBC_SBX(inst));
-    REG_DISPATCH_NEXT();
-}
+/* Conditional jumps: the polarity is a constant per opcode. */
+#define REG_JUMP_IF_HANDLER(NAME, OPC)                                                             \
+REG_HANDLER_BEGIN(NAME)                                                                            \
+REG_HANDLES(OPC)                                                                                   \
+REG_HANDLER_BODY                                                                                   \
+    int value;                                                                                     \
+    REG_FAST_TRUTH(value, &R[A], jump_if_slow);                                                    \
+    const bool take = (OPC == RBC_JUMP_IF_FALSE || OPC == RBC_JUMP_IF_FALSE_OR_POP) ? !value : value; \
+    if(REG_PROFILING) RegProfile__record_branch(rc, here, take);                                  \
+    if(take) REG_BRANCH_REL(RBC_SBX(inst));                                                        \
+    REG_DISPATCH_NEXT();                                                                           \
 REG_HANDLER_END
+REG_JUMP_IF_HANDLER(JUMP_IF_FALSE, RBC_JUMP_IF_FALSE)
+REG_JUMP_IF_HANDLER(JUMP_IF_TRUE, RBC_JUMP_IF_TRUE)
+REG_JUMP_IF_HANDLER(JUMP_IF_TRUE_OR_POP, RBC_JUMP_IF_TRUE_OR_POP)
+REG_JUMP_IF_HANDLER(JUMP_IF_FALSE_OR_POP, RBC_JUMP_IF_FALSE_OR_POP)
 REG_COLD_BEGIN(jump_if_slow)
 REG_HANDLER_BODY
     REG_SYNC_IP();
@@ -987,7 +1015,7 @@ REG_HANDLER_BODY
     if(value < 0) REG_FAIL();
     bool take = op == RBC_JUMP_IF_FALSE || op == RBC_JUMP_IF_FALSE_OR_POP ? !value : value;
     if(REG_PROFILING) RegProfile__record_branch(rc, here, take);
-    if(take) REG_BRANCH_TO(here + RBC_SBX(inst));
+    if(take) REG_BRANCH_REL(RBC_SBX(inst));
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
@@ -1001,7 +1029,7 @@ REG_HANDLER_BODY
     if(REG_PROFILING) RegProfile__record_branch(rc, here, take);
     if(take) {
         py_newbool(&R[A], false);
-        REG_BRANCH_TO(here + RBC_SBX(inst));
+        REG_BRANCH_REL(RBC_SBX(inst));
     }
     REG_DISPATCH_NEXT();
 }
@@ -1015,7 +1043,7 @@ REG_HANDLER_BODY
     if(REG_PROFILING) RegProfile__record_branch(rc, here, take);
     if(take) {
         py_newbool(&R[A], false);
-        REG_BRANCH_TO(here + RBC_SBX(inst));
+        REG_BRANCH_REL(RBC_SBX(inst));
     }
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
@@ -1033,7 +1061,7 @@ REG_HANDLER_BODY
     if(equal < 0) REG_FAIL();
     bool take = !equal;
     if(REG_PROFILING) RegProfile__record_branch(rc, here, take);
-    if(take) REG_BRANCH_TO(here + RBC_SBX(inst));
+    if(take) REG_BRANCH_REL(RBC_SBX(inst));
     REG_DISPATCH_NEXT();
 }
 REG_HANDLER_END
@@ -1051,21 +1079,23 @@ REG_HANDLER_BODY
      * next. Run it here and save its dispatch, like the FOR_*
      * item stores (traced execution still steps it). */
     if(TINYPY_REGVM_LIKELY(!slow_checks)) {
-        const RegBytecode _next = code[pc];
+        const RegBytecode _next = REG_PEEK_WORD();
         if(RBC_OP(_next) == RBC_MOVE && RBC_B(_next) == A) {
             R[RBC_A(_next)] = R[A];
-            pc++;
+            REG_SKIP(1);
         }
     }
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(LIST_APPEND)
-REG_HANDLES(RBC_LIST_APPEND)
-REG_HANDLER_BODY
-    py_list_append(&R[A], &R[B]);
-    REG_DISPATCH_NEXT();
+#define REG_LIST_APPEND_HANDLER(NAME)                                                       \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_LIST_APPEND)                                                                \
+REG_HANDLER_BODY                                                                            \
+    py_list_append(&R[A], &R[B]);                                                           \
+    REG_DISPATCH_NEXT();                                                                    \
 REG_HANDLER_END
+REG_LIST_APPEND_HANDLER(LIST_APPEND)
 
 REG_HANDLER_BEGIN(DICT_ADD)
 REG_HANDLES(RBC_DICT_ADD)
@@ -1111,13 +1141,15 @@ REG_HANDLER_BODY
 }
 REG_HANDLER_END
 
-REG_HANDLER_BEGIN(RETURN)
-REG_HANDLES(RBC_RETURN)
-REG_HANDLER_BODY
-    self->last_retval = R[A];
-    VM__pop_frame(self);
-    return RES_RETURN;
+#define REG_RETURN_HANDLER(NAME)                                                            \
+REG_HANDLER_BEGIN(NAME)                                                                     \
+REG_HANDLES(RBC_RETURN)                                                                     \
+REG_HANDLER_BODY                                                                            \
+    self->last_retval = R[A];                                                               \
+    VM__pop_frame(self);                                                                    \
+    return RES_RETURN;                                                                      \
 REG_HANDLER_END
+REG_RETURN_HANDLER(RETURN)
 
 REG_HANDLER_BEGIN(RETURN_NONE)
 REG_HANDLES(RBC_RETURN_NONE)
@@ -1235,7 +1267,7 @@ REG_HANDLER_BODY
         self->last_retval = R[A];
     }
     REG_SYNC_IP();
-    resume->pc = pc;
+    resume->pc = REG_NEXT_INDEX();
     resume->yielded = true;
     return RES_YIELD;
 REG_HANDLER_END
@@ -1307,7 +1339,7 @@ REG_HANDLER_BODY
         REG_UNWIND();
     }
     c11_vector__pop(&frame->exc_stack);
-    pc = here + RBC_SBX(inst);
+    REG_SET_NEXT_FROM_HERE(RBC_SBX(inst));
     REG_DISPATCH_NEXT();
 }
 REG_HANDLER_END
@@ -1476,8 +1508,9 @@ REG_HANDLER_BODY
 REG_HANDLER_END
 
 /*
- * A backedge that has work to do (REG_BRANCH_TO): pc already holds the
- * target; the branching instruction is REG_LOAD_BRANCH_HERE(). Collect when
+ * A backedge that has work to do (REG_BRANCH_REL): the next instruction is
+ * already the target; REG_LOAD_BRANCH_HERE() restores the branching one and
+ * (tail-call mode) the target. Collect when
  * the heap asks for it, then let the JIT enter native code or profile the loop.
  */
 REG_COLD_BEGIN(backedge)
@@ -1489,10 +1522,81 @@ REG_HANDLER_BODY
     }
     if(REG_JIT_ACTIVE) {
         FrameResult _jit_result;
-        if(reg_handle_backedge(self, frame, REG_DECL, rc, here, pc, &pc, &_jit_result)) return _jit_result;
+        int32_t _target = REG_NEXT_INDEX();
+        if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target, &_target, &_jit_result))
+            return _jit_result;
+        REG_JUMP_ABS(_target);
         if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) {
             REG_ENTER_SLOW_MODE();
         } else REG_REFRESH_PROFILE();
     }
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
+
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+/*
+ * Instruction replication (perf.h TINYPY_REGVM_REPLICAS): extra copies of the
+ * hot handlers, handed out by instruction position (regvm.c reg_tc_copy), so
+ * that the indirect branch ending each copy has fewer distinct targets to
+ * predict. Tail-call mode only: the loop modes dispatch on the opcode.
+ */
+#define REG_REPLICA_SET(K)                                                                         \
+    REG_MOVE_HANDLER(MOVE_r##K)                                                                    \
+    REG_LOAD_CONST_HANDLER(LOAD_CONST_r##K)                                                        \
+    REG_LOAD_I16_HANDLER(LOAD_I16_r##K)                                                            \
+    REG_LOAD_NONE_HANDLER(LOAD_NONE_r##K)                                                          \
+    REG_JUMP_HANDLER(JUMP_r##K)                                                                    \
+    REG_FOR_RANGE_HANDLER(FOR_RANGE_r##K)                                                          \
+    REG_FOR_LIST_HANDLER(FOR_LIST_r##K)                                                            \
+    REG_FOR_TUPLE_HANDLER(FOR_TUPLE_r##K)                                                          \
+    REG_CMP_BRANCH_HANDLER(CMP_BRANCH_r##K)                                                        \
+    REG_CMP_I8_BRANCH_HANDLER(CMP_I8_BRANCH_r##K)                                                  \
+    REG_LOAD_SUBSCR_HANDLER(LOAD_SUBSCR_r##K)                                                      \
+    REG_LIST_APPEND_HANDLER(LIST_APPEND_r##K)                                                      \
+    REG_NOT_HANDLER(NOT_r##K)                                                                      \
+    REG_GET_ITER_HANDLER(GET_ITER_r##K)                                                            \
+    REG_RETURN_HANDLER(RETURN_r##K)                                                                \
+    REG_BINARY_SPEC_HANDLER(ADD_INT_r##K, RBC_ADD_INT)                                             \
+    REG_BINARY_SPEC_HANDLER(SUB_INT_r##K, RBC_SUB_INT)                                             \
+    REG_BINARY_SPEC_HANDLER(MUL_INT_r##K, RBC_MUL_INT)                                             \
+    REG_BINARY_SPEC_HANDLER(ADD_NUM_r##K, RBC_ADD_NUM)                                             \
+    REG_BINARY_SPEC_HANDLER(SUB_NUM_r##K, RBC_SUB_NUM)                                             \
+    REG_BINARY_SPEC_HANDLER(MUL_NUM_r##K, RBC_MUL_NUM)                                             \
+    REG_BINARY_SPEC_HANDLER(CMP_LT_INT_r##K, RBC_CMP_LT_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_LE_INT_r##K, RBC_CMP_LE_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_EQ_INT_r##K, RBC_CMP_EQ_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_NE_INT_r##K, RBC_CMP_NE_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_GT_INT_r##K, RBC_CMP_GT_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_GE_INT_r##K, RBC_CMP_GE_INT)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_LT_NUM_r##K, RBC_CMP_LT_NUM)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_LE_NUM_r##K, RBC_CMP_LE_NUM)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_EQ_NUM_r##K, RBC_CMP_EQ_NUM)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_NE_NUM_r##K, RBC_CMP_NE_NUM)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_GT_NUM_r##K, RBC_CMP_GT_NUM)                                       \
+    REG_BINARY_SPEC_HANDLER(CMP_GE_NUM_r##K, RBC_CMP_GE_NUM)                                       \
+    REG_I8_HANDLER(ADD_I8_r##K, RBC_ADD_I8)                                                        \
+    REG_I8_HANDLER(SUB_I8_r##K, RBC_SUB_I8)                                                        \
+    REG_I8_HANDLER(MUL_I8_r##K, RBC_MUL_I8)                                                        \
+    REG_I8_HANDLER(CMP_LT_I8_r##K, RBC_CMP_LT_I8)                                                  \
+    REG_I8_HANDLER(CMP_LE_I8_r##K, RBC_CMP_LE_I8)                                                  \
+    REG_I8_HANDLER(CMP_EQ_I8_r##K, RBC_CMP_EQ_I8)                                                  \
+    REG_I8_HANDLER(CMP_NE_I8_r##K, RBC_CMP_NE_I8)                                                  \
+    REG_I8_HANDLER(CMP_GT_I8_r##K, RBC_CMP_GT_I8)                                                  \
+    REG_I8_HANDLER(CMP_GE_I8_r##K, RBC_CMP_GE_I8)                                                  \
+    REG_JUMP_IF_HANDLER(JUMP_IF_FALSE_r##K, RBC_JUMP_IF_FALSE)                                     \
+    REG_JUMP_IF_HANDLER(JUMP_IF_TRUE_r##K, RBC_JUMP_IF_TRUE)                                       \
+    REG_JUMP_IF_HANDLER(JUMP_IF_TRUE_OR_POP_r##K, RBC_JUMP_IF_TRUE_OR_POP)                         \
+    REG_JUMP_IF_HANDLER(JUMP_IF_FALSE_OR_POP_r##K, RBC_JUMP_IF_FALSE_OR_POP)                       \
+    REG_IS_HANDLER(IS_r##K, RBC_IS)                                                                \
+    REG_IS_HANDLER(IS_NOT_r##K, RBC_IS_NOT)
+#if TINYPY_REGVM_REPLICAS >= 2
+REG_REPLICA_SET(1)
+#endif
+#if TINYPY_REGVM_REPLICAS >= 3
+REG_REPLICA_SET(2)
+#endif
+#if TINYPY_REGVM_REPLICAS >= 4
+REG_REPLICA_SET(3)
+#endif
+#undef REG_REPLICA_SET
+#endif

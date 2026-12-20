@@ -1,5 +1,59 @@
 # TinyPy lightweight tracing-region JIT
 
+## Threaded code, per-opcode handlers and replication (2026-12-21)
+
+Follow-up to the tail-call dispatch below, measured the same way (clang 23,
+M3 Max, release, no PGO, geometric means over the 40 benchmarks):
+
+- **Instruction pointer**: the per-instruction table became an array of
+  16-byte `RegEntry {handler, word, source ip}` records and the handler
+  argument is a pointer into it (`ip`) plus the array base; the next
+  instruction is `ip + 1`, so dispatch is `ldr fn,[ip,#16]!; ldr inst,[ip,#8];
+  br fn` with no index scaling, sign extension, opcode extraction or table
+  lookup, and `REG_SYNC_IP` reads the source ip from the entry. Handlers
+  address the stream through `REG_PEEK_WORD` / `REG_FETCH_WORD` / `REG_SKIP` /
+  `REG_BRANCH_REL` / `REG_JUMP_ABS`, which the loop modes map back to `pc`.
+  Slow mode moves `ip` into the body's slow entry array. 0.993 alone; the
+  rest of the gain appeared once handlers were aligned (below).
+- **Handler alignment**: every handler is `aligned(64)`
+  (`TINYPY_REGVM_HANDLER_ALIGN`). Placement alone moved single benchmarks by
+  up to 10% (same instruction count, lower IPC); aligned, IPO measured 0.978.
+- **Per-opcode handlers**: the specialized arithmetic/compare family (18
+  opcodes), the immediate family (9), the conditional jumps (4) and `is` /
+  `is not` are template expansions with the opcode as a compile-time constant
+  (`REG_BINARY_SPEC_HANDLER`, `REG_I8_HANDLER`, ...). The shared handlers had
+  compiled their `switch(op)` into a second indirect branch per instruction.
+  0.926 (float_arithmetic and nested_loops 0.60). `REG_REDISPATCH_AS` runs
+  the `_COMMIT` forms as their base opcode's handler.
+- **Instruction replication** (`TINYPY_REGVM_REPLICAS`, default 2): the hot
+  handlers exist in K copies (`REG_REPLICA_SET`) and instruction i of a body
+  runs copy i % K (`reg_tc_copy`, also on quickening), so the indirect branch
+  ending a copy has fewer distinct targets. Two consecutive compare-branches
+  (float_branches) went from 1.14 to 0.80 of the pre-IPO build; suite 0.991
+  with two copies (+2 KB), 0.983 with four (+20 KB, two benchmarks worse).
+- `tools/gen_regvm_handler_table.py` regenerates the opcode tables from the
+  handler file (run it after adding or renaming a handler).
+
+Cumulative against the original switch loop (same machine, clang release,
+no PGO): the no-JIT suite's geometric mean is 0.632 (the loop-heavy
+benchmarks run in a third of the time: list_sroa 0.33, nested_loops 0.33,
+float_arithmetic 0.35; json/pickle dumps, dominated by C code, are unchanged);
+with the JIT it is 0.992. All Python tests pass in the three dispatch modes
+without JIT and in tail-call mode with it, with the RegVM C tests and the
+GC-stress subset. In the production configuration (`--lto full --pgo auto`) the
+tail-call build is 0.8030 of the switch build without the JIT and 0.994 with it.
+
+Of the other items considered: the Python call path already keeps frames on
+the C stack, lends the caller's register window and materializes locals
+lazily, so there was no "lazy frame" step left worth its complexity; the
+inline-cache hit paths (globals, attributes, calls) are already a cached
+index plus one guard; and a register VM has no top-of-stack to cache in a
+machine register (the hot interpreter state itself now lives in registers
+across handlers), so "selective register caching" does not apply as such.
+The remaining ideas are two handler sets for JIT builds (profiling on/off,
+to make the profiled handlers call-free too), inlining `LIST_APPEND`, and
+the per-iteration `misses` reset in the `FOR_*` fast paths.
+
 ## Tail-call dispatch and direct threading (2026-12-20)
 
 The register VM's instruction handlers moved out of `reg_run`'s giant
