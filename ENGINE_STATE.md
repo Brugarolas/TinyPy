@@ -1,5 +1,54 @@
 # TinyPy lightweight tracing-region JIT
 
+## Tuple repetition (2026-12-20)
+
+Tuples now bind `__mul__` and `__rmul__`: `tuple * int`, `int * tuple` and
+`*=` work with primitive int64 and boolean counts. Repetition is shallow and
+preserves item identity/order. Nonpositive counts produce an empty tuple;
+an empty source or count one reuses the immutable source without allocation.
+Unsupported operand types retain the existing reflected-operator dispatch.
+
+The implementation is confined to `PyTuple.c`. A nontrivial repetition
+allocates its final tuple once, copies the source, then doubles the initialized
+prefix with nonoverlapping `memcpy` calls. Source slots are fetched after the
+allocation, and copying cannot invoke Python or collect. Counts and total
+object bytes are checked before multiplication/allocation, including header
+and alignment against the allocator's signed-int size accounting. Oversized
+results raise ValueError, following the existing list repetition convention.
+
+The numeric interpreter/JIT paths and the list implementation are unchanged.
+On macOS ARM64, release Clang/mimalloc/JIT without PGO/LTO, medians of 13
+rotating serial trials compare the previous `tuple(values * n)` workaround
+with direct `source_tuple * n`. Times are aggregate workload milliseconds,
+with source construction outside the timer and fixed loop counts defined
+per workload in the fixture generator.
+
+| Source / repeat count | Previous workaround | Direct tuple | Speedup |
+| --- | ---: | ---: | ---: |
+| 16 integers / 16 | 6.479 | 3.340 | 1.94x |
+| 8 object references / 16 | 9.327 | 3.543 | 2.63x |
+| 16 booleans / 16 | 5.672 | 3.294 | 1.72x |
+| 1 None / 256 | 8.017 | 3.502 | 2.29x |
+| 128 integers / 128 | 25.523 | 18.015 | 1.42x |
+| 16 integers / 1 | 10.515 | 1.217 | 8.64x |
+| Nonempty source / 0 | 6.652 | 1.920 | 3.46x |
+| Empty source / maximum int64 | 6.570 | 1.264 | 5.20x |
+
+Reproduce with `python3 tools/tuple_repeat_compare.py BASELINE CANDIDATE
+--runs 13 --output results.json`. The candidate also runs the unchanged
+workaround as a control; its medians stayed close to baseline. All 40 general
+benchmarks pass across seven alternating trials: candidate/baseline geometric
+mean 0.9980 (approximately unchanged, -0.2% time).
+
+Coverage includes both operand orders, in-place rebinding, one/empty identity,
+negative and extreme counts, booleans, shallow aliases/cycles, invalid counts,
+reflected user operators and invalid direct-method receivers. Hot-code tests
+change multiplication from integers to tuples and back after JIT warmup.
+All 219 Python/JIT cases pass with and without JIT, as does the complete
+RegVM C suite. The tuple and hot-repetition cases also pass in both builds
+with GC stress/verification, forced evacuation/young copying and two GC
+threads; their shared semantic checks also pass on CPython 3.15.3.
+
 ## try/else/finally semantics (2026-12-20)
 
 The frontend now accepts `try/finally` and `try/except/else/finally`, with

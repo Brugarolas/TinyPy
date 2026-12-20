@@ -7,6 +7,7 @@
 #include "tinypy/objects/iterator.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/types.h"
+#include <limits.h>
 
 py_ObjectRef py_newtuple(py_OutRef out, int n) {
     VM* vm = tinypy_current_vm;
@@ -40,6 +41,48 @@ static bool tuple__add__(int argc, py_Ref argv) {
     }
     for(int i = 0; i < rhs_length; i++) {
         p[lhs_length + i] = *py_tuple_getitem(py_arg(1), i);
+    }
+    return true;
+}
+
+static bool tuple__mul__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(0, tp_tuple);
+    py_Ref count = py_arg(1);
+    py_i64 n;
+    if(py_isint(count)) {
+        n = py_toint(count);
+    } else if(py_isbool(count)) {
+        n = py_tobool(count);
+    } else {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+
+    const int size = py_tuple_len(argv);
+    if(size == 0 || n == 1) {
+        py_assign(py_retval(), argv);
+        return true;
+    }
+    if(n <= 0) {
+        py_newtuple(py_retval(), 0);
+        return true;
+    }
+    /* Large-object accounting uses signed int byte sizes. Check both the
+     * element count and header/alignment before multiplying or allocating. */
+    const size_t max_length = ((size_t)INT_MAX - sizeof(PyObject) - 7u) / sizeof(py_TValue);
+    if((uint64_t)n > max_length / (unsigned)size)
+        return ValueError("repeated tuple is too long");
+    const int length = (int)n * size;
+    py_Ref data = py_newtuple(py_retval(), length);
+    /* Fetch the source after allocation. No calls that can run Python or
+     * collect are made while copying the shallow element references. */
+    memcpy(data, py_tuple_data(argv), (size_t)size * sizeof(py_TValue));
+    int copied = size;
+    while(copied < length) {
+        const int chunk = copied < length - copied ? copied : length - copied;
+        memcpy(data + copied, data, (size_t)chunk * sizeof(py_TValue));
+        copied += chunk;
     }
     return true;
 }
@@ -200,6 +243,8 @@ py_Type tinypy_tuple__register() {
     py_Type type = tinypy_newtype("tuple", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __add__, tuple__add__);
+    py_bindmagic(type, __mul__, tuple__mul__);
+    py_bindmagic(type, __rmul__, tuple__mul__);
     py_bindmagic(type, __len__, tinypy_tuple__len__);
     py_bindmagic(type, __repr__, tuple__repr__);
     py_bindmagic(type, __new__, tuple__new__);
