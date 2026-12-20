@@ -1,5 +1,74 @@
 # TinyPy lightweight tracing-region JIT
 
+## Tail-call dispatch and direct threading (2026-12-20)
+
+The register VM's instruction handlers moved out of `reg_run`'s giant
+`switch` into `src/interpreter/regvm_handlers.inc`, written once behind a
+small set of macros (`REG_HANDLER_BEGIN` / `REG_HANDLES` / `REG_HANDLER_BODY`
+/ `REG_HANDLER_END`, `REG_GOTO`, `REG_UNWIND`, `REG_SET_OP`, `REG_COLD_BEGIN`)
+and compiled in one of three ways selected in `include/tinypy/interpreter/perf.h`:
+
+- **Tail-call** (default on Clang): each handler is a function with the
+  `preserve_none` calling convention; `REG_DISPATCH_NEXT()` is a guaranteed
+  tail call (`musttail`). The hot state (`self`, `frame`, `R`, `code`, `pc`,
+  the instruction word and the per-instruction handler table) travels in
+  argument registers from handler to handler; everything a handler reads
+  rarely (`rc`, `source_ip`, `runtime_sites`, the consts/names tables, the
+  JIT/profiling flags, the resume record) sits in a `RegExec` on `reg_run`'s
+  stack frame, which stays alive because `reg_run` calls the first handler
+  normally. Each handler gets its own register allocation, so an edit to one
+  no longer perturbs the others (the old loop moved 20-47% on unrelated
+  benchmarks from a single added branch).
+- **Direct threading** (`TINYPY_REGVM_TC_DIRECT == 2`): `RegCode::handlers`
+  holds one handler address per instruction, built on the first execution
+  and kept in step by `reg_rewrite_opcode()` (quickening) and
+  `RegCode__reset_runtime()`; the next handler is loaded straight from it, no
+  opcode extraction or table lookup on the dispatch path. It costs 8 bytes
+  per instruction (plus a second array, all `reg_tc_slow`, once tracing
+  starts in that body). `TC_DIRECT == 1` keeps the opcode table in a register
+  (no memory cost, 1.1% slower), `0` reads it through the `RegExec`.
+- **Switch** (GCC, MSVC) and **threaded** (computed goto) keep the loop; the
+  same handler text compiles into the `switch`. Slow mode (tracing, watchdog)
+  is entered in every mode by swapping the dispatch table instead of testing
+  a flag per instruction.
+
+Hot handlers end every path in a tail call: the slow parts of `IS`, `NOT`,
+`JUMP_IF_*`, `SHORTCUT_IF_FALSE_OR_POP`, `LOAD_SUBSCR` (dict probes and the
+generic path), the specialized arithmetic/compare families, `*_I8`,
+`CMP_BRANCH` / `CMP_I8_BRANCH` and the backedge work (GC hint, JIT entry and
+profiling) are separate `noinline` handlers reached with `REG_GOTO`, so the
+fast paths are call-free and need no stack frame (`MOVE` is 8 instructions,
+`JUMP` 8 on its hot path). The small compare/specialization helpers and
+`List__load` are always-inline; builtin iterators read their userdata at a
+fixed per-type offset. Without the JIT compiled in, `REG_JIT_ACTIVE` and
+`REG_PROFILING` are compile-time false (only `src/jit/native.c` installs
+`regjit_hooks`), which drops every profiling call from the no-JIT handlers.
+
+Measured on Clang 23 / Apple M3 Max, release, mimalloc, no PGO/LTO, five
+rotating serial trials of the 40 benchmarks (`tools/benchmark_compare.py`),
+geometric means of candidate/baseline time:
+
+| step (no JIT) | vs previous | vs switch loop |
+| --- | --- | --- |
+| existing threaded mode on Clang | 0.939 | 0.939 |
+| threaded + table-swap slow mode | | 0.928 |
+| tail-call, table through RegExec | | 0.813 |
+| + JIT/profiling flags compile-time off | | 0.772 |
+| + direct threading (handler per instruction) | 0.947 | 0.731 |
+| + call-free hot handlers, inline helpers | 0.963 | 0.704 |
+
+With the JIT the interpreter runs cold code only, so the JIT suite is unchanged
+(0.996), and the production configuration (`--lto full --jit on --pgo auto`)
+is unchanged too: tail-call/switch 0.996, so profile-guided layout does not
+hurt the tail-call handlers the way it hurt the threaded loop on GCC.
+Without the JIT, PGO+LTO narrows the gap (profile-guided layout helps the
+switch loop a lot) but the tail-call build still wins every benchmark or ties:
+tail-call/switch 0.858.
+All Python tests pass in the three modes with and without JIT, including
+tracing (`911_line_tracing`, `hir_*` traced cases), the RegVM C smoke tests
+and the GC-stress subset. x86-64 compiles (preserve_none/musttail exist on
+both Clang targets); GCC and MSVC fall back to the switch loop unchanged.
+
 ## Generator expressions (2026-12-20)
 
 The frontend accepts `(expression for target in iterable)` and the unparenthesized

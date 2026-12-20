@@ -92,6 +92,8 @@ static bool is_binary_opcode(Opcode op) {
 }
 
 void RegCode__ctor(RegCode* self) {
+    self->handlers = NULL;
+    self->slow_handlers = NULL;
     c11_vector__ctor(&self->code, sizeof(RegBytecode));
     c11_vector__ctor(&self->source_ip, sizeof(int32_t));
     c11_vector__ctor(&self->runtime_sites, sizeof(RegRuntimeSite));
@@ -124,6 +126,8 @@ void RegCode__dtor(RegCode* self) {
     if(self->fusion) py_free(self->fusion);
     if(self->trace_stores) py_free(self->trace_stores);
     if(self->frame_state) py_free(self->frame_state);
+    if(self->handlers) py_free(self->handlers);
+    if(self->slow_handlers) py_free(self->slow_handlers);
     c11_vector__dtor(&self->code);
     c11_vector__dtor(&self->source_ip);
     c11_vector__dtor(&self->runtime_sites);
@@ -2566,6 +2570,10 @@ void RegCode__reset_runtime(RegCode* code) {
         RegOpcode base = adaptive_base_opcode(op);
         if(base != op) words[pc] = (words[pc] & ~UINT32_C(0xFF)) | (uint32_t)base;
     }
+    /* Handler addresses follow the opcodes: rebuilt on the next entry. */
+    if(code->handlers) py_free(code->handlers);
+    if(code->slow_handlers) py_free(code->slow_handlers);
+    code->handlers = code->slow_handlers = NULL;
     (void)specialize_static_fusions(code);
     init_runtime_sites(code);
 }

@@ -62,6 +62,13 @@
     #define TINYPY_DEPRECATED
 #endif
 
+/* Attribute only (no `inline` keyword): for `static inline` helpers that must be inlined. */
+#if defined(__GNUC__) || defined(__clang__)
+    #define TINYPY_ALWAYS_INLINE __attribute__((always_inline))
+#else
+    #define TINYPY_ALWAYS_INLINE
+#endif
+
 #ifdef NDEBUG
     #if defined(__GNUC__)
         #define TINYPY_INLINE __attribute__((always_inline)) inline

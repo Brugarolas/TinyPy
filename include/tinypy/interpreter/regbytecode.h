@@ -537,6 +537,14 @@ typedef struct RegCode {
     /* Scalar banks that may be virtual across calls (hir_opt.h PyHirBanks),
      * for RegVM__force_frame; NULL if none. */
     struct RegFrameState* frame_state;
+    /*
+     * Tail-call dispatch with per-instruction handler pointers (perf.h
+     * TINYPY_REGVM_TC_DIRECT == 2): code.length handler addresses, built on
+     * first execution and kept in step with in-place opcode rewrites; the
+     * second array (slow-mode entries) exists only once tracing started.
+     */
+    void** handlers;
+    void** slow_handlers;
 } RegCode;
 
 /* Frame state of a body with scalar banks: register numbers in its frame. */

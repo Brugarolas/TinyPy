@@ -48,7 +48,7 @@ typedef struct List {
     bool exposed;
 } List;
 
-inline static void List__load(const List* self, int index, py_TValue* out) {
+static inline TINYPY_ALWAYS_INLINE void List__load(const List* self, int index, py_TValue* out) {
     switch(self->item_type) {
         case tp_bool: py_newbool(out, ((const uint8_t*)self->data)[index] != 0); break;
         case tp_int: py_newint(out, ((const int64_t*)self->data)[index]); break;
