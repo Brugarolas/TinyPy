@@ -69,6 +69,11 @@ static bool access(RegBytecode w, unsigned limit, Access* e) {
         /* Three-address form: the object is register C & 0x7F (see regbytecode.h). */
         if(RBC_ATTR_IS3(w)) { READ(RBC_ATTR_OBJECT(w,0)); WRITE(a); F(1|8); break; }
         READ(a); WRITE(a); F(1); break;
+    case RBC_MAKE_CELL: READ(a); WRITE(a); F(1); break;
+    case RBC_LOAD_DEREF: READ(RBC_BX(w)); WRITE(a); F(1); break;
+    case RBC_STORE_DEREF: READ(a); READ(RBC_BX(w)); F(1); break;
+    case RBC_DELETE_DEREF: READ(a); F(1); break;
+    case RBC_STORE_CLOSURE: READ(a); F(1); break;
     case RBC_DELETE_FAST: case RBC_FORMAT_STRING: case RBC_BUILD_IMAG:
     case RBC_BEGIN_CLASS:
         READ(a); WRITE(a); F(1); break;

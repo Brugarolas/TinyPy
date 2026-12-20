@@ -50,9 +50,13 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
             break;
         }
         case OP_NO_OP:
+        case OP_CAPTURE_NAME:
+        case OP_CAPTURE_SCOPE:
         case OP_END_TRY:
         case OP_HANDLE_EXCEPTION:
         case OP_DELETE_FAST:
+        case OP_MAKE_CELL:
+        case OP_DELETE_DEREF:
         case OP_DELETE_GLOBAL:
         case OP_DELETE_NAME: break;
 
@@ -86,6 +90,7 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
         case OP_LOAD_FUNCTION:
         case OP_LOAD_NULL:
         case OP_LOAD_FAST:
+        case OP_LOAD_DEREF:
         case OP_LOAD_NONLOCAL:
         case OP_LOAD_GLOBAL:
         case OP_LOAD_NAME:
@@ -130,6 +135,8 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
 
         case OP_POP_TOP:
         case OP_STORE_FAST:
+        case OP_STORE_DEREF:
+        case OP_STORE_CLOSURE:
         case OP_STORE_GLOBAL:
         case OP_STORE_NAME:
         case OP_PRINT_EXPR:
@@ -391,6 +398,8 @@ static bool opaque_opcode(Opcode op) {
     switch(op) {
         case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION: case OP_EXCEPTION_MATCH:
         case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_RAISE_CURRENT:
+        case OP_MAKE_CELL: case OP_LOAD_DEREF: case OP_STORE_DEREF: case OP_DELETE_DEREF:
+        case OP_STORE_CLOSURE:
         case OP_BEGIN_CLASS: case OP_END_CLASS:
         case OP_ADD_CLASS_ANNOTATION: case OP_STORE_CLASS_ATTR: case OP_LOAD_CLASS_GLOBAL:
         case OP_AWAIT: case OP_YIELD_FROM: case OP_YIELD_VALUE: case OP_YIELD_RESUME:

@@ -2439,6 +2439,7 @@ static TINYPY_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegC
     }
     py_Ref tmp = Frame__getclosure(frame, name);
     if(tmp != NULL) {
+        if(py_isnil(tmp)) return py_exception(tp_NameError, "cannot access free variable '%n'", name);
         R[A] = *tmp;
         return true;
     }
@@ -3126,6 +3127,11 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
         [RBC_STORE_ATTR_IC] = &&reg_op_RBC_STORE_ATTR_IC,
         [RBC_STORE_SUBSCR] = &&reg_op_RBC_STORE_SUBSCR,
         [RBC_DELETE_FAST] = &&reg_op_RBC_DELETE_FAST,
+        [RBC_MAKE_CELL] = &&reg_op_RBC_MAKE_CELL,
+        [RBC_LOAD_DEREF] = &&reg_op_RBC_LOAD_DEREF,
+        [RBC_STORE_DEREF] = &&reg_op_RBC_STORE_DEREF,
+        [RBC_DELETE_DEREF] = &&reg_op_RBC_DELETE_DEREF,
+        [RBC_STORE_CLOSURE] = &&reg_op_RBC_STORE_CLOSURE,
         [RBC_DELETE_GLOBAL] = &&reg_op_RBC_DELETE_GLOBAL,
         [RBC_DELETE_ATTR] = &&reg_op_RBC_DELETE_ATTR,
         [RBC_DELETE_SUBSCR] = &&reg_op_RBC_DELETE_SUBSCR,
@@ -3308,9 +3314,47 @@ reg_loop:
                     REG_FAIL();
                 REG_DISPATCH_NEXT();
 
+            REG_CASE(RBC_MAKE_CELL)
+                REG_SYNC_IP();
+                py_newobject(py_retval(), tp_cell, 1, 0);
+                py_setslot(py_retval(), 0, &R[A]);
+                R[A] = self->last_retval;
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_LOAD_DEREF) {
+                py_Ref value = py_getslot(&R[RBC_BX(inst)], 0);
+                if(py_isnil(value)) {
+                    REG_SYNC_IP();
+                    py_exception(tp_UnboundLocalError, "local variable '%n' referenced before assignment",
+                                 REG_VARNAMES[RBC_BX(inst)]);
+                    REG_FAIL();
+                }
+                R[A] = *value;
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_STORE_DEREF)
+                py_setslot(&R[RBC_BX(inst)], 0, &R[A]);
+                REG_DISPATCH_NEXT();
+            REG_CASE(RBC_STORE_CLOSURE) {
+                py_Ref target = Frame__getclosure(frame, REG_NAMES[RBC_BX(inst)]);
+                assert(target != NULL);
+                *target = R[A];
+                REG_DISPATCH_NEXT();
+            }
+            REG_CASE(RBC_DELETE_DEREF) {
+                py_Ref value = py_getslot(&R[A], 0);
+                if(py_isnil(value)) {
+                    REG_SYNC_IP();
+                    py_exception(tp_UnboundLocalError, "local variable '%n' referenced before assignment", REG_VARNAMES[A]);
+                    REG_FAIL();
+                }
+                py_newnil(value);
+                REG_DISPATCH_NEXT();
+            }
             REG_CASE(RBC_LOAD_FUNCTION) {
                 REG_SYNC_IP();
                 FuncDecl_ decl = REG_FUNC_DECLS[RBC_BX(inst)];
+                bool selective = decl->code.source_words.length > 0 &&
+                    PyHirSource__header(&decl->code, decl->code.source_words.length - 1).opcode == OP_CAPTURE_SCOPE;
                 if(TINYPY_REGVM_UNLIKELY(decl->nested && frame->is_locals_special)) {
                     RuntimeError("cannot create closure from special locals");
                     REG_FAIL();
@@ -3318,10 +3362,28 @@ reg_loop:
                 Function* fn = py_newobject(&R[A], tp_function, 0, sizeof(Function));
                 Function__ctor(fn, decl, frame->module, frame->globals);
                 if(decl->nested) {
-                    fn->closure = FastLocals__to_namedict(frame->locals, frame->co);
-                    py_Name name = py_name(decl->code.name->data);
-                    NameDict__set(fn->closure, name, &R[A]);
-                } else if(self->curr_class) {
+                    Function* parent = py_touserdata(frame->p0);
+                    if(!selective) fn->closure = FastLocals__to_namedict(frame->locals, frame->co);
+                    for(int i = decl->code.source_words.length - 1; i >= 0; i--) {
+                        PyHirSourceHeader h = PyHirSource__header(&decl->code, i);
+                        if(h.opcode == OP_NO_OP || h.opcode == OP_CAPTURE_SCOPE) continue;
+                        if(h.opcode != OP_CAPTURE_NAME) break;
+                        py_Name name = c11__getitem(py_Name, &decl->code.names, h.immediate);
+                        if(fn->closure && NameDict__contains(fn->closure, name)) continue;
+                        int index = c11_smallmap_n2d__get(&frame->co->varnames_inv, name, -1);
+                        py_Ref value = index >= 0 ? &frame->locals[index] :
+                            parent->closure ? NameDict__try_get(parent->closure, name) : NULL;
+                        if(value && !py_isnil(value)) {
+                            if(!fn->closure) fn->closure = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
+                            NameDict__set(fn->closure, name, value);
+                        }
+                    }
+                    if(!selective) {
+                        py_Name name = py_name(decl->code.name->data);
+                        py_Ref recursive = NameDict__try_get(fn->closure, name);
+                        if(!recursive || recursive->type != tp_cell) NameDict__set(fn->closure, name, &R[A]);
+                    }
+                } else if(self->curr_class && !selective) {
                     fn->clazz = self->curr_class->_obj;
                 }
                 REG_DISPATCH_NEXT();

@@ -84,10 +84,15 @@ typedef struct Ctx {
     bool is_compiling_class;
     /* A module-level loop compiled as a synthetic function: every name stays global. */
     bool is_outline;
+    bool is_genexpr;
+    bool genexpr_lexical;
+    bool genexpr_await;
     c11_vector /*T=Expr_p*/ s_expr;
     c11_smallmap_n2d global_names;
     ConstStringMap co_consts_string_dedup_map;  // constant index; keys live in the frontend arena
     c11_vector /*T=FinallyClause, arena-owned*/ finalizers;
+    c11_smallmap_n2d capture_requests;  // arena-owned names requiring shared cells
+    c11_smallmap_n2d walrus_targets;    // assignments to the enclosing scope
 } Ctx;
 
 typedef struct Expr Expr;
@@ -133,7 +138,9 @@ void NameExpr__emit_(Expr* self_, Ctx* ctx) {
     } else {
         Opcode op = ctx->level <= 1 ? OP_LOAD_GLOBAL : OP_LOAD_NONLOCAL;
         if(self->scope == NAME_GLOBAL) {
-            if(ctx->co->src->is_dynamic) {
+            if(ctx->is_genexpr) {
+                op = OP_LOAD_GLOBAL;
+            } else if(ctx->co->src->is_dynamic) {
                 op = OP_LOAD_NAME;
             } else {
                 if(ctx->is_compiling_class) {
@@ -646,6 +653,22 @@ typedef struct LambdaExpr {
     EXPR_COMMON_HEADER
     int index;
 } LambdaExpr;
+
+typedef struct GeneratorExpr {
+    EXPR_COMMON_HEADER
+    int index;
+    Expr* outer_iter;
+    bool asynchronous;
+} GeneratorExpr;
+
+static void GeneratorExpr__emit_(Expr* self_, Ctx* ctx) {
+    GeneratorExpr* self = (GeneratorExpr*)self_;
+    Ctx__emit_(ctx, OP_LOAD_FUNCTION, self->index, self->line);
+    Ctx__emit_(ctx, OP_LOAD_NULL, 0, self->line);
+    vtemit_(self->outer_iter, ctx);
+    Ctx__emit_(ctx, self->asynchronous ? OP_GET_AITER : OP_GET_ITER, 0, self->line);
+    Ctx__emit_(ctx, OP_CALL, 1, self->line);
+}
 
 static void LambdaExpr__emit_(Expr* self_, Ctx* ctx) {
     LambdaExpr* self = (LambdaExpr*)self_;
@@ -1161,10 +1184,15 @@ static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl*
     self->curr_iblock = 0;
     self->is_compiling_class = false;
     self->is_outline = false;
+    self->is_genexpr = false;
+    self->genexpr_lexical = false;
+    self->genexpr_await = false;
     c11_vector__ctor(&self->s_expr, sizeof(Expr*));
     c11_vector__ctor(&self->global_names, sizeof(c11_smallmap_n2d_KV));
     ConstStringMap_init(&self->co_consts_string_dedup_map);
     c11_vector__ctor(&self->finalizers, sizeof(FinallyClause));
+    c11_vector__ctor(&self->capture_requests, sizeof(c11_smallmap_n2d_KV));
+    c11_vector__ctor(&self->walrus_targets, sizeof(c11_smallmap_n2d_KV));
 }
 
 
@@ -1276,14 +1304,15 @@ static int Ctx__add_const(Ctx* self, py_Ref v) {
 }
 
 static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int line) {
-    if(name == py_name("_")) {
+    if(name == py_name("_") && !self->is_genexpr) {
         Ctx__emit_(self, OP_POP_TOP, BC_NOARG, line);
         return;
     }
     switch(scope) {
         case NAME_LOCAL: Ctx__emit_(self, OP_STORE_FAST, Ctx__add_varname(self, name), line); break;
+        case NAME_CLOSURE: Ctx__emit_(self, OP_STORE_CLOSURE, Ctx__add_name(self, name), line); break;
         case NAME_GLOBAL: {
-            Opcode op = self->co->src->is_dynamic ? OP_STORE_NAME : OP_STORE_GLOBAL;
+            Opcode op = self->co->src->is_dynamic && !self->is_genexpr ? OP_STORE_NAME : OP_STORE_GLOBAL;
             Ctx__emit_(self, op, Ctx__add_name(self, name), line);
         } break;
         default: c11__unreachable();
@@ -1346,6 +1375,7 @@ typedef struct Compiler {
     py_Name n_self;
 
     int i;  // current token index
+    int comprehension_iter;
     c11_vector /*T=CodeEmitContext*/ contexts;
 } Compiler;
 
@@ -1356,6 +1386,7 @@ static void Compiler__ctor(Compiler* self, SourceData_ src, FrontendArena* arena
     self->tokens_length = tokens_length;
     self->n_self = py_name("self");
     self->i = 0;
+    self->comprehension_iter = 0;
     c11_vector__ctor(&self->contexts, sizeof(Ctx));
 }
 
@@ -1396,7 +1427,8 @@ static bool in_function(Compiler* self) {
 
 static bool in_async_function(Compiler* self) {
     return in_function(self) && !ctx()->is_compiling_class &&
-           ctx()->func->type == FuncType_COROUTINE;
+           (ctx()->func->type == FuncType_COROUTINE ||
+            (ctx()->is_genexpr && ctx()->genexpr_await));
 }
 
 Error* SyntaxError(Compiler* self, const char* fmt, ...) {
@@ -1548,6 +1580,121 @@ static void push_global_context(Compiler* self, CodeObject* co) {
     Ctx__ctor(ctx, self->arena, co, NULL, self->contexts.length, self->n_self);
 }
 
+static void request_capture(Ctx* context, py_Name name) {
+    if(c11_smallmap_n2d__contains(&context->capture_requests, name)) return;
+    FrontendArena__ensure_spare(context->arena, &context->capture_requests);
+    c11_smallmap_n2d__set(&context->capture_requests, name, 1);
+}
+
+static void child_uses_global(CodeObject* co, py_Name name) {
+    if(c11_smallmap_n2d__contains(&co->varnames_inv, name)) return;
+    for(int i = 0; i < co->source_words.length; i++) {
+        PyHirSourceHeader h = PyHirSource__header(co, i);
+        if((h.opcode == OP_LOAD_NONLOCAL || h.opcode == OP_CAPTURE_NAME || h.opcode == OP_STORE_CLOSURE) &&
+           c11__getitem(py_Name, &co->names, h.immediate) == name) {
+            Opcode replacement = h.opcode == OP_CAPTURE_NAME ? OP_NO_OP :
+                                 h.opcode == OP_STORE_CLOSURE ? OP_STORE_GLOBAL : OP_LOAD_GLOBAL;
+            if(co->source_packed) {
+                uint32_t* word = c11__at(uint32_t, &co->source_words, i);
+                *word = (*word & ~UINT32_C(255)) | replacement;
+            } else c11__at(Bytecode, &co->source_words, i)->op = replacement;
+        }
+    }
+    c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(&(*child)->code, name);
+}
+
+/* Box only bindings reached by generator-expression closures. Ordinary code
+ * keeps fast locals, frame layouts and its existing return/call paths. Cells
+ * live in ordinary GC slots, including after the defining frame has returned. */
+static void finish_generator_captures(Compiler* self) {
+    Ctx* context = ctx();
+    if(!context->genexpr_lexical && !context->capture_requests.length) return;
+    CodeObject* co = context->co;
+    PyHirSourceOp* ops = context->hir.ops.data;
+    if(context->genexpr_lexical) {
+        for(int i = 0; i < context->hir.ops.length; i++) {
+            if(ops[i].opcode != OP_LOAD_NONLOCAL) continue;
+            py_Name name = c11__getitem(py_Name, &co->names, ops[i].immediate);
+            int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+            if(local >= 0) {
+                ops[i].opcode = OP_LOAD_FAST;
+                ops[i].immediate = local;
+            } else request_capture(context, name);
+        }
+    }
+    uint8_t* cells = FrontendArena__calloc(self->arena, co->nlocals, 1);
+    if(!cells) c11__abort("generator capture: out of memory");
+    int count = 0;
+    c11__foreach(c11_smallmap_n2d_KV, &context->capture_requests, entry) {
+        py_Name name = entry->key;
+        if(c11_smallmap_n2d__contains(&context->global_names, name)) {
+            c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(&(*child)->code, name);
+            continue;
+        }
+        int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+        if(local >= 0 && context->func && !context->is_outline && !context->is_compiling_class) {
+            if(!cells[local]) { cells[local] = 1; count++; }
+        } else if(self->contexts.length > 1) {
+            Ctx* parent = c11__at(Ctx, &self->contexts, self->contexts.length - 2);
+            if(!parent->is_compiling_class) request_capture(parent, name);
+        }
+    }
+    c11__foreach(c11_smallmap_n2d_KV, &context->capture_requests, entry) {
+        if(!c11_smallmap_n2d__contains(&co->varnames_inv, entry->key) &&
+           !c11_smallmap_n2d__contains(&context->global_names, entry->key))
+            Ctx__emit_(context, OP_CAPTURE_NAME, Ctx__add_name(context, entry->key), BC_KEEPLINE);
+    }
+    if(context->genexpr_lexical) Ctx__emit_(context, OP_CAPTURE_SCOPE, 0, BC_KEEPLINE);
+    ops = context->hir.ops.data;
+    if(!count) return;
+    for(int i = 0; i < context->hir.ops.length; i++) {
+        PyHirSourceOp* op = &ops[i];
+        if(op->opcode == OP_LOAD_NONLOCAL) {
+            py_Name name = c11__getitem(py_Name, &co->names, op->immediate);
+            int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+            if(local >= 0 && cells[local]) { op->opcode = OP_LOAD_DEREF; op->immediate = local; }
+        } else if((op->opcode == OP_LOAD_FAST || op->opcode == OP_STORE_FAST || op->opcode == OP_DELETE_FAST) &&
+                  cells[op->immediate]) {
+            op->opcode = op->opcode == OP_LOAD_FAST ? OP_LOAD_DEREF :
+                         op->opcode == OP_STORE_FAST ? OP_STORE_DEREF : OP_DELETE_DEREF;
+        }
+    }
+    int old_count = context->hir.ops.length;
+    int32_t* positions = FrontendArena__alloc_or_abort(&context->hir.arena,
+                                                       ((size_t)old_count + 1) * sizeof(int32_t));
+    int length = count;
+    for(int i = 0; i < old_count; i++) {
+        positions[i] = length++;
+        if(cells[0] && (ops[i].opcode == OP_LOAD_SELF_ATTR || ops[i].opcode == OP_STORE_SELF_ATTR)) length++;
+    }
+    positions[old_count] = length;
+    c11_vector prefixed;
+    c11_vector__ctor(&prefixed, sizeof(PyHirSourceOp));
+    FrontendArena__reserve(&context->hir.arena, &prefixed, length);
+    for(int i = 0; i < co->nlocals; i++) if(cells[i]) {
+        PyHirSourceOp op = {OP_MAKE_CELL, (uint16_t)i, -1, co->start_line, 0};
+        c11_vector__push(PyHirSourceOp, &prefixed, op);
+    }
+    for(int i = 0; i < old_count; i++) {
+        PyHirSourceOp op = ops[i];
+        if(op.target >= 0) op.target = positions[op.target];
+        if(cells[0] && (op.opcode == OP_LOAD_SELF_ATTR || op.opcode == OP_STORE_SELF_ATTR)) {
+            PyHirSourceOp receiver = {OP_LOAD_DEREF, 0, -1, op.line, op.region};
+            c11_vector__push(PyHirSourceOp, &prefixed, receiver);
+            op.opcode = op.opcode == OP_LOAD_SELF_ATTR ? OP_LOAD_ATTR : OP_STORE_ATTR;
+        }
+        c11_vector__push(PyHirSourceOp, &prefixed, op);
+    }
+    c11__foreach(CodeBlock, &co->blocks, block) {
+        block->start = positions[block->start];
+        if(block->end >= 0) block->end = positions[block->end];
+        if(block->end2 >= 0) block->end2 = positions[block->end2];
+    }
+    c11__at(CodeBlock, &co->blocks, 0)->start = 0;
+    context->hir.ops = prefixed;
+    context->hir.linear.active = false;
+}
+
 static Error* pop_context(Compiler* self, bool extract_docstring) {
     // add a `return None` in the end as a guard
     // previously, we only do this if the last opcode is not a return
@@ -1574,7 +1721,7 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
     PyHirSourceOp* source_ops = ctx()->hir.ops.data;
 #define SOURCE_OPCODE(i) (source_ops[i].opcode)
 #define SOURCE_ARG(i) (source_ops[i].immediate)
-    const int codes_length = Ctx__count(ctx());
+    int codes_length = Ctx__count(ctx());
     if(func) {
         for(int i = 0; i < codes_length; i++) {
             if(SOURCE_OPCODE(i) == OP_YIELD_VALUE || SOURCE_OPCODE(i) == OP_FOR_ITER_YIELD_VALUE ||
@@ -1618,6 +1765,9 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
 #undef SOURCE_OPCODE
 #undef SOURCE_ARG
 
+    finish_generator_captures(self);
+    source_ops = ctx()->hir.ops.data;
+    codes_length = Ctx__count(ctx());
     if(!PyHirParser__project(&ctx()->hir, co))
         return SyntaxError(self, "invalid or out-of-range control flow in code object");
     if(func) Memo__analyze_source(func, source_ops, codes_length);
@@ -1731,12 +1881,36 @@ static Error* exprAnd(Compiler* self) {
 static Error* exprWalrus(Compiler* self) {
     Error* err;
     int line = prev()->line;
+    if(self->comprehension_iter) return SyntaxError(self, "assignment expression in comprehension iterable");
     // LHS is on the stack; verify it's a simple name
     Expr* lhs = Ctx__s_top(ctx());
     if(!lhs->vt->is_name) { return SyntaxError(self, "':=' target must be a simple name"); }
     check(parse_expression(self, PREC_NAMED_EXPR + 1, false));
     Expr* rhs = Ctx__s_popx(ctx());
     NameExpr* name = (NameExpr*)Ctx__s_popx(ctx());
+    if(ctx()->is_genexpr) {
+        int parent_index = self->contexts.length - 2;
+        while(parent_index > 0 && c11__at(Ctx, &self->contexts, parent_index)->is_genexpr) parent_index--;
+        Ctx* parent = c11__at(Ctx, &self->contexts, parent_index);
+        if(parent->is_compiling_class)
+            return SyntaxError(self, "assignment expression in comprehension in class body");
+        bool global = parent_index == 0 || parent->is_outline ||
+                      c11_smallmap_n2d__contains(&parent->global_names, name->name);
+        name->scope = global ? NAME_GLOBAL : NAME_CLOSURE;
+        if(!global) {
+            Ctx__add_varname(parent, name->name);
+            request_capture(parent, name->name);
+        }
+        for(int i = parent_index + 1; i < self->contexts.length; i++) {
+            Ctx* context = c11__at(Ctx, &self->contexts, i);
+            FrontendArena__ensure_spare(self->arena, &context->walrus_targets);
+            c11_smallmap_n2d__set(&context->walrus_targets, name->name, 1);
+            if(global) {
+                FrontendArena__ensure_spare(self->arena, &context->global_names);
+                c11_smallmap_n2d__set(&context->global_names, name->name, 1);
+            } else request_capture(context, name->name);
+        }
+    }
     NamedExpr* e = NamedExpr__new(self->arena, line, name, rhs);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
@@ -1789,6 +1963,7 @@ static Error* exprAwait(Compiler* self) {
     int line = prev()->line;
     if(!in_async_function(self))
         return SyntaxError(self, "'await' outside async function");
+    if(ctx()->is_genexpr) ctx()->func->type = FuncType_COROUTINE;
     check(parse_expression(self, PREC_PRIMARY, false));
     Expr* child = (Expr*)UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_GET_AWAITABLE);
     Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, child, OP_AWAIT));
@@ -1798,6 +1973,7 @@ static Error* exprAwait(Compiler* self) {
 static Error* exprYield(Compiler* self) {
     Error* err;
     int line = prev()->line;
+    if(ctx()->is_genexpr) return SyntaxError(self, "'yield' inside generator expression");
     if(!in_function(self)) return SyntaxError(self, "'yield' outside function");
     if(is_expression(self, false)) {
         check(EXPR_TUPLE(self));
@@ -1811,6 +1987,7 @@ static Error* exprYield(Compiler* self) {
 
 static Error* exprYieldFrom(Compiler* self) {
     Error* err;
+    if(ctx()->is_genexpr) return SyntaxError(self, "'yield from' inside generator expression");
     int line = prev()->line;
     if(!in_function(self)) return SyntaxError(self, "'yield from' outside function");
     if(ctx()->func->type == FuncType_COROUTINE)
@@ -1858,12 +2035,168 @@ static Error* exprUnaryOp(Compiler* self) {
     return NULL;
 }
 
+typedef struct GeneratorClause {
+    Expr *target, *iter;
+    c11_vector /*T=Expr*, arena-owned*/ filters;
+    bool asynchronous;
+} GeneratorClause;
+
+/* Parentheses/call arguments only: a for at this bracket depth introduces a
+ * generator expression. Commas before it belong to ordinary tuples/arguments. */
+static bool generator_ahead(Compiler* self, bool* asynchronous) {
+    int depth = 0;
+    bool found = false;
+    *asynchronous = false;
+    for(int i = self->i; i < self->tokens_length; i++) {
+        TokenIndex type = tk(i)->type;
+        if(depth == 0) {
+            if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE ||
+               type == TK_EOF || type == TK_EOL || type == TK_SEMICOLON ||
+               (type == TK_COMMA && !found)) break;
+            if(type == TK_FOR) found = true;
+            if(type == TK_ASYNC && i + 1 < self->tokens_length && tk(i + 1)->type == TK_FOR)
+                *asynchronous = true;
+        }
+        if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) depth++;
+        else if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) depth--;
+    }
+    return found;
+}
+
+static void generator_target_names(Ctx* context, Expr* target) {
+    if(target->vt->is_name) {
+        Ctx__add_varname(context, ((NameExpr*)target)->name);
+    } else if(target->vt->emit_store == GroupedExpr__emit_store) {
+        generator_target_names(context, ((GroupedExpr*)target)->child);
+    } else if(target->vt->is_starred) {
+        generator_target_names(context, ((StarredExpr*)target)->child);
+    } else if(target->vt->emit_store == TupleExpr__emit_store) {
+        SequenceExpr* tuple = (SequenceExpr*)target;
+        for(int i = 0; i < tuple->itemCount; i++) generator_target_names(context, tuple->items[i]);
+    }
+}
+
+static void emit_generator_clause(Ctx* context, const c11_vector* clauses, int index, Expr* element) {
+    const GeneratorClause* clause = c11__at(GeneratorClause, clauses, index);
+    if(index == 0) Ctx__emit_(context, OP_LOAD_FAST, 0, clause->target->line);
+    else {
+        vtemit_(clause->iter, context);
+        Ctx__emit_(context, clause->asynchronous ? OP_GET_AITER : OP_GET_ITER, 0, BC_KEEPLINE);
+    }
+    int loop = Ctx__enter_block(context, CodeBlockType_FOR_LOOP);
+    int start = Ctx__count(context);
+    if(clause->asynchronous) {
+        Ctx__enter_block(context, CodeBlockType_TRY);
+        Ctx__emit_(context, OP_BEGIN_TRY, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_GET_ANEXT, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_GET_AWAITABLE, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_AWAIT, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_END_TRY, 0, BC_KEEPLINE);
+        int body = Ctx__emit_(context, OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+        Ctx__exit_block(context);
+        Ctx__emit_(context, OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_END_ASYNC_FOR, loop, BC_KEEPLINE);
+        Ctx__patch_jump(context, body);
+    } else Ctx__emit_(context, OP_FOR_ITER, loop, BC_KEEPLINE);
+    bool stored = vtemit_store(clause->target, context);
+    assert(stored);
+    (void)stored;
+    c11_vector skip = Ctx__patches();
+    c11__foreach(Expr*, &clause->filters, filter) Ctx__emit_cond(context, *filter, false, &skip);
+    if(index + 1 < clauses->length) emit_generator_clause(context, clauses, index + 1, element);
+    else {
+        vtemit_(element, context);
+        Ctx__emit_(context, OP_YIELD_VALUE, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_YIELD_RESUME, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_POP_TOP, 0, BC_KEEPLINE);
+    }
+    Ctx__patch_jumps(context, &skip);
+    Ctx__emit_jump(context, start, BC_KEEPLINE);
+    Ctx__exit_block(context);
+}
+
+static Error* compile_generator_expr(Compiler* self, int line, bool asynchronous) {
+    Error* err;
+    int decl_index;
+    FuncDecl_ decl = push_f_context(self, (c11_sv){"<genexpr>", 9}, &decl_index);
+    decl->code.start_line = line;
+    ctx()->is_genexpr = ctx()->genexpr_lexical = true;
+    ctx()->genexpr_await = true;
+    if(asynchronous) decl->type = FuncType_COROUTINE;
+    FuncDecl__add_arg(decl, py_name(".0"));
+    check(EXPR(self));
+    Expr* element = Ctx__s_popx(ctx());
+    if(element->vt->is_starred) return SyntaxError(self, "iterable unpacking in generator expression");
+    c11_vector clauses;
+    c11_vector__ctor(&clauses, sizeof(GeneratorClause));
+    Expr* outer_iter = NULL;
+    bool outer_async = false;
+    do {
+        GeneratorClause clause = {0};
+        c11_vector__ctor(&clause.filters, sizeof(Expr*));
+        clause.asynchronous = match(TK_ASYNC);
+        consume(TK_FOR);
+        if(clause.asynchronous) decl->type = FuncType_COROUTINE;
+        check(EXPR_VARS(self));
+        clause.target = Ctx__s_popx(ctx());
+        consume(TK_IN);
+        if(clauses.length == 0) {
+            /* Parse the outer iterable in the enclosing lexical scope. Moving
+             * the context transfers ownership of its HIR/string-map storage. */
+            Ctx generator = *ctx();
+            c11_vector__pop(&self->contexts);
+            self->comprehension_iter++;
+            err = parse_expression(self, PREC_TERNARY + 1, false);
+            self->comprehension_iter--;
+            if(err) {
+                PyHirParser__destroy(&generator.hir);
+                ConstStringMap_destroy(&generator.co_consts_string_dedup_map);
+                return err;
+            }
+            outer_iter = Ctx__s_popx(ctx());
+            outer_async = clause.asynchronous;
+            FrontendArena__push(Ctx, self->arena, &self->contexts, generator);
+        } else {
+            self->comprehension_iter++;
+            err = parse_expression(self, PREC_TERNARY + 1, false);
+            self->comprehension_iter--;
+            if(err) return err;
+            clause.iter = Ctx__s_popx(ctx());
+        }
+        while(match(TK_IF)) {
+            check(parse_expression(self, PREC_TERNARY + 1, false));
+            Expr* filter = Ctx__s_popx(ctx());
+            FrontendArena__push(Expr*, self->arena, &clause.filters, filter);
+        }
+        generator_target_names(ctx(), clause.target);
+        FrontendArena__push(GeneratorClause, self->arena, &clauses, clause);
+    } while(curr()->type == TK_FOR || curr()->type == TK_ASYNC);
+    c11__foreach(c11_smallmap_n2d_KV, &ctx()->walrus_targets, target) {
+        if(c11_smallmap_n2d__contains(&ctx()->co->varnames_inv, target->key))
+            return SyntaxError(self, "assignment expression rebinds comprehension iteration variable");
+    }
+    emit_generator_clause(ctx(), &clauses, 0, element);
+    check(pop_context(self, false));
+    static const ExprVt vt = {.emit_ = GeneratorExpr__emit_};
+    GeneratorExpr* result = FrontendArena__alloc_or_abort(self->arena, sizeof(*result));
+    *result = (GeneratorExpr){.vt=&vt,.line=line,.index=decl_index,
+                             .outer_iter=outer_iter,.asynchronous=outer_async};
+    Ctx__s_push(ctx(), (Expr*)result);
+    return NULL;
+}
+
 static Error* exprGroup(Compiler* self) {
     Error* err;
     int line = prev()->line;
     if(match(TK_RPAREN)) {
         // empty tuple
         Ctx__s_push(ctx(), (Expr*)TupleExpr__new(self->arena, line, 0));
+        return NULL;
+    }
+    bool asynchronous;
+    if(generator_ahead(self, &asynchronous)) {
+        check(compile_generator_expr(self, line, asynchronous));
+        consume(TK_RPAREN);
         return NULL;
     }
     check(EXPR_TUPLE(self));  // () is just for change precedence
@@ -1999,6 +2332,16 @@ static Error* exprCall(Compiler* self) {
     Ctx__s_push(ctx(), (Expr*)e);  // push onto the stack in advance
     do {
         if(curr()->type == TK_RPAREN) break;
+        bool asynchronous;
+        if(generator_ahead(self, &asynchronous)) {
+            if(e->args.length || e->kwargs.length)
+                return SyntaxError(self, "generator expression must be parenthesized");
+            check(compile_generator_expr(self, line, asynchronous));
+            FrontendArena__push(Expr*, self->arena, &e->args, Ctx__s_popx(ctx()));
+            if(curr()->type != TK_RPAREN)
+                return SyntaxError(self, "generator expression must be parenthesized");
+            break;
+        }
         if(curr()->type == TK_ID && next()->type == TK_ASSIGN) {
             consume(TK_ID);
             py_Name key = py_namev(Token__sv(prev()));
@@ -2738,6 +3081,7 @@ static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index) {
     decl->nested = name_scope(self) == NAME_LOCAL;
     // add_func_decl
     Ctx* top_ctx = ctx();
+    bool genexpr_lexical = top_ctx->genexpr_lexical;
     /* An outlined module loop has level 1, so its functions are module-level functions. */
     int level = top_ctx->level + 1;
     c11_vector__push(FuncDecl_, &top_ctx->co->func_decls, decl);
@@ -2745,6 +3089,7 @@ static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index) {
     // push new context
     top_ctx = FrontendArena__emplace(self->arena, &self->contexts);
     Ctx__ctor(top_ctx, self->arena, &decl->code, decl, level, self->n_self);
+    top_ctx->genexpr_lexical = genexpr_lexical;
     return decl;
 }
 

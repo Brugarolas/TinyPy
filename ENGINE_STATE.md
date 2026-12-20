@@ -1,5 +1,59 @@
 # TinyPy lightweight tracing-region JIT
 
+## Generator expressions (2026-12-20)
+
+The frontend accepts `(expression for target in iterable)` and the unparenthesized
+sole-argument form, such as `sum(value for value in items)`. Expressions support
+multiple dependent `for` clauses, multiple filters, unpacking targets, nested
+generator expressions and assignment expressions. Asynchronous clauses and
+`await` in the element or filters produce an asynchronous generator. Starred
+element expansion from Python 3.15 is outside this change.
+
+Each expression compiles to a hidden `<genexpr>` function and reuses the existing
+generator/coroutine runtime. The outermost iterable and its iterator are acquired
+once, when the expression is created, in the enclosing scope. Iteration, inner
+iterables, filters and element evaluation are deferred until consumption. Loop
+variables stay in the hidden scope. Assignment expressions bind the containing
+function or module, with syntax checks for iteration-variable rebinding,
+assignment expressions in iterables, and class-body assignments.
+
+Free local bindings use shared GC cells, so changes after expression creation
+and references surviving the enclosing frame see the current value. Only
+bindings actually reached by these closures are boxed; generator expressions
+and their nested lambdas retain only the captures they use. Captures forward
+through intermediate functions, including functions compiled before a later
+local assignment. Ordinary closures retain their existing behavior except for
+bindings shared with a generator expression. Function, frame and code-object
+layouts are unchanged.
+
+Cell creation/load/store/delete, closure assignment and capture metadata append
+operations without renumbering existing source/register operations or public
+types. Both HIR lowering paths, register allocation, verification and JIT escape
+analysis understand them. Boxing `self` expands implicit receiver operations
+and remaps control-flow positions. Exposed C local pointers unwrap and pin their
+cells; old cells are rescanned so raw writes remain visible to the collector.
+Capture metadata survives code-object serialization.
+
+Validation covers synchronous/asynchronous expressions, eager iterator errors
+versus deferred body errors, short-circuit consumers, send/throw/close, late
+binding, nested lambdas, walrus assignment, methods/classes, a billion-element
+range consumed only twice, and invalid syntax. The C smoke checks selective
+captures, local mutation by a tracing callback across collection, and execution
+after serialization. The three new Python files run unchanged on CPython
+3.15.3. All 222 Python/JIT cases pass with and without JIT, the RegVM C suite
+and standalone HIR/optimizer checks pass, and the focused cases pass with GC
+stress/verification, forced evacuation/young copying and two GC threads. The
+hot generator-expression test enters native code (11 compiled regions, 336
+entries and 222 native returns in the checked run).
+
+On macOS ARM64, release Clang/mimalloc/JIT without PGO/LTO, all 40 existing
+benchmarks complete seven rotating serial trials against the preceding build:
+candidate/baseline geometric mean 1.0030 (+0.3% time). Fifteen trials of the
+four cold frontend fixtures show +0.1% to +2.4% elapsed time and essentially
+unchanged peak RSS. Timing repeated `compile()` calls inside the runtime
+(nine alternating trials) shows +2.9% to +5.5% compilation time; this feature
+adds a small frontend cost even for source without generator expressions.
+
 ## Tuple repetition (2026-12-20)
 
 Tuples now bind `__mul__` and `__rmul__`: `tuple * int`, `int * tuple` and

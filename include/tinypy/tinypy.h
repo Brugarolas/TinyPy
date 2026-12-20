@@ -940,6 +940,8 @@ enum py_PredefinedType {
     tp_async_generator_asend,
     tp_StopAsyncIteration,
     tp_GeneratorExit,
+    /* Internal shared binding; existing public type IDs stay unchanged. */
+    tp_cell,
 
 };
 

@@ -562,7 +562,27 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             }
             return true;
 
+        case OP_CAPTURE_NAME: case OP_CAPTURE_SCOPE: return true;
         case OP_SAVE_RETURN: return materialize_stack(b);
+        case OP_MAKE_CELL:
+            if(!snapshot_stack_aliases(b, bc->arg)) return false;
+            return emit_raw(b, RBC_ABC(RBC_MAKE_CELL, bc->arg, 0, 0));
+        case OP_LOAD_DEREF: {
+            uint16_t dst;
+            if(!alloc_temp(b, &dst) || !emit_def(b, RBC_ABX(RBC_LOAD_DEREF, dst, bc->arg), dst, false)) return false;
+            return vpush(b, dst);
+        }
+        case OP_STORE_DEREF: {
+            uint16_t value;
+            if(!vpop(b, &value)) return false;
+            return emit_raw(b, RBC_ABX(RBC_STORE_DEREF, value, bc->arg));
+        }
+        case OP_DELETE_DEREF: return emit_raw(b, RBC_ABC(RBC_DELETE_DEREF, bc->arg, 0, 0));
+        case OP_STORE_CLOSURE: {
+            uint16_t value;
+            if(!vpop(b, &value)) return false;
+            return emit_raw(b, RBC_ABX(RBC_STORE_CLOSURE, value, bc->arg));
+        }
         case OP_LOAD_FAST:
             if(bc->arg >= b->co->nlocals) return false;
             if(!PyHirCfg__read_bound(&b->analysis, b->source_ip)) {
@@ -2671,6 +2691,12 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_NOP: break;
             case RBC_MOVE: ok = verify_reg(code, a) && verify_reg(code, b); break;
             case RBC_CHECK_BOUND: ok = a < (uint32_t)co->nlocals; break;
+            case RBC_MAKE_CELL: case RBC_DELETE_DEREF:
+                ok = a < (uint32_t)co->nlocals; break;
+            case RBC_STORE_CLOSURE:
+                ok = verify_reg(code, a) && bx < (uint32_t)co->names.length; break;
+            case RBC_LOAD_DEREF: case RBC_STORE_DEREF:
+                ok = verify_reg(code, a) && bx < (uint32_t)co->nlocals; break;
             case RBC_LOAD_CONST:
                 ok = verify_reg(code, a) && bx < (uint32_t)co->consts.length;
                 break;
@@ -3091,6 +3117,11 @@ const char* RegOpcode__name(RegOpcode op) {
         [RBC_STORE_ATTR] = "STORE_ATTR",
         [RBC_STORE_SUBSCR] = "STORE_SUBSCR",
         [RBC_DELETE_FAST] = "DELETE_FAST",
+        [RBC_MAKE_CELL] = "MAKE_CELL",
+        [RBC_LOAD_DEREF] = "LOAD_DEREF",
+        [RBC_STORE_DEREF] = "STORE_DEREF",
+        [RBC_DELETE_DEREF] = "DELETE_DEREF",
+        [RBC_STORE_CLOSURE] = "STORE_CLOSURE",
         [RBC_DELETE_GLOBAL] = "DELETE_GLOBAL",
         [RBC_DELETE_ATTR] = "DELETE_ATTR",
         [RBC_DELETE_SUBSCR] = "DELETE_SUBSCR",

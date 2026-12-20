@@ -855,6 +855,8 @@ Current limitations include incomplete support for CPython's C API and arbitrary
 
 `try` statements support `except`, `else`, and `finally`. Cleanup handles returns and loop exits, and preserves pending state across `yield` and `await`.
 
+Generator expressions such as `(value for value in items)` and `sum(value for value in items)` evaluate lazily, support multiple `for`/`if` clauses, and keep iteration variables in a separate scope. Asynchronous generator expressions are also supported.
+
 TinyPy supports asynchronous Python language constructs, including `async` and `await`, but does not currently provide the complete CPython `asyncio` ecosystem.
 
 The long-term objective is to expand compatibility without compromising the runtime's fundamental design goals.

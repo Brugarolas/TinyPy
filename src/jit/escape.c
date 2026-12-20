@@ -70,6 +70,11 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
         case RBC_DELETE_GLOBAL:
             break;
         case RBC_MOVE: regs_add(&e->reads, b); regs_add(&e->writes, a); break;
+        case RBC_MAKE_CELL: regs_add(&e->reads, a); regs_add(&e->writes, a); break;
+        case RBC_LOAD_DEREF: regs_add(&e->reads, RBC_BX(inst)); regs_add(&e->writes, a); break;
+        case RBC_STORE_DEREF: regs_add(&e->reads, a); regs_add(&e->reads, RBC_BX(inst)); break;
+        case RBC_DELETE_DEREF: regs_add(&e->reads, a); break;
+        case RBC_STORE_CLOSURE: regs_add(&e->reads, a); break;
         case RBC_RAISE:
             if(b < 2) regs_add(&e->reads, a);
             break;

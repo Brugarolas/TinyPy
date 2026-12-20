@@ -273,6 +273,12 @@ typedef enum RegOpcode {
     RBC_WITH_EXIT,
 
     RBC_FOR_UNPACK,
+    /* Shared lexical bindings: local Bx names a cell; MAKE/DELETE use A. */
+    RBC_MAKE_CELL,
+    RBC_LOAD_DEREF,
+    RBC_STORE_DEREF,
+    RBC_DELETE_DEREF,
+    RBC_STORE_CLOSURE,
     RBC__COUNT,
 } RegOpcode;
 

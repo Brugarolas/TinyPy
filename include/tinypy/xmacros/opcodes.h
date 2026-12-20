@@ -157,5 +157,13 @@ OPCODE(GUARD_CTOR)
 OPCODE(RAISE_CURRENT)
 /* Freeze a pending return before cleanup can expose or mutate frame locals. */
 OPCODE(SAVE_RETURN)
+OPCODE(MAKE_CELL)
+OPCODE(LOAD_DEREF)
+OPCODE(STORE_DEREF)
+OPCODE(DELETE_DEREF)
+/* Unreachable tail metadata listing lexical bindings forwarded to children. */
+OPCODE(CAPTURE_NAME)
+OPCODE(CAPTURE_SCOPE)
+OPCODE(STORE_CLOSURE)
 /**************************/
 #endif

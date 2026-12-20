@@ -77,7 +77,9 @@ static bool direct_supported(Opcode op) {
         case OP_YIELD_VALUE: case OP_YIELD_RESUME: case OP_GET_AWAITABLE:
         case OP_AWAIT: case OP_YIELD_FROM: case OP_GET_AITER: case OP_GET_ANEXT:
         case OP_END_ASYNC_FOR: case OP_ASYNC_WITH_ENTER: case OP_ASYNC_WITH_EXIT: case OP_WITH_ENTER: case OP_WITH_EXIT:
-        case OP_RETURN_VALUE: case OP_SAVE_RETURN:
+        case OP_RETURN_VALUE: case OP_SAVE_RETURN: case OP_CAPTURE_NAME: case OP_CAPTURE_SCOPE:
+        case OP_MAKE_CELL: case OP_LOAD_DEREF: case OP_STORE_DEREF: case OP_DELETE_DEREF:
+        case OP_STORE_CLOSURE:
         case OP_RAISE: case OP_RAISE_ASSERT: case OP_RAISE_CURRENT: return true;
         default: return false;
     }
@@ -872,7 +874,16 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
     if(is_binary_opcode(opcode) || opcode==OP_IS_OP || opcode==OP_CONTAINS_OP) {
         if(!direct_result(d,r[0],r[1],&dst) || !emit_def(b,RBC_ABC(binary_reg_opcode(opcode,op->arg),dst,r[0],r[1]),dst,true)) return false;
     } else switch(opcode) {
-        case OP_NO_OP: return !op->operand_count && !op->result_count;
+        case OP_NO_OP: case OP_CAPTURE_NAME: case OP_CAPTURE_SCOPE:
+            return !op->operand_count && !op->result_count;
+        case OP_MAKE_CELL:
+            return direct_snapshot(d, op->arg) && emit_raw(b, RBC_ABC(RBC_MAKE_CELL, op->arg, 0, 0));
+        case OP_LOAD_DEREF:
+            if(!alloc_temp(b, &dst) || !emit_def(b, RBC_ABX(RBC_LOAD_DEREF, dst, op->arg), dst, false)) return false;
+            break;
+        case OP_STORE_DEREF: return emit_raw(b, RBC_ABX(RBC_STORE_DEREF, r[0], op->arg));
+        case OP_DELETE_DEREF: return emit_raw(b, RBC_ABC(RBC_DELETE_DEREF, op->arg, 0, 0));
+        case OP_STORE_CLOSURE: return emit_raw(b, RBC_ABX(RBC_STORE_CLOSURE, r[0], op->arg));
         case OP_SAVE_RETURN:
             if(!alloc_temp(b,&dst) || !emit_def(b,RBC_ABC(RBC_MOVE,dst,r[0],0),dst,false)) return false;
             break;

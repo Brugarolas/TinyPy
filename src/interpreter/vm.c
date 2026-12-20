@@ -271,6 +271,7 @@ void VM__ctor(VM* self) {
     validate(tp_async_generator_asend, tinypy_async_generator_asend__register());
     INJECT_BUILTIN_EXC(StopAsyncIteration, tp_Exception);
     INJECT_BUILTIN_EXC(GeneratorExit, tp_BaseException);
+    validate(tp_cell, tinypy_newtype("cell", tp_object, NULL, NULL, false, false));
 
 #undef INJECT_BUILTIN_EXC
 #undef validate

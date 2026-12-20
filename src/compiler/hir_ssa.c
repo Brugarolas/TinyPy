@@ -25,12 +25,16 @@ _Static_assert(SSA_MAX_VALUES <= UINT32_C(0x7fffff), "handler snapshots must fit
 
 uint16_t PyHirSsa__effects(Opcode op) {
     switch(op) {
-        case OP_NO_OP: case OP_POP_TOP: case OP_DUP_TOP: case OP_DUP_TOP_TWO:
+        case OP_NO_OP: case OP_CAPTURE_NAME: case OP_CAPTURE_SCOPE:
+        case OP_POP_TOP: case OP_DUP_TOP: case OP_DUP_TOP_TWO:
         case OP_ROT_TWO: case OP_ROT_THREE: case OP_LOAD_CONST: case OP_LOAD_SMALL_INT:
         case OP_LOAD_NONE: case OP_LOAD_TRUE: case OP_LOAD_FALSE: case OP_LOAD_ELLIPSIS:
         case OP_LOAD_NULL: case OP_LOAD_NAME_AS_INT: case OP_IS_OP: return 0;
         case OP_LOAD_FAST: return PY_HIR_EFFECT_READ_FRAME | PY_HIR_EFFECT_RAISE;
         case OP_SAVE_RETURN: return PY_HIR_EFFECT_READ_FRAME;
+        case OP_MAKE_CELL: case OP_LOAD_DEREF: case OP_STORE_DEREF: case OP_DELETE_DEREF:
+        case OP_STORE_CLOSURE:
+            return DYNAMIC_EFFECTS;
         case OP_STORE_FAST: return PY_HIR_EFFECT_WRITE_FRAME;
         case OP_DELETE_FAST: return PY_HIR_EFFECT_WRITE_FRAME | PY_HIR_EFFECT_RAISE;
         case OP_BUILD_TUPLE: case OP_BUILD_LIST:

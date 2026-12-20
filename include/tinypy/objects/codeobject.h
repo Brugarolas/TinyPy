@@ -26,6 +26,7 @@ typedef enum FuncType {
 typedef enum NameScope {
     NAME_LOCAL,
     NAME_GLOBAL,
+    NAME_CLOSURE,
 } NameScope;
 
 typedef enum CodeBlockType {

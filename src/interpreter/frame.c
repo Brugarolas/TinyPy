@@ -15,6 +15,7 @@ void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) {
     py_newdict(dict);
     c11__foreach(c11_smallmap_n2d_KV, &co->varnames_inv, entry) {
         py_TValue* value = &locals[entry->value];
+        if(value->type == tp_cell) value = py_getslot(value, 0);
         if(!py_isnil(value)) {
             bool ok = py_dict_setitem(dict, py_name2ref(entry->key), value);
             assert(ok);
@@ -180,7 +181,14 @@ py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name) {
     RegVM__force_frame(tinypy_current_vm, self);
     int index = c11_smallmap_n2d__get(&self->co->varnames_inv, name, -1);
     if(index == -1) return NULL;
-    return &self->locals[index];
+    py_Ref value = &self->locals[index];
+    if(value->type == tp_cell) {
+        /* This mutable C-API pointer may survive a collection. Cells are
+         * rescanned while old so raw writes also remain visible to the GC. */
+        PyObject__pin(value->_obj);
+        return py_getslot(value, 0);
+    }
+    return value;
 }
 
 py_Ref Frame__getclosure(py_Frame* self, py_Name name) {
@@ -188,7 +196,8 @@ py_Ref Frame__getclosure(py_Frame* self, py_Name name) {
     assert(self->p0->type == tp_function);
     Function* ud = py_touserdata(self->p0);
     if(ud->closure == NULL) return NULL;
-    return NameDict__try_get(ud->closure, name);
+    py_Ref value = NameDict__try_get(ud->closure, name);
+    return value && value->type == tp_cell ? py_getslot(value, 0) : value;
 }
 
 SourceLocation Frame__source_location(py_Frame* self) {
