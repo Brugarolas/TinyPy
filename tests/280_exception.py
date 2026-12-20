@@ -229,7 +229,6 @@ try:
 except NameError:
     pass
 
-"""
 # finally, only
 def finally_only():
     try:
@@ -307,7 +306,7 @@ def finally_return():
         return 1
     
 assert finally_return() == 1
-"""
+
 
 # An exception raised while evaluating an `except` clause must propagate to the
 # enclosing block, never be caught by the very handler that is being entered.

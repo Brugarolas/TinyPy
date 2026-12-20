@@ -38,6 +38,9 @@ typedef enum CodeBlockType {
     /* context blocks (flag-based) */
     CodeBlockType_EXCEPT,
     CodeBlockType_ASYNC_WITH,
+    /* Compiler cleanup regions; BEGIN_TRY still owns the runtime handler. */
+    CodeBlockType_FINALLY_TRY,
+    CodeBlockType_FINALLY_RETURN,
 } CodeBlockType;
 
 typedef enum Opcode {

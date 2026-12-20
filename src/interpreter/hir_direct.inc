@@ -77,7 +77,8 @@ static bool direct_supported(Opcode op) {
         case OP_YIELD_VALUE: case OP_YIELD_RESUME: case OP_GET_AWAITABLE:
         case OP_AWAIT: case OP_YIELD_FROM: case OP_GET_AITER: case OP_GET_ANEXT:
         case OP_END_ASYNC_FOR: case OP_ASYNC_WITH_ENTER: case OP_ASYNC_WITH_EXIT: case OP_WITH_ENTER: case OP_WITH_EXIT:
-        case OP_RETURN_VALUE: case OP_RAISE: case OP_RAISE_ASSERT: return true;
+        case OP_RETURN_VALUE: case OP_SAVE_RETURN:
+        case OP_RAISE: case OP_RAISE_ASSERT: case OP_RAISE_CURRENT: return true;
         default: return false;
     }
 }
@@ -872,6 +873,9 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
         if(!direct_result(d,r[0],r[1],&dst) || !emit_def(b,RBC_ABC(binary_reg_opcode(opcode,op->arg),dst,r[0],r[1]),dst,true)) return false;
     } else switch(opcode) {
         case OP_NO_OP: return !op->operand_count && !op->result_count;
+        case OP_SAVE_RETURN:
+            if(!alloc_temp(b,&dst) || !emit_def(b,RBC_ABC(RBC_MOVE,dst,r[0],0),dst,false)) return false;
+            break;
         case OP_LOAD_FAST:
             if(op->arg>=b->co->nlocals) return false;
             if(!PyHirCfg__read_bound(&b->analysis,b->source_ip))
@@ -1074,6 +1078,7 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
         case OP_WITH_EXIT: return emit_raw(b,RBC_ABC(RBC_WITH_EXIT,r[0],0,0));
         case OP_RETURN_VALUE: return emit_raw(b,op->arg==BC_NOARG?RBC_ABC(RBC_RETURN,r[0],0,0):RBC_ABC(RBC_RETURN_NONE,0,0,0));
         case OP_RAISE: return emit_raw(b,RBC_ABC(RBC_RAISE,r[0],0,0));
+        case OP_RAISE_CURRENT: return emit_raw(b,RBC_ABC(RBC_RAISE,0,3,0));
         case OP_RAISE_ASSERT: return emit_raw(b,op->arg?RBC_ABC(RBC_RAISE,r[0],1,0):RBC_ABC(RBC_RAISE,0,2,0));
         case OP_JUMP_FORWARD: case OP_LOOP_BREAK: case OP_LOOP_CONTINUE: case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE:
         case OP_JUMP_IF_TRUE_OR_POP: case OP_JUMP_IF_FALSE_OR_POP: case OP_FOR_ITER:

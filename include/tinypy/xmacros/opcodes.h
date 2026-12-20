@@ -152,5 +152,10 @@ OPCODE(GUARD_TUPLE_LOCAL)
 /* Lowering only: pops a class about to be constructed and branches to the
  * target unless it is the registered virtual class `immediate` (hir_class.h). */
 OPCODE(GUARD_CTOR)
+/* Append source operations to preserve all existing operation IDs. A bare
+ * raise resolves the currently handled exception at runtime. */
+OPCODE(RAISE_CURRENT)
+/* Freeze a pending return before cleanup can expose or mutate frame locals. */
+OPCODE(SAVE_RETURN)
 /**************************/
 #endif

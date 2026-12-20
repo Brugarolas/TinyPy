@@ -112,6 +112,15 @@ FrameExcInfo* Frame__top_exc_info(py_Frame* self) {
     return &c11_vector__back(FrameExcInfo, &self->exc_stack);
 }
 
+py_Ref Frame__handled_exception(const py_Frame* self) {
+    for(; self; self = self->f_back) {
+        FrameExcInfo* entries = self->exc_stack.data;
+        for(int i = self->exc_stack.length - 1; i >= 0; i--)
+            if(!py_isnil(&entries[i].exc)) return &entries[i].exc;
+    }
+    return NULL;
+}
+
 void Frame__gc_mark(py_Frame* self, c11_vector* p_stack) {
     tinypy__mark_value(self->globals);
     if(self->is_locals_special) tinypy__mark_value(self->locals);

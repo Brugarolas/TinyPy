@@ -1,5 +1,56 @@
 # TinyPy lightweight tracing-region JIT
 
+## try/else/finally semantics (2026-12-20)
+
+The frontend now accepts `try/finally` and `try/except/else/finally`, with
+optional `else`/`finally` after handlers. `else` runs only on normal fallthrough
+from the try suite; exceptions from else bypass those handlers. Loop else
+clauses already existed and retain their behavior.
+
+Finally cleanup runs on normal completion, uncaught exceptions, handler or
+else failures, returns, break and continue. Nested cleanup runs from the
+innermost region outward. An overriding return/raise/break/continue in finally
+replaces the pending transfer. A loop inside finally can break/continue
+internally without discarding the outer pending return. Return expressions
+are evaluated before cleanup, with their values retained across calls, GC,
+yield/await and mutations of observable locals.
+
+The compiler wraps the complete try/except/else in a cleanup handler and emits
+finally suites on normal, exceptional and non-local exit paths. Clause token
+boundaries are found before compiling the try body, so early exits can emit
+their later cleanup suite. Temporary parser state is restored after replay;
+cleanup metadata uses frontend arena storage. Replaying a large suite at
+multiple exit sites can increase generated code size. Code without cleanup
+keeps its existing return path.
+
+Two source operations are appended without renumbering existing operations:
+`SAVE_RETURN` snapshots a return operand into non-local temporary storage
+before cleanup; `RAISE_CURRENT` resolves a bare raise dynamically. The latter
+uses the nearest handled exception in the active call chain and raises
+RuntimeError when none exists. Internal `RE_RAISE` still consumes the saved
+handler payload. Implicit exception chaining also searches past active try
+guards, and avoids assigning an exception as its own context. Register
+liveness/verification and both HIR-to-register lowering paths understand the
+new operations; bare raise has no explicit input register.
+
+Validation covers ordinary and overriding transfers, nested handlers and
+clauses, identity/lifetime, generator close/throw, async cleanup/await and
+async-with nesting, single-line suites, class/module bodies and syntax errors.
+The original disabled finally tests are enabled. The C smoke checks a trace
+callback mutating a local during cleanup while its previously evaluated return
+stays unchanged, and execution after code serialization/deserialization.
+`tools/finally_verify.py ENGINE` compares 125 combinations of nested finally
+and loop/return/raise transfers with the host CPython. The language reference
+is [the Python try statement](https://docs.python.org/3/reference/compound_stmts.html#the-try-statement).
+
+Final checks: all 218 Python/JIT cases pass with and without JIT; both builds
+match CPython 3.15.3 on the 125-case differential matrix. The complete RegVM C
+suite and standalone HIR/optimizer verification pass. Four focused Python
+cases and the new C smoke pass in both builds with GC stress/verification,
+forced evacuation/young copying and two GC threads. The hot-finally test also
+runs native code (4 compiled regions, 7 entries, 6 native returns and 1 resume
+in the checked JIT run).
+
 ## Selective small_map adoption (2026-12-19)
 
 The new typed `small_map` now also backs short-string constant deduplication

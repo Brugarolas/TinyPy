@@ -56,6 +56,7 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
         case OP_DELETE_GLOBAL:
         case OP_DELETE_NAME: break;
 
+        case OP_SAVE_RETURN:
         case OP_EXCEPTION_MATCH:
         case OP_GET_AWAITABLE:
         case OP_AWAIT:
@@ -122,7 +123,7 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
             out->target = target;
             out->branch_effect = -1;
             break;
-        case OP_RE_RAISE:
+        case OP_RE_RAISE: case OP_RAISE_CURRENT:
             out->has_fallthrough = false;
             out->terminal = true;
             break;
@@ -389,7 +390,8 @@ static void solve_bound(PyHirCfg* cfg, BlockFacts* facts, int32_t* work, uint64_
 static bool opaque_opcode(Opcode op) {
     switch(op) {
         case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION: case OP_EXCEPTION_MATCH:
-        case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_BEGIN_CLASS: case OP_END_CLASS:
+        case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_RAISE_CURRENT:
+        case OP_BEGIN_CLASS: case OP_END_CLASS:
         case OP_ADD_CLASS_ANNOTATION: case OP_STORE_CLASS_ATTR: case OP_LOAD_CLASS_GLOBAL:
         case OP_AWAIT: case OP_YIELD_FROM: case OP_YIELD_VALUE: case OP_YIELD_RESUME:
         case OP_GET_AWAITABLE: case OP_GET_AITER: case OP_GET_ANEXT: case OP_END_ASYNC_FOR:

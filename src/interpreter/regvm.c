@@ -3959,7 +3959,15 @@ reg_loop:
                 return RES_RETURN;
             REG_CASE(RBC_RAISE)
                 REG_SYNC_IP();
-                if(B == 0) {
+                if(B == 3) {
+                    py_Ref handled = Frame__handled_exception(frame);
+                    if(!handled) {
+                        RuntimeError("No active exception to reraise");
+                        REG_FAIL();
+                    }
+                    self->unhandled_exc = *handled;
+                    goto reg_unwind;
+                } else if(B == 0) {
                     /* raise X: instantiate a class, then require a BaseException. */
                     if(py_istype(&R[A], tp_type)) {
                         if(!py_tpcall(py_totype(&R[A]), 0, NULL)) REG_FAIL();

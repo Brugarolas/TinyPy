@@ -303,10 +303,10 @@ bool py_raise(py_Ref exc) {
     assert(py_isinstance(exc, tp_BaseException));
     VM* vm = tinypy_current_vm;
     if(vm->top_frame) {
-        FrameExcInfo* info = Frame__top_exc_info(vm->top_frame);
-        if(info && !py_isnil(&info->exc)) {
+        py_Ref handled = Frame__handled_exception(vm->top_frame);
+        if(handled && !py_isidentical(exc, handled)) {
             BaseException* ud = py_touserdata(exc);
-            ud->inner_exc = info->exc;
+            ud->inner_exc = *handled;
         }
     }
     assert(py_isnil(&vm->unhandled_exc));

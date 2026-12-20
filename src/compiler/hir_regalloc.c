@@ -109,7 +109,7 @@ static bool access(RegBytecode w, unsigned limit, Access* e) {
         READ(b); WW(a,c); F(c?3:2); break;
     case RBC_UNPACK_EX:
         READ(a); WW(a,1u+b+c); F(1); break;
-    case RBC_RAISE: if(b!=2) { READ(a); F(1); } break;
+    case RBC_RAISE: if(b<2) { READ(a); F(1); } break;
     default: return false;
     }
 #undef READ

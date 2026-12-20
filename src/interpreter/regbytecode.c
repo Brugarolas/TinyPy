@@ -562,6 +562,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
             }
             return true;
 
+        case OP_SAVE_RETURN: return materialize_stack(b);
         case OP_LOAD_FAST:
             if(bc->arg >= b->co->nlocals) return false;
             if(!PyHirCfg__read_bound(&b->analysis, b->source_ip)) {
@@ -1030,6 +1031,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_END_TRY: return emit_raw(b, RBC_ABC(RBC_END_TRY, 0, 0, 0));
         case OP_HANDLE_EXCEPTION: return emit_raw(b, RBC_ABC(RBC_HANDLE_EXCEPTION, 0, 0, 0));
         case OP_RE_RAISE: return emit_raw(b, RBC_ABC(RBC_RE_RAISE, 0, 0, 0));
+        case OP_RAISE_CURRENT: return emit_raw(b, RBC_ABC(RBC_RAISE, 0, 3, 0));
         case OP_PUSH_EXCEPTION:
         case OP_YIELD_RESUME: {
             uint16_t dst;
@@ -2922,7 +2924,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             }
             case RBC_RETURN: ok = verify_reg(code, a); break;
             case RBC_RETURN_NONE: break;
-            case RBC_RAISE: ok = b <= 2 && (b == 2 || verify_reg(code, a)); break;
+            case RBC_RAISE: ok = b <= 3 && (b >= 2 || verify_reg(code, a)); break;
             default: ok = false; break;
         }
 

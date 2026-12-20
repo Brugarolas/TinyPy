@@ -95,6 +95,9 @@ py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name);
 int32_t Frame__find_handler(py_Frame* self, py_Ref exc);
 void Frame__begin_try(py_Frame* self, int32_t handler);
 FrameExcInfo* Frame__top_exc_info(py_Frame* self);
+/* Innermost handled exception in this frame or its callers, ignoring active
+ * try guards. Used by bare raise and implicit exception chaining. */
+py_Ref Frame__handled_exception(const py_Frame* self);
 
 void Frame__gc_mark(py_Frame* self, c11_vector* p_stack);
 SourceLocation Frame__source_location(py_Frame* self);

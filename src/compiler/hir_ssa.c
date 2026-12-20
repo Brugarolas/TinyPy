@@ -30,6 +30,7 @@ uint16_t PyHirSsa__effects(Opcode op) {
         case OP_LOAD_NONE: case OP_LOAD_TRUE: case OP_LOAD_FALSE: case OP_LOAD_ELLIPSIS:
         case OP_LOAD_NULL: case OP_LOAD_NAME_AS_INT: case OP_IS_OP: return 0;
         case OP_LOAD_FAST: return PY_HIR_EFFECT_READ_FRAME | PY_HIR_EFFECT_RAISE;
+        case OP_SAVE_RETURN: return PY_HIR_EFFECT_READ_FRAME;
         case OP_STORE_FAST: return PY_HIR_EFFECT_WRITE_FRAME;
         case OP_DELETE_FAST: return PY_HIR_EFFECT_WRITE_FRAME | PY_HIR_EFFECT_RAISE;
         case OP_BUILD_TUPLE: case OP_BUILD_LIST:
@@ -40,7 +41,7 @@ uint16_t PyHirSsa__effects(Opcode op) {
             return PY_HIR_EFFECT_CONTROL;
         case OP_POP_JUMP_IF_FALSE: case OP_POP_JUMP_IF_TRUE: case OP_JUMP_IF_TRUE_OR_POP:
         case OP_JUMP_IF_FALSE_OR_POP: case OP_SHORTCUT_IF_FALSE_OR_POP: case OP_POP_JUMP_IF_NOT_MATCH:
-        case OP_FOR_ITER: case OP_RAISE: case OP_RAISE_ASSERT: case OP_RE_RAISE:
+        case OP_FOR_ITER: case OP_RAISE: case OP_RAISE_ASSERT: case OP_RE_RAISE: case OP_RAISE_CURRENT:
         case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION:
             return DYNAMIC_EFFECTS | PY_HIR_EFFECT_CONTROL;
         case OP_AWAIT: case OP_YIELD_FROM: case OP_YIELD_VALUE: case OP_YIELD_RESUME:

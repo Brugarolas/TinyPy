@@ -70,8 +70,10 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
         case RBC_DELETE_GLOBAL:
             break;
         case RBC_MOVE: regs_add(&e->reads, b); regs_add(&e->writes, a); break;
-        case RBC_CHECK_BOUND: case RBC_STORE_GLOBAL: case RBC_DELETE_ATTR: case RBC_RETURN:
         case RBC_RAISE:
+            if(b < 2) regs_add(&e->reads, a);
+            break;
+        case RBC_CHECK_BOUND: case RBC_STORE_GLOBAL: case RBC_DELETE_ATTR: case RBC_RETURN:
         case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
         case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
         case RBC_CMP_I8_BRANCH:

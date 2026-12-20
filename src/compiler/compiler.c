@@ -68,6 +68,11 @@ static bool const_string_equal(const void* a, const void* b) {
 
 SMALL_MAP_DEFINE_EX(ConstStringMap, c11_sv, int, 4, 16, const_string_hash, const_string_equal);
 
+typedef struct FinallyClause {
+    int block;
+    int body;  // ':' token; the suite is replayed on non-local exits
+} FinallyClause;
+
 typedef struct Ctx {
     FrontendArena* arena;
     PyHirParser hir;
@@ -82,12 +87,12 @@ typedef struct Ctx {
     c11_vector /*T=Expr_p*/ s_expr;
     c11_smallmap_n2d global_names;
     ConstStringMap co_consts_string_dedup_map;  // constant index; keys live in the frontend arena
+    c11_vector /*T=FinallyClause, arena-owned*/ finalizers;
 } Ctx;
 
 typedef struct Expr Expr;
 
 static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self);
-static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break);
 static int Ctx__enter_block(Ctx* self, CodeBlockType type);
 static void Ctx__exit_block(Ctx* self);
 static int Ctx__emit_(Ctx* self, Opcode opcode, uint16_t arg, int line);
@@ -1159,44 +1164,9 @@ static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl*
     c11_vector__ctor(&self->s_expr, sizeof(Expr*));
     c11_vector__ctor(&self->global_names, sizeof(c11_smallmap_n2d_KV));
     ConstStringMap_init(&self->co_consts_string_dedup_map);
+    c11_vector__ctor(&self->finalizers, sizeof(FinallyClause));
 }
 
-
-static int Ctx__prepare_loop_divert(Ctx* self, int line, bool is_break) {
-    int index = self->curr_iblock;
-    while(index >= 0) {
-        CodeBlock* block = c11__at(CodeBlock, &self->co->blocks, index);
-        switch(block->type) {
-            case CodeBlockType_ASYNC_WITH:
-                Ctx__emit_(self, OP_END_TRY, 0, line);
-                Ctx__emit_(self, OP_ASYNC_WITH_EXIT, 0, line);
-                Ctx__emit_(self, OP_GET_AWAITABLE, 0, line);
-                Ctx__emit_(self, OP_AWAIT, 0, line);
-                Ctx__emit_(self, OP_POP_TOP, 0, line);
-                break;
-            case CodeBlockType_WHILE_LOOP: return index;
-            case CodeBlockType_FOR_LOOP: {
-                if(is_break) Ctx__emit_(self, OP_POP_TOP, BC_NOARG, line);
-                return index;
-            }
-            case CodeBlockType_WITH: {
-                Ctx__emit_(self, OP_POP_TOP, BC_NOARG, line);
-                break;
-            }
-            case CodeBlockType_TRY: {
-                Ctx__emit_(self, OP_END_TRY, BC_NOARG, line);
-                break;
-            }
-            case CodeBlockType_EXCEPT: {
-                Ctx__emit_(self, OP_END_TRY, BC_NOARG, line);
-                break;
-            }
-            default: break;
-        }
-        index = block->parent;
-    }
-    return index;
-}
 
 static int Ctx__enter_block(Ctx* self, CodeBlockType type) {
     CodeBlock block = {type, self->curr_iblock, Ctx__count(self), -1, -1};
@@ -2593,27 +2563,88 @@ static Error* compile_async_with(Compiler* self, bool parenthesized) {
     return NULL;
 }
 
-/* A return value stays below any awaited context-manager exits. */
-static void emit_async_return_cleanup(Ctx* context, int line) {
-    for(int index = context->curr_iblock; index >= 0;) {
-        const CodeBlock* block = c11__at(CodeBlock, &context->co->blocks, index);
-        switch(block->type) {
-            case CodeBlockType_ASYNC_WITH:
-                Ctx__emit_(context, OP_END_TRY, 0, line);
-                emit_async_exit(context, 2, line);
-                Ctx__emit_(context, OP_POP_TOP, 0, line);
+/* A finally suite is emitted outside its own protected region. A pending
+ * return lives on the operand stack and survives calls, GC and suspension;
+ * the marker makes an overriding return/break/continue discard that value. */
+static Error* emit_finally_suite(Compiler* self, int block, bool returning) {
+    Error* err;
+    int body = -1;
+    c11__foreach(FinallyClause, &ctx()->finalizers, clause) {
+        if(clause->block == block) { body = clause->body; break; }
+    }
+    assert(body >= 0);
+    int saved_token = self->i;
+    int saved_block = ctx()->curr_iblock;
+    ctx()->curr_iblock = c11__getitem(CodeBlock, &ctx()->co->blocks, block).parent;
+    if(returning) Ctx__enter_block(ctx(), CodeBlockType_FINALLY_RETURN);
+    self->i = body;
+    err = compile_block_body(self);
+    if(!err && returning) Ctx__exit_block(ctx());
+    ctx()->curr_iblock = saved_block;
+    self->i = saved_token;
+    return err;
+}
+
+static bool needs_return_cleanup(const Ctx* context) {
+    for(int i = context->curr_iblock; i >= 0;) {
+        const CodeBlock* block = c11__at(CodeBlock, &context->co->blocks, i);
+        if(block->type == CodeBlockType_FINALLY_TRY ||
+           block->type == CodeBlockType_FINALLY_RETURN ||
+           block->type == CodeBlockType_ASYNC_WITH || block->type == CodeBlockType_WITH)
+            return true;
+        i = block->parent;
+    }
+    return false;
+}
+
+/* Run lexical cleanups from the exit site outwards. For loop exits, stop at
+ * the first enclosing loop; a return unwinds through every region. */
+static Error* emit_exit_cleanup(Compiler* self, int line, bool returning,
+                                bool breaking, int* loop) {
+    Error* err;
+    if(loop) *loop = -1;
+    for(int index = ctx()->curr_iblock; index >= 0;) {
+        /* Replaying a suite can grow blocks/contexts, so retain no pointers. */
+        CodeBlock block = c11__getitem(CodeBlock, &ctx()->co->blocks, index);
+        switch(block.type) {
+            case CodeBlockType_WHILE_LOOP:
+            case CodeBlockType_FOR_LOOP:
+                if(!returning) {
+                    if(breaking && block.type == CodeBlockType_FOR_LOOP)
+                        Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
+                    *loop = index;
+                    return NULL;
+                }
+                if(block.type == CodeBlockType_FOR_LOOP) {
+                    Ctx__emit_(ctx(), OP_ROT_TWO, 0, line);
+                    Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
+                }
+                break;
+            case CodeBlockType_FINALLY_RETURN:
+                if(returning) Ctx__emit_(ctx(), OP_ROT_TWO, 0, line);
+                Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
+                break;
+            case CodeBlockType_FINALLY_TRY:
+                Ctx__emit_(ctx(), OP_END_TRY, 0, line);
+                check(emit_finally_suite(self, index, returning));
                 break;
             case CodeBlockType_TRY: case CodeBlockType_EXCEPT:
-                Ctx__emit_(context, OP_END_TRY, 0, line);
+                Ctx__emit_(ctx(), OP_END_TRY, 0, line);
                 break;
-            case CodeBlockType_FOR_LOOP: case CodeBlockType_WITH:
-                Ctx__emit_(context, OP_ROT_TWO, 0, line);
-                Ctx__emit_(context, OP_POP_TOP, 0, line);
+            case CodeBlockType_ASYNC_WITH:
+                Ctx__emit_(ctx(), OP_END_TRY, 0, line);
+                emit_async_exit(ctx(), returning ? 2 : 0, line);
+                Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
+                break;
+            case CodeBlockType_WITH:
+                if(returning) Ctx__emit_(ctx(), OP_ROT_TWO, 0, line);
+                Ctx__emit_(ctx(), OP_WITH_EXIT, 0, line);
                 break;
             default: break;
         }
-        index = block->parent;
+        index = block.parent;
     }
+    return NULL;
 }
 
 static Error* compile_yield_from(Compiler* self, int kw_line) {
@@ -3093,84 +3124,115 @@ __EAT_DOTS_END:
     return NULL;
 }
 
+/* Locate clause boundaries without compiling their suites. The lexer already
+ * folds physical newlines inside brackets; INDENT/DEDENT delimit nested suites.
+ * This lets an early return emit a finally suite that appears later in source. */
+static int suite_end(const Compiler* self, int token) {
+    while(token < self->tokens_length && self->tokens[token].type != TK_EOL &&
+          self->tokens[token].type != TK_EOF) token++;
+    while(token < self->tokens_length && self->tokens[token].type == TK_EOL) token++;
+    if(token < self->tokens_length && self->tokens[token].type == TK_INDENT) {
+        int depth = 1;
+        token++;
+        while(token < self->tokens_length && depth) {
+            TokenIndex type = self->tokens[token++].type;
+            if(type == TK_INDENT) depth++;
+            else if(type == TK_DEDENT) depth--;
+            else if(type == TK_EOF) break;
+        }
+        while(token < self->tokens_length && self->tokens[token].type == TK_EOL) token++;
+    }
+    return token < self->tokens_length ? token : self->tokens_length - 1;
+}
+
 static Error* compile_try_except(Compiler* self) {
     Error* err;
-    int patches[8];
-    int patches_length = 0;
+    int after_body = suite_end(self, self->i);
+    bool has_except = tk(after_body)->type == TK_EXCEPT;
+    int clause = after_body;
+    while(tk(clause)->type == TK_EXCEPT) clause = suite_end(self, clause);
+    if(tk(clause)->type == TK_ELSE) {
+        if(!has_except) return SyntaxError(self, "else requires an except clause");
+        clause = suite_end(self, clause);
+    }
+    int finally_body = tk(clause)->type == TK_FINALLY ? clause + 1 : -1;
+    if(!has_except && finally_body < 0)
+        return SyntaxError(self, "expected except or finally after try");
 
-    Ctx__enter_block(ctx(), CodeBlockType_TRY);
-    Ctx__emit_(ctx(), OP_BEGIN_TRY, BC_NOARG, prev()->line);
-    check(compile_block_body(self));
-    Ctx__emit_(ctx(), OP_END_TRY, BC_NOARG, BC_KEEPLINE);
+    int cleanup = -1;
+    if(finally_body >= 0) {
+        cleanup = Ctx__enter_block(ctx(), CodeBlockType_FINALLY_TRY);
+        FinallyClause finalizer = {cleanup, finally_body};
+        FrontendArena__push(FinallyClause, self->arena, &ctx()->finalizers, finalizer);
+        Ctx__emit_(ctx(), OP_BEGIN_TRY, 0, prev()->line);
+    }
 
-    // https://docs.python.org/3/reference/compound_stmts.html#finally-clause
-    /* If finally is present, it specifies a ‘cleanup’ handler. The try clause is executed,
-     * including any except and else clauses. If an exception occurs in any of the clauses and is
-     * not handled, the exception is temporarily saved. The finally clause is executed. If there is
-     * a saved exception it is re-raised at the end of the finally clause. If the finally clause
-     * raises another exception, the saved exception is set as the context of the new exception. If
-     * the finally clause executes a return, break or continue statement, the saved exception is
-     * discarded.
-     */
-
-    // known issue:
-    // A return, break, continue in try/except block will make the finally block not executed
-
-    bool has_finally = curr()->type == TK_FINALLY;
-    if(has_finally) return SyntaxError(self, "finally clause is not supported yet");
-
-    patches[patches_length++] = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, BC_KEEPLINE);
-    Ctx__exit_block(ctx());
-
-    // Take the exception out of flight here, at the handler entry, before any
-    // `except <expr>` is evaluated. Otherwise an expression that raises (an
-    // undefined name, a call that fails) would raise while the original
-    // exception is still pending.
-    Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, BC_NOARG, BC_KEEPLINE);
-
-    do {
-        if(patches_length == 8) {
-            return SyntaxError(self, "maximum number of except clauses reached");
-        }
-        py_Name as_name = 0;
-        consume(TK_EXCEPT);
-        if(is_expression(self, false)) {
-            // except <expr>:
-            check(EXPR(self));
-            Ctx__s_emit_top(ctx());
-            Ctx__emit_(ctx(), OP_EXCEPTION_MATCH, BC_NOARG, prev()->line);
-            if(match(TK_AS)) {
-                // except <expr> as <name>:
-                consume(TK_ID);
-                as_name = py_namev(Token__sv(prev()));
+    if(has_except) {
+        c11_vector handled = Ctx__patches();
+        Ctx__enter_block(ctx(), CodeBlockType_TRY);
+        Ctx__emit_(ctx(), OP_BEGIN_TRY, 0, prev()->line);
+        check(compile_block_body(self));
+        Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+        int normal = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+        Ctx__exit_block(ctx());
+        /* Clause expressions run with the original exception saved, so their
+         * own failures propagate outside this handler and still run finally. */
+        Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+        bool bare = false;
+        do {
+            if(bare) return SyntaxError(self, "default except must be last");
+            py_Name as_name = 0;
+            consume(TK_EXCEPT);
+            if(is_expression(self, false)) {
+                check(EXPR(self));
+                Ctx__s_emit_top(ctx());
+                Ctx__emit_(ctx(), OP_EXCEPTION_MATCH, 0, prev()->line);
+                if(match(TK_AS)) {
+                    consume(TK_ID);
+                    as_name = py_namev(Token__sv(prev()));
+                }
+            } else {
+                bare = true;
+                Ctx__emit_(ctx(), OP_LOAD_TRUE, 0, BC_KEEPLINE);
             }
-        } else {
-            // except:
-            Ctx__emit_(ctx(), OP_LOAD_TRUE, BC_NOARG, BC_KEEPLINE);
-        }
-        int patch = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, BC_NOARG, BC_KEEPLINE);
-        // on match
-        if(as_name) {
-            Ctx__emit_(ctx(), OP_PUSH_EXCEPTION, BC_NOARG, BC_KEEPLINE);
-            Ctx__emit_store_name(ctx(), name_scope(self), as_name, BC_KEEPLINE);
-        }
+            int next_handler = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, 0, BC_KEEPLINE);
+            if(as_name) {
+                Ctx__emit_(ctx(), OP_PUSH_EXCEPTION, 0, BC_KEEPLINE);
+                Ctx__emit_store_name(ctx(), name_scope(self), as_name, BC_KEEPLINE);
+            }
+            Ctx__enter_block(ctx(), CodeBlockType_EXCEPT);
+            check(compile_block_body(self));
+            Ctx__exit_block(ctx());
+            Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+            int done = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+            FrontendArena__push(int, self->arena, &handled, done);
+            Ctx__patch_jump(ctx(), next_handler);
+        } while(curr()->type == TK_EXCEPT);
+        Ctx__emit_(ctx(), OP_RE_RAISE, 0, BC_KEEPLINE);
+        Ctx__patch_jump(ctx(), normal);
+        /* Only normal completion of the try enters else. It is outside the
+         * except region, but inside the outer finally guard when present. */
+        if(match(TK_ELSE)) check(compile_block_body(self));
+        Ctx__patch_jumps(ctx(), &handled);
+    } else {
+        check(compile_block_body(self));
+    }
+
+    if(cleanup >= 0) {
+        Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+        int normal = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+        Ctx__exit_block(ctx());
+        Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+        consume(TK_FINALLY);
+        /* The exceptional copy retains the saved exception across nested
+         * calls/handlers and yields. A normal end re-raises that exception. */
         Ctx__enter_block(ctx(), CodeBlockType_EXCEPT);
         check(compile_block_body(self));
         Ctx__exit_block(ctx());
-        Ctx__emit_(ctx(), OP_END_TRY, BC_NOARG, BC_KEEPLINE);
-        patches[patches_length++] = Ctx__emit_(ctx(), OP_JUMP_FORWARD, BC_NOARG, BC_KEEPLINE);
-        Ctx__patch_jump(ctx(), patch);
-    } while(curr()->type == TK_EXCEPT);
-
-    // no match, re-raise
-    Ctx__emit_(ctx(), OP_RE_RAISE, BC_NOARG, BC_KEEPLINE);
-
-    // match one & handled, jump to the end
-    for(int i = 0; i < patches_length; i++) {
-        Ctx__patch_jump(ctx(), patches[i]);
+        Ctx__emit_(ctx(), OP_RE_RAISE, 0, BC_KEEPLINE);
+        Ctx__patch_jump(ctx(), normal);
+        check(emit_finally_suite(self, cleanup, false));
     }
-
-    if(match(TK_FINALLY)) return SyntaxError(self, "finally clause is not supported yet");
     return NULL;
 }
 
@@ -3184,14 +3246,16 @@ static Error* compile_stmt(Compiler* self) {
     int kw_line = prev()->line;  // backup line number
     switch(prev()->type) {
         case TK_BREAK: {
-            int curr_loop_block = Ctx__prepare_loop_divert(ctx(), kw_line, true);
+            int curr_loop_block;
+            check(emit_exit_cleanup(self, kw_line, false, true, &curr_loop_block));
             if(curr_loop_block < 0) return SyntaxError(self, "'break' outside loop");
             Ctx__emit_(ctx(), OP_LOOP_BREAK, curr_loop_block, kw_line);
             consume_end_stmt();
             break;
         }
         case TK_CONTINUE: {
-            int curr_loop_block = Ctx__prepare_loop_divert(ctx(), kw_line, false);
+            int curr_loop_block;
+            check(emit_exit_cleanup(self, kw_line, false, false, &curr_loop_block));
             if(curr_loop_block < 0) return SyntaxError(self, "'continue' not properly in loop");
             Ctx__emit_(ctx(), OP_LOOP_CONTINUE, curr_loop_block, kw_line);
             consume_end_stmt();
@@ -3218,16 +3282,21 @@ static Error* compile_stmt(Compiler* self) {
         case TK_RETURN:
             if(!in_function(self)) return SyntaxError(self, "'return' outside function");
             if(match_end_stmt(self)) {
-                if(ctx()->func->type == FuncType_COROUTINE) {
+                bool cleanup = needs_return_cleanup(ctx());
+                if(cleanup) {
                     Ctx__emit_(ctx(), OP_LOAD_NONE, 0, kw_line);
-                    emit_async_return_cleanup(ctx(), kw_line);
+                    Ctx__emit_(ctx(), OP_SAVE_RETURN, 0, kw_line);
+                    check(emit_exit_cleanup(self, kw_line, true, false, NULL));
                 }
-                Ctx__emit_(ctx(), OP_RETURN_VALUE, 1, kw_line);
+                Ctx__emit_(ctx(), OP_RETURN_VALUE, cleanup ? 0 : 1, kw_line);
             } else {
                 check(EXPR_TUPLE(self));
                 Ctx__s_emit_top(ctx());
                 consume_end_stmt();
-                if(ctx()->func->type == FuncType_COROUTINE) emit_async_return_cleanup(ctx(), kw_line);
+                if(needs_return_cleanup(ctx())) {
+                    Ctx__emit_(ctx(), OP_SAVE_RETURN, 0, kw_line);
+                    check(emit_exit_cleanup(self, kw_line, true, false, NULL));
+                }
                 Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, kw_line);
             }
             break;
@@ -3323,13 +3392,7 @@ static Error* compile_stmt(Compiler* self) {
                 Ctx__s_emit_top(ctx());
                 Ctx__emit_(ctx(), OP_RAISE, BC_NOARG, kw_line);
             } else {
-                int iblock = ctx()->curr_iblock;
-                CodeBlock* blocks = (CodeBlock*)ctx()->co->blocks.data;
-                if(blocks[iblock].type != CodeBlockType_EXCEPT) {
-                    return SyntaxError(self,
-                                       "raise without exception is only allowed in except block");
-                }
-                Ctx__emit_(ctx(), OP_RE_RAISE, BC_NOARG, kw_line);
+                Ctx__emit_(ctx(), OP_RAISE_CURRENT, BC_NOARG, kw_line);
             }
             consume_end_stmt();
         } break;

@@ -796,7 +796,7 @@ TinyPy aims to achieve high execution throughput without compromising memory eff
 
 In recent project-maintained benchmark results, TinyPy outperformed PyPy in all 39 tested benchmarks.
 
-Memory consumption was also lower than PyPy across all 39 benchmarks. Compared with CPython, TinyPy exceeded CPython's memory consumption in only three of those workloads.
+Memory consumption was also lower than PyPy across all 39 benchmarks. Compared with CPython, TinyPy never exceeded CPython's memory consumption in any of those workloads.
 
 These results demonstrate the potential of combining:
 
@@ -851,7 +851,9 @@ Its compatibility goals prioritize the Python language itself and the functional
 
 Some CPython-specific behavior, standard library modules, native extension interfaces, and less commonly used language features may be unavailable or incomplete.
 
-Current limitations include incomplete support for CPython's C API, arbitrary-precision integer semantics, and certain exception-handling constructs such as `finally`.
+Current limitations include incomplete support for CPython's C API and arbitrary-precision integer semantics.
+
+`try` statements support `except`, `else`, and `finally`. Cleanup handles returns and loop exits, and preserves pending state across `yield` and `await`.
 
 TinyPy supports asynchronous Python language constructs, including `async` and `await`, but does not currently provide the complete CPython `asyncio` ecosystem.
 
