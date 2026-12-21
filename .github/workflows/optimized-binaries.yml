@@ -34,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {platform: linux, arch: x64, runner: ubuntu-24.04, compiler: gcc}
-          - {platform: linux, arch: arm64, runner: ubuntu-24.04-arm, compiler: gcc}
+          - {platform: linux, arch: x64, runner: ubuntu-24.04, compiler: clang}
+          - {platform: linux, arch: arm64, runner: ubuntu-24.04-arm, compiler: clang}
           - {platform: macos, arch: x64, runner: macos-15-intel, compiler: clang}
           - {platform: macos, arch: arm64, runner: macos-15, compiler: clang}
           - platform: windows
@@ -73,20 +73,51 @@ jobs:
       - name: Require native Bun (PGO executes the target binary)
         run: bun -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error("Bun architecture mismatch"); console.log(process.platform, process.arch, Bun.version)'
 
-      - name: Install GCC on Linux
+      - name: Install LLVM toolchain on Linux
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          LLVM_VERSION: '23'
         run: |
+          set -euo pipefail
+
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc g++ binutils
-          echo 'TINYPY_TOOLCHAIN_DIR=/usr/bin' >> "$GITHUB_ENV"
+          sudo apt-get install --no-install-recommends -y \
+            ca-certificates wget gnupg
+
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor --yes \
+                -o /usr/share/keyrings/llvm-archive-keyring.gpg
+
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            "clang-${LLVM_VERSION}" \
+            "llvm-${LLVM_VERSION}" \
+            "lld-${LLVM_VERSION}" \
+            "libclang-rt-${LLVM_VERSION}-dev"
+
+          llvm_bin="/usr/lib/llvm-${LLVM_VERSION}/bin"
+
+          for tool in clang clang++ llvm-profdata llvm-ar llvm-ranlib ld.lld; do
+            test -x "$llvm_bin/$tool"
+          done
+
+          echo "TINYPY_TOOLCHAIN_DIR=$llvm_bin" >> "$GITHUB_ENV"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+
+          "$llvm_bin/clang" --version
+          "$llvm_bin/llvm-profdata" --version
+          "$llvm_bin/ld.lld" --version
 
       - name: Select a matching Clang / llvm-profdata on macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          brew list --versions llvm@18 || brew install llvm@18
-          llvm_bin="$(brew --prefix llvm@18)/bin"
+          brew list --versions llvm@23 || brew install llvm@23
+          llvm_bin="$(brew --prefix llvm@23)/bin"
           test -x "$llvm_bin/clang"
           test -x "$llvm_bin/llvm-profdata"
           echo "TINYPY_TOOLCHAIN_DIR=$llvm_bin" >> "$GITHUB_ENV"
@@ -123,7 +154,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get install --no-install-recommends -y qemu-user
-          hash_test=build-ts-mimalloc/release-gcc-arm64/bin/tinypy-hash-test
+          hash_test=build-mimalloc/release-clang-arm64/bin/tinypy-hash-test
           qemu-aarch64 -cpu max,sve=off "$hash_test" 4
           for bytes in 16 32 64 128 256; do
             qemu-aarch64 -cpu "max,sve-default-vector-length=$bytes" "$hash_test" 6
