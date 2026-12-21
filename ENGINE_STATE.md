@@ -53,9 +53,8 @@ item read chased the extra pointer.
   parallel), JSON and pickle tests pass on release JIT, release
   interpreter and debug JIT, also under GC stress with forced evacuation
   and young copying (`718_gc_evacuation.py` takes 76 s in that mode, as
-  before). Not yet done: `JSON.parse` still creates lists with
-  `py_newlist` and could size them from `yyjson_arr_size` (the local json
-  optimizations wait).
+  before). `JSON.parse` now sizes its lists and dicts from yyjson's
+  counts (see the JSON section).
 
 ## JSON on yyjson: `JSON.parse` / `JSON.stringify` (2026-12-21)
 
@@ -101,8 +100,22 @@ utilities disabled; `src/modules/json.c`):
   Reading the small payload is 20% faster (14 us); the 2.5 MB document is
   unchanged (11 ms): yyjson parses it in about 1 ms and the rest is
   building 100k+ Python strings, dicts and lists, which the direct reader
-  already did in the same way. Making that conversion cheaper (interned
-  or shape-cached keys, pre-sized lists) is the remaining opportunity.
+  already did in the same way. Making that conversion cheaper was the
+  follow-up below.
+- **Reader follow-up (same day, after the inline-list work).** Containers
+  are sized from yyjson's counts: `tinypy_dict_reserve(dict, count)`
+  before filling an object (no rebuild on the way) and
+  `tinypy_newlist_sized` plus one `List__reserve` after the first append
+  (the storage kind is known then) for arrays. Keys longer than an inline
+  string go through a direct-mapped cache of 128 entries (hash, text
+  pointer into yyjson's buffer, length) whose str values live in slots on
+  the value stack, so the moving collector keeps them current and every
+  dict sharing a key references one string object; keys of up to 7 bytes
+  are built inline in the TValue and skip the cache. ldtk (short keys):
+  parse 11.5 -> 11.0 ms, parsed document 48.2 -> 46.4 MB; a 6 MB document
+  of 30k objects with eight long keys: 15.2 -> 11.9 ms, 48.7 -> 41.8 MB.
+  `dumps_loads_json` 0.94-0.97, `ldtk_json` 0.93-0.94 (hyperfine, both
+  tiers).
   End to end (hyperfine, old binary with the old `json` scripts against the
   new one): `dumps_loads_json` 0.50 s -> 0.20 s, `ldtk_json` 38.4 ms ->
   36.0 ms, identical with and without JIT. The other 38 benchmarks: JIT

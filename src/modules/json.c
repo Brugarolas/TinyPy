@@ -289,7 +289,49 @@ bool py_json_dumps(py_Ref val, int indent) {
  * parse: text -> yyjson document in the arena -> Python values
  *==========================================================================*/
 
-static bool json__to_object(yyjson_val* val, py_OutRef out, int depth);
+/*
+ * Keys longer than an inline string are heap strings. Documents repeat a
+ * small set of keys over many objects, so the reader keeps the str it made
+ * for each key text in a direct-mapped cache and the dicts share it (fewer
+ * allocations, less marking, one copy of each key). The cached values live
+ * in slots on the value stack, which the moving collector updates; the C
+ * side only remembers the key text (inside yyjson's copy of the input) and
+ * its hash. Short keys are built inline in the TValue, which costs nothing.
+ */
+#define JSON_KEY_CACHE 128
+
+typedef struct {
+    uint64_t hash;
+    const char* text;
+    uint32_t length;
+} JsonKeyEntry;
+
+typedef struct JsonReader {
+    py_StackRef slots; /* JSON_KEY_CACHE values on the value stack */
+    JsonKeyEntry keys[JSON_KEY_CACHE];
+} JsonReader;
+
+static void json__key(JsonReader* reader, yyjson_val* key, py_OutRef out) {
+    const char* text = yyjson_get_str(key);
+    const int length = (int)yyjson_get_len(key);
+    if(length <= TINYPY_INLINE_STR_MAX) {
+        py_newstrv(out, (c11_sv){text, length});
+        return;
+    }
+    const uint64_t hash = c11__hash_bytes(text, length);
+    JsonKeyEntry* entry = &reader->keys[hash & (JSON_KEY_CACHE - 1)];
+    py_Ref slot = reader->slots + (entry - reader->keys);
+    if(entry->text == NULL || entry->hash != hash || entry->length != (uint32_t)length ||
+       memcmp(entry->text, text, (size_t)length) != 0) {
+        py_newstrv(slot, (c11_sv){text, length});
+        entry->hash = hash;
+        entry->text = text;
+        entry->length = (uint32_t)length;
+    }
+    *out = *slot;
+}
+
+static bool json__to_object(JsonReader* reader, yyjson_val* val, py_OutRef out, int depth);
 
 /* A number outside int64/uint64, or a float that is not finite (BIGNUM_AS_RAW). */
 static bool json__raw_number(yyjson_val* val, py_OutRef out) {
@@ -307,7 +349,7 @@ static bool json__raw_number(yyjson_val* val, py_OutRef out) {
     return tinypy_int_from_text(out, text, 10);
 }
 
-static bool json__to_object(yyjson_val* val, py_OutRef out, int depth) {
+static bool json__to_object(JsonReader* reader, yyjson_val* val, py_OutRef out, int depth) {
     switch(yyjson_get_type(val)) {
         case YYJSON_TYPE_NULL: py_newnone(out); return true;
         case YYJSON_TYPE_BOOL: py_newbool(out, yyjson_get_subtype(val) == YYJSON_SUBTYPE_TRUE); return true;
@@ -335,16 +377,24 @@ static bool json__to_object(yyjson_val* val, py_OutRef out, int depth) {
             if(depth >= JSON_MAX_DEPTH) {
                 return ValueError("JSON.parse: nesting deeper than %d levels", JSON_MAX_DEPTH);
             }
+            const int count = (int)yyjson_arr_size(val);
             py_StackRef list = py_pushtmp();
-            py_newlist(list);
-            if(yyjson_arr_size(val) > 0) {
+            /* Sized for `count` general values: one or two items stay inline. */
+            tinypy_newlist_sized(list, count, (int)sizeof(py_TValue));
+            if(count > 0) {
                 py_StackRef item = py_pushtmp();
                 yyjson_arr_iter iter;
                 yyjson_arr_iter_init(val, &iter);
                 yyjson_val* child;
+                bool first = true;
                 while((child = yyjson_arr_iter_next(&iter)) != NULL) {
-                    if(!json__to_object(child, item, depth + 1)) return false;
+                    if(!json__to_object(reader, child, item, depth + 1)) return false;
                     py_list_append(list, item);
+                    if(first) {
+                        /* The first append chose the storage kind: room for the rest. */
+                        List__reserve(py_touserdata(list), count);
+                        first = false;
+                    }
                 }
                 py_shrink(1);
             }
@@ -356,17 +406,19 @@ static bool json__to_object(yyjson_val* val, py_OutRef out, int depth) {
             if(depth >= JSON_MAX_DEPTH) {
                 return ValueError("JSON.parse: nesting deeper than %d levels", JSON_MAX_DEPTH);
             }
+            const int count = (int)yyjson_obj_size(val);
             py_StackRef dict = py_pushtmp();
             py_newdict(dict);
-            if(yyjson_obj_size(val) > 0) {
+            if(count > 0) {
+                tinypy_dict_reserve(dict, count); /* exact: no rebuild while filling */
                 py_StackRef key = py_pushtmp();
                 py_StackRef value = py_pushtmp();
                 yyjson_obj_iter iter;
                 yyjson_obj_iter_init(val, &iter);
                 yyjson_val* k;
                 while((k = yyjson_obj_iter_next(&iter)) != NULL) {
-                    py_newstrv(key, (c11_sv){yyjson_get_str(k), (int)yyjson_get_len(k)});
-                    if(!json__to_object(yyjson_obj_iter_get_val(k), value, depth + 1)) return false;
+                    json__key(reader, k, key);
+                    if(!json__to_object(reader, yyjson_obj_iter_get_val(k), value, depth + 1)) return false;
                     if(!py_dict_setitem(dict, key, value)) return false;
                 }
                 py_shrink(2);
@@ -399,7 +451,15 @@ static bool json__parse(const char* source, int length) {
         VM* vm = tinypy_current_vm;
         py_StackRef saved_sp = vm->stack.sp;
         py_StackRef result = py_pushtmp();
-        ok = json__to_object(yyjson_doc_get_root(doc), result, 0);
+        JsonReader reader;
+        reader.slots = py_pushtmp();
+        for(int i = 1; i < JSON_KEY_CACHE; i++)
+            py_pushtmp();
+        for(int i = 0; i < JSON_KEY_CACHE; i++) {
+            py_newnone(reader.slots + i);
+            reader.keys[i].text = NULL;
+        }
+        ok = json__to_object(&reader, yyjson_doc_get_root(doc), result, 0);
         if(ok) vm->last_retval = *result;
         vm->stack.sp = saved_sp;
     }
