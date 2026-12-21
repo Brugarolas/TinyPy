@@ -1,63 +1,153 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/fastpath.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/common/dmath.h"
 #include "tinypy/common/floatconv.h"
 #include "tinypy/tinypy.h"
 
+/*
+ * Numbers: int (int64 inline), bigint (its hidden extension, intops.h), float
+ * and bool. Every int method accepts both int kinds as `self` and as the
+ * other operand; int64 cases stay inline and promote on overflow.
+ */
 
 static bool try_castfloat(py_Ref self, double* out) {
     switch(self->type) {
         case tp_int: *out = (double)self->_i64; return true;
+        case tp_bigint: return tinypy_int_to_double(self, out);
         case tp_float: *out = self->_f64; return true;
         default: return false;
     }
 }
 
-#define DEF_NUM_BINARY_OP(name, op, rint, rfloat)                                                  \
-    static bool int##name(int argc, py_Ref argv) {                                                 \
-        PY_CHECK_ARGC(2);                                                                          \
-        if(py_isint(&argv[1])) {                                                                   \
-            py_i64 lhs = py_toint(&argv[0]);                                                       \
-            py_i64 rhs = py_toint(&argv[1]);                                                       \
-            rint(py_retval(), lhs op rhs);                                                         \
-        } else if(py_isfloat(&argv[1])) {                                                          \
-            py_i64 lhs = py_toint(&argv[0]);                                                       \
-            py_f64 rhs = py_tofloat(&argv[1]);                                                     \
-            rfloat(py_retval(), lhs op rhs);                                                       \
-        } else {                                                                                   \
-            py_newnotimplemented(py_retval());                                                     \
-        }                                                                                          \
-        return true;                                                                               \
-    }                                                                                              \
+/* + - * of ints: inline when both fit and the result does, bigint otherwise, float with a float. */
+static bool int_arith(enum tinypy_IntOp op, int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref lhs = &argv[0], rhs = &argv[1];
+    if(lhs->type == tp_int && rhs->type == tp_int) {
+        int64_t r;
+        const bool fits = op == TINYPY_IOP_ADD ? tinypy_i64_add(lhs->_i64, rhs->_i64, &r)
+                          : op == TINYPY_IOP_SUB ? tinypy_i64_sub(lhs->_i64, rhs->_i64, &r)
+                                                  : tinypy_i64_mul(lhs->_i64, rhs->_i64, &r);
+        if(fits) {
+            py_newint(py_retval(), r);
+            return true;
+        }
+    }
+    if(tinypy_isinteger(rhs)) return tinypy_int_binary(op, py_retval(), lhs, rhs);
+    if(rhs->type == tp_float) {
+        double l;
+        if(!tinypy_int_to_double(lhs, &l)) return false;
+        const double r = rhs->_f64;
+        py_newfloat(py_retval(), op == TINYPY_IOP_ADD ? l + r : op == TINYPY_IOP_SUB ? l - r : l * r);
+        return true;
+    }
+    py_newnotimplemented(py_retval());
+    return true;
+}
+
+static bool int__add__(int argc, py_Ref argv) { return int_arith(TINYPY_IOP_ADD, argc, argv); }
+static bool int__sub__(int argc, py_Ref argv) { return int_arith(TINYPY_IOP_SUB, argc, argv); }
+static bool int__mul__(int argc, py_Ref argv) { return int_arith(TINYPY_IOP_MUL, argc, argv); }
+
+enum { CMP_LT, CMP_LE, CMP_EQ, CMP_NE, CMP_GT, CMP_GE };
+
+static bool cmp_result(int which, int c) {
+    switch(which) {
+        case CMP_LT: return c < 0;
+        case CMP_LE: return c <= 0;
+        case CMP_EQ: return c == 0;
+        case CMP_NE: return c != 0;
+        case CMP_GT: return c > 0;
+        default: return c >= 0;
+    }
+}
+
+static bool int_compare(int which, int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref lhs = &argv[0], rhs = &argv[1];
+    int c;
+    if(tinypy_isinteger(rhs)) {
+        c = tinypy_int_compare(lhs, rhs);
+    } else if(rhs->type == tp_float) {
+        c = tinypy_int_compare_double(lhs, rhs->_f64);
+        if(c == 2) { /* NaN: only != holds */
+            py_newbool(py_retval(), which == CMP_NE);
+            return true;
+        }
+    } else {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    py_newbool(py_retval(), cmp_result(which, c));
+    return true;
+}
+
+static bool int__eq__(int argc, py_Ref argv) { return int_compare(CMP_EQ, argc, argv); }
+static bool int__ne__(int argc, py_Ref argv) { return int_compare(CMP_NE, argc, argv); }
+static bool int__lt__(int argc, py_Ref argv) { return int_compare(CMP_LT, argc, argv); }
+static bool int__le__(int argc, py_Ref argv) { return int_compare(CMP_LE, argc, argv); }
+static bool int__gt__(int argc, py_Ref argv) { return int_compare(CMP_GT, argc, argv); }
+static bool int__ge__(int argc, py_Ref argv) { return int_compare(CMP_GE, argc, argv); }
+
+#define DEF_FLOAT_BINARY_OP(name, op, rfloat)                                                      \
     static bool float##name(int argc, py_Ref argv) {                                               \
         PY_CHECK_ARGC(2);                                                                          \
         py_f64 lhs = py_tofloat(&argv[0]);                                                         \
         py_f64 rhs;                                                                                \
         if(try_castfloat(&argv[1], &rhs)) {                                                        \
             rfloat(py_retval(), lhs op rhs);                                                       \
+        } else if(py_checkexc()) {                                                 \
+            return false;                                                                          \
         } else {                                                                                   \
             py_newnotimplemented(py_retval());                                                     \
         }                                                                                          \
         return true;                                                                               \
     }
 
-DEF_NUM_BINARY_OP(__add__, +, py_newint, py_newfloat)
-DEF_NUM_BINARY_OP(__sub__, -, py_newint, py_newfloat)
-DEF_NUM_BINARY_OP(__mul__, *, py_newint, py_newfloat)
+DEF_FLOAT_BINARY_OP(__add__, +, py_newfloat)
+DEF_FLOAT_BINARY_OP(__sub__, -, py_newfloat)
+DEF_FLOAT_BINARY_OP(__mul__, *, py_newfloat)
 
-DEF_NUM_BINARY_OP(__eq__, ==, py_newbool, py_newbool)
-DEF_NUM_BINARY_OP(__ne__, !=, py_newbool, py_newbool)
-DEF_NUM_BINARY_OP(__lt__, <, py_newbool, py_newbool)
-DEF_NUM_BINARY_OP(__le__, <=, py_newbool, py_newbool)
-DEF_NUM_BINARY_OP(__gt__, >, py_newbool, py_newbool)
-DEF_NUM_BINARY_OP(__ge__, >=, py_newbool, py_newbool)
+/* float against int, bigint or float: exact against a bigint (no rounding). */
+static bool float_compare(int which, int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    const py_f64 lhs = py_tofloat(&argv[0]);
+    py_Ref rhs = &argv[1];
+    int c;
+    if(rhs->type == tp_float) {
+        const py_f64 r = rhs->_f64;
+        c = lhs < r ? -1 : lhs > r ? 1 : lhs == r ? 0 : 2;
+    } else if(tinypy_isinteger(rhs)) {
+        c = tinypy_int_compare_double(rhs, lhs);
+        if(c != 2) c = -c;
+    } else {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    if(c == 2) {
+        py_newbool(py_retval(), which == CMP_NE);
+        return true;
+    }
+    py_newbool(py_retval(), cmp_result(which, c));
+    return true;
+}
+
+static bool float__eq__(int argc, py_Ref argv) { return float_compare(CMP_EQ, argc, argv); }
+static bool float__ne__(int argc, py_Ref argv) { return float_compare(CMP_NE, argc, argv); }
+static bool float__lt__(int argc, py_Ref argv) { return float_compare(CMP_LT, argc, argv); }
+static bool float__le__(int argc, py_Ref argv) { return float_compare(CMP_LE, argc, argv); }
+static bool float__gt__(int argc, py_Ref argv) { return float_compare(CMP_GT, argc, argv); }
+static bool float__ge__(int argc, py_Ref argv) { return float_compare(CMP_GE, argc, argv); }
 
 bool tinypy_int__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_i64 val = py_toint(&argv[0]);
-    py_newint(py_retval(), -val);
-    return true;
+    if(argv[0].type == tp_int && argv[0]._i64 != INT64_MIN) { /* the common case, no call */
+        py_newint(py_retval(), -argv[0]._i64);
+        return true;
+    }
+    return tinypy_int_neg(py_retval(), &argv[0]);
 }
 
 bool tinypy_float__neg__(int argc, py_Ref argv) {
@@ -69,11 +159,13 @@ bool tinypy_float__neg__(int argc, py_Ref argv) {
 
 static bool int__truediv__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    py_i64 lhs = py_toint(&argv[0]);
-    py_f64 rhs;
+    py_f64 lhs, rhs;
+    if(!tinypy_int_to_double(&argv[0], &lhs)) return false;
     if(try_castfloat(&argv[1], &rhs)) {
-        if(rhs == 0.0) return ZeroDivisionError("float division by zero");
+        if(rhs == 0.0) return ZeroDivisionError("division by zero");
         py_newfloat(py_retval(), lhs / rhs);
+    } else if(py_checkexc()) {
+        return false;
     } else {
         py_newnotimplemented(py_retval());
     }
@@ -87,6 +179,8 @@ static bool float__truediv__(int argc, py_Ref argv) {
     if(try_castfloat(&argv[1], &rhs)) {
         if(rhs == 0.0) return ZeroDivisionError("float division by zero");
         py_newfloat(py_retval(), lhs / rhs);
+    } else if(py_checkexc()) {
+        return false;
     } else {
         py_newnotimplemented(py_retval());
     }
@@ -95,33 +189,38 @@ static bool float__truediv__(int argc, py_Ref argv) {
 
 static bool number__pow__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    if(py_isint(&argv[0]) && py_isint(&argv[1])) {
-        py_i64 lhs = py_toint(&argv[0]);
-        py_i64 rhs = py_toint(&argv[1]);
-        if(rhs < 0) {
-            if(lhs == 0) {
+    if(tinypy_isinteger(&argv[0]) && tinypy_isinteger(&argv[1])) {
+        if(tinypy_int_is_negative(&argv[1])) {
+            if(argv[0].type == tp_int && argv[0]._i64 == 0)
                 return ZeroDivisionError("0.0 cannot be raised to a negative power");
-            } else {
-                py_newfloat(py_retval(), dmath_pow(lhs, rhs));
-            }
-        } else {
-            // Preserve 64-bit wraparound using defined unsigned arithmetic.
-            uint64_t base = (uint64_t)lhs;
-            uint64_t ret = 1;
-            while(true) {
-                if(rhs & 1) ret *= base;
-                rhs >>= 1;
-                if(!rhs) break;
-                base *= base;
-            }
-            py_i64 result = ret <= INT64_MAX ? (py_i64)ret : -1 - (py_i64)(UINT64_MAX - ret);
-            py_newint(py_retval(), result);
+            py_f64 lhs, rhs;
+            if(!tinypy_int_to_double(&argv[0], &lhs) || !tinypy_int_to_double(&argv[1], &rhs)) return false;
+            py_newfloat(py_retval(), dmath_pow(lhs, rhs));
+            return true;
         }
+        if(argv[0].type == tp_int && argv[1].type == tp_int) {
+            /* Square and multiply in int64 while it fits. */
+            int64_t base = argv[0]._i64, e = argv[1]._i64, ret = 1;
+            bool fits = true;
+            while(fits) {
+                if(e & 1) fits = tinypy_i64_mul(ret, base, &ret);
+                e >>= 1;
+                if(!e || !fits) break;
+                fits = tinypy_i64_mul(base, base, &base);
+            }
+            if(fits) {
+                py_newint(py_retval(), ret);
+                return true;
+            }
+        }
+        return tinypy_int_pow(py_retval(), &argv[0], &argv[1]);
     } else {
         py_f64 lhs, rhs;
         if(!py_castfloat(&argv[0], &lhs)) return false;
         if(try_castfloat(&argv[1], &rhs)) {
             py_newfloat(py_retval(), dmath_pow(lhs, rhs));
+        } else if(py_checkexc()) {
+            return false;
         } else {
             py_newnotimplemented(py_retval());
         }
@@ -177,30 +276,34 @@ void cpy312__float_divmod(double vx, double wx, double *floordiv, double *mod)
     }
 }
 
-static bool int__floordiv__(int argc, py_Ref argv) {
+static bool int_divmod_op(enum tinypy_IntOp op, const char* zero_message, int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    py_i64 lhs = py_toint(&argv[0]);
-    if(py_isint(&argv[1])) {
-        py_i64 rhs = py_toint(&argv[1]);
-        if(rhs == 0) return ZeroDivisionError("integer division by zero");
-        py_newint(py_retval(), cpy312__int_floordiv(lhs, rhs));
-    } else {
+    py_Ref lhs = &argv[0], rhs = &argv[1];
+    if(!tinypy_isinteger(rhs)) {
         py_newnotimplemented(py_retval());
+        return true;
     }
-    return true;
+    if(rhs->type == tp_int) {
+        if(rhs->_i64 == 0) return ZeroDivisionError("%s", zero_message);
+        if(lhs->type == tp_int) {
+            int64_t r;
+            const bool fits = op == TINYPY_IOP_FLOORDIV ? tinypy_i64_floordiv(lhs->_i64, rhs->_i64, &r)
+                                                        : tinypy_i64_mod(lhs->_i64, rhs->_i64, &r);
+            if(fits) {
+                py_newint(py_retval(), r);
+                return true;
+            }
+        }
+    }
+    return tinypy_int_binary(op, py_retval(), lhs, rhs);
+}
+
+static bool int__floordiv__(int argc, py_Ref argv) {
+    return int_divmod_op(TINYPY_IOP_FLOORDIV, "integer division by zero", argc, argv);
 }
 
 static bool int__mod__(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(2);
-    py_i64 lhs = py_toint(&argv[0]);
-    if(py_isint(&argv[1])) {
-        py_i64 rhs = py_toint(&argv[1]);
-        if(rhs == 0) return ZeroDivisionError("integer modulo by zero");
-        py_newint(py_retval(), cpy312__int_mod(lhs, rhs));
-    } else {
-        py_newnotimplemented(py_retval());
-    }
-    return true;
+    return int_divmod_op(TINYPY_IOP_MOD, "integer modulo by zero", argc, argv);
 }
 
 static bool float__floordiv__(int argc, py_Ref argv) {
@@ -214,6 +317,7 @@ static bool float__floordiv__(int argc, py_Ref argv) {
         py_newfloat(py_retval(), q);
         return true;
     }
+    if(py_checkexc()) return false;
     py_newnotimplemented(py_retval());
     return true;
 }
@@ -229,6 +333,7 @@ static bool float__rfloordiv__(int argc, py_Ref argv) {
         py_newfloat(py_retval(), q);
         return true;
     }
+    if(py_checkexc()) return false;
     py_newnotimplemented(py_retval());
     return true;
 }
@@ -244,6 +349,7 @@ static bool float__mod__(int argc, py_Ref argv) {
         py_newfloat(py_retval(), r);
         return true;
     }
+    if(py_checkexc()) return false;
     py_newnotimplemented(py_retval());
     return true;
 }
@@ -259,6 +365,7 @@ static bool float__rmod__(int argc, py_Ref argv) {
         py_newfloat(py_retval(), r);
         return true;
     }
+    if(py_checkexc()) return false;
     py_newnotimplemented(py_retval());
     return true;
 }
@@ -288,66 +395,84 @@ static bool float__divmod__(int argc, py_Ref argv) {
         py_newfloat(&p[1], r);
         return true;
     }
+    if(py_checkexc()) return false;
     return TypeError("divmod() expects int or float as divisor");
 }
 
 static bool int__divmod__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    PY_CHECK_ARG_TYPE(1, tp_int);
-    py_i64 lhs = py_toint(&argv[0]);
-    py_i64 rhs = py_toint(&argv[1]);
-    if(rhs == 0) return ZeroDivisionError("integer division or modulo by zero");
-    py_Ref p = py_newtuple(py_retval(), 2);
-    py_newint(&p[0], cpy312__int_floordiv(lhs, rhs));
-    py_newint(&p[1], cpy312__int_mod(lhs, rhs));
-    return true;
+    if(!tinypy_isinteger(&argv[1])) return TypeError("expected 'int', got '%t'", argv[1].type);
+    if(argv[0].type == tp_int && argv[1].type == tp_int) {
+        const py_i64 lhs = argv[0]._i64, rhs = argv[1]._i64;
+        if(rhs == 0) return ZeroDivisionError("integer division or modulo by zero");
+        if(!(rhs == -1 && lhs == INT64_MIN)) {
+            py_Ref p = py_newtuple(py_retval(), 2);
+            py_newint(&p[0], cpy312__int_floordiv(lhs, rhs));
+            py_newint(&p[1], cpy312__int_mod(lhs, rhs));
+            return true;
+        }
+    }
+    return tinypy_int_divmod(py_retval(), &argv[0], &argv[1]);
 }
 
 static bool int__invert__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_i64 val = py_toint(&argv[0]);
-    py_newint(py_retval(), ~val);
-    return true;
+    return tinypy_int_invert(py_retval(), &argv[0]);
 }
 
 static bool int_bit_length(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_i64 x = py_toint(py_arg(0));
-    if(x < 0) x = -x;
-    int bits = 0;
-    while(x) {
-        x >>= 1;
-        bits++;
-    }
-    py_newint(py_retval(), bits);
+    py_newint(py_retval(), tinypy_int_bit_length(py_arg(0)));
     return true;
 }
 
-#define DEF_INT_BITWISE_OP(name, op)                                                               \
-    static bool int##name(int argc, py_Ref argv) {                                                 \
-        PY_CHECK_ARGC(2);                                                                          \
-        py_i64 lhs = py_toint(&argv[0]);                                                           \
-        if(py_isint(&argv[1])) {                                                                   \
-            py_i64 rhs = py_toint(&argv[1]);                                                       \
-            py_newint(py_retval(), lhs op rhs);                                                    \
-        } else {                                                                                   \
-            py_newnotimplemented(py_retval());                                                     \
-        }                                                                                          \
-        return true;                                                                               \
+static bool int_bitwise(enum tinypy_IntOp op, int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref lhs = &argv[0], rhs = &argv[1];
+    if(!tinypy_isinteger(rhs)) {
+        py_newnotimplemented(py_retval());
+        return true;
     }
+    if(lhs->type == tp_int && rhs->type == tp_int) {
+        const int64_t a = lhs->_i64, b = rhs->_i64;
+        int64_t r;
+        bool fits = true;
+        switch(op) {
+            case TINYPY_IOP_AND: r = a & b; break;
+            case TINYPY_IOP_OR: r = a | b; break;
+            case TINYPY_IOP_XOR: r = a ^ b; break;
+            case TINYPY_IOP_LSHIFT: fits = tinypy_i64_shl(a, b, &r); break;
+            default: fits = tinypy_i64_shr(a, b, &r); break;
+        }
+        if(fits) {
+            py_newint(py_retval(), r);
+            return true;
+        }
+    }
+    return tinypy_int_binary(op, py_retval(), lhs, rhs);
+}
 
-DEF_INT_BITWISE_OP(__and__, &)
-DEF_INT_BITWISE_OP(__or__, |)
-DEF_INT_BITWISE_OP(__xor__, ^)
-DEF_INT_BITWISE_OP(__lshift__, <<)
-DEF_INT_BITWISE_OP(__rshift__, >>)
+static bool int__and__(int argc, py_Ref argv) { return int_bitwise(TINYPY_IOP_AND, argc, argv); }
+static bool int__or__(int argc, py_Ref argv) { return int_bitwise(TINYPY_IOP_OR, argc, argv); }
+static bool int__xor__(int argc, py_Ref argv) { return int_bitwise(TINYPY_IOP_XOR, argc, argv); }
+static bool int__lshift__(int argc, py_Ref argv) { return int_bitwise(TINYPY_IOP_LSHIFT, argc, argv); }
+static bool int__rshift__(int argc, py_Ref argv) { return int_bitwise(TINYPY_IOP_RSHIFT, argc, argv); }
 
 static bool int__repr__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_i64 val = py_toint(&argv[0]);
-    char buf[32];
-    int size = c11__format_i64(buf, val);
-    py_newstrv(py_retval(), (c11_sv){buf, size});
+    if(argv[0].type == tp_int) {
+        char buf[32];
+        int size = c11__format_i64(buf, argv[0]._i64);
+        py_newstrv(py_retval(), (c11_sv){buf, size});
+        return true;
+    }
+    c11_sbuf buf;
+    c11_sbuf__ctor(&buf);
+    if(!tinypy_int_write(&buf, &argv[0], 10, false)) {
+        c11_sbuf__dtor(&buf);
+        return false;
+    }
+    c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
 
@@ -363,17 +488,21 @@ static bool float__repr__(int argc, py_Ref argv) {
 
 static bool int__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_assign(py_retval(), argv);
+    py_newint(py_retval(), tinypy_int_hash(argv));
     return true;
 }
 
 static bool float__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
-    /* Equal numbers hash alike: an integral float within int range hashes as
-     * that int (int.__hash__ is the identity), so 1.0 finds the key 1. */
-    if(val >= -9223372036854775808.0 && val < 9223372036854775808.0 && val == (py_f64)(py_i64)val) {
-        py_newint(py_retval(), (py_i64)val);
+    /* Equal numbers hash alike: an integral float hashes as the int it equals
+     * (int.__hash__ is the identity in int64, the bigint rule beyond). */
+    if(val == dmath_floor(val) && val - val == 0.0) {
+        if(val >= -9223372036854775808.0 && val < 9223372036854775808.0) {
+            py_newint(py_retval(), (py_i64)val);
+        } else {
+            py_newint(py_retval(), tinypy_int_hash_of_double(val));
+        }
         return true;
     }
     py_i64 h_user;
@@ -384,9 +513,11 @@ static bool float__hash__(int argc, py_Ref argv) {
 
 bool tinypy_int__abs__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_i64 val = py_toint(&argv[0]);
-    py_newint(py_retval(), val < 0 ? -val : val);
-    return true;
+    if(argv[0].type == tp_int && argv[0]._i64 != INT64_MIN) {
+        py_newint(py_retval(), argv[0]._i64 < 0 ? -argv[0]._i64 : argv[0]._i64);
+        return true;
+    }
+    return tinypy_int_abs(py_retval(), &argv[0]);
 }
 
 bool tinypy_float__abs__(int argc, py_Ref argv) {
@@ -405,13 +536,9 @@ static bool int__new__(int argc, py_Ref argv) {
     // 1 arg
     if(argc == 1 + 1) {
         switch(argv[1].type) {
-            case tp_float: {
-                // int(1.1) == 1
-                py_newint(py_retval(), (py_i64)py_tofloat(&argv[1]));
-                return true;
-            }
-            case tp_int: {
-                // int(1) == 1
+            case tp_float: return tinypy_int_from_double(py_retval(), py_tofloat(&argv[1]));
+            case tp_int:
+            case tp_bigint: {
                 *py_retval() = argv[1];
                 return true;
             }
@@ -430,24 +557,13 @@ static bool int__new__(int argc, py_Ref argv) {
     int base = 10;
     if(argc == 1 + 2) {
         PY_CHECK_ARG_TYPE(2, tp_int);
-        base = py_toint(py_arg(2));
+        const py_i64 b = py_toint(py_arg(2));
+        if(b != 0 && (b < 2 || b > 36)) return ValueError("int() base must be >= 2 and <= 36, or 0");
+        base = (int)b;
     }
 
     PY_CHECK_ARG_TYPE(1, tp_str);
-
-    c11_sv sv = py_tosv(py_arg(1));
-    bool negative = false;
-    if(sv.size && (sv.data[0] == '+' || sv.data[0] == '-')) {
-        negative = sv.data[0] == '-';
-        sv.data++;
-        sv.size--;
-    }
-    py_i64 val;
-    if(c11__parse_uint(sv, &val, base) != IntParsing_SUCCESS) {
-        return ValueError("invalid literal for int() with base %d: %q", base, sv);
-    }
-    py_newint(py_retval(), negative ? -val : val);
-    return true;
+    return tinypy_int_from_text(py_retval(), py_tosv(py_arg(1)), base);
 }
 
 static bool float__new__(int argc, py_Ref argv) {
@@ -462,6 +578,12 @@ static bool float__new__(int argc, py_Ref argv) {
         case tp_int: {
             // float(1) == 1.0
             py_newfloat(py_retval(), py_toint(&argv[1]));
+            return true;
+        }
+        case tp_bigint: {
+            py_f64 v;
+            if(!tinypy_int_to_double(&argv[1], &v)) return false;
+            py_newfloat(py_retval(), v);
             return true;
         }
         case tp_float: {
@@ -531,6 +653,14 @@ static bool bool__repr__(int argc, py_Ref argv) {
     return true;
 }
 
+/* bool with a bigint: as the int 0 or 1 (int handles the promotion). */
+static bool bool_bigint_op(enum tinypy_IntOp op, py_Ref self, py_Ref other, bool reflected) {
+    py_TValue as_int;
+    py_newint(&as_int, py_tobool(self));
+    return reflected ? tinypy_int_binary(op, py_retval(), other, &as_int)
+                     : tinypy_int_binary(op, py_retval(), &as_int, other);
+}
+
 static bool bool_try_cast_i64(py_Ref arg, py_i64* out) {
     if (arg->type == tp_int) {
         *out = py_toint(arg);
@@ -586,6 +716,7 @@ DEF_BOOL_BITWISE(__xor__, !=)
 
 static bool bool__add__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    if(argv[1].type == tp_bigint) return bool_bigint_op(TINYPY_IOP_ADD, &argv[0], &argv[1], false);
     py_i64 lhs = py_tobool(py_arg(0));
     py_i64 rhs;
     if (bool_try_cast_i64(py_arg(1), &rhs)) {
@@ -598,6 +729,7 @@ static bool bool__add__(int argc, py_Ref argv) {
 
 static bool bool__sub__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    if(argv[1].type == tp_bigint) return bool_bigint_op(TINYPY_IOP_SUB, &argv[0], &argv[1], false);
     py_i64 lhs = py_tobool(py_arg(0));
     py_i64 rhs;
     if (bool_try_cast_i64(py_arg(1), &rhs)) {
@@ -610,6 +742,7 @@ static bool bool__sub__(int argc, py_Ref argv) {
 
 static bool bool__rsub__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    if(argv[1].type == tp_bigint) return bool_bigint_op(TINYPY_IOP_SUB, &argv[0], &argv[1], true);
     py_i64 lhs = py_tobool(py_arg(0));
     py_i64 rhs;
     if (bool_try_cast_i64(py_arg(1), &rhs)) {
@@ -622,6 +755,7 @@ static bool bool__rsub__(int argc, py_Ref argv) {
 
 static bool bool__mul__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    if(argv[1].type == tp_bigint) return bool_bigint_op(TINYPY_IOP_MUL, &argv[0], &argv[1], false);
     py_i64 lhs = py_tobool(py_arg(0));
     py_i64 rhs;
     if (bool_try_cast_i64(py_arg(1), &rhs)) {
@@ -723,6 +857,5 @@ void tinypy_number__register() {
     py_bindmagic(tp_bool, __rmul__, bool__mul__);
 }
 
-#undef DEF_NUM_BINARY_OP
-#undef DEF_INT_BITWISE_OP
+#undef DEF_FLOAT_BINARY_OP
 #undef DEF_BOOL_BITWISE

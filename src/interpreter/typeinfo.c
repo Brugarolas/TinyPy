@@ -90,7 +90,8 @@ static void py_TypeInfo__common_init(py_Name name,
                                      py_TypeInfo* self,
                                      py_TValue* typeobject) {
     py_TypeInfo* base_ti = base ? tinypy_typeinfo(base) : NULL;
-    if(base_ti && base_ti->is_final) {
+    /* Native subtypes of final types (bigint under int) are the runtime's own. */
+    if(base_ti && base_ti->is_final && is_python) {
         c11__abort("type '%s' is not an acceptable base type", py_name2str(base_ti->name));
     }
 

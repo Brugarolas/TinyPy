@@ -272,6 +272,10 @@ void VM__ctor(VM* self) {
     INJECT_BUILTIN_EXC(StopAsyncIteration, tp_Exception);
     INJECT_BUILTIN_EXC(GeneratorExit, tp_BaseException);
     validate(tp_cell, tinypy_newtype("cell", tp_object, NULL, NULL, false, false));
+    /* Ints beyond int64 (intops.h): the same name, so `type(x)` prints int. */
+    validate(tp_bigint, tinypy_newtype("int", tp_int, NULL, NULL, false, true));
+    INJECT_BUILTIN_EXC(OverflowError, tp_Exception);
+    INJECT_BUILTIN_EXC(MemoryError, tp_Exception);
 
 #undef INJECT_BUILTIN_EXC
 #undef validate

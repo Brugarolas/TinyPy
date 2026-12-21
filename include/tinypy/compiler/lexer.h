@@ -124,6 +124,7 @@ enum TokenValueIndex {
     TokenValue_I64 = 1,
     TokenValue_F64 = 2,
     TokenValue_STR = 3,
+    TokenValue_BIGINT = 4, /* an int literal beyond int64: its text, in _str */
 };
 
 typedef struct TokenValue {

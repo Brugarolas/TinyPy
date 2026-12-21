@@ -1,4 +1,5 @@
 #include "tinypy/common/sstream.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/common/str.h"
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/vm.h"
@@ -125,7 +126,7 @@ bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec) {
         align = '<';
         spec = c11_sv__slice(spec, 1);
     } else {
-        align = (py_isint(val) || py_isfloat(val)) ? '>' : '<';
+        align = (tinypy_isinteger(val) || py_isfloat(val)) ? '>' : '<';
     }
 
     int dot = c11_sv__index(spec, '.');
@@ -142,6 +143,10 @@ bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec) {
         }
         IntParsingResult res = c11__parse_uint(c11_sv__slice(spec, dot + 1), &precision, 10);
         if(res != IntParsing_SUCCESS) return ValueError("invalid format specifier");
+    } else if(spec.size == 0) {
+        // {d}, {s}: no width
+        width = -1;
+        precision = -1;
     } else {
         // {10s}
         IntParsingResult res = c11__parse_uint(spec, &width, 10);
@@ -165,11 +170,14 @@ bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec) {
         if(precision < 0) precision = 6;
         c11_sbuf__write_f64(&buf, x, precision);
     } else if(type == 'd') {
-        if(!py_checkint(val)) {
+        if(!tinypy_isinteger(val)) {
+            c11_sbuf__dtor(&buf);
+            return TypeError("expected 'int', got '%t'", val->type);
+        }
+        if(!tinypy_int_write(&buf, val, 10, false)) {
             c11_sbuf__dtor(&buf);
             return false;
         }
-        c11_sbuf__write_i64(&buf, py_toint(val));
     } else if(type == 's') {
         if(!py_checkstr(val)) {
             c11_sbuf__dtor(&buf);

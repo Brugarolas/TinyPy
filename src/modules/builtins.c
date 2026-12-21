@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/common/hash.h"
 #include "tinypy/objects/base.h"
@@ -149,8 +150,25 @@ bool tinypy_builtins_min(int argc, py_Ref argv) { return builtins_minmax(argv, f
 
 bool tinypy_builtins_max(int argc, py_Ref argv) { return builtins_minmax(argv, true); }
 
+/* hex()/bin() of a bigint: sign, prefix, then the magnitude's digits. */
+static bool builtins_bigint_base(py_Ref val, int base, const char* prefix) {
+    py_TValue magnitude;
+    if(!tinypy_int_abs(&magnitude, val)) return false;
+    c11_sbuf ss;
+    c11_sbuf__ctor(&ss);
+    if(tinypy_int_is_negative(val)) c11_sbuf__write_char(&ss, '-');
+    c11_sbuf__write_cstr(&ss, prefix);
+    if(!tinypy_int_write(&ss, &magnitude, base, false)) {
+        c11_sbuf__dtor(&ss);
+        return false;
+    }
+    c11_sbuf__py_submit(&ss, py_retval());
+    return true;
+}
+
 static bool builtins_hex(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
+    if(argv->type == tp_bigint) return builtins_bigint_base(argv, 16, "0x");
     PY_CHECK_ARG_TYPE(0, tp_int);
 
     py_i64 val = py_toint(argv);
@@ -181,6 +199,7 @@ static bool builtins_hex(int argc, py_Ref argv) {
 
 static bool builtins_bin(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
+    if(argv->type == tp_bigint) return builtins_bigint_base(argv, 2, "0b");
     PY_CHECK_ARG_TYPE(0, tp_int);
 
     py_i64 val = py_toint(argv);
@@ -259,15 +278,15 @@ static bool builtins_round(int argc, py_Ref argv) {
         return TypeError("round() takes 1 or 2 arguments");
     }
 
-    if(argv->type == tp_int) {
+    if(argv->type == tp_int || argv->type == tp_bigint) {
         py_assign(py_retval(), py_arg(0));
         return true;
     } else if(argv->type == tp_float) {
         py_f64 x = py_tofloat(py_arg(0));
         py_f64 offset = x >= 0 ? 0.5 : -0.5;
         if(ndigits == -1) {
-            py_newint(py_retval(), (py_i64)(x + offset));
-            return true;
+            /* round half away from zero; beyond int64 the result is a bigint */
+            return tinypy_int_from_double(py_retval(), dmath_trunc(x + offset));
         }
         // py_f64 factor = dmath_exp10(ndigits);
         py_f64 factor = 1.0;

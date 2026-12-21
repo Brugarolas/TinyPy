@@ -1,4 +1,5 @@
 #include "tinypy/objects/codeobject.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/compiler/hir_serialization.h"
 #include "tinypy/common/serialize.h"
 #include "tinypy/common/utils.h"
@@ -27,6 +28,13 @@ static void TValue__serialize(c11_serializer* s, py_Ref val) {
     // 2. function defaults: see `read_literal()` in compiler.c
     switch(val->type) {
         case tp_int: c11_serializer__write_i64(s, val->_i64); break;
+        case tp_bigint: {
+            const BigInt* big = tinypy_tobigint(val);
+            c11_serializer__write_i8(s, (int8_t)big->neg);
+            c11_serializer__write_i32(s, big->n);
+            c11_serializer__write_bytes(s, big->limbs, (int)((size_t)big->n * sizeof(bi_limb)));
+            break;
+        }
         case tp_float: c11_serializer__write_f64(s, val->_f64); break;
         case tp_str: {
             c11_sv sv = py_tosv((py_Ref)val);
@@ -61,6 +69,16 @@ static void TValue__deserialize(c11_deserializer* d, py_OutRef out) {
         case tp_int: {
             py_i64 v = c11_deserializer__read_i64(d);
             py_newint(out, v);
+            break;
+        }
+        case tp_bigint: {
+            const int8_t neg = c11_deserializer__read_i8(d);
+            const int32_t n = c11_deserializer__read_i32(d);
+            const int bytes = (int)((size_t)n * sizeof(bi_limb));
+            BigInt* big = py_newobject(out, tp_bigint, 0, (int)(sizeof(BigInt) + (size_t)bytes));
+            big->n = n;
+            big->neg = neg;
+            memcpy(big->limbs, c11_deserializer__read_bytes(d, bytes), (size_t)bytes);
             break;
         }
         case tp_float: {

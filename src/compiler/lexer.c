@@ -476,7 +476,15 @@ static Error* eat_number(Lexer* self) {
         TokenValue value = {.index = TokenValue_I64};
         switch(c11__parse_uint(text, &value._i64, -1)) {
             case IntParsing_SUCCESS: add_token_with_value(self, TK_NUM, value); return NULL;
-            case IntParsing_OVERFLOW: return LexerError(self, "int literal is too large");
+            case IntParsing_OVERFLOW: {
+                /* Beyond int64: the compiler builds a bigint constant from the text. */
+                FrontendBuffer buff;
+                FrontendBuffer__ctor(&buff, self->arena);
+                for(int k = 0; k < text.size; k++) FrontendBuffer__write_char(&buff, text.data[k]);
+                TokenValue big = {TokenValue_BIGINT, ._str = FrontendBuffer__submit(&buff)};
+                add_token_with_value(self, TK_NUM, big);
+                return NULL;
+            }
             case IntParsing_FAILURE: break;  // do nothing
         }
     }

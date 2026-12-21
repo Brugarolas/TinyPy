@@ -1,4 +1,5 @@
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/intops.h"
 
 #include "tinypy/common/utils.h"
 #include "tinypy/common/dmath.h"
@@ -118,6 +119,7 @@ static bool json__write_object(c11_sbuf* buf, py_TValue* obj, int indent, int de
     switch(obj->type) {
         case tp_NoneType: c11_sbuf__write_cstr(buf, "null"); return true;
         case tp_int: c11_sbuf__write_i64(buf, obj->_i64); return true;
+        case tp_bigint: return tinypy_int_write(buf, obj, 10, false);
         case tp_float: {
             if(dmath_isnan(obj->_f64)) {
                 c11_sbuf__write_cstr(buf, "NaN");
@@ -367,9 +369,20 @@ static bool json__parse_number(JsonParser* ps, py_OutRef out) {
     if(!is_float) {
         /* Same conversion as the lexer; a minus is a unary negation there too. */
         int64_t value;
-        if(c11__parse_uint((c11_sv){start, (int)(p - start)}, &value, 10) != IntParsing_SUCCESS)
+        const c11_sv digits = {start, (int)(p - start)};
+        const IntParsingResult parsed = c11__parse_uint(digits, &value, 10);
+        if(parsed == IntParsing_SUCCESS) {
+            py_newint(out, negative ? -value : value);
+        } else if(parsed == IntParsing_OVERFLOW) {
+            /* beyond int64: a bigint, negated afterwards (-2^63 fits again) */
+            if(!tinypy_int_from_text(out, digits, 10)) return false;
+            if(negative) {
+                py_TValue positive = *out;
+                if(!tinypy_int_neg(out, &positive)) return false;
+            }
+        } else {
             return false;
-        py_newint(out, negative ? -value : value);
+        }
     } else {
         char* parsed_end;
         double value = strtod1(start, &parsed_end);

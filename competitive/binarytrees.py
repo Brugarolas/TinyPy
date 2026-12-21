@@ -29,8 +29,7 @@ def main(n, min_depth=4):
 
     max_depth = max(min_depth + 2, n)
     stretch_depth = max_depth + 1
-    print('stretch tree of depth {0}\t check: {1}'.format(
-          stretch_depth, make_check(stretch_depth)))
+    print('stretch tree of depth {0}\t check: {1}'.format(stretch_depth, make_check(stretch_depth)))
 
     long_lived_tree = make_tree(max_depth)
 
@@ -42,7 +41,6 @@ def main(n, min_depth=4):
             cs += make_check(d)
         print('{0}\t trees of depth {1}\t check: {2}'.format(i, d, cs))
 
-    print('long lived tree of depth {0}\t check: {1}'.format(
-          max_depth, check_tree(long_lived_tree)))
+    print('long lived tree of depth {0}\t check: {1}'.format(max_depth, check_tree(long_lived_tree)))
 
 main(16)

@@ -462,17 +462,18 @@ IntParsingResult c11__parse_uint(c11_sv text, int64_t* out, int base) {
     if(base == 10) {
         // 10-base  12334
         if(text.size == 0) return IntParsing_FAILURE;
+        bool overflow = false;
         for(int i = 0; i < text.size; i++) {
             char c = text.data[i];
             if(c >= '0' && c <= '9') {
-                *out = (*out * 10) + (c - '0');
+                const int d = c - '0';
+                if(*out > (INT64_MAX - d) / 10) overflow = true;
+                else *out = (*out * 10) + d;
             } else {
                 return IntParsing_FAILURE;
             }
         }
-        // "9223372036854775807".__len__() == 19
-        if(text.size > 19) return IntParsing_OVERFLOW;
-        return IntParsing_SUCCESS;
+        return overflow ? IntParsing_OVERFLOW : IntParsing_SUCCESS;
     } else if(base == 2) {
         // 2-base   0b101010
         if(c11__sveq2(prefix, "0b")) {
@@ -480,17 +481,17 @@ IntParsingResult c11__parse_uint(c11_sv text, int64_t* out, int base) {
             text = (c11_sv){text.data + 2, text.size - 2};
         }
         if(text.size == 0) return IntParsing_FAILURE;
+        bool overflow = false;
         for(int i = 0; i < text.size; i++) {
             char c = text.data[i];
             if(c == '0' || c == '1') {
-                *out = (*out << 1) | (c - '0');
+                if(*out >> 62) overflow = true;
+                else *out = (*out << 1) | (c - '0');
             } else {
                 return IntParsing_FAILURE;
             }
         }
-        // "111111111111111111111111111111111111111111111111111111111111111".__len__() == 63
-        if(text.size > 63) return IntParsing_OVERFLOW;
-        return IntParsing_SUCCESS;
+        return overflow ? IntParsing_OVERFLOW : IntParsing_SUCCESS;
     } else if(base == 8) {
         // 8-base   0o123
         if(c11__sveq2(prefix, "0o")) {
@@ -498,17 +499,17 @@ IntParsingResult c11__parse_uint(c11_sv text, int64_t* out, int base) {
             text = (c11_sv){text.data + 2, text.size - 2};
         }
         if(text.size == 0) return IntParsing_FAILURE;
+        bool overflow = false;
         for(int i = 0; i < text.size; i++) {
             char c = text.data[i];
             if(c >= '0' && c <= '7') {
-                *out = (*out << 3) | (c - '0');
+                if(*out >> 60) overflow = true;
+                else *out = (*out << 3) | (c - '0');
             } else {
                 return IntParsing_FAILURE;
             }
         }
-        // "777777777777777777777".__len__() == 21
-        if(text.size > 21) return IntParsing_OVERFLOW;
-        return IntParsing_SUCCESS;
+        return overflow ? IntParsing_OVERFLOW : IntParsing_SUCCESS;
     } else if(base == 16) {
         // 16-base  0x123
         if(c11__sveq2(prefix, "0x")) {
@@ -516,21 +517,18 @@ IntParsingResult c11__parse_uint(c11_sv text, int64_t* out, int base) {
             text = (c11_sv){text.data + 2, text.size - 2};
         }
         if(text.size == 0) return IntParsing_FAILURE;
+        bool overflow = false;
         for(int i = 0; i < text.size; i++) {
             char c = text.data[i];
-            if(c >= '0' && c <= '9') {
-                *out = (*out << 4) | (c - '0');
-            } else if(c >= 'a' && c <= 'f') {
-                *out = (*out << 4) | (c - 'a' + 10);
-            } else if(c >= 'A' && c <= 'F') {
-                *out = (*out << 4) | (c - 'A' + 10);
-            } else {
-                return IntParsing_FAILURE;
-            }
+            int d;
+            if(c >= '0' && c <= '9') d = c - '0';
+            else if(c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if(c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return IntParsing_FAILURE;
+            if(*out >> 59) overflow = true;
+            else *out = (*out << 4) | d;
         }
-        // "7fffffffffffffff".__len__() == 16
-        if(text.size > 16) return IntParsing_OVERFLOW;
-        return IntParsing_SUCCESS;
+        return overflow ? IntParsing_OVERFLOW : IntParsing_SUCCESS;
     }
     return IntParsing_FAILURE;
 }

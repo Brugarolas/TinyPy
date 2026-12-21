@@ -313,6 +313,7 @@
     X(subscr_dict) \
     X(subscr_slow) \
     X(binary_spec_slow) \
+    X(binary_spec_overflow) \
     X(i8_slow) \
     X(cmp_branch_slow) \
     X(cmp_i8_branch_slow) \

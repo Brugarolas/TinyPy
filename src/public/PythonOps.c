@@ -74,6 +74,7 @@ int py_bool(py_Ref val) {
     switch(val->type) {
         case tp_bool: return val->_bool;
         case tp_int: return val->_i64 != 0;
+        case tp_bigint: return 1; /* never zero: it would be an int */
         case tp_float: return val->_f64 != 0;
         case tp_NoneType: return 0;
         default: {

@@ -3,6 +3,7 @@
 
 #include "tinypy/objects/object.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/intops.h"
 
 py_i64 (py_toint)(py_Ref self) {
     assert(self->type == tp_int);
@@ -19,6 +20,7 @@ double (py_tofloat)(py_Ref self) {
 bool py_castfloat(py_Ref self, double* out) {
     switch(self->type) {
         case tp_int: *out = (double)self->_i64; return true;
+        case tp_bigint: return tinypy_int_to_double(self, out);
         case tp_float: *out = self->_f64; return true;
         default: return TypeError("expected 'int' or 'float', got '%t'", self->type);
     }
@@ -27,6 +29,12 @@ bool py_castfloat(py_Ref self, double* out) {
 bool py_castfloat32(py_Ref self, float* out) {
     switch(self->type) {
         case tp_int: *out = (float)self->_i64; return true;
+        case tp_bigint: {
+            double d;
+            if(!tinypy_int_to_double(self, &d)) return false;
+            *out = (float)d;
+            return true;
+        }
         case tp_float: *out = (float)self->_f64; return true;
         default: return TypeError("expected 'int' or 'float', got '%t'", self->type);
     }
@@ -37,6 +45,7 @@ bool py_castint(py_Ref self, int64_t* out) {
         *out = self->_i64;
         return true;
     }
+    if(self->type == tp_bigint) return OverflowError("Python int too large to convert to C int64");
     return TypeError("expected 'int', got '%t'", self->type);
 }
 

@@ -1,4 +1,5 @@
 #include "tinypy/compiler/compiler.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/compiler/buffer.h"
 #include "tinypy/compiler/hir_parser.h"
 #include "tinypy/interpreter/memo.h"
@@ -103,6 +104,7 @@ static void Ctx__exit_block(Ctx* self);
 static int Ctx__emit_(Ctx* self, Opcode opcode, uint16_t arg, int line);
 static int Ctx__count(const Ctx* self);
 static int Ctx__emit_int(Ctx* self, int64_t value, int line);
+static void bigint_literal(const TokenValue* value, bool negated, py_Ref out);
 static int Ctx__emit_name(Ctx* self, py_Name name, int line);
 static void Ctx__patch_jump(Ctx* self, int index);
 static void Ctx__emit_jump(Ctx* self, int target, int line);
@@ -329,6 +331,13 @@ void LiteralExpr__emit_(Expr* self_, Ctx* ctx) {
             py_i64 val = self->value->_i64;
             if(self->negated) val = -val;
             Ctx__emit_int(ctx, val, self->line);
+            break;
+        }
+        case TokenValue_BIGINT: {
+            py_TValue tmp;
+            bigint_literal(self->value, self->negated, &tmp);
+            if(tmp.type == tp_int) Ctx__emit_int(ctx, tmp._i64, self->line);
+            else Ctx__emit_(ctx, OP_LOAD_CONST, Ctx__add_const(ctx, &tmp), self->line);
             break;
         }
         case TokenValue_F64: {
@@ -1234,6 +1243,17 @@ static int Ctx__emit_(Ctx* self, Opcode opcode, uint16_t arg, int line) {
     return PyHirParser__emit(&self->hir, opcode, arg, line, self->curr_iblock);
 }
 
+/* An int literal the lexer could not hold in int64 (TokenValue_BIGINT): the
+ * constant is built from its text; negated it may fit int64 again. */
+static void bigint_literal(const TokenValue* value, bool negated, py_Ref out) {
+    assert(value->index == TokenValue_BIGINT);
+    if(!tinypy_int_from_text(out, c11_string__sv(value->_str), 0)) c11__abort("int literal: out of memory");
+    if(negated) {
+        py_TValue positive = *out;
+        if(!tinypy_int_neg(out, &positive)) c11__abort("int literal: out of memory");
+    }
+}
+
 static int Ctx__emit_int(Ctx* self, int64_t value, int line) {
     if(INT16_MIN <= value && value <= INT16_MAX) {
         return Ctx__emit_(self, OP_LOAD_SMALL_INT, (uint16_t)value, line);
@@ -2019,7 +2039,8 @@ static Error* exprUnaryOp(Compiler* self) {
             // constant fold
             if(e->vt->is_literal) {
                 LiteralExpr* le = (LiteralExpr*)e;
-                if(le->value->index == TokenValue_I64 || le->value->index == TokenValue_F64) {
+                if(le->value->index == TokenValue_I64 || le->value->index == TokenValue_F64 ||
+                   le->value->index == TokenValue_BIGINT) {
                     le->negated = true;
                 }
                 Ctx__s_push(ctx(), e);
@@ -2619,6 +2640,7 @@ static bool pattern_literal(const Expr* expr, py_OutRef out) {
                 py_newint(out, lit->negated ? (py_i64)(0u - (uint64_t)lit->value->_i64) : lit->value->_i64);
                 return true;
             case TokenValue_F64: py_newfloat(out, lit->negated ? -lit->value->_f64 : lit->value->_f64); return true;
+            case TokenValue_BIGINT: bigint_literal(lit->value, lit->negated, out); return true;
             case TokenValue_STR: py_newstrv(out, c11_string__sv(lit->value->_str)); return true;
             default: return false;
         }
@@ -3140,6 +3162,8 @@ static Error* read_literal(Compiler* self, py_Ref out) {
         case TK_NUM: {
             if(value->index == TokenValue_I64) {
                 py_newint(out, negated ? -value->_i64 : value->_i64);
+            } else if(value->index == TokenValue_BIGINT) {
+                bigint_literal(value, negated, out);
             } else if(value->index == TokenValue_F64) {
                 py_newfloat(out, negated ? -value->_f64 : value->_f64);
             } else {

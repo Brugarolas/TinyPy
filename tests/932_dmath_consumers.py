@@ -25,10 +25,10 @@ def test_floating_power_entry_points():
 
 
 def test_integer_power_policy():
-    # Compute reference modular products using small values / signed endpoints.
+    # Exact results: int64 overflow promotes to a big int (CPython values).
     cases = [(3, 39, 4052555153018976267), (-3, 39, -4052555153018976267),
-             (4, 32, 0), (9223372036854775806, 2, 4),
-             (-9223372036854775807, 2, 1)]
+             (4, 32, 18446744073709551616), (9223372036854775806, 2, 85070591730234615828950163710522949636),
+             (-9223372036854775807, 2, 85070591730234615847396907784232501249)]
     for x, y, expected in cases:
         assert x ** y == expected
         assert type(x ** y) is int

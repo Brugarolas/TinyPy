@@ -456,7 +456,8 @@ REG_HANDLER_BEGIN(FLOORDIV)
 REG_HANDLES(RBC_FLOORDIV)
 REG_HANDLES(RBC_MOD)
 REG_HANDLER_BODY
-    if(R[B].type == tp_int && R[C].type == tp_int && R[C]._i64 != 0) {
+    if(R[B].type == tp_int && R[C].type == tp_int && R[C]._i64 != 0 &&
+       !(R[C]._i64 == -1 && R[B]._i64 == INT64_MIN)) { /* INT64_MIN // -1 is a bigint: generic path */
         if(REG_PROFILING) RegProfile__record_type_pair(rc, here, tp_int, tp_int);
         const py_i64 lhs = R[B]._i64, rhs = R[C]._i64;
         py_newint(&R[A], op == RBC_MOD ? tinypy_int_mod(lhs, rhs) : tinypy_int_floordiv(lhs, rhs));
@@ -530,13 +531,19 @@ REG_HANDLER_BODY                                                                
     if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);              \
     if(reg_is_int_specialization(OPC) && R[B].type == tp_int && R[C].type == tp_int) {           \
         const py_i64 lhs = R[B]._i64, rhs = R[C]._i64;                                            \
-        switch(reg_specialized_base(OPC)) {                                                        \
-            case RBC_ADD: py_newint(&R[A], lhs + rhs); break;                                     \
-            case RBC_SUB: py_newint(&R[A], lhs - rhs); break;                                     \
-            case RBC_MUL: py_newint(&R[A], lhs * rhs); break;                                     \
-            default: py_newbool(&R[A], reg_compare_i64(OPC, lhs, rhs)); break;                   \
+        if(reg_specialized_base(OPC) >= RBC_CMP_LT) {                                              \
+            py_newbool(&R[A], reg_compare_i64(OPC, lhs, rhs));                                     \
+            REG_DISPATCH_NEXT();                                                                   \
         }                                                                                          \
-        REG_DISPATCH_NEXT();                                                                       \
+        py_i64 res;                                                                                \
+        const bool fits = reg_specialized_base(OPC) == RBC_ADD ? tinypy_i64_add(lhs, rhs, &res)    \
+                          : reg_specialized_base(OPC) == RBC_SUB ? tinypy_i64_sub(lhs, rhs, &res)  \
+                                                                  : tinypy_i64_mul(lhs, rhs, &res); \
+        if(TINYPY_REGVM_LIKELY(fits)) {                                                            \
+            py_newint(&R[A], res);                                                                 \
+            REG_DISPATCH_NEXT();                                                                   \
+        }                                                                                          \
+        REG_GOTO(binary_spec_overflow); /* the exact result is a bigint */                         \
     }                                                                                              \
     if(reg_is_num_specialization(OPC) && reg_isnum(&R[B]) && reg_isnum(&R[C]) &&                  \
        (R[B].type == tp_float || R[C].type == tp_float)) {                                        \
@@ -576,6 +583,12 @@ REG_HANDLER_BODY
     if(!reg_binary(self, frame, REG_SOURCE_IP(), base, &R[A], &R[B], &R[C])) REG_FAIL();
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
+/* int64 overflow: the site keeps its specialization; reg_binary promotes. */
+REG_COLD_BEGIN(binary_spec_overflow)
+REG_HANDLER_BODY
+    if(!reg_binary(self, frame, REG_SOURCE_IP(), reg_specialized_base(op), &R[A], &R[B], &R[C])) REG_FAIL();
+    REG_DISPATCH_NEXT();
+REG_HANDLER_END
 
 /* Likewise for the immediate forms: OPC constant, int and float operands inline. */
 #define REG_I8_HANDLER(NAME, OPC)                                                                  \
@@ -586,13 +599,19 @@ REG_HANDLER_BODY                                                                
     if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, tp_int);                 \
     if(R[B].type == tp_int) {                                                                      \
         const py_i64 lhs = R[B]._i64;                                                              \
-        switch(OPC) {                                                                              \
-            case RBC_ADD_I8: py_newint(&R[A], lhs + imm); break;                                  \
-            case RBC_SUB_I8: py_newint(&R[A], lhs - imm); break;                                  \
-            case RBC_MUL_I8: py_newint(&R[A], lhs * imm); break;                                  \
-            default: py_newbool(&R[A], reg_compare_i64(OPC, lhs, imm)); break;                   \
+        if(OPC != RBC_ADD_I8 && OPC != RBC_SUB_I8 && OPC != RBC_MUL_I8) {                          \
+            py_newbool(&R[A], reg_compare_i64(OPC, lhs, imm));                                     \
+            REG_DISPATCH_NEXT();                                                                   \
         }                                                                                          \
-        REG_DISPATCH_NEXT();                                                                       \
+        py_i64 res;                                                                                \
+        const bool fits = OPC == RBC_ADD_I8 ? tinypy_i64_add(lhs, imm, &res)                       \
+                          : OPC == RBC_SUB_I8 ? tinypy_i64_sub(lhs, imm, &res)                     \
+                                               : tinypy_i64_mul(lhs, imm, &res);                   \
+        if(TINYPY_REGVM_LIKELY(fits)) {                                                            \
+            py_newint(&R[A], res);                                                                 \
+            REG_DISPATCH_NEXT();                                                                   \
+        }                                                                                          \
+        REG_GOTO(i8_slow); /* int64 overflow: reg_binary promotes */                               \
     }                                                                                              \
     if(R[B].type == tp_float) {                                                                    \
         const py_f64 lhs = R[B]._f64, rhs = (py_f64)imm;                                           \

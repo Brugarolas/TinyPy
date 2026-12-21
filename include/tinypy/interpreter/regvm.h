@@ -79,6 +79,8 @@ FrameResult RegVM__resume_generator(VM* self, RegResume* resume);
  */
 typedef bool (*RegJitStepFn)(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 RegJitStepFn RegVM__jit_step_fn(RegOpcode op);
+extern bool tinypy_jit_helper_stats;
+extern uint64_t tinypy_jit_helper_calls[RBC__COUNT];
 
 /*
  * FOR_ITER and its container specializations (not FOR_RANGE, which is native):

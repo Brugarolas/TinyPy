@@ -71,6 +71,126 @@ programs without Python overrides; invoking Python hooks necessarily pays for
 the method calls. Raw local samples are retained in
 `tmp/hooks-baseline/final-results.json`.
 
+## Arbitrary-precision integers (2026-12-21)
+
+Python ints no longer wrap at 64 bits: an int64 overflow promotes to a big
+integer, and results that fit demote back (`2**64 // 2**60 + 0` is a plain
+int). The representation keeps every existing fast path exact:
+
+- **Two tags, one type.** A value in `[INT64_MIN, INT64_MAX]` is always a
+  `tp_int` with its payload inline, as before. Anything else is a `tp_bigint`
+  object (`include/tinypy/interpreter/intops.h`: `BigInt {n, neg, limbs[]}`,
+  32-bit limbs, sign-magnitude, normalized, at least two limbs), a hidden
+  native subtype of int named "int" (`vm.c`, after `tp_cell`; the enum keeps
+  the public IDs stable; `typeinfo.c` lets native code derive from a final
+  type). `isinstance(x, int)` holds through the base, `type(x)` maps the tag
+  to int (`type__new__`), and the int methods find bigint selves through the
+  MRO. Every `tp_int` check in the interpreter and the JIT still means "a
+  64-bit int": bigints take the generic paths, which handle both kinds.
+- **Promotion in C, never through dispatch.** `src/common/bigint.c` holds
+  the magnitude arithmetic (schoolbook multiply, Knuth division, shifts,
+  two's-complement bitwise ops, text in bases 2..36, correctly rounded
+  conversion to double, the `2^61 - 1` hash) and `src/interpreter/intops.c`
+  the signed Python semantics over int/bigint values (`tinypy_int_binary`,
+  `_divmod`, `_pow`, `_neg/_abs/_invert`, comparisons against ints and,
+  exactly, against doubles, `_from_text`, `_from_double`, `_to_double`,
+  `_write`, `_hash`). The interpreter's int fast paths (`ADD/SUB/MUL_INT`,
+  `*_I8`, `reg_binary`, `FLOORDIV`) use overflow-checked arithmetic
+  (`tinypy_i64_*`, a flag test on the same instruction) and call
+  `tinypy_int_binary` directly on overflow, so no Python-visible method runs
+  and the HIR's "dispatch-free integer arithmetic" reasoning stays valid.
+  SCCP folds only results that fit (`hir_sccp.inc`); an overflowing fold is
+  an int of unknown value. The JIT already exited on `ADD/SUB/MUL/NEG`
+  overflow and the `INT64_MIN` division cases; left shifts now also exit
+  when a bit would be lost (`emit_shl_fits_check`: `clz(x ^ (x >> 63)) <= n`).
+  The int64 arithmetic that stays wraps nowhere any more: `-INT64_MIN`,
+  `abs(INT64_MIN)`, `INT64_MIN // -1`, `1 << 63`, `a << b` for `b >= 64`
+  (`b < 0` raises ValueError) and `**` all promote.
+- **Everywhere an int appears**: literals beyond int64 (`TokenValue_BIGINT`,
+  a constant built from the text; `-9223372036854775808` folds back to an
+  int), `int(str, base)` with prefixes and underscores, `int(float)` beyond
+  2^63, `float(big)` (OverflowError past the double range, a new builtin
+  exception along with MemoryError), `str/repr`, `f"{x:d}"` (an empty width
+  is now accepted), `"%d" %`, `hex/bin`, `round`, `math.floor/ceil/trunc`,
+  `bool()`, hashing consistent with floats (`hash(2**70) == hash(2.0**70)`),
+  dict keys, JSON (`dumps` and big literals in `loads`), pickle
+  (`PKL_BIGINT`), the bytecode cache (`codeobject_ser.c`), `bool` arithmetic
+  with a bigint operand, and `c11__parse_uint`, which used to wrap silently
+  on 19-digit and 16-hex-digit values and now reports the overflow.
+- **Not done**: `big / x` converts both operands to double first (CPython
+  divides exactly); indexing with a bigint raises TypeError, not IndexError;
+  `range()`, `chr()` and other C-level int consumers reject bigints with
+  OverflowError or TypeError; format codes other than `d` and `%`-widths are
+  unchanged (absent); no `to_bytes/from_bytes`, no three-argument `pow`.
+- **Verification**: `src/common/bigint.c` fuzzed against CPython's ints
+  (12k random cases under ASan/UBSan: add/sub/mul/divmod/shifts/bitops/
+  text/double/hash); `tests/011_bigint.py` (190 asserts generated from
+  CPython, plus loops that cross the boundary in both tiers, json and pickle
+  round trips); `tests/932_dmath_consumers.py` updated from wraparound to
+  exact powers. All suites pass in release with and without JIT and in the
+  debug JIT build; the bigint test passes under GC stress with evacuation.
+  Benchmarks: JIT suite 0.991, interpreter 0.995 (noise). `negation_int`
+  went 1.11 through the `__neg__` call chain; with the int64 case inline in
+  `tinypy_int__neg__` it is 1.03 (the INT64_MIN test), `primes` 1.02.
+
+## Interpreter and JIT coverage review (2026-12-21)
+
+The closing pass of the performance block: where the interpreter's dispatches
+go, what native code still hands back to the interpreter, and whether more
+superinstructions or more JIT-covered opcodes would pay. Two diagnostics
+were added to `TINYPY_JIT_STATS=1`: `resumed at <opcode>` (the opcode the
+interpreter resumes at after a native exit, a histogram) and `helper calls
+<opcode>` (how often native code called a RegVM helper, counted in the
+helpers under a flag, `tinypy_jit_helper_calls`). `TINYPY_REGVM_OPSTATS=1`
+(slow mode, no JIT) gave the dispatch and pair counts, aggregated over the 40
+benchmarks.
+
+- **Native exits**: 4.6 k resumes over the whole suite, 3.8 k of them at
+  `FOR_RANGE` and the rest at `FOR_LIST/DICT/STR`: the normal end of a loop
+  returning to the interpreter. No opcode sends execution back for lack of
+  native support. **Helper calls**: 6 M in the suite against billions of
+  native operations; `CALL_IC` 2.4 M (C builtins: `str`, `random.randint`),
+  `LOAD_METHOD_IC` 1 M, `LIST_APPEND` 1 M, `BUILD_DICT` 0.6 M, `GET_ITER`
+  0.5 M. The functions never compiled (`fib`, `sum`, `recursive`) are the
+  memoized pure functions (`Memo__defers_jit`); `ldtk_json`, `dumps_loads_*`
+  are C code. So there is no bytecode operation worth adding to the JIT for
+  this suite; the one real miss was `LIST_APPEND` below.
+- **`LIST_APPEND` on compact lists** (`emit_list_append`): the native
+  in-place append required general (TValue) storage, so every append to an
+  int or float list went to the helper (1 M calls in `comprehension_build`,
+  one per element). It now stores the 8-byte payload when the list is
+  compact and the value is exactly of its item type (bool lists and the
+  first append, which chooses the format, stay in the helper).
+  `comprehension_build` 0.72; helper calls 1 M -> 6 k; suite 0.993.
+- **Interpreter dispatches** (no JIT, 2.1 G over the suite; 1.49 G without
+  the synthetic `function_0/1`): `JUMP` 10.6%, `STORE_GLOBAL` 10.0% (module-
+  level loop variables and accumulators), `FOR_RANGE` 7.4%, `ADD_INT` 7.3%,
+  `LOAD_GLOBAL_IC` 5.8%, `LOAD_ATTR_IC` 5.0%, `MOVE` 4.9%. Pairs: `JUMP >
+  FOR_RANGE` 7.4% (every interpreted `for` iteration), `FOR_RANGE >
+  STORE_GLOBAL` 4.3%, `STORE_GLOBAL > JUMP` 3.5%, `ADD_INT > JUMP` 2.8%,
+  `MOVE > MOVE` 1.8%, `LOAD_I16 > LOAD_I16` (8.2% with `function_0/1`, 4%
+  without: literal call arguments).
+- **Fusion experiment, rejected**: the backedge `JUMP` ran its target's
+  `FOR_RANGE/LIST/TUPLE` step in place (no bytecode change: the header stays
+  for entry and native code), and the `FOR_*` item store also ran a following
+  `STORE_GLOBAL` when its inline cache hit. All tests passed, the suite moved
+  0.992, but `hyperfine` counters showed *more* instructions, not fewer:
+  `sequence_iteration` 1.19x instructions / 1.09x cycles, `loop_0` 1.09x /
+  0.99x, `tuple_index` 1.07x / 1.09x, `function_0` 1.007x / 1.0x. In the
+  tail-call interpreter a dispatch is two instructions and a predicted
+  indirect branch; the fused path paid more than that in guards (target
+  opcode test, iterator type test again, traced-mode test, recomputed `here`).
+  Reverted. The 2026-12-04 lesson holds in the new dispatch too: a
+  superinstruction pays only when it removes real work (the `MOVE` copy, an
+  IC lookup), never for the dispatch alone, so `LOAD_I16` pairs, `MOVE`
+  pairs and `while` loop rotation (`JUMP > CMP_BRANCH`) were not pursued.
+- **HIR output** of the loop benchmarks (`TINYPY_REGVM_DUMP=1`): the fast
+  copies are at the register-VM minimum (e.g. `integrate`: 6 instructions per
+  iteration plus `FOR_ITER`; `__qsort`'s inner loops: 4), literals hoisted,
+  no redundant moves except `i, j = L, R` through one temporary (once per
+  call). Nothing exact left to add; the remaining interpreter cost is handler
+  work, which the JIT takes over for hot code.
+
 ## JIT code quality, round 1 (2026-12-21)
 
 Tooling: `TINYPY_JIT_PERFMAP` + `TINYPY_JIT_CODEDUMP` dumps are disassembled

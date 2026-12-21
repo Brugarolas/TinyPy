@@ -1,4 +1,5 @@
 #include "tinypy/common/str.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/common/hash.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/tinypy.h"
@@ -98,12 +99,14 @@ static bool str__mod__(int argc, py_Ref argv) {
                     c11_sbuf__dtor(&buf);
                     return TypeError("not enough arguments for format string");
                 }
-                if(!py_checktype(&args[arg_index], tp_int)) {
+                if(!tinypy_isinteger(&args[arg_index])) {
+                    c11_sbuf__dtor(&buf);
+                    return TypeError("expected 'int', got '%t'", args[arg_index].type);
+                }
+                if(!tinypy_int_write(&buf, &args[arg_index], 10, false)) {
                     c11_sbuf__dtor(&buf);
                     return false;
                 }
-                py_i64 val = py_toint(&args[arg_index]);
-                c11_sbuf__write_i64(&buf, val);
                 arg_index++;
             } else if(spec == 'f') {
                 // %f -> float
@@ -114,8 +117,11 @@ static bool str__mod__(int argc, py_Ref argv) {
                 py_f64 val;
                 if(py_istype(&args[arg_index], tp_float)) {
                     val = py_tofloat(&args[arg_index]);
-                } else if(py_istype(&args[arg_index], tp_int)) {
-                    val = (py_f64)py_toint(&args[arg_index]);
+                } else if(tinypy_isinteger(&args[arg_index])) {
+                    if(!tinypy_int_to_double(&args[arg_index], &val)) {
+                        c11_sbuf__dtor(&buf);
+                        return false;
+                    }
                 } else {
                     c11_sbuf__dtor(&buf);
                     return TypeError("a float is required");

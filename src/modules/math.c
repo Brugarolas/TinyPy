@@ -1,4 +1,5 @@
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/interpreter/types.h"
 #include "tinypy/common/dmath.h"
 #include "tinypy/interpreter/vm.h"
@@ -15,8 +16,8 @@
 #define ONE_ARG_ROUND_FUNC(name, func)                                                             \
     static bool math_##name(int argc, py_Ref argv) {                                               \
         PY_CHECK_ARGC(1);                                                                          \
-        if(py_isint(py_arg(0))) {                                                                  \
-            py_newint(py_retval(), py_toint(py_arg(0)));                                           \
+        if(tinypy_isinteger(py_arg(0))) {                                                          \
+            py_assign(py_retval(), py_arg(0));                                                     \
             return true;                                                                          \
         }                                                                                         \
         double x;                                                                                  \

@@ -64,8 +64,10 @@ static int64_t sccp_mod(int64_t a, int64_t b) {
  * Python, never raises. Exact ints for every integer operator, divisions only
  * by a known nonzero int; int/float mixes for + - *, comparisons and true
  * division (by a nonzero int, or a float known truthy: nonzero, as a float
- * literal other than 0.0 is). Integers wrap as RegVM's int64 arithmetic does; shifts fold only
- * for counts in [0, 63]. Bools are a separate type: they dispatch.
+ * literal other than 0.0 is). An int64 overflow promotes to a bigint in C
+ * (intops.h), still without dispatch: the value is then unknown here, the
+ * type fact stays "int". Shifts fold only for counts in [0, 63] whose result
+ * fits. Bools are a separate type: they dispatch.
  */
 static bool sccp_numeric(Opcode op, PyHirFact a, PyHirFact b, PyHirFact* out) {
     const bool known = a.integer_known && b.integer_known;
@@ -75,22 +77,26 @@ static bool sccp_numeric(Opcode op, PyHirFact a, PyHirFact b, PyHirFact* out) {
     if(sccp_int(a) && sccp_int(b)) {
         const uint64_t x = (uint64_t)a.integer, y = (uint64_t)b.integer;
         const PyHirFact any = exact(tp_int, PY_HIR_TRUTH_UNKNOWN);
+        int64_t r;
         switch(op) {
-            case OP_BINARY_ADD: *out = known ? integer_fact((int64_t)(x + y)) : any; return true;
-            case OP_BINARY_SUB: *out = known ? integer_fact((int64_t)(x - y)) : any; return true;
-            case OP_BINARY_MUL: *out = known ? integer_fact((int64_t)(x * y)) : any; return true;
+            case OP_BINARY_ADD: *out = known && !__builtin_add_overflow(a.integer, b.integer, &r) ? integer_fact(r) : any; return true;
+            case OP_BINARY_SUB: *out = known && !__builtin_sub_overflow(a.integer, b.integer, &r) ? integer_fact(r) : any; return true;
+            case OP_BINARY_MUL: *out = known && !__builtin_mul_overflow(a.integer, b.integer, &r) ? integer_fact(r) : any; return true;
             case OP_BINARY_AND: *out = known ? integer_fact((int64_t)(x & y)) : any; return true;
             case OP_BINARY_OR: *out = known ? integer_fact((int64_t)(x | y)) : any; return true;
             case OP_BINARY_XOR: *out = known ? integer_fact((int64_t)(x ^ y)) : any; return true;
             case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
-                if(known && b.integer >= 0 && b.integer < 64)
-                    *out = integer_fact(op == OP_BINARY_LSHIFT ? (int64_t)(x << y) : a.integer >> b.integer);
-                else *out = any;
+                if(known && b.integer >= 0 && b.integer < 64) {
+                    if(op == OP_BINARY_RSHIFT) *out = integer_fact(a.integer >> b.integer);
+                    else if((((int64_t)(x << y)) >> b.integer) == a.integer) *out = integer_fact((int64_t)(x << y));
+                    else *out = any;
+                } else *out = any;
                 return true;
             case OP_BINARY_FLOORDIV: case OP_BINARY_MOD:
                 if(!nonzero_int) return false;
-                *out = a.integer_known ? integer_fact(op == OP_BINARY_MOD ? sccp_mod(a.integer, b.integer)
-                                                                         : sccp_floordiv(a.integer, b.integer)) : any;
+                if(!a.integer_known || (b.integer == -1 && a.integer == INT64_MIN)) *out = any;
+                else *out = integer_fact(op == OP_BINARY_MOD ? sccp_mod(a.integer, b.integer)
+                                                             : sccp_floordiv(a.integer, b.integer));
                 return true;
             case OP_BINARY_TRUEDIV:
                 if(!nonzero_int) return false;

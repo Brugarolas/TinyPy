@@ -4,6 +4,7 @@
 #include "tinypy/compiler/hir_class.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/regfusion.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/memo.h"
 #include "tinypy/interpreter/regprofile.h"
@@ -1661,24 +1662,35 @@ static bool reg_binary(VM* self,
     if(TINYPY_CEVAL_LIKELY(lhs->type == tp_int && rhs->type == tp_int)) {
         py_i64 a = lhs->_i64;
         py_i64 b = rhs->_i64;
+        py_i64 r;
+        /* int64 results inline; an overflow (or a shift the int64 path does
+         * not define) is computed exactly as a bigint, in C, without any
+         * Python-visible dispatch. A zero divisor keeps the generic path's
+         * exception and location. */
         switch(op) {
-            case RBC_ADD: py_newint(out, a + b); return true;
-            case RBC_SUB: py_newint(out, a - b); return true;
-            case RBC_MUL: py_newint(out, a * b); return true;
+            case RBC_ADD:
+                if(tinypy_i64_add(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_ADD, out, lhs, rhs);
+            case RBC_SUB:
+                if(tinypy_i64_sub(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_SUB, out, lhs, rhs);
+            case RBC_MUL:
+                if(tinypy_i64_mul(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_MUL, out, lhs, rhs);
             case RBC_FLOORDIV:
-                if(b != 0) {
-                    py_newint(out, tinypy_int_floordiv(a, b));
-                    return true;
-                }
-                break;
+                if(b == 0) goto generic;
+                if(tinypy_i64_floordiv(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_FLOORDIV, out, lhs, rhs);
             case RBC_MOD:
-                if(b != 0) {
-                    py_newint(out, tinypy_int_mod(a, b));
-                    return true;
-                }
-                break;
-            case RBC_LSHIFT: py_newint(out, a << b); return true;
-            case RBC_RSHIFT: py_newint(out, a >> b); return true;
+                if(b == 0) goto generic;
+                if(tinypy_i64_mod(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_MOD, out, lhs, rhs);
+            case RBC_LSHIFT:
+                if(tinypy_i64_shl(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_LSHIFT, out, lhs, rhs);
+            case RBC_RSHIFT:
+                if(tinypy_i64_shr(a, b, &r)) break;
+                return tinypy_int_binary(TINYPY_IOP_RSHIFT, out, lhs, rhs);
             case RBC_BITAND: py_newint(out, a & b); return true;
             case RBC_BITOR: py_newint(out, a | b); return true;
             case RBC_BITXOR: py_newint(out, a ^ b); return true;
@@ -1688,10 +1700,12 @@ static bool reg_binary(VM* self,
             case RBC_CMP_NE: py_newbool(out, a != b); return true;
             case RBC_CMP_GT: py_newbool(out, a > b); return true;
             case RBC_CMP_GE: py_newbool(out, a >= b); return true;
-            default: break;
+            default: goto generic;
         }
+        py_newint(out, r);
+        return true;
     }
-
+generic:
     if((op == RBC_ADD || op == RBC_SUB || op == RBC_MUL || op == RBC_TRUEDIV ||
         (op >= RBC_CMP_LT && op <= RBC_CMP_GE)) &&
        reg_isnum(lhs) && reg_isnum(rhs)) {
@@ -2643,7 +2657,15 @@ static TINYPY_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode
     py_TValue* R = frame->locals;                                                                  \
     (void)ip
 
+extern bool tinypy_jit_helper_stats;
+extern uint64_t tinypy_jit_helper_calls[RBC__COUNT];
+#define REG_JIT_HELPER_COUNT(rc, pc)                                                                \
+    do {                                                                                            \
+        if(TINYPY_REGVM_UNLIKELY(tinypy_jit_helper_stats))                                          \
+            tinypy_jit_helper_calls[RBC_OP(c11__getitem(RegBytecode, &(rc)->code, (pc)))]++;        \
+    } while(0)
 static TINYPY_REGVM_NOINLINE bool reg_jit_call(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_call(self, rc, R, R + rc->nregs, pc, op, RBC_A(inst), RBC_B(inst),
@@ -2652,6 +2674,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_call(VM* self, py_Frame* frame, RegCod
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_load_method(self, rc, R, pc, op, RBC_A(inst), RBC_A(inst),
@@ -2660,6 +2683,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_method(VM* self, py_Frame* frame,
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_load_global(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_load_global(self, frame, rc, R, pc, op, RBC_A(inst),
@@ -2668,6 +2692,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_global(VM* self, py_Frame* frame,
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_store_global(VM* self, py_Frame* frame, RegCode* rc,
                                                    int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     frame->ip = ip;
@@ -2677,6 +2702,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_store_global(VM* self, py_Frame* frame
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_load_nonlocal(VM* self, py_Frame* frame, RegCode* rc,
                                                     int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     const Function* fn = py_touserdata(frame->p0);
@@ -2687,6 +2713,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_nonlocal(VM* self, py_Frame* fram
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, RegCode* rc,
                                                 int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     frame->ip = ip;
     return reg_exec_load_attr(self, rc, R, pc, op, RBC_A(inst), RBC_A(inst),
@@ -2695,6 +2722,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_attr(VM* self, py_Frame* frame, R
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_store_attr(VM* self, py_Frame* frame, RegCode* rc,
                                                  int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     return reg_exec_store_attr(self, frame, rc, R, pc, ip, op, RBC_A(inst), RBC_A(inst) + 1u,
                                c11__getitem(py_Name, &frame->co->names, RBC_BX(inst)));
@@ -2702,6 +2730,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_store_attr(VM* self, py_Frame* frame, 
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame, RegCode* rc,
                                                   int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     frame->ip = ip;
@@ -2713,6 +2742,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame,
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* frame, RegCode* rc,
                                                       int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     (void)self;
@@ -2722,6 +2752,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* fr
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame, RegCode* rc,
                                                    int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     frame->ip = ip;
@@ -2731,6 +2762,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame
 /* BUILD_TUPLE / BUILD_LIST A, B, C: the same steps as their interpreter handlers. */
 static TINYPY_REGVM_NOINLINE bool reg_jit_build_sequence(VM* self, py_Frame* frame, RegCode* rc,
                                                      int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)self;
     frame->ip = ip;
@@ -2770,6 +2802,7 @@ static TINYPY_INLINE RegOpcode reg_i8_base(RegOpcode op) {
  * the interpreter's generic handler, without quickening (the code is compiled).
  */
 static TINYPY_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst), B = RBC_B(inst);
     RegOpcode base = reg_i8_base(op);
@@ -2786,6 +2819,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegC
 }
 
 static TINYPY_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst), B = RBC_B(inst), C = RBC_C(inst);
     frame->ip = ip;
@@ -2836,6 +2870,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegC
 }
 
 int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst);
     frame->ip = ip;
@@ -2896,6 +2931,7 @@ static TINYPY_REGVM_NOINLINE int reg_for_unpack(VM* self, py_Frame* frame, RegCo
 }
 
 int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     const unsigned A = RBC_A(inst);
     const int offset = RegCode__iter_unpack_offset(rc, pc);
@@ -2920,6 +2956,7 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
 }
 
 int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
     REG_JIT_HELPER_PROLOGUE();
     (void)self;
     const RegOpcode cmp = reg_compare_code_opcode(RBC_C(inst));
@@ -2943,6 +2980,9 @@ int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc)
 
 #undef REG_JIT_HELPER_PROLOGUE
 
+/* TINYPY_JIT_STATS: how often native code called a helper, by opcode. */
+bool tinypy_jit_helper_stats = false;
+uint64_t tinypy_jit_helper_calls[RBC__COUNT];
 RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
     if((op >= RBC_ADD && op <= RBC_CMP_GE) || (op >= RBC_ADD_INT && op <= RBC_CMP_GE_NUM) ||
        reg_i8_base(op) != RBC_NOP)

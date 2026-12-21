@@ -676,6 +676,8 @@ TINYPY_API bool py_raise(py_Ref) PY_RAISE;
 #define IndexError(...) py_exception(tp_IndexError, __VA_ARGS__)
 #define ImportError(...) py_exception(tp_ImportError, __VA_ARGS__)
 #define ZeroDivisionError(...) py_exception(tp_ZeroDivisionError, __VA_ARGS__)
+#define OverflowError(...) py_exception(tp_OverflowError, __VA_ARGS__)
+#define MemoryError(...) py_exception(tp_MemoryError, __VA_ARGS__)
 #define AttributeError(self, n)                                                                    \
     py_exception(tp_AttributeError, "'%t' object has no attribute '%n'", (self)->type, (n))
 #define UnboundLocalError(n)                                                                       \
@@ -942,6 +944,10 @@ enum py_PredefinedType {
     tp_GeneratorExit,
     /* Internal shared binding; existing public type IDs stay unchanged. */
     tp_cell,
+    /* ints beyond int64: a hidden subtype of int (interpreter/intops.h) */
+    tp_bigint,
+    tp_OverflowError,
+    tp_MemoryError,
 
 };
 

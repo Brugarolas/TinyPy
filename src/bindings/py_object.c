@@ -96,6 +96,7 @@ static bool type__repr__(int argc, py_Ref argv) {
 static bool type__new__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_Type type = py_typeof(py_arg(1));
+    if(type == tp_bigint) type = tp_int; /* one Python type for every int size */
     py_assign(py_retval(), py_tpobject(type));
     return true;
 }

@@ -1,4 +1,5 @@
 #include "tinypy/common/vector.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/common/small_map.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/tinypy.h"
@@ -34,6 +35,7 @@ typedef enum {
     PKL_TVALUE,
     PKL_CALL,
     PKL_EOF,
+    PKL_BIGINT, /* int32 limb count, int8 sign, limbs (intops.h) */
     // clang-format on
 } PickleOp;
 
@@ -256,6 +258,15 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
         case tp_int: {
             py_i64 val = obj->_i64;
             pkl__emit_int(buf, val);
+            return true;
+        }
+        case tp_bigint: {
+            const BigInt* big = tinypy_tobigint(obj);
+            pkl__emit_op(buf, PKL_BIGINT);
+            PickleObject__write_bytes(buf, &big->n, 4);
+            const int8_t neg = (int8_t)big->neg;
+            PickleObject__write_bytes(buf, &neg, 1);
+            PickleObject__write_bytes(buf, big->limbs, (int)((size_t)big->n * sizeof(bi_limb)));
             return true;
         }
         case tp_float: {
@@ -645,6 +656,18 @@ bool py_pickle_loads_body(const unsigned char* p, int memo_length, PickleTypeMap
                 float val;
                 UNALIGNED_READ(&val, p);
                 py_newfloat(py_pushtmp(), val);
+                break;
+            }
+            case PKL_BIGINT: {
+                int32_t n;
+                memcpy(&n, p, sizeof(n));
+                p += sizeof(n);
+                const int8_t neg = (int8_t)*p++;
+                BigInt* big = py_newobject(py_pushtmp(), tp_bigint, 0, (int)(sizeof(BigInt) + (size_t)n * sizeof(bi_limb)));
+                big->n = n;
+                big->neg = neg;
+                memcpy(big->limbs, p, (size_t)n * sizeof(bi_limb));
+                p += (size_t)n * sizeof(bi_limb);
                 break;
             }
             case PKL_FLOAT64: {

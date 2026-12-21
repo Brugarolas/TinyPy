@@ -420,6 +420,7 @@ typedef struct TinyJitContext {
     uint64_t released; /* code dropped because its function died */
     uint64_t virtual_sites;   /* allocations compiled as scalar-replaced objects */
     uint64_t materialized;    /* virtual objects created for real (deopt/force) */
+    uint64_t resumed_at[RBC__COUNT]; /* resumes by the opcode resumed at (TINYPY_JIT_STATS) */
     py_TValue scratch[TINYJIT_REGION_SCRATCH]; /* TinyJitRun::scratch */
 } TinyJitContext;
 
@@ -813,6 +814,26 @@ static bool island_effect_site(const RegCode* code, const uint8_t* kind,
         if(start >= 0 && global_update_end(code, start) == pc) return false;
     }
     return effect_site_opcode(op) != JIT_OP_NOP;
+}
+
+/*
+ * `lhs << rhs` (0 <= rhs < 64) fits in int64 only when lhs has more than
+ * rhs leading sign bits: clz(lhs ^ (lhs >> 63)) > rhs. Otherwise Python's
+ * result is a bigint, which the interpreter produces (intops.h). The jump
+ * is taken when the shift would lose bits; `tmp` is a scratch register.
+ */
+static void emit_guard_exit(TinyJitEmitter* out, struct sljit_jump* jump, int pc);
+static struct sljit_jump* emit_shl_fits_check(struct sljit_compiler* c, sljit_s32 lhs, sljit_sw lhsw,
+                                              sljit_s32 rhs, sljit_sw rhsw, sljit_s32 tmp) {
+    sljit_emit_op2(c, SLJIT_ASHR, tmp, 0, lhs, lhsw, SLJIT_IMM, 63);
+    sljit_emit_op2(c, SLJIT_XOR, tmp, 0, tmp, 0, lhs, lhsw);
+    sljit_emit_op1(c, SLJIT_CLZ, tmp, 0, tmp, 0);
+    return sljit_emit_cmp(c, SLJIT_LESS_EQUAL, tmp, 0, rhs, rhsw);
+}
+
+static void emit_shl_fits_guard(TinyJitEmitter* out, sljit_s32 lhs, sljit_sw lhsw, sljit_s32 rhs, sljit_sw rhsw,
+                                sljit_s32 tmp, int pc) {
+    emit_guard_exit(out, emit_shl_fits_check(out->compiler, lhs, lhsw, rhs, rhsw, tmp), pc);
 }
 
 static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) {
@@ -8747,6 +8768,7 @@ static bool emit_lir_int_binary(TinyJitEmitter* out, const JitLirFunction* lir,
                 emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, rhs, rhsw,
                                                     SLJIT_IMM, 64), pc);
             }
+            if(inst->op == JIT_LIR_SHL_I64) emit_shl_fits_guard(out, lhs, lhsw, rhs, rhsw, SLJIT_R0, pc);
             sljit_emit_op2(c, inst->op == JIT_LIR_SHL_I64 ? SLJIT_SHL : SLJIT_ASHR,
                            dst, 0, lhs, lhsw, rhs, rhsw);
             return true;
@@ -13138,6 +13160,13 @@ static bool inline_binary(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegOpcod
                     l = SLJIT_R0;
                     lw = 0;
                 }
+            }
+            if(iop == JIT_LIR_SHL_I64) {
+                /* a shift losing bits is a bigint in Python: the interpreter's */
+                struct sljit_jump* lost = c != NULL ? emit_shl_fits_check(c, l, lw, r, rw, SLJIT_R1) : NULL;
+                if(!inline_guard(x, env, lost)) return false;
+            }
+            if(c != NULL) {
                 sljit_emit_op2(c, iop == JIT_LIR_SHL_I64 ? SLJIT_SHL : SLJIT_ASHR, result.loc, result.locw,
                                l, lw, r, rw);
             }
@@ -16022,6 +16051,13 @@ static void emit_unpack(TinyJitEmitter* out, RegBytecode inst, int pc) {
 
 /* The opcode deliberately bypasses list.append method lookup, just as RegVM
  * does. Only buffer growth needs a helper; no GC allocation occurs here. */
+/*
+ * LIST_APPEND A, B in place: R[B] goes to the end of list R[A] when it has
+ * room, into general storage (TValue) or, when the list is compact (an int
+ * or float list) and the value is of its type, as its 8-byte payload. The
+ * first append (an empty list) chooses the format, and bool storage (one
+ * byte per item) is rarer: both stay in the runtime helper.
+ */
 static void emit_list_append(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
@@ -16029,23 +16065,30 @@ static void emit_list_append(TinyJitEmitter* out, RegBytecode inst, int pc) {
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_list), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_A(inst), offsetof(py_TValue, _obj)));
-    emit_write_barrier_for(c, SLJIT_R3, SLJIT_R0, RBC_B(inst));
     const sljit_sw base = offsetof(PyObject, flex);
-    sljit_emit_op1(c,
-                   SLJIT_MOV_S16,
-                   SLJIT_R0,
-                   0,
-                   SLJIT_MEM1(SLJIT_R3),
-                   base + offsetof(List, item_type));
-    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, length));
-    /* The first append chooses a compact format in the runtime helper. */
     ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, capacity));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R0, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, data));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, item_type));
+    struct sljit_jump* compact = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    /* General storage: a TValue, with the barrier for a heap reference. */
+    emit_write_barrier_for(c, SLJIT_R3, SLJIT_R0, RBC_B(inst));
     emit_value_index(c, SLJIT_R2, SLJIT_R2, 0, SLJIT_R1, 0);
     emit_store_value(c, SLJIT_R2, 0, RBC_B(inst));
+    struct sljit_jump* stored = sljit_emit_jump(c, SLJIT_JUMP);
+    /* Compact int/float storage: the value must be exactly of the item type. */
+    bind_local(out, compact, sljit_emit_label(c));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_bool), pc);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_B(inst), offsetof(py_TValue, type)));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R4, 0, SLJIT_R0, 0), pc);
+    sljit_emit_op2_shift(c, SLJIT_ADD | SLJIT_SHL_IMM, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0, 3);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                   field_offset(RBC_B(inst), offsetof(py_TValue, _i64)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R0, 0);
+    bind_local(out, stored, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R3), base + offsetof(List, length), SLJIT_R1, 0);
 }
@@ -17890,6 +17933,7 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
         exit->kind = REG_JIT_EXIT_RESUME;
         exit->resume_pc = pc;
         context->resumed++;
+        context->resumed_at[RBC_OP(c11__getitem(RegBytecode, &code->code, pc))]++;
         note_entry_outcome(context, compiled, start_pc, did_backedge);
         return true;
     }
@@ -17968,6 +18012,10 @@ static const RegJitHooks kTinyJitHooks = {
 void TinyJit__attach(VM* vm) {
     if(vm == NULL || vm->regjit_hooks != NULL) return;
     TinyJitContext* context = calloc(1, sizeof(*context));
+    {
+        const char* stats_env = getenv("TINYPY_JIT_STATS");
+        tinypy_jit_helper_stats = stats_env != NULL && stats_env[0] != '\0' && strcmp(stats_env, "0") != 0;
+    }
     if(context != NULL) RegJit__set_hooks(vm, &kTinyJitHooks, context);
 }
 
@@ -18006,6 +18054,35 @@ void TinyJit__detach(VM* vm) {
                 (unsigned long long)context->virtual_sites,
                 (unsigned long long)context->materialized,
                 (unsigned long long)context->virtual_factory_returns);
+        {
+            /* The opcodes native code most often hands back to the interpreter. */
+            int order[RBC__COUNT];
+            for(int i = 0; i < RBC__COUNT; i++) order[i] = i;
+            for(int i = 1; i < RBC__COUNT; i++) {
+                int j = i;
+                while(j > 0 && context->resumed_at[order[j - 1]] < context->resumed_at[order[j]]) {
+                    int tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp; j--;
+                }
+            }
+            for(int i = 0; i < RBC__COUNT && i < 16 && context->resumed_at[order[i]] != 0; i++) {
+                fprintf(stderr, "[TinyPy SLJIT] resumed at %-24s %llu\n", RegOpcode__name((RegOpcode)order[i]),
+                        (unsigned long long)context->resumed_at[order[i]]);
+            }
+        }
+        {
+            int order[RBC__COUNT];
+            for(int i = 0; i < RBC__COUNT; i++) order[i] = i;
+            for(int i = 1; i < RBC__COUNT; i++) {
+                int j = i;
+                while(j > 0 && tinypy_jit_helper_calls[order[j - 1]] < tinypy_jit_helper_calls[order[j]]) {
+                    int tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp; j--;
+                }
+            }
+            for(int i = 0; i < RBC__COUNT && i < 20 && tinypy_jit_helper_calls[order[i]] != 0; i++) {
+                fprintf(stderr, "[TinyPy SLJIT] helper calls %-24s %llu\n", RegOpcode__name((RegOpcode)order[i]),
+                        (unsigned long long)tinypy_jit_helper_calls[order[i]]);
+            }
+        }
         const int64_t* t = tinyjit_phase_ns;
         const int64_t mir_build = t[PHASE_ISLANDS] - t[PHASE_OPTIMIZE] - t[PHASE_LOWER] - t[PHASE_REGALLOC];
         fprintf(stderr,
