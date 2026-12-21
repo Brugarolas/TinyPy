@@ -112,6 +112,9 @@ void CodeObject__dtor(CodeObject* self);
 int CodeObject__add_varname(CodeObject* self, py_Name name);
 int CodeObject__add_name(CodeObject* self, py_Name name);
 void CodeObject__gc_mark(const CodeObject* self, c11_vector* p_stack);
+/* Pin every heap constant of the code and its nested declarations: native
+ * code and inline caches embed their addresses, so they must never move. */
+void CodeObject__pin_constants(const CodeObject* self);
 
 // Serialization
 void* CodeObject__dumps(const CodeObject* co, int* size);
@@ -120,7 +123,10 @@ char* CodeObject__loads(const void* data, int size, const char* filename, CodeOb
 typedef struct FuncDeclKwArg {
     int index;
     py_Name key;
-    py_TValue value;
+    py_TValue value; /* the literal default; None when `dynamic` */
+    /* The default is an expression evaluated when the `def` runs; the value
+     * lives in the function object's `defaults` tuple (Function). */
+    bool dynamic;
 } FuncDeclKwArg;
 
 typedef struct RegCode RegCode;
@@ -168,7 +174,9 @@ typedef FuncDecl* FuncDecl_;
 FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name);
 bool FuncDecl__is_duplicated_arg(const FuncDecl* self, py_Name name);
 void FuncDecl__add_arg(FuncDecl* self, py_Name name);
-void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value);
+void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic);
+/* Number of keyword parameters whose default is evaluated at definition time. */
+int FuncDecl__dynamic_defaults(const FuncDecl* self);
 void FuncDecl__add_starred_arg(FuncDecl* self, py_Name name);
 void FuncDecl__add_starred_kwarg(FuncDecl* self, py_Name name);
 void FuncDecl__gc_mark(const FuncDecl* self, c11_vector* p_stack);
@@ -178,6 +186,9 @@ typedef struct Function {
     FuncDecl_ decl;
     py_GlobalRef module;
     py_TValue globals;
+    /* nil, or a tuple with one value per keyword parameter (decl->kwargs
+     * order) when any default is evaluated at definition time. */
+    py_TValue defaults;
     NameDict* closure;
     PyObject* clazz;
     py_CFunction cfunc;

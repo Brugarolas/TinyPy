@@ -36,7 +36,7 @@ local function CalHash(tree)
     end
 end
 
-local N = tonumber(arg and arg[1]) or 6
+local N = 16
 local mindepth = 4
 local maxdepth = mindepth + 2
 if maxdepth < N then

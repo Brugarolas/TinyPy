@@ -181,7 +181,8 @@ bool py_str(py_Ref val) {
         return true;
     }
     py_Ref tmp = py_tpfindmagic(val->type, __str__);
-    if(!tmp) return py_repr(val);
+    /* object.__str__ is repr: go there directly */
+    if(!tmp || (tmp->type == tp_nativefunc && tmp->_cfunc == tinypy__object_str)) return py_repr(val);
     return py_call(tmp, 1, val);
 }
 

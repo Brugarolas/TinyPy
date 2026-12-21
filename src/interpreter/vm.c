@@ -123,6 +123,7 @@ void VM__ctor(VM* self) {
 
     self->regjit_hooks = NULL;
     self->jit_roots = NULL;
+    self->compile_roots = NULL;
     self->regjit_userdata = NULL;
 
     memset(&self->trace_info, 0, sizeof(TraceInfo));
@@ -195,6 +196,7 @@ void VM__ctor(VM* self) {
              tinypy_newtype("NotImplementedType", tp_object, NULL, NULL, false, true));
     validate(tp_ellipsis, tinypy_newtype("ellipsis", tp_object, NULL, NULL, false, true));
     validate(tp_generator, tinypy_generator__register());
+    tinypy_str__register_late();
 
     self->builtins = tinypy_builtins__register();
 
@@ -458,7 +460,8 @@ bool tinypy__normalize_index(int* index, int length) {
 }
 
 static bool
-    prepare_py_call(py_TValue* buffer, py_Ref argv, py_Ref p1, int kwargc, const FuncDecl* decl) {
+    prepare_py_call(py_TValue* buffer, py_Ref argv, py_Ref p1, int kwargc, const FuncDecl* decl,
+                    const py_TValue* defaults) {
     const CodeObject* co = &decl->code;
 
     py_TValue* t = argv;
@@ -531,10 +534,17 @@ static bool
             return TypeError("%s() missing required argument '%n'", co->name->data, name);
         }
     }
-    c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
-        if(py_isnil(&buffer[kv->index])) buffer[kv->index] = kv->value;
+    /* `defaults` (the function's tuple) carries the values evaluated at
+     * definition time; without it every default is the declared literal. */
+    for(int j = 0; j < decl->kwargs.length; j++) {
+        const FuncDeclKwArg* kv = c11__at(FuncDeclKwArg, &decl->kwargs, j);
+        if(py_isnil(&buffer[kv->index])) buffer[kv->index] = defaults ? defaults[j] : kv->value;
     }
     return true;
+}
+
+static const py_TValue* function_defaults(const Function* fn) {
+    return fn->defaults.type == tp_tuple ? py_tuple_data((py_Ref)&fn->defaults) : NULL;
 }
 
 /*
@@ -608,7 +618,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
         if(call_type == FuncType_SIMPLE && kwargc) call_type = FuncType_NORMAL;
         switch(call_type) {
             case FuncType_NORMAL: {
-                bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl);
+                bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl, function_defaults(fn));
                 if(!ok) return RES_ERROR;
                 // copy buffer back to stack
                 self->stack.sp = argv + frame_slots;
@@ -661,7 +671,7 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
             case FuncType_GENERATOR:
             case FuncType_COROUTINE:
             case FuncType_ASYNC_GENERATOR: {
-                bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl);
+                bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl, function_defaults(fn));
                 if(!ok) return RES_ERROR;
                 // copy buffer back to stack; the generator saves the whole register window
                 self->stack.sp = argv + frame_slots;
@@ -773,6 +783,20 @@ void CodeObject__gc_mark(const CodeObject* self, c11_vector* p_stack) {
     for(int i = 0; i < self->func_decls.length; i++) {
         FuncDecl_ decl = c11__getitem(FuncDecl_, &self->func_decls, i);
         FuncDecl__gc_mark(decl, p_stack);
+    }
+}
+
+void CodeObject__pin_constants(const CodeObject* self) {
+    for(int i = 0; i < self->consts.length; i++) {
+        py_TValue* p = c11__at(py_TValue, &self->consts, i);
+        if(p->is_ptr) PyObject__pin(p->_obj);
+    }
+    for(int i = 0; i < self->func_decls.length; i++) {
+        FuncDecl_ decl = c11__getitem(FuncDecl_, &self->func_decls, i);
+        c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
+            if(kv->value.is_ptr) PyObject__pin(kv->value._obj);
+        }
+        CodeObject__pin_constants(&decl->code);
     }
 }
 
@@ -1092,6 +1116,11 @@ void ManagedHeap__mark(ManagedHeap* self) {
     // mark values held by active native code (JIT save areas)
     for(py_JitRoots* roots = vm->jit_roots; roots; roots = roots->prev) {
         for(int i = 0; i < roots->count; i++) tinypy__mark_value(&roots->values[i]);
+    }
+    /* Code being compiled: its constants live only in the compiler's vectors
+     * until a function or frame refers to the code object. */
+    for(py_CompileRoot* root = vm->compile_roots; root; root = root->prev) {
+        CodeObject__gc_mark(root->co, p_stack);
     }
     // mark vm's registers
     tinypy__mark_value(&vm->last_retval);

@@ -14,6 +14,8 @@
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/common/_generated.h"
 
+static bool builtins_set_defaults(int argc, py_Ref argv);
+
 
 static bool builtins_exit(int argc, py_Ref argv) {
     int code = 0;
@@ -643,6 +645,7 @@ static bool NotImplementedType__repr__(int argc, py_Ref argv) {
 py_GlobalRef tinypy_builtins__register() {
     py_GlobalRef builtins = py_newmodule("builtins");
     py_bindfunc(builtins, "exit", builtins_exit);
+    py_bindfunc(builtins, "@defaults", builtins_set_defaults);
     py_bindfunc(builtins, "input", builtins_input);
     py_bindfunc(builtins, "repr", builtins_repr);
     py_bindfunc(builtins, "len", tinypy_builtins_len);
@@ -692,9 +695,42 @@ py_GlobalRef tinypy_builtins__register() {
     return builtins;
 }
 
+/*
+ * `@defaults(function, values)`: the compiler emits this call after
+ * LOAD_FUNCTION for a `def`/lambda whose keyword defaults are not literals;
+ * `values` holds the evaluated expressions in declaration order. The function
+ * gets a full tuple (one entry per keyword parameter, literals copied in) and
+ * is returned, so the call sits where the function value was.
+ */
+static bool builtins_set_defaults(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(0, tp_function);
+    PY_CHECK_ARG_TYPE(1, tp_tuple);
+    Function* fn = py_touserdata(argv);
+    const FuncDecl* decl = fn->decl;
+    const int count = decl->kwargs.length;
+    if(py_tuple_len(&argv[1]) != FuncDecl__dynamic_defaults(decl))
+        return RuntimeError("@defaults: unexpected number of values");
+    py_StackRef tuple = py_pushtmp();
+    py_TValue* items = py_newtuple(tuple, count);
+    const py_TValue* values = py_tuple_data(&argv[1]);
+    int k = 0;
+    for(int j = 0; j < count; j++) {
+        const FuncDeclKwArg* kv = c11__at(FuncDeclKwArg, &decl->kwargs, j);
+        items[j] = kv->dynamic ? values[k++] : kv->value;
+    }
+    fn = py_touserdata(argv); /* the tuple allocation may have collected */
+    fn->defaults = *tuple;
+    PyObject__write_barrier(argv->_obj);
+    py_pop();
+    *py_retval() = argv[0];
+    return true;
+}
+
 void function__gc_mark(void* ud, c11_vector* p_stack) {
     Function* func = ud;
     tinypy__mark_value(&func->globals);
+    tinypy__mark_value(&func->defaults);
     if(func->closure) {
         NameDict* dict = func->closure;
         for(int i = 0; i < dict->capacity; i++) {

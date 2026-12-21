@@ -135,8 +135,9 @@ static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int c
     /* Nested functions read every free name through closures/LOAD_NONLOCAL. */
     if(decl->nested || decl->code.is_outline) return;
     c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
-        /* A shared mutable default would be hidden state. */
-        if(!memo_immutable_const(&kv->value, 0)) return;
+        /* A shared mutable default would be hidden state; a default evaluated
+         * at definition time differs per function object. */
+        if(kv->dynamic || !memo_immutable_const(&kv->value, 0)) return;
     }
     const CodeObject* co = &decl->code;
     bool worth = false;

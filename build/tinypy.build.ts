@@ -261,6 +261,13 @@ async function main(): Promise<void> {
    * object-heavy benchmarks. Scoped to the interpreter library: mimalloc keeps
    * libc memcpy/memset for its large copies (a global flag slowed big dicts).
    * TINYPY_LIB_CFLAGS adds further flags to this library only (experiments).
+   *
+   * Handlers of the tail-call interpreter start on 32-byte boundaries
+   * (-falign-functions=32, clang and GCC): where the linker put them decided
+   * up to +-19% on single interpreter benchmarks after unrelated code grew
+   * (2026-12-21, negation_int/negation_float, identical instruction counts).
+   * Measured neutral to slightly positive over the suite in both tiers; 64
+   * bytes moved other benchmarks instead. Costs ~33 KB of padding.
    */
   const interpreterCodegenFlags = (() => {
     // Match the builder's resolved compiler, including auto mode and an explicit
@@ -272,7 +279,12 @@ async function main(): Promise<void> {
     });
     const gccX86 = (compiler.name === 'mingw' || compiler.name === 'gcc') &&
       (compiler.hostArch === 'x64' || compiler.hostArch === 'x86');
-    return gccX86 ? ['-mstringop-strategy=unrolled_loop'] : [];
+    const gnuLike = compiler.name === 'clang' || compiler.name === 'clang-mingw' || compiler.name === 'gcc' ||
+      compiler.name === 'mingw';
+    return [
+      ...(gccX86 ? ['-mstringop-strategy=unrolled_loop'] : []),
+      ...(gnuLike ? ['-falign-functions=32'] : []),
+    ];
   })();
 
   const interpreterSources = sourceTree('src', {

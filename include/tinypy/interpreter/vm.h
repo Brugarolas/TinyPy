@@ -64,8 +64,16 @@ typedef struct py_JitRoots {
     void* owner;
 } py_JitRoots;
 
+/* A code object under compilation: its constants and nested declarations
+ * are precise roots until tinypy_compile returns (vm.c: ManagedHeap__mark). */
+typedef struct py_CompileRoot {
+    struct CodeObject* co;
+    struct py_CompileRoot* prev;
+} py_CompileRoot;
+
 typedef struct VM {
     py_Frame* top_frame;
+    py_CompileRoot* compile_roots;
 
     BinTree modules;
     c11_vector /*TypePointer*/ types;
@@ -195,6 +203,7 @@ bool tinypy__parse_int_slice(py_Ref slice,
 bool tinypy__normalize_index(int* index, int length);
 
 bool tinypy__object_new(int argc, py_Ref argv);
+bool tinypy__object_str(int argc, py_Ref argv);
 
 bool tinypy_wrapper__self(int argc, py_Ref argv);
 
@@ -235,6 +244,7 @@ bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec);
 void tinypy_object__register();
 void tinypy_number__register();
 py_Type tinypy_str__register();
+void tinypy_str__register_late(void);
 py_Type tinypy_str_iterator__register();
 py_Type tinypy_bytes__register();
 py_Type tinypy_bytes_iterator__register();

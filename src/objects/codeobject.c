@@ -76,13 +76,20 @@ void FuncDecl__add_arg(FuncDecl* self, py_Name name) {
     c11_vector__push(int32_t, &self->args, index);
 }
 
-void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value) {
+void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic) {
     int index = CodeObject__add_varname(&self->code, name);
     c11_smallmap_n2d__set(&self->kw_to_index, name, index);
     FuncDeclKwArg* item = c11_vector__emplace(&self->kwargs);
     item->index = index;
     item->key = name;
     item->value = *value;
+    item->dynamic = dynamic;
+}
+
+int FuncDecl__dynamic_defaults(const FuncDecl* self) {
+    int n = 0;
+    c11__foreach(FuncDeclKwArg, &self->kwargs, kv) n += kv->dynamic;
+    return n;
 }
 
 void FuncDecl__add_starred_arg(FuncDecl* self, py_Name name) {
@@ -158,6 +165,7 @@ void Function__ctor(Function* self, FuncDecl_ decl, py_GlobalRef module, py_Ref 
     self->decl = decl;
     self->module = module;
     self->globals = globals != NULL ? *globals : *py_NIL();
+    self->defaults = *py_NIL();
     self->closure = NULL;
     self->clazz = NULL;
     self->cfunc = NULL;

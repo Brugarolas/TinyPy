@@ -159,6 +159,7 @@ bool py_execo(const void* data, int size, const char* filename, py_Ref module) {
     if(err == NULL) {
         c11__rtassert(co.src->mode == EXEC_MODE);
         c11__rtassert(co.src->is_dynamic == false);
+        CodeObject__pin_constants(&co); /* native code embeds constant addresses */
         bool ok = tinypy_exec(&co, module);
         CodeObject__dtor(&co);
         return ok;

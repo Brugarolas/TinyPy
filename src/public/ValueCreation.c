@@ -48,9 +48,11 @@ char* py_newstrn(py_OutRef out, int size) {
         return ud->data;
     }
     ManagedHeap* heap = &tinypy_current_vm->heap;
-    int total_size = sizeof(c11_string) + size + 1;
+    int total_size = TINYPY_HEAP_STR_PREFIX + (int)sizeof(c11_string) + size + 1;
     PyObject* obj = ManagedHeap__gcnew(heap, tp_str, 0, total_size);
-    c11_string* ud = PyObject__userdata(obj);
+    int32_t* length = PyObject__userdata(obj);
+    *length = TINYPY_STR_LENGTH_UNKNOWN;
+    c11_string* ud = (c11_string*)((char*)length + TINYPY_HEAP_STR_PREFIX);
     c11_string__ctor3(ud, size);
     out->type = tp_str;
     out->is_ptr = true;

@@ -63,7 +63,7 @@ static bool inspect__signature_data(int argc, py_Ref argv) {
         py_newstr(&entry[0], py_name2str(kv.key));
         // defaults after *args can only be passed by keyword
         py_newint(&entry[1], has_starred_arg ? 3 : 1);
-        entry[2] = kv.value;
+        entry[2] = fn->defaults.type == tp_tuple ? py_tuple_data(&fn->defaults)[i] : kv.value;
     }
     if(has_starred_kwarg) {
         py_Name name = c11__getitem(py_Name, &co->varnames, decl->starred_kwarg);

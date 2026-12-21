@@ -18,6 +18,13 @@
 #include <xxhash.h>
 #define C11_SV_HASH_INLINE_MAX 240
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#define c11__popcount64(x) ((int)__popcnt64(x))
+#else
+#define c11__popcount64(x) __builtin_popcountll(x)
+#endif
+
 c11_string* c11_string__new(const char* data) { return c11_string__new2(data, strlen(data)); }
 
 c11_string* c11_string__new2(const char* data, int size) {
@@ -112,12 +119,33 @@ c11_sv c11_sv__u8_getitem(c11_sv sv, int i) {
 }
 
 c11_string* c11_sv__u8_slice(c11_sv sv, int start, int stop, int step) {
+    assert(step != 0);
+    if(step == 1) {
+        if(stop <= start) return c11_string__new2("", 0);
+        const int b0 = c11__unicode_index_to_byte(sv.data, start);
+        const int b1 = b0 + c11__unicode_index_to_byte(sv.data + b0, stop - start);
+        return c11_string__new2(sv.data + b0, b1 - b0);
+    }
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
-    assert(step != 0);
-    for(int i = start; step > 0 ? i < stop : i > stop; i += step) {
-        c11_sv unicode = c11_sv__u8_getitem(sv, i);
-        c11_sbuf__write_sv(&ss, unicode);
+    /* One cursor over the code points instead of a scan from the start per item. */
+    int index = 0;
+    const char* p = sv.data;
+    const char* end = sv.data + sv.size;
+    if(step > 0) {
+        for(int i = start; i < stop; i += step) {
+            while(index < i && p < end) {
+                p += c11__u8_header(*p, false);
+                index++;
+            }
+            if(p >= end) break;
+            c11_sbuf__write_cstrn(&ss, p, c11__u8_header(*p, false));
+        }
+    } else {
+        for(int i = start; i > stop; i += step) {
+            c11_sv unicode = c11_sv__u8_getitem(sv, i);
+            c11_sbuf__write_sv(&ss, unicode);
+        }
     }
     return c11_sbuf__submit(&ss);
 }
@@ -134,28 +162,33 @@ c11_sv c11_sv__slice2(c11_sv sv, int start, int stop) {
     return (c11_sv){sv.data + start, stop - start};
 }
 
+/* Is the code point at `p` (of `n` bytes) one of `chars`? */
+static bool strip_char_in(const char* p, int n, c11_sv chars) {
+    if(n == 1) return memchr(chars.data, *p, (size_t)chars.size) != NULL;
+    return c11_sv__index2(chars, (c11_sv){p, n}, 0) != -1;
+}
+
 c11_sv c11_sv__strip(c11_sv sv, c11_sv chars, bool left, bool right) {
-    int L = 0;
-    int R = c11_sv__u8_length(sv);
+    const char* begin = sv.data;
+    const char* end = sv.data + sv.size;
     if(left) {
-        while(L < R) {
-            c11_sv tmp = c11_sv__u8_getitem(sv, L);
-            bool found = c11_sv__index2(chars, tmp, 0) != -1;
-            if(!found) break;
-            L++;
+        while(begin < end) {
+            int n = c11__u8_header(*begin, false);
+            if(begin + n > end || !strip_char_in(begin, n, chars)) break;
+            begin += n;
         }
     }
     if(right) {
-        while(L < R) {
-            c11_sv tmp = c11_sv__u8_getitem(sv, R - 1);
-            bool found = c11_sv__index2(chars, tmp, 0) != -1;
-            if(!found) break;
-            R--;
+        while(end > begin) {
+            /* back to the start of the last code point */
+            const char* p = end - 1;
+            while(p > begin && (*p & 0xC0) == 0x80)
+                p--;
+            if(!strip_char_in(p, (int)(end - p), chars)) break;
+            end = p;
         }
     }
-    int start = c11__unicode_index_to_byte(sv.data, L);
-    int stop = c11__unicode_index_to_byte(sv.data, R);
-    return c11_sv__slice2(sv, start, stop);
+    return (c11_sv){begin, (int)(end - begin)};
 }
 
 int c11_sv__index(c11_sv self, char c) {
@@ -181,11 +214,31 @@ c11_sv c11_sv__filename(c11_sv self) {
 }
 
 int c11_sv__index2(c11_sv self, c11_sv sub, int start) {
-    if(sub.size == 0) return start;
-    int max_end = self.size - sub.size;
-    for(int i = start; i <= max_end; i++) {
-        int res = memcmp(self.data + i, sub.data, sub.size);
-        if(res == 0) return i;
+    if(start < 0) start = 0;
+    if(sub.size == 0) return start <= self.size ? start : -1;
+    if(sub.size > self.size - start) return -1;
+    /* memchr for the first byte, memcmp for the rest: libc's vectorized scan
+     * does the work; sub strings are short in practice. */
+    const char first = sub.data[0];
+    const char* p = self.data + start;
+    const char* last = self.data + self.size - sub.size; /* last possible start */
+    while(p <= last) {
+        const char* hit = memchr(p, first, (size_t)(last - p) + 1);
+        if(hit == NULL) return -1;
+        if(sub.size == 1 || memcmp(hit + 1, sub.data + 1, (size_t)sub.size - 1) == 0)
+            return (int)(hit - self.data);
+        p = hit + 1;
+    }
+    return -1;
+}
+
+int c11_sv__rindex2(c11_sv self, c11_sv sub, int end) {
+    if(end > self.size) end = self.size;
+    if(sub.size == 0) return end >= 0 ? end : -1;
+    for(int i = end - sub.size; i >= 0; i--) {
+        if(self.data[i] == sub.data[0] &&
+           (sub.size == 1 || memcmp(self.data + i + 1, sub.data + 1, (size_t)sub.size - 1) == 0))
+            return i;
     }
     return -1;
 }
@@ -320,6 +373,14 @@ c11_vector /* T=c11_sv */ c11_sv__split2(c11_sv self, c11_sv sep) {
 
 int c11__unicode_index_to_byte(const char* data, int i) {
     int j = 0;
+    /* Eight ASCII bytes at a time while the text allows it. */
+    while(i >= 8) {
+        uint64_t word;
+        memcpy(&word, data + j, sizeof(word));
+        if(word & UINT64_C(0x8080808080808080)) break;
+        j += 8;
+        i -= 8;
+    }
     while(i > 0) {
         j += c11__u8_header(data[j], false);
         i--;
@@ -328,11 +389,36 @@ int c11__unicode_index_to_byte(const char* data, int i) {
 }
 
 int c11__byte_index_to_unicode(const char* data, int n) {
-    int cnt = 0;
-    for(int i = 0; i < n; i++) {
-        if((data[i] & 0xC0) != 0x80) cnt++;
+    /* Code points = bytes that are not continuation bytes (10xxxxxx). */
+    int continuation = 0;
+    int i = 0;
+    for(; i + 8 <= n; i += 8) {
+        uint64_t word;
+        memcpy(&word, data + i, sizeof(word));
+        const uint64_t high = word & UINT64_C(0x8080808080808080);
+        if(high == 0) continue;
+        const uint64_t bit6 = (word << 1) & UINT64_C(0x8080808080808080);
+        continuation += c11__popcount64(high & ~bit6);
     }
-    return cnt;
+    for(; i < n; i++)
+        if((data[i] & 0xC0) == 0x80) continuation++;
+    return n - continuation;
+}
+
+int c11_sv__u8_offset(c11_sv sv, int length, int i) {
+    if(length == sv.size) return i; /* ASCII */
+    if(i >= length) return sv.size;
+    if(i > length / 2) {
+        /* closer to the end: walk back over `length - i` code points */
+        const char* p = sv.data + sv.size;
+        for(int k = length - i; k > 0; k--) {
+            p--;
+            while((*p & 0xC0) == 0x80)
+                p--;
+        }
+        return (int)(p - sv.data);
+    }
+    return c11__unicode_index_to_byte(sv.data, i);
 }
 
 //////////////
@@ -342,7 +428,7 @@ bool c11_bytes__eq(c11_bytes* self, c11_bytes* other) {
 }
 
 int c11_sv__cmp(c11_sv self, c11_sv other) {
-    int res = strncmp(self.data, other.data, c11__min(self.size, other.size));
+    int res = memcmp(self.data, other.data, (size_t)c11__min(self.size, other.size));
     if(res != 0) return res;
     return self.size - other.size;
 }

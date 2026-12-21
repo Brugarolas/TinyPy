@@ -303,6 +303,7 @@ static void FuncDecl__serialize(c11_serializer* s,
         c11_serializer__write_i32(s, kw->index);
         c11_serializer__write_cstr(s, py_name2str(kw->key));
         TValue__serialize(s, &kw->value);
+        c11_serializer__write_i32(s, kw->dynamic ? 1 : 0);
     }
     c11_serializer__write_mark(s, ']');
 
@@ -362,6 +363,7 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
         const char* key_str = c11_deserializer__read_cstr(d);
         kw->key = py_name(key_str);
         TValue__deserialize(d, &kw->value);
+        kw->dynamic = c11_deserializer__read_i32(d) != 0;
         c11_smallmap_n2d__set(&self->kw_to_index, kw->key, kw->index);
     }
     c11_deserializer__consume_mark(d, ']');

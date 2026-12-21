@@ -61,6 +61,12 @@ static bool object__ne__(int argc, py_Ref argv) {
     return true;
 }
 
+/* object.__str__: repr(self). py_str() recognizes it and skips the call. */
+bool tinypy__object_str(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    return py_repr(argv);
+}
+
 static bool object__repr__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_sbuf buf;
@@ -195,6 +201,7 @@ void tinypy_object__register() {
     py_bindmagic(tp_object, __eq__, object__eq__);
     py_bindmagic(tp_object, __ne__, object__ne__);
     py_bindmagic(tp_object, __repr__, object__repr__);
+    py_bindmagic(tp_object, __str__, tinypy__object_str);
 
     py_bindmagic(tp_type, __repr__, type__repr__);
     py_bindmagic(tp_type, __new__, type__new__);

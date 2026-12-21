@@ -1,5 +1,136 @@
 # TinyPy lightweight tracing-region JIT
 
+## Keyword defaults as expressions (2026-12-21)
+
+`def advance(dt, n, bodies=SYSTEM, pairs=PAIRS)` failed with "expected a
+literal": the compiler (pocketpy heritage) only accepted literal defaults,
+stored once in the `FuncDecl` and shared by every function object. Defaults
+are now any expression with Python's semantics: evaluated once, where and
+when the `def` (or lambda) runs, in the enclosing scope, per function object.
+
+- **Compiler.** `_compile_f_args` runs before the body context is pushed
+  (`new_f_decl` + `push_f_ctx` replace `push_f_context` for `def` and
+  lambda), so a default expression is parsed with the enclosing context
+  active and left on its expression stack. Literal defaults (`default_is_literal`:
+  a number, string, True/False/None/..., a tuple of up to four of them,
+  followed by `,`, `)` or the lambda `:`) keep the old path: a constant in
+  the declaration, visible to the memo analysis. After the body, the
+  function value is emitted by `emit_function_value`: plain `LOAD_FUNCTION`,
+  or `@defaults(function, (values...))` with the expressions emitted in
+  declaration order (`LOAD_GLOBAL @defaults; LOAD_NULL; LOAD_FUNCTION;
+  values; BUILD_TUPLE n; CALL 2`): existing opcodes only, so lowering, the
+  HIR and the JIT needed nothing. `@defaults` is a builtin no source can
+  spell.
+- **Runtime.** `FuncDeclKwArg.dynamic` marks such parameters (value None in
+  the declaration; serialized as a flag). `Function.defaults` is nil or a
+  tuple with one entry per keyword parameter that `@defaults` fills (literal
+  values copied in) and returns the function. `prepare_py_call` takes the
+  function's tuple and reads defaults from it; the memo analysis declines
+  functions with dynamic defaults (per-object state); `inspect.signature`
+  reports the object's values; the GC marks the tuple.
+- **Semantics covered** (`tests/163_dynamic_defaults.py`, checked against
+  CPython): names and arithmetic, evaluation at definition time only, a
+  shared mutable default (`items=[]`), per-instance defaults of nested defs
+  and of lambdas in a comprehension (`lambda x, i=i: ...`), class attributes
+  as defaults of methods, mixed literal/dynamic positions, `*rest`/`**kw`,
+  decorators, NameError at definition time. Still a TinyPy restriction, as
+  before: a default before `*args` (`def f(a, b=1, *rest)`) is rejected.
+- Cost: nothing on calls (the same binding loop reads from the tuple), one
+  builtin call per execution of a `def`/lambda with such defaults.
+- **Latent GC bug found on the way.** With this change the debug build
+  failed `155_match_patterns.py`: a `match` recipe tuple loaded by native
+  code pointed at an evacuated object. The JIT embeds each `LOAD_CONST`
+  value in the machine code (`emit_template`), object addresses included,
+  and nothing pinned the constants of a code object; tuples are movable,
+  and the new object sizes made the recipe's block an evacuation candidate
+  for the first time. Two fixes: `tinypy_compile` links the code object
+  being compiled into `vm->compile_roots`, which `ManagedHeap__mark`
+  traces (`CodeObject__gc_mark`), so a collection during compilation keeps
+  and relocates compile-time constants precisely (they lived only in the
+  compiler's vectors before, kept in place by the conservative pin of the
+  C stack); and `CodeObject__pin_constants` pins every heap constant
+  (including literal keyword defaults) of a compiled or deserialized code
+  object, so what native code embeds never moves.
+
+## Strings: cached length, faster primitives, JavaScript methods (2026-12-21)
+
+The str type had not been revisited since the UTF-8 representation was
+chosen: `len(s)`, `s[i]` and slices scanned the bytes from the start on
+every call (a slice of a non-ASCII string walked from the start for each
+character, O(n^2)), substring search was a byte-by-byte `memcmp` loop, `in`
+went through `strstr`, `join` through the generic iterator protocol and
+`strip` converted indices per character.
+
+- **Cached code-point count.** A heap string's userdata is now an `int32`
+  count followed by the `c11_string` (`TINYPY_HEAP_STR_PREFIX`, str.h),
+  `TINYPY_STR_LENGTH_UNKNOWN` until first needed and then kept (str is
+  immutable). Inline strings (up to 7 bytes) count on demand.
+  `tinypy_str_length(ref)` is the one entry point; `count == size` means
+  ASCII, and every index computation goes through `c11_sv__u8_offset`
+  (O(1) for ASCII, a scan from the nearer end otherwise). Three places
+  knew the layout and were updated: `py_newstrn`, the inline accessor in
+  str.h and the JIT (string truthiness and native string iteration). Cost:
+  4 bytes per heap string before the 8-byte rounding of the object, 4 to 8
+  in practice (300k ten-character strings: 17.3 -> 19.8 MB).
+- **Primitives (str.c).** `c11_sv__index2` uses `memchr` on the first byte
+  plus `memcmp`; `c11_sv__rindex2` is new; the code point count works
+  eight bytes at a time (popcount of the non-continuation bytes) and the
+  index-to-byte walk skips ASCII words; `c11_sv__u8_slice` makes one pass
+  with a cursor; `c11_sv__strip` scans bytes from both ends; `c11_sv__cmp`
+  uses `memcmp` (embedded NULs compare correctly).
+- **Methods (py_str.c).** `__getitem__` and slices use the cached length
+  (ASCII strided slices copy bytes directly); `in` uses the searcher;
+  `join` of a list or tuple measures first and fills one allocation;
+  `replace`/`strip`/`removeprefix` return the same string when nothing
+  changes; `__mul__` checks for overflow. Python methods gained their
+  `start`/`end`/`maxsplit`/`count` parameters (`find`, `rfind`, `index`,
+  `rindex`, `count`, `startswith`/`endswith` with tuples, `split`,
+  `rsplit`, `replace`) and the missing ones exist: `partition`,
+  `rpartition`, `center`, `expandtabs`, `removeprefix`, `removesuffix`,
+  `title`, `capitalize`, `swapcase`, `casefold`, `isdigit`/`isdecimal`/
+  `isnumeric`, `isalpha`, `isalnum`, `isspace`, `isupper`, `islower`,
+  `isascii`, `isprintable`, `isidentifier`. Case mapping and character
+  classes are ASCII; without Unicode category tables every non-ASCII code
+  point counts as a letter for `isalpha`, `isalnum` and `isidentifier`.
+- **JavaScript names and semantics**: `includes`, `indexOf`, `lastIndexOf`
+  (fromIndex is the last allowed start), `startsWith`, `endsWith` (second
+  argument is the end), `padStart`/`padEnd` (multi-character fill,
+  truncated), `trim`/`trimStart`/`trimEnd`, `repeat`, `at` (None out of
+  range), `charAt` ('' out of range), `charCodeAt`/`codePointAt` (the code
+  point, None out of range), `slice` (negatives from the end), `substring`
+  (negatives are 0, bounds swap), `toUpperCase`/`toLowerCase`,
+  `replaceAll`, `concat` (arguments converted with `str()`),
+  `localeCompare` (-1/0/1 by bytes), `str.fromCharCode`/`fromCodePoint`
+  (static, bound after `staticmethod` exists: `tinypy_str__register_late`).
+  Regular-expression methods wait for the `re` module.
+- **Measurements.** New benchmarks `string_build`, `string_search` and
+  `string_index`: 0.89, 0.76 and 0.47 of the previous binary with the JIT
+  (0.90, 0.77, 0.44 without). The rest of the suite
+  measured 0.980 (JIT) and 0.982 (interpreter) including the three new
+  benchmarks, but `negation_int`/`negation_float` without the JIT read
+  +16-19% in cycles with identical instruction counts, after changes that
+  never touch their path. Rebuilding the same source with
+  `-falign-functions=64` on the interpreter library put `negation_int` back
+  to the cycle (1.000): where the linker placed the tail-call handlers
+  decided it, as this document records for earlier unrelated edits. Over
+  the whole suite 32-byte alignment measured 0.9976 (interpreter) and
+  0.9951 (JIT) against no alignment, 64 bytes 0.9999 and 0.9979 but with
+  `float_arithmetic` +28%; the build script now passes
+  `-falign-functions=32` for the interpreter library on clang and GCC
+  (~33 KB of padding), so handler addresses no longer depend on the size of
+  unrelated code. With it, the negation benchmarks are within 2% of the
+  binary before this round.
+- **`object.__str__`.** `x.__str__()` failed with AttributeError for every
+  builtin type but str (`True.__str__().lower()` in a benchmark). `object`
+  now defines `__str__` as `repr(self)` (`tinypy__object_str`); `py_str`
+  recognizes it and goes to `__repr__` directly, so `str(x)` costs the same
+  as before. `tests/046_object_str.py`.
+- **Tests.** `tests/044_str_methods.py` (Python methods, expectations
+  checked against CPython 3.15) and `tests/045_str_js_methods.py`
+  (JavaScript names). Full suites pass on release JIT, release interpreter
+  and debug JIT, and the string tests also under GC stress with forced
+  evacuation and young copying.
+
 ## Inline storage for small lists (2026-12-21)
 
 A list used to be two allocations: the object (`PyObject` header plus the

@@ -6,6 +6,7 @@
 #if TINYPY_HIR_PARSER_EAGER
 #include "tinypy/interpreter/regvm.h"
 #endif
+#include "tinypy/interpreter/vm.h" /* vm->compile_roots */
 #include "tinypy/common/vector.h"
 #include "tinypy/common/small_map.h"
 #include "tinypy/common/name.h"
@@ -661,7 +662,26 @@ CompExpr* CompExpr__new(FrontendArena* arena, int line, Opcode op0, Opcode op1) 
 typedef struct LambdaExpr {
     EXPR_COMMON_HEADER
     int index;
+    Expr** defaults; /* keyword defaults evaluated at definition time */
+    int ndefaults;
 } LambdaExpr;
+
+/* The function value for declaration `index`: LOAD_FUNCTION, or, when some
+ * keyword defaults are expressions, `@defaults(function, (values...))`,
+ * a builtin that stores the values in the new function object and returns it. */
+static void emit_function_value(Ctx* ctx, int index, Expr** defaults, int ndefaults, int line) {
+    if(ndefaults == 0) {
+        Ctx__emit_(ctx, OP_LOAD_FUNCTION, index, line);
+        return;
+    }
+    Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, py_name("@defaults")), line);
+    Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+    Ctx__emit_(ctx, OP_LOAD_FUNCTION, index, line);
+    for(int i = 0; i < ndefaults; i++)
+        vtemit_(defaults[i], ctx);
+    Ctx__emit_(ctx, OP_BUILD_TUPLE, ndefaults, line);
+    Ctx__emit_(ctx, OP_CALL, 2, line);
+}
 
 typedef struct GeneratorExpr {
     EXPR_COMMON_HEADER
@@ -681,7 +701,7 @@ static void GeneratorExpr__emit_(Expr* self_, Ctx* ctx) {
 
 static void LambdaExpr__emit_(Expr* self_, Ctx* ctx) {
     LambdaExpr* self = (LambdaExpr*)self_;
-    Ctx__emit_(ctx, OP_LOAD_FUNCTION, self->index, self->line);
+    emit_function_value(ctx, self->index, self->defaults, self->ndefaults, self->line);
 }
 
 LambdaExpr* LambdaExpr__new(FrontendArena* arena, int line, int index) {
@@ -690,6 +710,8 @@ LambdaExpr* LambdaExpr__new(FrontendArena* arena, int line, int index) {
     self->vt = &Vt;
     self->line = line;
     self->index = index;
+    self->defaults = NULL;
+    self->ndefaults = 0;
     return self;
 }
 
@@ -1856,23 +1878,39 @@ static Error* exprImag(Compiler* self) {
 }
 
 static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index);
+static FuncDecl_ new_f_decl(Compiler* self, c11_sv name, int* out_index);
+static void push_f_ctx(Compiler* self, FuncDecl_ decl);
 static Error* _compile_f_args(Compiler* self, FuncDecl* decl, bool is_lambda);
+
+/* Pop the `n` default expressions `_compile_f_args` left on the enclosing
+ * context's stack, in declaration order. */
+static Expr** take_dynamic_defaults(Compiler* self, int n) {
+    if(n == 0) return NULL;
+    Expr** defaults = FrontendArena__alloc_or_abort(self->arena, (size_t)n * sizeof(Expr*));
+    for(int i = n - 1; i >= 0; i--)
+        defaults[i] = Ctx__s_popx(ctx());
+    return defaults;
+}
 
 static Error* exprLambda(Compiler* self) {
     Error* err;
     int line = prev()->line;
     int decl_index;
-    FuncDecl_ decl = push_f_context(self, (c11_sv){"<lambda>", 8}, &decl_index);
+    /* The parameters (and their default expressions) belong to the enclosing scope. */
+    FuncDecl_ decl = new_f_decl(self, (c11_sv){"<lambda>", 8}, &decl_index);
     if(!match(TK_COLON)) {
         check(_compile_f_args(self, decl, true));
         consume(TK_COLON);
     }
+    push_f_ctx(self, decl);
     // https://github.com/tinypy/tinypy/issues/37
     check(parse_expression(self, PREC_LAMBDA + 1, false));
     Ctx__s_emit_top(ctx());
     Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
     check(pop_context(self, false));
     LambdaExpr* e = LambdaExpr__new(self->arena, line, decl_index);
+    e->ndefaults = FuncDecl__dynamic_defaults(decl);
+    e->defaults = take_dynamic_defaults(self, e->ndefaults);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -3100,21 +3138,31 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
     return NULL;
 }
 
-static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index) {
+/* A function declaration registered in the enclosing code object. */
+static FuncDecl_ new_f_decl(Compiler* self, c11_sv name, int* out_index) {
     FuncDecl_ decl = FuncDecl__rcnew(self->src, name);
     decl->code.start_line = self->i == 0 ? 1 : prev()->line;
     decl->nested = name_scope(self) == NAME_LOCAL;
-    // add_func_decl
+    Ctx* top_ctx = ctx();
+    c11_vector__push(FuncDecl_, &top_ctx->co->func_decls, decl);
+    *out_index = top_ctx->co->func_decls.length - 1;
+    return decl;
+}
+
+/* Enter the declaration's body context. */
+static void push_f_ctx(Compiler* self, FuncDecl_ decl) {
     Ctx* top_ctx = ctx();
     bool genexpr_lexical = top_ctx->genexpr_lexical;
     /* An outlined module loop has level 1, so its functions are module-level functions. */
     int level = top_ctx->level + 1;
-    c11_vector__push(FuncDecl_, &top_ctx->co->func_decls, decl);
-    *out_index = top_ctx->co->func_decls.length - 1;
-    // push new context
     top_ctx = FrontendArena__emplace(self->arena, &self->contexts);
     Ctx__ctor(top_ctx, self->arena, &decl->code, decl, level, self->n_self);
     top_ctx->genexpr_lexical = genexpr_lexical;
+}
+
+static FuncDecl_ push_f_context(Compiler* self, c11_sv name, int* out_index) {
+    FuncDecl_ decl = new_f_decl(self, name, out_index);
+    push_f_ctx(self, decl);
     return decl;
 }
 
@@ -3201,6 +3249,41 @@ static Error* read_literal(Compiler* self, py_Ref out) {
     }
 }
 
+/* Is the default that starts at the current token a literal (kept in the
+ * declaration, shared by every function object) or an expression? */
+static bool literal_token(TokenIndex type) {
+    return type == TK_NUM || type == TK_STR || type == TK_TRUE || type == TK_FALSE ||
+           type == TK_NONE || type == TK_DOTDOTDOT;
+}
+
+static bool default_is_literal(Compiler* self, bool is_lambda) {
+    int j = self->i;
+    if(tk(j)->type == TK_LPAREN) {
+        /* a tuple of up to four literals, as read_literal accepts */
+        int count = 0;
+        j++;
+        while(true) {
+            if(tk(j)->type == TK_SUB && tk(j + 1)->type == TK_NUM) j++;
+            if(!literal_token(tk(j)->type) || ++count > 4) return false;
+            j++;
+            if(tk(j)->type == TK_RPAREN) break;
+            if(tk(j)->type != TK_COMMA) return false;
+            j++;
+            if(tk(j)->type == TK_RPAREN) break;
+        }
+        j++;
+    } else {
+        if(tk(j)->type == TK_SUB) {
+            if(tk(j + 1)->type != TK_NUM) return false;
+            j++;
+        }
+        if(!literal_token(tk(j)->type)) return false;
+        j++;
+    }
+    const TokenIndex after = tk(j)->type;
+    return after == TK_COMMA || after == TK_RPAREN || (is_lambda && after == TK_COLON);
+}
+
 static Error* _compile_f_args(Compiler* self, FuncDecl* decl, bool is_lambda) {
     int state = 0;  // 0 for args, 1 for *args, 2 for k=v, 3 for **kwargs
     Error* err;
@@ -3236,9 +3319,19 @@ static Error* _compile_f_args(Compiler* self, FuncDecl* decl, bool is_lambda) {
                 break;
             case 2: {
                 consume(TK_ASSIGN);
-                py_TValue value;
-                check(read_literal(self, &value));
-                FuncDecl__add_kwarg(decl, name, &value);
+                if(default_is_literal(self, is_lambda)) {
+                    py_TValue value;
+                    check(read_literal(self, &value));
+                    FuncDecl__add_kwarg(decl, name, &value, false);
+                } else {
+                    /* Any expression, evaluated where the def runs: parsed in
+                     * the enclosing context (the one active here) and left on
+                     * its stack for emit_function_value. */
+                    check(EXPR(self));
+                    py_TValue none;
+                    py_newnone(&none);
+                    FuncDecl__add_kwarg(decl, name, &none, true);
+                }
             } break;
             case 3:
                 FuncDecl__add_starred_kwarg(decl, name);
@@ -3274,7 +3367,8 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
     consume(TK_ID);
     c11_sv decl_name_sv = Token__sv(prev());
     int decl_index;
-    FuncDecl_ decl = push_f_context(self, decl_name_sv, &decl_index);
+    /* The parameters (and their default expressions) belong to the enclosing scope. */
+    FuncDecl_ decl = new_f_decl(self, decl_name_sv, &decl_index);
     if(is_async) decl->type = FuncType_COROUTINE;
     consume_pep695_py312(self);
     consume(TK_LPAREN);
@@ -3283,11 +3377,13 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
         consume(TK_RPAREN);
     }
     if(match(TK_ARROW)) check(consume_type_hints(self));
+    push_f_ctx(self, decl);
     check(compile_block_body(self));
     check(pop_context(self, true));
 
-
-    Ctx__emit_(ctx(), OP_LOAD_FUNCTION, decl_index, def_line);
+    const int ndefaults = FuncDecl__dynamic_defaults(decl);
+    Expr** defaults = take_dynamic_defaults(self, ndefaults);
+    emit_function_value(ctx(), decl_index, defaults, ndefaults, def_line);
     Ctx__s_emit_decorators(ctx(), decorators);
 
     py_Name decl_name = py_namev(decl_name_sv);
@@ -3923,7 +4019,16 @@ Error* tinypy_compile(SourceData_ src, CodeObject* out) {
     Compiler compiler;
     Compiler__ctor(&compiler, src, &arena, tokens, tokens_length);
     CodeObject__ctor(out, src, c11_string__sv(src->filename));
+    /* Constants created while compiling (strings, tuples, match recipes) are
+     * referenced from `out`'s vectors only: make them precise roots, so a
+     * collection during compilation neither frees nor loses track of them. */
+    py_CompileRoot root = {out, tinypy_current_vm->compile_roots};
+    tinypy_current_vm->compile_roots = &root;
     err = Compiler__compile(&compiler, out);
+    tinypy_current_vm->compile_roots = root.prev;
+    /* The JIT embeds constant values (object addresses included) in native
+     * code: constants never move. */
+    if(!err) CodeObject__pin_constants(out);
     if(err) {
         for(int i=0; i<compiler.contexts.length; ++i) {
             Ctx* context = c11__at(Ctx, &compiler.contexts, i);

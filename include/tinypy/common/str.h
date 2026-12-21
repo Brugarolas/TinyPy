@@ -14,12 +14,21 @@ typedef struct c11_string {
     char data[];  // flexible array member
 } c11_string;
 
+/* A heap string's userdata is an int32 code-point count followed by the
+ * c11_string. The count is TINYPY_STR_LENGTH_UNKNOWN until first needed
+ * (str is immutable: a racing computation stores the same value). Inline
+ * strings (TINYPY_INLINE_STR_MAX bytes at most) count on demand. */
+#define TINYPY_HEAP_STR_PREFIX ((int)sizeof(int32_t))
+#define TINYPY_STR_LENGTH_UNKNOWN (-1)
+
 c11_string* tinypy_tostr(py_Ref self);
+/* Length in code points (cached for heap strings). */
+int tinypy_str_length(py_Ref self);
 
 #ifndef TINYPY_NO_INLINE_ACCESSORS
 static inline c11_string* tinypy__inline_tostr(py_Ref self) {
     assert(self->type == tp_str);
-    return self->is_ptr ? (c11_string*)PyObject__userdata(self->_obj)
+    return self->is_ptr ? (c11_string*)((char*)PyObject__userdata(self->_obj) + TINYPY_HEAP_STR_PREFIX)
                         : (c11_string*)&self->extra;
 }
 static inline c11_sv tinypy__inline_tosv(py_Ref self) {
@@ -74,6 +83,8 @@ int c11_sv__index(c11_sv self, char c);
 int c11_sv__rindex(c11_sv self, char c);
 c11_sv c11_sv__filename(c11_sv self);
 int c11_sv__index2(c11_sv self, c11_sv sub, int start);
+/* Last occurrence of `sub` that ends at or before byte `end` (-1 if none). */
+int c11_sv__rindex2(c11_sv self, c11_sv sub, int end);
 int c11_sv__count(c11_sv self, c11_sv sub);
 bool c11_sv__startswith(c11_sv self, c11_sv prefix);
 bool c11_sv__endswith(c11_sv self, c11_sv suffix);
@@ -93,6 +104,10 @@ c11_vector /* T=c11_sv */ c11_sv__splitlines(c11_sv self, bool keepends);
 // misc
 int c11__unicode_index_to_byte(const char* data, int i);
 int c11__byte_index_to_unicode(const char* data, int n);
+/* Byte offset of code point `i` within `sv` when the byte length and code
+ * point count are known: O(1) for ASCII, a forward (or backward, from the
+ * end) scan otherwise. `i` may equal `length` (the end). */
+int c11_sv__u8_offset(c11_sv sv, int length, int i);
 
 bool c11__is_unicode_Lo_char(int c);
 const char* c11__search_u32_ranges(int c, const c11_u32_range* p, int n_ranges);

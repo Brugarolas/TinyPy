@@ -10363,7 +10363,8 @@ static bool emit_region_truth(TinyJitEmitter* out, const JitLirFunction* lir, co
     done[ndone++] = sljit_emit_jump(c, SLJIT_JUMP);
     sljit_set_label(heap, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), at + (sljit_sw)offsetof(py_TValue, _obj));
-    sljit_emit_op2u(c, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R1), ud + (sljit_sw)offsetof(c11_string, size), SLJIT_IMM, 0);
+    sljit_emit_op2u(c, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R1),
+                    ud + TINYPY_HEAP_STR_PREFIX + (sljit_sw)offsetof(c11_string, size), SLJIT_IMM, 0);
     sljit_emit_op_flags(c, SLJIT_MOV, dst, 0, SLJIT_NOT_ZERO);
     done[ndone++] = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* end = sljit_emit_label(c);
@@ -15797,7 +15798,8 @@ static void emit_string_iteration(TinyJitEmitter* out, RegBytecode inst, int pc)
                    slot + offsetof(py_TValue, is_ptr));
     struct sljit_jump* inline_string = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), slot + offsetof(py_TValue, _obj));
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM, offsetof(PyObject, flex));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM,
+                   offsetof(PyObject, flex) + TINYPY_HEAP_STR_PREFIX);
     struct sljit_label* have_string = sljit_emit_label(c);
     if(inline_string == NULL || have_string == NULL) { out->failed = true; return; }
     sljit_set_label(inline_string, have_string);
