@@ -104,11 +104,12 @@ primes' `loop_y` body went from 190 to 101 instructions, tuple_index 0.905,
 vec 0.932, primes 0.97; the rest of the JIT suite is within noise (these
 benchmarks are 4-20 ms and mostly memory/latency bound). All tests pass.
 
-Rounds 1b-1f below (same day) took the JIT suite to a geometric mean of
-0.909 against the round-1 binary (inline_expressions 0.46, loop_3 0.59,
-inline_branches 0.65, list_sroa 0.78, function_0/1 0.83, loop_0 0.83,
-tuple_index 0.85, numeric_redundancy 0.87; benchmarks dominated by the
-runtime, dicts, JSON or floats unchanged within noise). All suites pass in
+Rounds 1b-1h below (same day) took the JIT suite to a geometric mean of
+0.886 against the round-1 binary (inline_expressions 0.41, loop_3 0.59,
+inline_branches 0.63, list_sroa 0.66, nested_loops 0.70, function_0/1 0.83,
+loop_0 0.83, tuple_index 0.85, numeric_redundancy 0.84; benchmarks dominated
+by the runtime, dicts, JSON or floats unchanged within noise). The coalescing
+fix alone (round 1h) was 0.976 over the whole suite. All suites pass in
 release and in a `--debug` build (MIR verifier after every pass).
 
 **Round 1b: loops with side entries** (`licm_multi_entry`, same file). The
@@ -217,6 +218,90 @@ loop. numeric_redundancy 0.86. The census of frame stores left in hot blocks
 descriptors 2, others 0-1: locals written on every iteration whose value is
 only needed at exits (`a = i // d`), which a typed carry without entry check
 plus an "iterated" flag for conditional exit stores would remove (open).
+
+**Lazily carried locals** (`RegionBuild::lazy`, `flag_slot`): an int local
+the body's first block writes (so every iteration writes it before anything
+reads it) and that nothing else carries no longer goes to the frame on every
+write. It becomes a hoisted header phi entered with the frame's raw payload
+word, unchecked (dead until the write; side entries check it like any hoisted
+register, the interpreter having written it by then), so one machine register
+instead of the two of a raw carry. Exits before the iteration's write carry
+the value as `TINYJIT_EXIT_IF_ITERATED` entries stored only when the loop's
+"iterated" flag is set: a state slot `flag_slot` carried by a header phi of 0
+from the entries and 1 from every backedge (set at the end of each block with
+a backedge, after its states were built), passed as a `TINYJIT_EXIT_FLAG`
+entry in the state, or as the second operand of a `STORE_REG` with
+`TINYJIT_STORE_IF_FLAG` for the stores region_store_set emits on edges. The
+first time round the frame still holds whatever the local was (unbound, or a
+value code after the loop reads when it never ran), so the store must not
+happen; `RegionReg::carried` marks the phi value until the write and merges
+only when every predecessor carries it. Up to `TINYJIT_REGION_LAZY_GPRS` (4)
+per loop. Measured gain is small (suite 0.998, nested_loops 0.99): with pair
+stores a frame write is two instructions and the lazy phi costs a copy at
+the backedge plus the flag's, so it mostly shortens the body's memory traffic. The flag's exit value comes from the state being stored (the exit
+block is built after the last block, whose flag is already 1: a bug caught by
+tests/jit/numeric_regions.py `unbound_after(0)`). Code after the loop inside the region (`!in_loop`) never sees
+the carried value: `region_merge` makes the edges leaving the loop store it
+under the flag and the register is read from memory there (caught by
+tests/jit/region_range.py `walk(5, 5, 1)`: `last` must stay None). The two
+entry flags live in bits 20-21: bits 17-19 of a `TINYJIT_EXIT_RANGE` entry hold the iterator
+kind (a first attempt at bits 17-18 made dict and list iterators' write-back
+entries look like flags: dict_iteration summed garbage).
+
+**The range advance out of the body's exit states** (`TINYJIT_EXIT_RANGE_ADVANCE`
+/ `RANGE_STEP`): a body exit state used to name `next = i + step` as the
+iterator's current, which forced the advance to be computed at the top of the
+body (and kept `i` and `next` interfering: a copy at every backedge). The
+state now names the current the iteration started from plus the step, and the
+exit stub adds them; the advance (unchecked under `RANGE_BOUND`) is then sunk
+by `jit_opt_sink` to the latch, where its operand dies as it is defined.
+
+**Coalescing** (`regalloc.c`, `coalesce_graph`): the one test was a simplified
+Briggs that counted every neighbor of the pair (so in a loop with a dozen live
+values nothing coalesced, and every carried value took a copy at the
+backedge). Now a pair merges when the proper Briggs test (fewer than k
+neighbors of degree >= k) or George's test (every neighbor of one side
+interferes with the other or has degree < k) passes, and the pass repeats
+while pairs merge. `inline_expressions`' latch went from 4 copies to none;
+the loop variable, the accumulators and the range advance update in place.
+The range loop's variable is now chosen (`range_var`) before raw carries are
+assigned, so it no longer takes two registers and two copies per iteration.
+
+`NEG_I64` whose operand interval excludes INT64_MIN is unchecked too.
+
+Lazy locals now enter with the zero constant instead of a raw word load (the
+value is dead until the write), so two of them written with the same value
+have identical phis, which `jit_opt_phi_simplify` now merges (`phi_dedupe`:
+same block, same operands). A join after the loop where only some paths
+carry the local (the loop's end meeting a `break`) stores it on every edge
+(under the flag where carried) and reads memory, like the all-carried case
+(tests/jit/region_dict_iteration.py `consume_items` over an empty iterator
+caught the mixed case). Left as is: the "iterated" flag costs a `mov` per
+iteration in loops with lazy locals (deriving it from the range count would
+need a register for the entry count instead), and region entry checks repeat
+the type-version compare per entry (entry-only code).
+
+**GC review (2026-12-21)**: the collector (`heap.c`, `immix.c`, Sticky
+Immix with byte pacing, young copying, evacuation and parallel marking) is
+in good shape; measured with `TINYPY_GC_STATS=1` on the suite: dicts, sort,
+list_sroa and escape_partial never collect; dumps_loads_json 217 minors in
+1.8 ms; ldtk_json 3 ms; gc_live_heap (40 explicit majors over 300k objects)
+13 ms of 32 with 7 marker threads; primes 70 minors + 2 majors = 21 ms of
+200, almost all of it marking the trie's 1.2M surviving objects once each
+(inherent to a generational scheme with ~50% byte survival), rescans 156
+namespace dicts per minor. Tried and reverted: a young threshold scaled by
+survival (x4 at >= 50%): 16 minors instead of 70 and 15% less mark work, but
+35% more cycles (primes 1.085): a 2 MB young generation is what the cache
+holds, bigger minors trace cold memory. The allocation path is a bump
+pointer plus per-object bookkeeping (type table, barrier bits, finalizer
+registration for dicts and types with destructors); nothing cheap to take
+out. Correctness under `TINYPY_GC_STRESS=1 TINYPY_GC_VERIFY=1` and forced
+evacuation/young copying holds for the JIT suite after this round's region
+changes. Under the global stress environment two GC tests misbehave the same
+way on the committed baseline (tests/719_gc_young_copy.py expects young
+copies the stress threshold prevents; tests/716_gc_immix.py does not finish in
+15 minutes): they drive the collector themselves and are not meant to run
+with `TINYPY_GC_STRESS` set.
 
 **Pair stores** (`emit_value_write`): an int or bool written to the frame
 (deferred writes in exit stubs, the eager `SYNC_STATE` of locals the loop

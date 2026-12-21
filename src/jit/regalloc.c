@@ -596,27 +596,114 @@ static void merge_roots(ColorGraph* graph, uint32_t a, uint32_t b) {
     bitset_clear(arow, b);
 }
 
+/* Distinct allocatable neighbor groups of root `r`. */
+static uint32_t node_degree(ColorGraph* graph, uint32_t r, uint8_t* seen) {
+    memset(seen, 0, graph->n);
+    uint32_t count = 0u;
+    const uint64_t* adj = row_const(graph->adjacency, graph->words, r);
+    for(uint32_t w = 0; w < graph->words; w++) {
+        uint64_t bits = adj[w];
+        while(bits != 0u) {
+            uint32_t bit = ctz64(bits);
+            uint32_t n = (w << 6) + bit;
+            if(n < graph->n) {
+                uint32_t nr = find_root(graph, n);
+                if(nr != r && graph->allocatable[nr] && !seen[nr]) {
+                    seen[nr] = 1u;
+                    count++;
+                }
+            }
+            bits &= bits - 1u;
+        }
+    }
+    return count;
+}
+
+/* Briggs: the merged node has fewer than k neighbors of significant degree
+ * (>= k), so it still colors. `seen` and `seen2` are scratch rows. */
+static bool briggs_ok(ColorGraph* graph, uint32_t a, uint32_t b, uint32_t k, uint8_t* seen, uint8_t* seen2) {
+    memset(seen, 0, graph->n);
+    uint32_t significant = 0u;
+    uint32_t roots[2] = {a, b};
+    for(uint32_t r = 0; r < 2u && significant < k; r++) {
+        const uint64_t* adj = row_const(graph->adjacency, graph->words, roots[r]);
+        for(uint32_t w = 0; w < graph->words && significant < k; w++) {
+            uint64_t bits = adj[w];
+            while(bits != 0u && significant < k) {
+                uint32_t bit = ctz64(bits);
+                uint32_t n = (w << 6) + bit;
+                if(n < graph->n) {
+                    uint32_t nr = find_root(graph, n);
+                    if(nr != a && nr != b && graph->allocatable[nr] && !seen[nr]) {
+                        seen[nr] = 1u;
+                        /* Its degree once a and b are one node: a neighbor of both counts them once. */
+                        uint32_t d = node_degree(graph, nr, seen2);
+                        if(graph_has_edge(graph, nr, a) && graph_has_edge(graph, nr, b)) d--;
+                        if(d >= k) significant++;
+                    }
+                }
+                bits &= bits - 1u;
+            }
+        }
+    }
+    return significant < k;
+}
+
+/* George: every neighbor of `x` already interferes with `y` or has fewer than
+ * k neighbors, so merging x into y adds no coloring difficulty. */
+static bool george_ok(ColorGraph* graph, uint32_t x, uint32_t y, uint32_t k, uint8_t* seen, uint8_t* seen2) {
+    memset(seen, 0, graph->n);
+    const uint64_t* adj = row_const(graph->adjacency, graph->words, x);
+    for(uint32_t w = 0; w < graph->words; w++) {
+        uint64_t bits = adj[w];
+        while(bits != 0u) {
+            uint32_t bit = ctz64(bits);
+            uint32_t n = (w << 6) + bit;
+            if(n < graph->n) {
+                uint32_t nr = find_root(graph, n);
+                if(nr != x && nr != y && graph->allocatable[nr] && !seen[nr]) {
+                    seen[nr] = 1u;
+                    if(!graph_has_edge(graph, nr, y) && node_degree(graph, nr, seen2) >= k) return false;
+                }
+            }
+            bits &= bits - 1u;
+        }
+    }
+    return true;
+}
+
 static bool coalesce_graph(JitLirFunction* lir,
                            ColorGraph* graph,
                            JitRegAllocStats* stats,
                            bool enabled) {
     if(!enabled || graph->n == 0u) return true;
     uint8_t* seen = FrontendArena__alloc(graph->arena, graph->n);
-    if(seen == NULL) return false;
-    c11__foreach(MovePair, &graph->moves, move) {
-        uint32_t a = find_root(graph, move->dst);
-        uint32_t b = find_root(graph, move->src);
-        if(a == b || !graph->allocatable[a] || !graph->allocatable[b]) continue;
-        const JitVReg* va = c11__at(JitVReg, &lir->vregs, a);
-        const JitVReg* vb = c11__at(JitVReg, &lir->vregs, b);
-        if(va->reg_class != vb->reg_class || groups_interfere(graph, a, b)) continue;
-        uint64_t common = graph->allowed[a] & graph->allowed[b];
-        uint32_t k = popcount64(common);
-        if(k == 0u) continue;
-        if(union_degree(graph, a, b, seen) >= k) continue;
-        merge_roots(graph, a, b);
-        stats->coalesced_pairs++;
-    }
+    uint8_t* seen2 = FrontendArena__alloc(graph->arena, graph->n);
+    if(seen == NULL || seen2 == NULL) return false;
+    /* Conservative coalescing: a pair merges when Briggs' or George's test
+     * says the result still colors. Pairs refused on one pass may pass once
+     * others merged (their neighbors are then shared), so go round again. */
+    bool changed;
+    do {
+        changed = false;
+        c11__foreach(MovePair, &graph->moves, move) {
+            uint32_t a = find_root(graph, move->dst);
+            uint32_t b = find_root(graph, move->src);
+            if(a == b || !graph->allocatable[a] || !graph->allocatable[b]) continue;
+            const JitVReg* va = c11__at(JitVReg, &lir->vregs, a);
+            const JitVReg* vb = c11__at(JitVReg, &lir->vregs, b);
+            if(va->reg_class != vb->reg_class || groups_interfere(graph, a, b)) continue;
+            uint64_t common = graph->allowed[a] & graph->allowed[b];
+            uint32_t k = popcount64(common);
+            if(k == 0u) continue;
+            if(union_degree(graph, a, b, seen) >= k && !briggs_ok(graph, a, b, k, seen, seen2) &&
+               !george_ok(graph, a, b, k, seen, seen2) && !george_ok(graph, b, a, k, seen, seen2))
+                continue;
+            merge_roots(graph, a, b);
+            stats->coalesced_pairs++;
+            changed = true;
+        }
+    } while(changed);
     return true;
 }
 

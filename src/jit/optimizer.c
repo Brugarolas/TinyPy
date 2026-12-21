@@ -898,6 +898,11 @@ bool jit_opt_integer_ranges(JitRegion* region) {
                 inst->imm.u32 = JIT_IMM_INT_WRAPS;
                 inst->resume_state = JIT_INVALID_STATE;
                 changed = true;
+            } else if(have && inst->op == JIT_OP_NEG_I64 && inst->operands.count == 1 && inst->imm.u32 == 0 &&
+                      inst->type.representation == JIT_TYPE_I64 && iv_set(iv[ops[0]]) && iv[ops[0]].lo > INT64_MIN) {
+                inst->imm.u32 = JIT_IMM_INT_WRAPS; /* never INT64_MIN: no overflow exit */
+                inst->resume_state = JIT_INVALID_STATE;
+                changed = true;
             } else if((inst->op == JIT_OP_DIV_I64 || inst->op == JIT_OP_MOD_I64) && inst->operands.count >= 2) {
                 uint32_t facts = 0;
                 int64_t d;
@@ -976,8 +981,34 @@ bool jit_opt_integer_ranges(JitRegion* region) {
     return changed;
 }
 
-bool jit_opt_phi_simplify(JitRegion* region) {
+/* Two phis of one block with the same operands are one value. */
+static bool phi_dedupe(JitRegion* region) {
     bool changed = false;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        for(int i = 0; i < block->insts.length; i++) {
+            JitInst* a = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            if(a->removed || a->op != JIT_OP_PHI || a->result == JIT_INVALID_VALUE) continue;
+            for(int j = i + 1; j < block->insts.length; j++) {
+                JitInst* b = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, j));
+                if(b->removed || b->op != JIT_OP_PHI || b->result == JIT_INVALID_VALUE ||
+                   b->operands.count != a->operands.count || !jit_type_equal(a->type, b->type))
+                    continue;
+                const JitValueId* ao = jit_inst_operands(region, a);
+                const JitValueId* bo = jit_inst_operands(region, b);
+                bool same = true;
+                for(uint32_t k = 0; k < a->operands.count && same; k++)
+                    same = ao[k] == bo[k] || (ao[k] == a->result && bo[k] == b->result);
+                if(!same) continue;
+                changed |= replace_and_remove(region, b, a->result);
+                a = jit_region_inst(region, c11__getitem(JitInstId, &block->insts, i));
+            }
+        }
+    }
+    return changed;
+}
+
+bool jit_opt_phi_simplify(JitRegion* region) {
+    bool changed = phi_dedupe(region);
     c11__foreach(JitInst, &region->insts, inst) {
         if(inst->removed || inst->op != JIT_OP_PHI || inst->result == JIT_INVALID_VALUE ||
            inst->operands.count == 0)
