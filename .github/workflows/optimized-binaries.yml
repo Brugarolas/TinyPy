@@ -34,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {platform: linux, arch: x64, runner: ubuntu-24.04, compiler: clang}
-          - {platform: linux, arch: arm64, runner: ubuntu-24.04-arm, compiler: clang}
+          - {platform: linux, arch: x64, runner: ubuntu-26.04, compiler: clang}
+          - {platform: linux, arch: arm64, runner: ubuntu-26.04-arm, compiler: clang}
           - {platform: macos, arch: x64, runner: macos-26-intel, compiler: clang}
           - {platform: macos, arch: arm64, runner: macos-27, compiler: clang}
           - platform: windows
@@ -63,11 +63,11 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.5'
+          bun-version: '1.5.0'
 
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.15'
           architecture: ${{ matrix.arch }}
 
       - name: Require native Bun (PGO executes the target binary)
@@ -89,7 +89,7 @@ jobs:
             | sudo gpg --dearmor --yes \
                 -o /usr/share/keyrings/llvm-archive-keyring.gpg
 
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" \
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-${LLVM_VERSION} main" \
             | sudo tee /etc/apt/sources.list.d/llvm.list
 
           sudo apt-get update

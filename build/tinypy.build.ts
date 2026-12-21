@@ -334,11 +334,13 @@ async function main(): Promise<void> {
   // support modules rather than executable workloads. Clank validates and runs
   // these inputs, manages profiles, and performs both compilation phases.
   if (automaticPgo && !inspectionOnly) {
+    // The error regression deliberately prints a traceback. Final-binary
+    // validation captures it; streamed PGO output would create a false annotation.
     const workloads = ['tests', 'tests/jit', 'benchmarks'].flatMap(directory =>
       readdirSync(join(root, directory))
         .filter(filename => filename.endsWith('.py'))
         .map(filename => `${directory}/${filename}`),
-    );
+    ).filter(file => file !== 'tests/717_python_finalizer_errors.py');
     // Function-level hot paths: calls, methods, attributes and globals.
     workloads.push('tools/pgo_workload.py');
     builder.setPGOTraining(workloads, {

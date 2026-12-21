@@ -108,24 +108,6 @@ allocate()
 gc.collect()
 assert events.count(9) == 1
 
-# The collector ignores finalizer errors and preserves an active exception.
-class Raising:
-    def __del__(self):
-        events.append(10)
-        raise ValueError('expected finalizer error')
-def raising():
-    obj = Raising()
-raising()
-try:
-    raise KeyError('outer')
-except KeyError:
-    gc.collect()
-    try:
-        raise
-    except KeyError as exc:
-        assert str(exc) == "'outer'"
-assert events.count(10) == 1
-
 def instance_hook():
     obj = LateChild()
     obj.__del__ = lambda: events.append(11)
