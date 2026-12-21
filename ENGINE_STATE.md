@@ -104,14 +104,139 @@ primes' `loop_y` body went from 190 to 101 instructions, tuple_index 0.905,
 vec 0.932, primes 0.97; the rest of the JIT suite is within noise (these
 benchmarks are 4-20 ms and mostly memory/latency bound). All tests pass.
 
-Open (next session): the inner `while` loops of `benchmarks/sort.py`
-(`__qsort`, a region with 3 side entries and 2 inner loops) still reload the
-list header per iteration: LICM does not reach them (check loop detection
-with side entries and `licm_hoist_state` with a temporary trace); loop-carried
-phi copies at backedges (3-6 `mov` per iteration) are structural to deferred
-writes; module-level loops write the `for` variable to the frame every
-iteration (RT_COPY globals); a 2-operand SLJIT `sdiv` would drop 3 moves per
-variable division; entry checks of regions repeat the type-version compare.
+Rounds 1b-1f below (same day) took the JIT suite to a geometric mean of
+0.909 against the round-1 binary (inline_expressions 0.46, loop_3 0.59,
+inline_branches 0.65, list_sroa 0.78, function_0/1 0.83, loop_0 0.83,
+tuple_index 0.85, numeric_redundancy 0.87; benchmarks dominated by the
+runtime, dicts, JSON or floats unchanged within noise). All suites pass in
+release and in a `--debug` build (MIR verifier after every pass).
+
+**Round 1b: loops with side entries** (`licm_multi_entry`, same file). The
+inner `while` loops of `benchmarks/sort.py` (`__qsort`) never hoisted because
+the region's side entries (the interpreter enters at the inner headers' pcs)
+make the body an irreducible loop nest: no header dominates its latch and the
+inner headers have two outside predecessors (the outer body and the side
+entry). The pass now also takes each strongly connected component with
+several entry edges, computes every invariant (the usual guarded/read
+candidates whose operands are hoisted too or dominate every entry) once per
+entry edge (in the predecessor when the edge is its only one, else in a split
+block) and joins the copies inside with phis from a plain SSA construction,
+dropping trivial ones; equal expressions share copies and phis (the six
+`ITEM_DATA` of `a` became one value in one register, no copies at the
+merges). A copied guard exits either with the frame as found (the edge is
+reached from exactly one entry with nothing written before it: resume at
+that entry's pc) or through the entry block's header state with the edge's
+values. Two fixes found on the way: `licm_hoist_state` now takes the poll
+state whose pc is the header's own (an inner loop's would resume past the
+header's test), and "restart at the entry" is decided over every block that
+can reach the exit point (not just its dominators) with list item stores and
+frame writes counted as non-restartable (a repeated swap is not harmless).
+`__qsort`'s inner loops are now `ITEM_ADDR` (bounds) + `ITEM_LOAD` + compare
++ branch + add + poll; sort 0.95-0.965, suite geomean 0.995 (noise). The
+divmod magic insertion respected the terminator only by luck (debug assert):
+fixed; `emit_region_item_addr_split` no longer copies a length that lives in
+the destination register.
+
+**Signs** (`jit_opt_integer_ranges`, `ranges_nonneg`): an optimistic
+fixpoint over the SSA values marks which are known to be >= 0 (constants,
+lengths, checked sums and products of such values, squares with constant
+factors stripped so `4 * x * x` counts, masks, floor divisions, modulo by a
+positive constant, phis of such values). A `DIV/MOD_I64` by a positive
+constant with a non-negative dividend carries `JIT_IMM_INT_NONNEG` and the
+backend drops the sign rounding and the floor fix (5 instructions of 10); an
+`ITEM_ADDR` with a non-negative index carries `JIT_IMM_ITEM_INDEX_NONNEG` and
+loses the negative-index path (one straight compare-and-exit). `loop_y` in
+primes went from 101 to 77 instructions per iteration; the benchmark itself
+barely moves because 80% of its time is `generate_trie` (str(int), 1-char
+dict keys, Node allocation: memory-bound, TinyPy already 1.85x CPython), the
+sieve being 10 ms of 200.
+
+**Intervals and small-range speculation** (`ranges_intervals`,
+`RANGE_BOUND`): the same pass now computes an interval for every integer
+value (constants, lengths, bools, arithmetic on bounded values with exact
+overflow-checked interval arithmetic, phis joined and widened to everything
+after three changes) and turns every checked `ADD/SUB/MUL_I64` whose result
+provably fits into a wrapping one without an exit (`JIT_IMM_INT_WRAPS`; the
+backend now also emits a plain multiply for it). A region headed by a `for`
+over a range gets its loop variable bounded by speculation: a `RANGE_BOUND`
+guard after each entry's `RANGE_LOAD`s exits to the interpreter unless
+count < 2^k, |step| and |current| < 2^k and current + count*step is within 2^k
+(or, when the iterator seen at compile time counted up from >= 0, all of them
+in [0, 2^k): `JIT_IMM_RANGE_HINT_NONNEG` from `region_range_entry`). The
+advance ADD is marked `JIT_IMM_INT_RANGE_STEP` so the analysis knows every
+value it produces is one the range yields (or one past the end) and the
+loop-carried phi stays bounded instead of widening. k is the largest of
+30/27/24 that removes as many checks as the smallest; no guard is placed when
+no check goes away. A loop whose range later exceeds the bound deopts at the
+entry; after `TINYJIT_FUTILE_LIMIT` such entries the entry is disabled (an
+inner `for j in range(i)` with i growing past 2^24 is the known cliff).
+loop_3 (`x = i + 1; y = x * 2; z = y - 5; a = x * y // z` at module level):
+every check gone, backedge copies 6 -> 3, since without an exit state at the
+redefinition the old and new values of a variable no longer interfere.
+
+**Variable division** (`emit_divmod`): `DIV/MOD_I64` carry fact bits
+(`JIT_IMM_DIV_LHS_NONNEG`, `RHS_POSITIVE`, `LHS_NOT_MIN`, `RHS_NONZERO`,
+`RHS_NOT_MIN`) from the signs and intervals; each spares its check, and a
+non-negative dividend with a positive divisor spares the floor correction.
+The bundled SLJIT gained `SLJIT_DIVR_SW/UW` for `sljit_emit_op2r`
+(`SLJIT_HAS_DIVR`; AArch64 `sdiv/udiv` into any register, operands intact),
+so a division from and into colored registers needs no R0/R1 moves:
+loop_3's `x * y // z` went from 17 instructions to 11 (`cbz; sdiv; mul; sub`
+and the sign fix), the x86-64 path keeps `DIVMOD_SW`.
+
+**Sinking** (`jit_opt_sink`, after load-forwarding): a pure instruction
+without an exit whose only operand use is a phi moves to the start of the
+predecessor the phi takes it from (dominated, not more frequent, and no
+resume state outside that block names the value). Meant for the range
+advance `next = i + step`, which turned out to stay put: every body exit
+state names `next` (the iterator's current is the value to produce next), so
+the one copy per iteration at the backedge remains; the pass stays as a
+general cleanup.
+
+A module-level `for` whose variable is consumed by `STORE_GLOBAL` right after
+`FOR_RANGE` now drops the item register like the `MOVE` case does
+(`region_iter_target_dead`, temporaries included since `JitEa__reads` knows
+the implicit ranges of calls and builds). A body that reads the item register
+itself (`x = i + 1` compiled against R[item]) still stores it to the frame
+every iteration (3 instructions).
+
+**The range loop's variable** (`RegionBuild::range_var`, `RANGE_VAR_SYNC`):
+the local the `MOVE` after `FOR_RANGE` names used to be stored to the frame on
+every iteration (a local the loop writes and no header phi carries: 3
+instructions, in every `for i in range(n)` loop of a function whose raw-carry
+budget was spent). When nothing else in the loop writes it and it is not live
+at the header, it is now left pending (exits inside the body carry it in their
+states as before), not written at the backedge (the next `FOR_RANGE` rewrites
+it; a poll or header-redo exit re-executes `FOR_RANGE` too), and written back
+once when the loop ends: `RANGE_VAR_SYNC` compares the iterator's current in
+memory (still the value the region entered with) against the header's current
+and stores `current - step` unless they are equal (no iteration ran here, the
+frame is right), on both the exit path and an edge into region code after the
+loop. numeric_redundancy 0.86. The census of frame stores left in hot blocks
+(`SYNC_STATE` at freq >= 8): nested_loops 4, numeric_redundancy 4, primes 4,
+descriptors 2, others 0-1: locals written on every iteration whose value is
+only needed at exits (`a = i // d`), which a typed carry without entry check
+plus an "iterated" flag for conditional exit stores would remove (open).
+
+**Pair stores** (`emit_value_write`): an int or bool written to the frame
+(deferred writes in exit stubs, the eager `SYNC_STATE` of locals the loop
+writes) was `mov tmp, #tag; str tmp; str value`; with the value in a register
+it is now `mov R1, #tag; stp R1, value, [frame, #off]` through SLJIT's
+`SLJIT_REG_PAIR` form of `sljit_emit_mem` (AArch64 only: the x86 backend has
+no pair form, and the AArch64 pair path ignores `SLJIT_MEM_SUPP`, emitting the
+store, so support is decided per target, not probed). numeric_redundancy
+instructions 0.91.
+
+Open: loop-carried phi copies at backedges are structural to deferred writes
+where a check remains (the old value of a global/local is needed by the exit
+state of the instruction defining the new one, so the two interfere exactly
+there), and the range advance is named by every body exit state; the exit
+stubs could recompute `i + step` instead of carrying it. `NEG_I64` could use
+the intervals too (INT64_MIN excluded); module-level loops write the `for` variable to
+the frame every iteration (RT_COPY globals); a 2-operand SLJIT `sdiv` would
+drop 3 moves per variable division; entry checks of regions repeat the
+type-version compare; `ITEM_ADDR`'s bounds check could use the integer-range
+pass (index known non-negative and below the hoisted length).
 
 ## Threaded code, per-opcode handlers and replication (2026-12-21)
 

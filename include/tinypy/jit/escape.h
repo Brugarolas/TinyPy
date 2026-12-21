@@ -118,6 +118,8 @@ bool JitEa__analyze_init(FuncDecl* decl, int argc, JitEaVirtual* out);
 /* Does the instruction at pc read register `reg`? Conservative: an
  * instruction whose operands are not modelled reads every register. */
 bool JitEa__reads(const RegCode* code, int pc, unsigned reg);
+/* The instruction at pc may write register reg (on some execution). */
+bool JitEa__may_write(const RegCode* code, int pc, unsigned reg);
 
 #define JIT_EA_MAX_SITE_VIRTUALS 4
 

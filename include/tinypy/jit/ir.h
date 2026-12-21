@@ -17,6 +17,30 @@ typedef uint32_t JitStateId;
 typedef uint32_t JitLoopId;
 
 #define JIT_INVALID_VALUE UINT32_MAX
+
+/*
+ * imm.u32 markers the frontends and the optimizer leave on integer
+ * instructions for the backend. INT_WRAPS: an ADD/SUB that may wrap (no
+ * overflow exit). INT_NONNEG: a DIV/MOD whose dividend is known to be >= 0
+ * (jit_opt_integer_ranges), so the floor corrections are not needed.
+ * ITEM_INDEX_NONNEG (an ITEM_ADDR flag bit above the type): the index is >= 0.
+ */
+#define JIT_IMM_INT_WRAPS UINT32_C(0x57524150)
+/* DIV/MOD_I64 imm.u32 bits: facts about the operands (jit_opt_integer_ranges)
+ * that spare the backend a check or the floor correction. */
+#define JIT_IMM_DIV_LHS_NONNEG 0x1u
+#define JIT_IMM_DIV_RHS_POSITIVE 0x2u
+#define JIT_IMM_DIV_LHS_NOT_MIN 0x4u
+#define JIT_IMM_DIV_RHS_NONZERO 0x8u
+#define JIT_IMM_DIV_RHS_NOT_MIN 0x10u
+#define JIT_IMM_ITEM_INDEX_NONNEG 0x400000u
+/* The ADD advancing a range loop's current by its step (region_range_body):
+ * bounded by the loop's RANGE_BOUND when the optimizer places one. */
+#define JIT_IMM_INT_RANGE_STEP UINT32_C(0x52535450)
+/* RANGE_LOAD imm (kind JIT_IMM_RANGE_KIND_RANGE, bits 8-15 == 0) bit: when the
+ * region was compiled, the live iterator had current >= 0 and step > 0. */
+#define JIT_IMM_RANGE_KIND_RANGE 0u
+#define JIT_IMM_RANGE_HINT_NONNEG 0x1000000u
 #define JIT_INVALID_INST UINT32_MAX
 #define JIT_INVALID_BLOCK UINT32_MAX
 #define JIT_INVALID_STATE UINT32_MAX
@@ -281,6 +305,19 @@ typedef enum JitOpcode {
      * RANGE_STORE: writes only the current/index/entry back (kind in imm.u32). */
     JIT_OP_RANGE_LOAD,
     JIT_OP_RANGE_STORE,
+    /* The range loop's values are small (jit_opt_integer_ranges): operands
+     * (current, step, count) from RANGE_LOAD; exits unless count < 2^k, |step|
+     * and |current| < 2^k and current + count * step is within 2^k too (imm.u32
+     * & 0xFF = k; bit 8: current >= 0 and step > 0 instead of the magnitude
+     * checks, so every value the loop yields is in [0, 2^k)). Exits resume at
+     * the entry like the loads. */
+    JIT_OP_RANGE_BOUND,
+    /* The range loop's variable (register aux & 0xFF, named by the MOVE after
+     * FOR_RANGE) written back when the loop ends: operands (current, step) as
+     * the header holds them; the iterator in register aux >> 8 still holds the
+     * current the region entered with, so the variable gets current - step
+     * unless the two are equal (no iteration ran here: the frame is right). */
+    JIT_OP_RANGE_VAR_SYNC,
     /* list/tuple[int] in an active native region. ITEM_ADDR: the address of
      * the item the operand (an index, negative from the end) selects in the
      * container in register aux (0x100 | k: global slot k), which must be

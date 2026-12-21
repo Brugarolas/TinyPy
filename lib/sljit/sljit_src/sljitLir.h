@@ -805,6 +805,9 @@ static SLJIT_INLINE sljit_uw sljit_get_generated_code_size(struct sljit_compiler
 /* [Not emulated] High word of a product (SLJIT_MULH_SW and SLJIT_MULH_UW
    of sljit_emit_op2r) is supported. */
 #define SLJIT_HAS_MULH			17
+/* [Not emulated] Division into any register (SLJIT_DIVR_SW and SLJIT_DIVR_UW
+   of sljit_emit_op2r) is supported. */
+#define SLJIT_HAS_DIVR			18
 
 #if (defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86)
 /* [Not emulated] AVX support is available on x86. */
@@ -1429,6 +1432,15 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2u(struct sljit_compiler *compil
 #define SLJIT_MULH_U32			(SLJIT_MULH_UW | SLJIT_32)
 #define SLJIT_MULH_SW			(SLJIT_OP2R_BASE + 3)
 #define SLJIT_MULH_S32			(SLJIT_MULH_SW | SLJIT_32)
+/* dst_reg = src1 / src2, the truncated unsigned (UW) or signed (SW) quotient;
+   the operands are not modified. A zero divisor (and INT_MIN / -1 for SW) is
+   undefined, as for the SLJIT_DIV_* operations of sljit_emit_op0.
+   Note: only available when sljit_has_cpu_feature(SLJIT_HAS_DIVR) is non-zero.
+   Flags: - (may destroy flags) */
+#define SLJIT_DIVR_UW			(SLJIT_OP2R_BASE + 4)
+#define SLJIT_DIVR_U32			(SLJIT_DIVR_UW | SLJIT_32)
+#define SLJIT_DIVR_SW			(SLJIT_OP2R_BASE + 5)
+#define SLJIT_DIVR_S32			(SLJIT_DIVR_SW | SLJIT_32)
 
 /* Similar to sljit_emit_fop2, except the destination is always a register. */
 SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compiler, sljit_s32 op,

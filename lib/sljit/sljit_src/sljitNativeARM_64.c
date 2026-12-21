@@ -671,6 +671,7 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_has_cpu_feature(sljit_s32 feature_type)
 	case SLJIT_HAS_MEMORY_BARRIER:
 	case SLJIT_HAS_CCMP:
 	case SLJIT_HAS_MULH:
+	case SLJIT_HAS_DIVR:
 		return 1;
 
 	default:
@@ -1922,6 +1923,8 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compil
 		return sljit_emit_op2(compiler, op, dst_reg, 0, src1, src1w, src2, src2w);
 	case SLJIT_MULH_UW:
 	case SLJIT_MULH_SW:
+	case SLJIT_DIVR_UW:
+	case SLJIT_DIVR_SW:
 		ADJUST_LOCAL_OFFSET(src1, src1w);
 		ADJUST_LOCAL_OFFSET(src2, src2w);
 
@@ -1940,6 +1943,10 @@ SLJIT_API_FUNC_ATTRIBUTE sljit_s32 sljit_emit_op2r(struct sljit_compiler *compil
 			FAIL_IF(load_immediate(compiler, TMP_REG2, src2w));
 			src2 = TMP_REG2;
 		}
+
+		if (GET_OPCODE(op) == SLJIT_DIVR_UW || GET_OPCODE(op) == SLJIT_DIVR_SW)
+			return push_inst(compiler, ((GET_OPCODE(op) == SLJIT_DIVR_UW ? UDIV : SDIV) ^ ((op & SLJIT_32) ? W_OP : 0))
+				| RD(dst_reg) | RN(src1) | RM(src2));
 
 		if (!(op & SLJIT_32))
 			return push_inst(compiler, (GET_OPCODE(op) == SLJIT_MULH_UW ? UMULH : SMULH) | RD(dst_reg) | RN(src1) | RM(src2));

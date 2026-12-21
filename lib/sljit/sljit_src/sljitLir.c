@@ -1307,7 +1307,7 @@ static const char* op2_names[] = {
 };
 
 static const char* op2r_names[] = {
-	"muladd", "mulsub", "mulh.uw", "mulh.sw"
+	"muladd", "mulsub", "mulh.uw", "mulh.sw", "divr.uw", "divr.sw"
 };
 
 static const char* op_src_dst_names[] = {
@@ -2032,7 +2032,9 @@ static SLJIT_INLINE CHECK_RETURN_TYPE check_sljit_emit_op2r(struct sljit_compile
 #if (defined SLJIT_ARGUMENT_CHECKS && SLJIT_ARGUMENT_CHECKS)
 	CHECK_ARGUMENT((op | SLJIT_32) == SLJIT_MULADD32
 		|| (((op | SLJIT_32) == SLJIT_MULH_U32 || (op | SLJIT_32) == SLJIT_MULH_S32)
-			&& sljit_has_cpu_feature(SLJIT_HAS_MULH)));
+			&& sljit_has_cpu_feature(SLJIT_HAS_MULH))
+		|| (((op | SLJIT_32) == SLJIT_DIVR_U32 || (op | SLJIT_32) == SLJIT_DIVR_S32)
+			&& sljit_has_cpu_feature(SLJIT_HAS_DIVR)));
 	CHECK_ARGUMENT(FUNCTION_CHECK_IS_REG(dst_reg));
 	FUNCTION_CHECK_SRC(src1, src1w);
 	FUNCTION_CHECK_SRC(src2, src2w);

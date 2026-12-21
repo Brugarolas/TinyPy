@@ -122,7 +122,7 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_FUEL SLJIT_S2
 /* ADD_I64/SUB_I64 immediate: the operation cannot overflow (a range's count of
  * values left, a sequence index, a pointer), so no overflow check exits. */
-#define TINYJIT_INT_WRAPS UINT32_C(0x57524150)
+#define TINYJIT_INT_WRAPS JIT_IMM_INT_WRAPS
 #define TINYJIT_FUTILE_LIMIT 32
 #define TINYJIT_CACHE_LIMIT_BYTES ((size_t)32 * 1024 * 1024)
 #define TINYJIT_MAX_INLINED 32
@@ -1337,6 +1337,9 @@ static bool region_divmod_magic(JitRegion* region) {
             JitBuilder builder;
             jit_builder_init(&builder, region, block->id);
             jit_builder_set_source(&builder, source.bytecode_ip, source.line);
+            /* The builder appends: set the terminator aside meanwhile. */
+            const JitInstId term = c11_vector__back(JitInstId, &block->insts);
+            c11_vector__pop(&block->insts);
             const JitValueId mv = jit_builder_const_i64(&builder, magic);
             jit_region_inst(region, jit_region_value_const(region, mv)->def)->aux = 2u;
             const JitValueId operands[3] = {lhs, divisor, mv};
@@ -1350,6 +1353,7 @@ static bool region_divmod_magic(JitRegion* region) {
             c11_vector__pop(&block->insts);
             jit_scratch_insert(JitInstId, region->use_scratch ? &region->scratch : NULL, &block->insts, i, nid);
             jit_scratch_insert(JitInstId, region->use_scratch ? &region->scratch : NULL, &block->insts, i, cid);
+            jit_scratch_push(JitInstId, region->use_scratch ? &region->scratch : NULL, &block->insts, term);
             jit_region_replace_all_uses(region, old, nv);
             jit_region_inst(region, id)->removed = true;
             i += 2;
@@ -2265,6 +2269,7 @@ static bool allocate_island_lir_untimed(TinyJitIsland* island, int first) {
 enum { RANGE_CUR = 0, RANGE_STEP, RANGE_COUNT, TINYJIT_RANGE_STATES };
 /* Iterators a region heading loop steps in registers (RANGE_LOAD/STORE imm >> 8). */
 enum { RANGE_ITER_RANGE = 0, RANGE_ITER_LIST, RANGE_ITER_TUPLE, RANGE_ITER_DICT, RANGE_ITER_ITEMS };
+_Static_assert(RANGE_ITER_RANGE == JIT_IMM_RANGE_KIND_RANGE, "the optimizer recognizes range iterators by this kind");
 #define TINYJIT_REGION_STATE (TINYJIT_MAX_REGS + TINYJIT_REGION_MAX_GLOBALS + TINYJIT_RANGE_STATES)
 #define TINYJIT_REGION_SET_WORDS ((TINYJIT_REGION_STATE + 63) / 64)
 /* exit_regs entry flag: the low byte is a global slot, not a register. */
@@ -2498,6 +2503,11 @@ typedef struct RegionBuild {
     uint8_t range_kind;
     uint32_t range_storage;   /* compact list storage guarded by RANGE_LOAD */
     unsigned range_item_dead; /* region_iter_target_dead() */
+    /* The local the MOVE after FOR_RANGE names, written nowhere else in the
+     * loop: its value is the range current, so it is not stored on every
+     * iteration but recomputed (current - step) when the loop ends
+     * (RANGE_VAR_SYNC); exits inside the body carry it as a pending value. */
+    unsigned range_var;
     bool range_off;         /* a previous attempt could not iterate it in registers */
     JitValueId range_cur;
     JitStateId range_state;
@@ -3757,7 +3767,8 @@ static void region_write(RegionBuild* rb, unsigned dst, JitValueId value, uint8_
     /* A local the loop writes back on every backedge anyway (no header phi
      * carries it): written now, its value need not stay live until then. */
     else if(rb->body_store && (type == RT_INT || type == RT_FLOAT || type == RT_BOOL) &&
-            dst < (unsigned)rb->code->nregs && region_survives(rb, dst) && !region_header_phi(rb, dst))
+            dst < (unsigned)rb->code->nregs && region_survives(rb, dst) && !region_header_phi(rb, dst) &&
+            dst != rb->range_var)
         region_flush(rb, dst);
 }
 
@@ -4110,6 +4121,12 @@ static int region_global(RegionBuild* rb, int pc, RegBytecode word) {
         const RegionReg value = *r;
         region_write(rb, dst, region_value(&value), value.type);
         if(value.type == RT_INT) rb->st[dst].fval = value.fval;
+        if(store && rb->range_reg >= 0 && pc == rb->first + 1 && a == rb->range_item_dead) {
+            /* Nothing reads the iterated value's register any more. */
+            region_unshare(rb, a);
+            rb->st[a] = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE};
+            rb->deferred++;
+        }
         return 0;
     }
     if(store) {
@@ -5752,11 +5769,20 @@ static bool region_subscript(RegionBuild* rb, int pc, RegBytecode word) {
 static void region_range_entry(RegionBuild* rb, RegionReg* out) {
     JitBuilder* builder = rb->builder;
     JitValueId field[4];
+    /* A range counting up from zero or above in the frame being compiled: the
+     * optimizer may then guard the loop's values as non-negative and small. */
+    uint32_t hint = 0;
+    const py_Frame* frame = tinyjit_compile_frame;
+    if(rb->range_kind == RANGE_ITER_RANGE && frame != NULL && frame->co == rb->source && frame->locals != NULL &&
+       !frame->is_locals_special && frame->locals[rb->range_reg].type == tp_range_iterator) {
+        const RangeIterator* it = py_touserdata(&frame->locals[rb->range_reg]);
+        if(it->current >= 0 && it->range.step > 0) hint = JIT_IMM_RANGE_HINT_NONNEG;
+    }
     for(uint32_t f = 0; f < 4; f++) {
         if(f == 1) continue; /* the stop only matters through the count */
         /* List/tuple: 0 index, 2 items, 3 length. Dict: 0 entry pointer,
          * 2 key/value offset (unused for items), 3 end pointer. */
-        JitImmediate imm = {.u32 = f | ((uint32_t)rb->range_kind << 8) | rb->range_storage};
+        JitImmediate imm = {.u32 = f | ((uint32_t)rb->range_kind << 8) | rb->range_storage | hint};
         field[f] = jit_builder_emit_value(builder, JIT_OP_RANGE_LOAD, region_type(RT_INT), NULL, 0, imm,
                                           (uint32_t)rb->range_reg);
         region_def(rb, field[f])->resume_state = JIT_INVALID_STATE;
@@ -5852,7 +5878,6 @@ static void region_range_body(RegionBuild* rb) {
     const RegionReg* count = &rb->st[base + RANGE_COUNT];
     const RegBytecode word = c11__getitem(RegBytecode, &rb->code->code, rb->first);
     JitBuilder* builder = rb->builder;
-    JitImmediate zero = {0};
     /* The iteration's own arithmetic never overflows: pointers into a dict's
      * entries, an index below a length, the count of values left (unsigned,
      * only compared with zero). The range's current + step can: it is written
@@ -5928,7 +5953,8 @@ static void region_range_body(RegionBuild* rb) {
     region_write_item(rb, RBC_A(word) + 1u, rb->range_cur, RT_INT);
     jit_builder_set_source(builder, rb->first, -1);
     const JitValueId advance[2] = {rb->range_cur, step->ival};
-    const JitValueId next = jit_builder_emit_value(builder, JIT_OP_ADD_I64, region_type(RT_INT), advance, 2, zero, 0);
+    JitImmediate range_step = {.u32 = JIT_IMM_INT_RANGE_STEP};
+    const JitValueId next = jit_builder_emit_value(builder, JIT_OP_ADD_I64, region_type(RT_INT), advance, 2, range_step, 0);
     region_def(rb, next)->resume_state = rb->range_state;
     const JitValueId fewer[2] = {count->ival, rb->one};
     const JitValueId left = jit_builder_emit_value(builder, JIT_OP_SUB_I64, region_type(RT_INT), fewer, 2, wraps, 0);
@@ -5945,11 +5971,12 @@ static unsigned region_iter_target_dead(const RegionBuild* rb) {
     const RegCode* code = rb->code;
     const unsigned item = RBC_A(c11__getitem(RegBytecode, &code->code, rb->first)) + 1u;
     const RegBytecode next = c11__getitem(RegBytecode, &code->code, rb->first + 1);
-    /* Implicit register ranges (call arguments, built items) lie in the
-     * temporaries: a local below them is only read where it is named. */
-    if(RBC_OP(next) != RBC_MOVE || RBC_B(next) != item || RBC_A(next) == item ||
-       item >= (unsigned)code->temp_base)
-        return UINT32_MAX;
+    /* The MOVE naming the loop variable, or the STORE_GLOBAL of a module-level
+     * loop variable (JitEa__reads knows the implicit register ranges of calls
+     * and builds, so a temporary qualifies too). */
+    const bool move = RBC_OP(next) == RBC_MOVE && RBC_B(next) == item && RBC_A(next) != item;
+    const bool global = RBC_OP(next) == RBC_STORE_GLOBAL && RBC_A(next) == item;
+    if(!move && !global) return UINT32_MAX;
     for(int pc = 0; pc < code->code.length; pc++) {
         if(pc == rb->first || pc == rb->first + 1) continue;
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, pc);
@@ -6713,6 +6740,22 @@ static void region_choose_hoists(RegionBuild* rb) {
         rb->raw[reg] = type;
         rb->carried++;
     }
+    /* The range loop's variable (see RegionBuild::range_var). */
+    rb->range_var = UINT32_MAX;
+    if(rb->range_reg >= 0 && rb->range_kind == RANGE_ITER_RANGE && rb->range_item_dead != UINT32_MAX &&
+       rb->first + 1 < rb->last) {
+        const RegBytecode next = c11__getitem(RegBytecode, &code->code, rb->first + 1);
+        const unsigned var = RBC_A(next);
+        bool ok = RBC_OP(next) == RBC_MOVE && var < nregs && (int)var != rb->range_reg &&
+                  region_survives(rb, var) && rb->hoist[var] == RT_NONE && rb->raw[var] == RT_NONE &&
+                  !rb->excluded[var] && rb->vcarry[var] == 0 && !region_alias(rb, var) &&
+                  !rset_test(rb->header_live, var);
+        for(int pc = rb->first; pc < rb->last && ok; pc += instruction_width(code, pc)) {
+            if(pc == rb->first + 1 || !rb->member[pc - rb->first]) continue;
+            if(JitEa__may_write(code, pc, var)) ok = false;
+        }
+        if(ok) rb->range_var = var;
+    }
 }
 
 static JitValueId region_phi(RegionBuild* rb, int b, unsigned reg, uint8_t part, uint8_t type,
@@ -6724,7 +6767,7 @@ static JitValueId region_phi(RegionBuild* rb, int b, unsigned reg, uint8_t part,
     JitImmediate zero = {0};
     const JitInstId inst = jit_builder_emit(rb->builder, JIT_OP_PHI, region_type(type), placeholder, capacity,
                                             zero, 0);
-    RegionPhi phi = {b, reg, part, type == RT_FLOAT, inst, capacity};
+    RegionPhi phi = {b, reg, part, type == RT_FLOAT, inst, capacity, 0};
     FrontendArena__push(RegionPhi, rb->arena, &rb->phis, phi);
     return jit_region_inst(rb->region, inst)->result;
 }
@@ -7058,13 +7101,24 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         jit_builder_jump(builder, rb->blocks[s].mir);
         return edge;
     }
+    /* The range loop ending into code the region still covers: its variable
+     * is written back on the way (see RANGE_VAR_SYNC). */
+    const bool range_var_sync = b == 0 && slot == 1 && rb->range_var != UINT32_MAX && rb->range_reg >= 0 &&
+                                out[rb->range_base + RANGE_CUR].ival != JIT_INVALID_VALUE &&
+                                out[rb->range_base + RANGE_STEP].ival != JIT_INVALID_VALUE;
     if(s > 0) {
-        bool any = false;
+        bool any = range_var_sync;
         for(int w = 0; w < TINYJIT_REGION_SET_WORDS; w++) any |= blk->flush[slot][w] != 0;
         if(!any) return rb->blocks[s].mir;
         const JitBlockId edge = region_new_block(rb, b, frequency);
         jit_builder_set_block(builder, edge);
         jit_builder_set_source(builder, blk->branch_pc, -1);
+        if(range_var_sync) {
+            const JitValueId operands[2] = {out[rb->range_base + RANGE_CUR].ival, out[rb->range_base + RANGE_STEP].ival};
+            JitImmediate zero = {0};
+            jit_builder_emit(builder, JIT_OP_RANGE_VAR_SYNC, jit_type_unknown(JIT_TYPE_VOID), operands, 2, zero,
+                             rb->range_var | ((uint32_t)rb->range_reg << 8));
+        }
         RegionReg written[TINYJIT_REGION_STATE];
         bool mask[TINYJIT_REGION_STATE] = {false};
         for(unsigned reg = 0; reg < nstate; reg++) {
@@ -7084,7 +7138,8 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
         bool mask[TINYJIT_REGION_STATE] = {false};
         for(unsigned reg = 0; reg < nstate; reg++) {
             carried[reg] = out[reg];
-            mask[reg] = out[reg].pending && !region_header_phi(rb, reg) && region_survives(rb, reg);
+            mask[reg] = out[reg].pending && !region_header_phi(rb, reg) && region_survives(rb, reg) &&
+                        reg != rb->range_var; /* rewritten by the next FOR_RANGE, synced when the loop ends */
         }
         region_store_set(rb, carried, mask);
         /* Dead temporaries are dropped, not written. */
@@ -7104,6 +7159,13 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
     const JitBlockId exit = region_new_block(rb, -2, 1u);
     jit_builder_set_block(builder, exit);
     jit_builder_set_source(builder, blk->branch_pc, -1);
+    if(range_var_sync) {
+        /* The loop ends here: its variable holds the last value produced. */
+        const JitValueId operands[2] = {out[rb->range_base + RANGE_CUR].ival, out[rb->range_base + RANGE_STEP].ival};
+        JitImmediate zero = {0};
+        jit_builder_emit(builder, JIT_OP_RANGE_VAR_SYNC, jit_type_unknown(JIT_TYPE_VOID), operands, 2, zero,
+                         rb->range_var | ((uint32_t)rb->range_reg << 8));
+    }
     RegionReg left[TINYJIT_REGION_STATE];
     bool mask[TINYJIT_REGION_STATE] = {false};
     for(unsigned reg = 0; reg < nstate; reg++) {
@@ -7158,6 +7220,7 @@ static void region_reset(RegionBuild* rb) {
     rb->window_start = rb->window_call = -1;
     rb->range_reg = -1;
     rb->range_item_dead = UINT32_MAX;
+    rb->range_var = UINT32_MAX;
     rb->range_cur = JIT_INVALID_VALUE;
     rb->range_state = JIT_INVALID_STATE;
     rb->body_store = false;
@@ -8229,20 +8292,72 @@ static bool lir_source(const JitLirFunction* lir, JitLirOperand operand,
 /* `rhs` and `lhs` must not live in R0/R1 (both are re-read after DIVMOD
  * clobbers them); `dst` may be any register or memory operand. */
 static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, sljit_sw dstw,
-                        sljit_s32 lhs, sljit_sw lhsw, sljit_s32 rhs, sljit_sw rhsw, int pc) {
+                        sljit_s32 lhs, sljit_sw lhsw, sljit_s32 rhs, sljit_sw rhsw, int pc, uint32_t facts) {
     struct sljit_compiler* c = out->compiler;
+    /* The checks the operands' known facts (JIT_IMM_DIV_*) leave: a zero
+     * divisor; an INT64_MIN divisor or dividend (the interpreter's cases). */
+    const bool check_zero = (facts & (JIT_IMM_DIV_RHS_NONZERO | JIT_IMM_DIV_RHS_POSITIVE)) == 0;
+    const bool check_rhs_min = (facts & (JIT_IMM_DIV_RHS_NOT_MIN | JIT_IMM_DIV_RHS_POSITIVE)) == 0;
+    const bool check_lhs_min = (facts & (JIT_IMM_DIV_LHS_NOT_MIN | JIT_IMM_DIV_LHS_NONNEG)) == 0;
+    const bool floored = (facts & JIT_IMM_DIV_LHS_NONNEG) && (facts & JIT_IMM_DIV_RHS_POSITIVE);
+    if(sljit_has_cpu_feature(SLJIT_HAS_DIVR) == 1 && lir_is_gpr(dst) && lir_is_gpr(lhs) && lir_is_gpr(rhs)) {
+        /* Division straight from and into colored registers (AArch64 sdiv). */
+        if(check_zero) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, rhs, 0, SLJIT_IMM, 0), pc);
+        if(check_rhs_min) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, rhs, 0, SLJIT_IMM, INT64_MIN), pc);
+        if(check_lhs_min) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, lhs, 0, SLJIT_IMM, INT64_MIN), pc);
+        const bool div = op == JIT_LIR_DIV_I64;
+        /* The quotient in dst when the operands are still needed after it
+         * (the remainder, the floor fix) and dst is one of them: R0 then. */
+        const bool qdirect = div && floored;
+        const sljit_s32 q = (qdirect || (dst != lhs && dst != rhs)) ? dst : SLJIT_R0;
+        sljit_emit_op2r(c, SLJIT_DIVR_SW, q, lhs, 0, rhs, 0);
+        if(qdirect) {
+            if(q != dst) sljit_emit_op1(c, SLJIT_MOV, dst, 0, q, 0);
+            return;
+        }
+        /* The remainder: lhs - q * rhs, in dst for a modulo unless dst is still needed. */
+        const sljit_s32 r = (!div && dst != q && dst != rhs && dst != lhs) ? dst : SLJIT_R1;
+        sljit_emit_op2(c, SLJIT_MUL, r, 0, q, 0, rhs, 0);
+        sljit_emit_op2(c, SLJIT_SUB, r, 0, lhs, 0, r, 0);
+        if(!floored) {
+            /* Truncated -> floored when the remainder's sign differs from the divisor's. */
+            struct sljit_jump* exact = sljit_emit_cmp(c, SLJIT_EQUAL, r, 0, SLJIT_IMM, 0);
+            struct sljit_jump* rem_negative = sljit_emit_cmp(c, SLJIT_SIG_LESS, r, 0, SLJIT_IMM, 0);
+            struct sljit_jump* same_sign_pos = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, rhs, 0, SLJIT_IMM, 0);
+            struct sljit_jump* to_adjust = sljit_emit_jump(c, SLJIT_JUMP);
+            struct sljit_label* negative = sljit_emit_label(c);
+            struct sljit_jump* same_sign_neg = sljit_emit_cmp(c, SLJIT_SIG_LESS, rhs, 0, SLJIT_IMM, 0);
+            struct sljit_label* adjust = sljit_emit_label(c);
+            if(div) sljit_emit_op2(c, SLJIT_SUB, q, 0, q, 0, SLJIT_IMM, 1);
+            else sljit_emit_op2(c, SLJIT_ADD, r, 0, r, 0, rhs, 0);
+            struct sljit_label* done = sljit_emit_label(c);
+            if(exact == NULL || rem_negative == NULL || same_sign_pos == NULL || to_adjust == NULL ||
+               negative == NULL || same_sign_neg == NULL || adjust == NULL || done == NULL) {
+                out->failed = true;
+                return;
+            }
+            sljit_set_label(rem_negative, negative);
+            sljit_set_label(to_adjust, adjust);
+            sljit_set_label(exact, done);
+            sljit_set_label(same_sign_pos, done);
+            sljit_set_label(same_sign_neg, done);
+        }
+        const sljit_s32 result = div ? q : r;
+        if(result != dst) sljit_emit_op1(c, SLJIT_MOV, dst, 0, result, 0);
+        return;
+    }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, rhs, rhsw);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, lhs, lhsw);
-    if(sljit_has_cpu_feature(SLJIT_HAS_CCMP) == 1) {
+    if(check_zero && check_rhs_min && check_lhs_min && sljit_has_cpu_feature(SLJIT_HAS_CCMP) == 1) {
         /* One exit for a zero or INT64_MIN divisor and an INT64_MIN dividend. */
         sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_R1, 0, SLJIT_IMM, 0);
         sljit_emit_ccmp(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_NOT_EQUAL, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN);
         sljit_emit_ccmp(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_NOT_EQUAL, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN);
         emit_guard_exit(out, sljit_emit_jump(c, SLJIT_EQUAL), pc);
     } else {
-        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
-        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN), pc);
-        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN), pc);
+        if(check_zero) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+        if(check_rhs_min) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, INT64_MIN), pc);
+        if(check_lhs_min) emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, INT64_MIN), pc);
     }
 #if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
     /* x86-64 division is substantially cheaper at 32 bits. Nonnegative
@@ -8267,6 +8382,15 @@ static void emit_divmod(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, slj
 #endif
     /* Only R0, R1 and SLJIT's private temporary are touched; colored values survive. */
     sljit_emit_op0(c, SLJIT_DIVMOD_SW); /* R0 = truncated quotient, R1 = remainder */
+    if(floored) {
+        sljit_emit_op1(c, SLJIT_MOV, dst, dstw, op == JIT_LIR_DIV_I64 ? SLJIT_R0 : SLJIT_R1, 0);
+#if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
+        struct sljit_label* finished_early = sljit_emit_label(c);
+        if(finished_early == NULL) out->failed = true;
+        else sljit_set_label(narrow_done, finished_early);
+#endif
+        return;
+    }
 
     /* Truncated -> floored: adjust when the remainder's sign differs from the divisor's. */
     struct sljit_jump* exact = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
@@ -8332,7 +8456,7 @@ static void divisor_magic(int64_t d, int64_t* magic, int* shift) {
  */
 static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 dst, sljit_sw dstw,
                               sljit_s32 lhs, sljit_sw lhsw, int64_t d, int pc, sljit_s32 magic_src,
-                              sljit_sw magic_srcw) {
+                              sljit_sw magic_srcw, bool nonneg) {
     struct sljit_compiler* c = out->compiler;
     const bool div = op == JIT_LIR_DIV_I64;
     (void)pc;
@@ -8405,23 +8529,31 @@ static void emit_divmod_const(TinyJitEmitter* out, JitLirOpcode op, sljit_s32 ds
     }
     if(magic < 0) sljit_emit_op2(c, SLJIT_ADD, qreg, 0, qreg, 0, lhs, lhsw);
     if(shift > 0) sljit_emit_op2(c, SLJIT_ASHR, qreg, 0, qreg, 0, SLJIT_IMM, shift);
-    sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R1, 0, lhs, lhsw, SLJIT_IMM, 63);
-    sljit_emit_op2(c, SLJIT_ADD, qreg, 0, qreg, 0, SLJIT_R1, 0); /* truncated q */
-    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, qreg, 0, SLJIT_IMM, (sljit_sw)d);
-    sljit_emit_op2(c, SLJIT_SUB, rreg, 0, lhs, lhsw, SLJIT_R1, 0); /* truncated r */
-    /* Floor: a negative remainder (d > 0) moves the quotient down by one and
-     * the remainder up by d. A branch: Python code rarely divides negative
-     * numbers, and a predicted branch adds no latency where a branch-free
-     * fix (r >> 63, masked) adds three dependent operations. */
-    struct sljit_jump* floor_ok = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, rreg, 0, SLJIT_IMM, 0);
-    if(!div) sljit_emit_op2(c, SLJIT_ADD, rreg, 0, rreg, 0, SLJIT_IMM, (sljit_sw)d);
-    else sljit_emit_op2(c, SLJIT_SUB, qreg, 0, qreg, 0, SLJIT_IMM, 1);
-    struct sljit_label* done = sljit_emit_label(c);
-    if(floor_ok == NULL || done == NULL) {
-        out->failed = true;
-        return;
+    if(!nonneg) {
+        /* The sign bit rounds a negative truncated quotient back up. */
+        sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R1, 0, lhs, lhsw, SLJIT_IMM, 63);
+        sljit_emit_op2(c, SLJIT_ADD, qreg, 0, qreg, 0, SLJIT_R1, 0); /* truncated q */
     }
-    sljit_set_label(floor_ok, done);
+    if(!div || !nonneg) {
+        sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, qreg, 0, SLJIT_IMM, (sljit_sw)d);
+        sljit_emit_op2(c, SLJIT_SUB, rreg, 0, lhs, lhsw, SLJIT_R1, 0); /* truncated r */
+    }
+    if(!nonneg) {
+        /* Floor: a negative remainder (d > 0) moves the quotient down by one
+         * and the remainder up by d. A branch: Python code rarely divides
+         * negative numbers, and a predicted branch adds no latency where a
+         * branch-free fix (r >> 63, masked) adds three dependent operations.
+         * A dividend known to be >= 0 (JIT_IMM_DIV_LHS_NONNEG) needs none of it. */
+        struct sljit_jump* floor_ok = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, rreg, 0, SLJIT_IMM, 0);
+        if(!div) sljit_emit_op2(c, SLJIT_ADD, rreg, 0, rreg, 0, SLJIT_IMM, (sljit_sw)d);
+        else sljit_emit_op2(c, SLJIT_SUB, qreg, 0, qreg, 0, SLJIT_IMM, 1);
+        struct sljit_label* done = sljit_emit_label(c);
+        if(floor_ok == NULL || done == NULL) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(floor_ok, done);
+    }
     if(div ? qreg != dst : rreg != dst) sljit_emit_op1(c, SLJIT_MOV, dst, dstw, div ? qreg : rreg, 0);
 #if defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64
     if(narrow_done != NULL) {
@@ -8452,7 +8584,7 @@ static bool emit_lir_int_binary(TinyJitEmitter* out, const JitLirFunction* lir,
         case JIT_LIR_MUL_I64: {
             const sljit_s32 op = inst->op == JIT_LIR_ADD_I64 ? SLJIT_ADD :
                                  inst->op == JIT_LIR_SUB_I64 ? SLJIT_SUB : SLJIT_MUL;
-            if(inst->op != JIT_LIR_MUL_I64 && inst->imm.u32 == TINYJIT_INT_WRAPS) {
+            if(inst->imm.u32 == TINYJIT_INT_WRAPS) { /* cannot overflow (ranges) or wraps by design */
                 sljit_emit_op2(c, op, dst, 0, lhs, lhsw, rhs, rhsw);
                 return true;
             }
@@ -8492,11 +8624,12 @@ static bool emit_lir_int_binary(TinyJitEmitter* out, const JitLirFunction* lir,
                 /* Only island_const_divisor() produces this operand: d >= 1. */
                 if(rhsw >= 1)
                     emit_divmod_const(out, inst->op, dst, 0, lhs, lhsw, (int64_t)rhsw, pc,
-                                      have_magic ? magic : SLJIT_IMM, magicw);
-                else emit_divmod(out, inst->op, dst, 0, lhs, lhsw, rhs, rhsw, pc);
+                                      have_magic ? magic : SLJIT_IMM, magicw,
+                                      (inst->imm.u32 & JIT_IMM_DIV_LHS_NONNEG) != 0);
+                else emit_divmod(out, inst->op, dst, 0, lhs, lhsw, rhs, rhsw, pc, inst->imm.u32);
                 return true;
             }
-            emit_divmod(out, inst->op, dst, 0, lhs, lhsw, rhs, rhsw, pc);
+            emit_divmod(out, inst->op, dst, 0, lhs, lhsw, rhs, rhsw, pc, inst->imm.u32);
             return true;
         default: return false;
     }
@@ -8549,6 +8682,17 @@ static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitL
  * kind 0 int, 1 bool, 2 float (header and payload); a value carried as raw
  * words writes one word: 4 the first word, 5 a GPR payload, 6 an FPR payload.
  */
+/* Whether the target stores a register pair in one instruction. (Not asked
+ * with SLJIT_MEM_SUPP: the AArch64 register-pair path of sljit_emit_mem
+ * ignores that flag and emits the store.) */
+static bool emit_pair_store_supported(void) {
+#if defined(SLJIT_CONFIG_ARM_64) && SLJIT_CONFIG_ARM_64
+    return true;
+#else
+    return false;
+#endif
+}
+
 static bool emit_value_write(TinyJitEmitter* out, const JitLirFunction* lir, JitLirOperand value,
                              sljit_s32 base, sljit_sw at, unsigned kind) {
     _Static_assert(offsetof(py_TValue, type) == 0 && offsetof(py_TValue, _i64) == 8, "py_TValue header layout");
@@ -8560,6 +8704,18 @@ static bool emit_value_write(TinyJitEmitter* out, const JitLirFunction* lir, Jit
     switch(kind) {
         case 0u:
         case 1u:
+#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            /* Header and payload in one store pair (AArch64 stp) when the value
+             * is in a register: the header word goes through whichever of
+             * R0/R1 the value is not (colored values never live there). */
+            if(lir_is_gpr(src) && base != SLJIT_R1 && (base != SLJIT_R0 || src != SLJIT_R1) &&
+               emit_pair_store_supported()) {
+                const sljit_s32 header = src == SLJIT_R1 ? SLJIT_R0 : SLJIT_R1;
+                sljit_emit_op1(c, SLJIT_MOV, header, 0, SLJIT_IMM, scalar_header_word(kind == 0u ? tp_int : tp_bool));
+                sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(header, src), SLJIT_MEM1(base), at);
+                return true;
+            }
+#endif
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(base), at, SLJIT_IMM,
                            scalar_header_word(kind == 0u ? tp_int : tp_bool));
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -9559,6 +9715,68 @@ static bool emit_region_range_load(TinyJitEmitter* out, const JitLirFunction* li
 }
 
 /*
+ * RANGE_BOUND: the range loop heading the region yields only values within
+ * 2^k (bit 8: within [0, 2^k)), or the entry is left for the interpreter
+ * (operands: current, step, count as RANGE_LOAD gave them). With count < 2^k
+ * and |step| < 2^k the product fits comfortably for k <= 30.
+ */
+static bool emit_region_range_bound(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned k = inst->imm.u32 & 0xFFu;
+    const bool nonneg = (inst->imm.u32 & 0x100u) != 0;
+    if(inst->defs.count != 0 || inst->uses.count != 3 || k < 8 || k > 30) return false;
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    sljit_s32 cur, step, count;
+    sljit_sw curw, stepw, countw;
+    if(!lir_source(lir, uses[0], &cur, &curw) || !lir_source(lir, uses[1], &step, &stepw) ||
+       !lir_source(lir, uses[2], &count, &countw))
+        return false;
+    const sljit_sw bound = (sljit_sw)1 << k;
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, count, countw, SLJIT_IMM, bound), pc);
+    if(nonneg) {
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_LESS_EQUAL, step, stepw, SLJIT_IMM, 0), pc);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, step, stepw, SLJIT_IMM, bound), pc);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_LESS, cur, curw, SLJIT_IMM, 0), pc);
+    } else {
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, step, stepw, SLJIT_IMM, bound);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2 * bound), pc);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, cur, curw, SLJIT_IMM, bound);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2 * bound), pc);
+    }
+    /* One past the last value: current + count * step. */
+    sljit_emit_op2(c, SLJIT_MUL, SLJIT_R1, 0, count, countw, step, stepw);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, cur, curw, SLJIT_R1, 0);
+    if(nonneg) {
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, bound), pc);
+    } else {
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, bound);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2 * bound), pc);
+    }
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/* RANGE_VAR_SYNC: see JIT_OP_RANGE_VAR_SYNC. */
+static bool emit_region_range_var_sync(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned var = inst->aux & 0xFFu, reg = inst->aux >> 8;
+    if(inst->defs.count != 0 || inst->uses.count != 2 || var >= TINYJIT_MAX_REGS || reg >= TINYJIT_MAX_REGS)
+        return false;
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    sljit_s32 cur, step;
+    sljit_sw curw, stepw;
+    if(!lir_source(lir, uses[0], &cur, &curw) || !lir_source(lir, uses[1], &step, &stepw)) return false;
+    emit_receiver_load(c, SLJIT_MOV, reg, offsetof(py_TValue, _obj));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), range_field_offset(0));
+    struct sljit_jump* untouched = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, cur, curw);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, cur, curw, step, stepw);
+    emit_store_int(c, var, SLJIT_R0, 0);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(untouched == NULL || done == NULL) return false;
+    sljit_set_label(untouched, done);
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/*
  * ITEM_ADDR: the address of the item a list/tuple index selects. The index
  * operand is read first (the result may share its register), then R1 holds
  * the container and the result its length, then its items.
@@ -9650,11 +9868,21 @@ static bool emit_region_item_addr_split(TinyJitEmitter* out, const JitLirFunctio
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, index, indexw);
         idx = SLJIT_R0;
     }
-    if(length == SLJIT_IMM || (length & SLJIT_MEM) != 0 || length == dst) {
+    if(length == SLJIT_IMM || (length & SLJIT_MEM) != 0) { /* dst is written last here too */
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, length, lengthw);
         len = SLJIT_R1;
     }
     const py_Type storage = item_storage_type(inst->imm.u32);
+    if(inst->imm.u32 & JIT_IMM_ITEM_INDEX_NONNEG) {
+        /* The index is known to be >= 0: in range or an IndexError (the
+         * interpreter raises it). */
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, idx, 0, len, 0), pc);
+        if(storage)
+            sljit_emit_op2_shift(c, SLJIT_ADD | SLJIT_SHL_IMM, dst, 0, data, dataw, idx, 0, storage == tp_bool ? 0 : 3);
+        else
+            emit_value_index(c, dst, data, dataw, idx, 0);
+        return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
     /* 0 <= index < length as one unsigned compare; a negative index (from the
      * end) takes the other path. Out of range either way (IndexError): the
      * interpreter raises it. */
@@ -10709,6 +10937,10 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_store_slot(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_LOAD) {
                 if(!emit_region_range_load(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_BOUND) {
+                if(!emit_region_range_bound(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_VAR_SYNC) {
+                if(!emit_region_range_var_sync(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_ADDR) {
                 if(!emit_region_item_addr(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_DATA) {
@@ -12742,8 +12974,9 @@ static bool inline_binary(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegOpcod
                 TinyJumpList* saved = x->out->guard_sink;
                 x->out->guard_sink = &checks;
                 if(r == SLJIT_IMM)
-                    emit_divmod_const(x->out, iop, result.loc, result.locw, l, lw, (int64_t)rw, -1, SLJIT_IMM, 0);
-                else emit_divmod(x->out, iop, result.loc, result.locw, l, lw, r, rw, -1);
+                    emit_divmod_const(x->out, iop, result.loc, result.locw, l, lw, (int64_t)rw, -1, SLJIT_IMM, 0,
+                                      false);
+                else emit_divmod(x->out, iop, result.loc, result.locw, l, lw, r, rw, -1, 0);
                 x->out->guard_sink = saved;
                 bool routed = true;
                 for(uint32_t i = 0; routed && i < checks.count; i++) routed = inline_guard(x, env, checks.items[i]);
@@ -14585,7 +14818,7 @@ static int inline_pop_frame(TinyInlineEnv* env, const TinyIv* v) {
 static uint32_t inline_gpr_bit(const TinyIv* v) {
     if((v->kind != IV_I64 && v->kind != IV_BOOL) || (v->loc & SLJIT_MEM)) return 0;
     for(unsigned i = 0; i < TINYJIT_INLINE_GPRS; i++)
-        if(v->loc == SLJIT_R(2 + i)) return 1u << i;
+        if(v->loc == SLJIT_R(2 + (sljit_s32)i)) return 1u << i;
     return 0;
 }
 

@@ -200,6 +200,12 @@ bool JitEa__reads(const RegCode* code, int pc, unsigned reg) {
     return e.reads_all || JitEaRegs__has(&e.reads, reg);
 }
 
+bool JitEa__may_write(const RegCode* code, int pc, unsigned reg) {
+    EaEffects e;
+    effects(code, pc, &e);
+    return JitEaRegs__has(&e.may_writes, reg) || JitEaRegs__has(&e.writes, reg);
+}
+
 /* Writes `reg` on some but not every execution. */
 static bool conditional_write(const EaEffects* e, unsigned reg) {
     return JitEaRegs__has(&e->may_writes, reg) && !JitEaRegs__has(&e->writes, reg);

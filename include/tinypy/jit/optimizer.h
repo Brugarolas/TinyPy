@@ -40,6 +40,7 @@ bool jit_opt_gvn(JitRegion* region);
 bool jit_opt_licm(JitRegion* region);
 bool jit_opt_redundant_guards(JitRegion* region);
 bool jit_opt_load_forwarding(JitRegion* region);
+bool jit_opt_sink(JitRegion* region);
 bool jit_opt_branch_fold(JitRegion* region);
 bool jit_opt_cfg_cleanup(JitRegion* region);
 bool jit_opt_dce(JitRegion* region);
