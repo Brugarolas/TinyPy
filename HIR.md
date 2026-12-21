@@ -325,8 +325,8 @@ for Linux/system/no-JIT release:
 
 ```sh
 cc -std=c11 -O2 -D_GNU_SOURCE -Iinclude tests_c/hir_trace_smoke.c \
-  build-ts/release-gcc-x64/lib/libtinypy.a \
-  build-ts/release-gcc-x64/lib/libxxhash.a -ldl -lm -pthread -o /tmp/hir-trace
+  build-system/release-gcc-x64/lib/libtinypy.a \
+  build-system/release-gcc-x64/lib/libxxhash.a -ldl -lm -pthread -o /tmp/hir-trace
 /tmp/hir-trace
 ```
 
@@ -407,8 +407,8 @@ GCC release system-allocator/no-JIT libraries, for example:
 ```sh
 for test in hir_control_smoke hir_local_trace_smoke; do
   cc -std=c11 -O2 -D_GNU_SOURCE -Iinclude tests_c/$test.c \
-    build-ts/release-gcc-x64/lib/libtinypy.a \
-    build-ts/release-gcc-x64/lib/libxxhash.a -ldl -lm -pthread -o /tmp/$test
+    build-system/release-gcc-x64/lib/libtinypy.a \
+    build-system/release-gcc-x64/lib/libxxhash.a -ldl -lm -pthread -o /tmp/$test
   /tmp/$test
 done
 /tmp/hir_control_smoke tests/*.py tests/jit/*.py
@@ -920,8 +920,8 @@ Example with a GCC release system-allocator build on Linux:
 
 ```sh
 cc -std=c11 -O2 -D_GNU_SOURCE -Iinclude tests_c/hir_storage_smoke.c \
-    build-ts/release-gcc-x64/lib/libtinypy.a \
-    build-ts/release-gcc-x64/lib/libxxhash.a -lm -ldl -pthread \
+    build-system/release-gcc-x64/lib/libtinypy.a \
+    build-system/release-gcc-x64/lib/libxxhash.a -lm -ldl -pthread \
     -o /tmp/tinypy-hir-storage
 /tmp/tinypy-hir-storage tests/*.py tests/jit/*.py benchmarks/*.py
 ```

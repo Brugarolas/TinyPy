@@ -4,10 +4,10 @@
 #
 #   tests/run_mir_tests.sh [JIT_BUILD_DIR]
 #
-# JIT_BUILD_DIR defaults to build-ts-mimalloc-jit/release-clang-arm64.
+# JIT_BUILD_DIR defaults to build-mimalloc-jit/release-clang-arm64.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-BUILD="${1:-$ROOT/build-ts-mimalloc-jit/release-clang-arm64}"
+BUILD="${1:-$ROOT/build-mimalloc-jit/release-clang-arm64}"
 CC="${CC:-cc}"
 if [ ! -f "$BUILD/lib/libtinypy.a" ] || [ ! -f "$BUILD/lib/libsljit.a" ] || [ ! -f "$BUILD/compile_commands.json" ]; then
     echo "error: $BUILD is not a JIT library build (lib/libtinypy.a, lib/libsljit.a, compile_commands.json)" >&2

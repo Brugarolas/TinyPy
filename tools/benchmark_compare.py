@@ -1,7 +1,7 @@
 """Run benchmarks serially; report workload or process timing and keep raw samples.
 
 python tools/benchmark_compare.py --engine before=tmp/perf/tinypy-before.exe \
-    --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe \
+    --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe \
     --engine cpython=python --repeat 5 --output tmp/perf/results.json
 
 Use --all --timing wall to compare every script, including startup and JIT warmup.

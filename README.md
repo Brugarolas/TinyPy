@@ -31,6 +31,10 @@ You need:
 npm run build:tinypy:pgo:gcc/clang/win
 ```
 
+Build outputs go to `build-mimalloc/` or `build-system/`, with a `-jit` suffix
+when JIT is enabled. The `build/` directory contains the build scripts and sources.
+ClankBuilder keeps active build locks in `.clank-lock/` beside the output directories.
+
 ## Features
 
 | Name            | Example                         | Supported |

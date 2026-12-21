@@ -137,7 +137,7 @@ def main():
     parser.add_argument('--toolchain-dir', type=Path, required=True)
     args = parser.parse_args()
     toolchain = args.toolchain_dir.resolve()
-    build = ROOT / 'build-ts-mimalloc-jit' / f'release-{args.compiler}-{args.arch}-fulllto-pgo'
+    build = ROOT / 'build-mimalloc-jit' / f'release-{args.compiler}-{args.arch}-fulllto-pgo'
     filename = 'tinypy.exe' if args.platform == 'windows' else 'tinypy'
     original = build / 'bin' / filename
     if binary_arch(original, args.platform) != args.arch:

@@ -948,57 +948,330 @@ static bool licm_safe(const JitInst* inst) {
     }
 }
 
+/*
+ * Instructions that may leave the region (an overflow check, a type guard)
+ * can be hoisted too, when nothing has happened yet that an exit would have
+ * to undo: every block from the region entry to the preheader is free of
+ * writes, calls and barriers, so an exit from the preheader is "resume the
+ * interpreter at the region's entry PC with the frame as it is". Hoisted
+ * guards take that exit (no resume state, the entry PC as source), which is
+ * the exit the entry checks already use. A guard that would never have run
+ * (its path untaken) may then fail spuriously; the region is re-entered after
+ * the interpreter's iteration and the usual exit counters cap the cost.
+ *
+ * Checked integer arithmetic reads nothing. A LOAD_FIELD reads a frame
+ * register (frame slots are written only by exits) and an object's fields,
+ * which are invariant in a loop without heap writes other than list items and
+ * iterators, calls or barriers (`licm_loop_clean`); the collector runs only at
+ * interpreter safepoints, so an object pointer kept across iterations stays
+ * valid. CHECK_TYPE and the frame-register guards stay where they are.
+ */
+/*
+ * What a loop (or the path from the region entry to a preheader) does that
+ * matters to hoisting. `heap_dirty`: something may have changed an object's
+ * fields or a container's header (calls, allocations, barriers, heap writes
+ * other than list items and iterators). `restartable`: re-running it from
+ * the region's entry pc in the interpreter is harmless (no calls,
+ * allocations, barriers, heap writes other than list items; frame register
+ * writes recompute the same values). `regs`: frame registers written.
+ */
+typedef struct LicmEffects {
+    bool heap_dirty;
+    bool restartable;
+    bool runtime_dirty; /* a write to runtime state other than a frame register */
+    uint64_t regs[4];
+} LicmEffects;
+
+static void licm_effects_init(LicmEffects* e) {
+    e->heap_dirty = false;
+    e->restartable = true;
+    e->runtime_dirty = false;
+    memset(e->regs, 0, sizeof(e->regs));
+}
+
+static void licm_effects_add_block(LicmEffects* e, const JitRegion* region, const JitBlock* block) {
+    c11__foreach(JitInstId, &block->insts, id) {
+        const JitInst* inst = jit_region_inst_const(region, *id);
+        if(inst->removed || inst->op == JIT_OP_GUARDED_REG || inst->op == JIT_OP_SAFEPOINT || inst->op == JIT_OP_POLL)
+            continue;
+        if(inst->op == JIT_OP_STORE_REG || (inst->op == JIT_OP_ITEM_LOAD && inst->result == JIT_INVALID_VALUE)) {
+            const uint32_t reg = inst->aux & 0xFFu;
+            e->regs[reg / 64u] |= UINT64_C(1) << (reg % 64u);
+            continue;
+        }
+        if(inst->op == JIT_OP_ITEM_STORE) continue;
+        if(inst->op == JIT_OP_RANGE_STORE) {
+            e->restartable = false; /* the iterator moved on */
+            continue;
+        }
+        const uint32_t side = JIT_EFFECT_WRITE_HEAP | JIT_EFFECT_CALL | JIT_EFFECT_ALLOCATE | JIT_EFFECT_BARRIER;
+        if(inst->effects & side) {
+            e->heap_dirty = true;
+            e->restartable = false;
+        }
+        if(inst->effects & JIT_EFFECT_WRITE_RUNTIME) e->runtime_dirty = true;
+    }
+}
+
+/* The frame register (or global slot) a region load reads is left alone by the loop. */
+static bool licm_receiver_stable(const JitInst* inst, const LicmEffects* loop) {
+    const uint32_t reg = inst->aux;
+    if(reg & 0x100u) return !loop->runtime_dirty; /* a module global's slot */
+    return (loop->regs[(reg & 0xFFu) / 64u] & (UINT64_C(1) << ((reg & 0xFFu) % 64u))) == 0u;
+}
+
+/*
+ * Instructions that may leave the region (an overflow check, a type guard)
+ * can be hoisted too, when an exit from the preheader can be expressed:
+ * either nothing happened since the region entry that re-running it would
+ * repeat (`restartable`: the guard exits to the entry pc with no resume
+ * state, like the entry checks), or through the header's resume state with
+ * entry-side values (licm_hoist_state). A guard that would never have run
+ * (its path untaken) may then fail spuriously; the region is re-entered after
+ * the interpreter's iteration and the usual exit counters cap the cost.
+ *
+ * Checked integer arithmetic reads nothing. LOAD_FIELD and ITEM_DATA read a
+ * frame register (or a pointer operand) and an object's fields / a
+ * container's header, invariant when the loop writes no object and leaves
+ * that register alone; the collector runs only at interpreter safepoints, so
+ * an object pointer kept across iterations stays valid.
+ */
+static bool licm_guarded_candidate(const JitInst* inst, const LicmEffects* loop) {
+    if(inst->removed || inst->result == JIT_INVALID_VALUE || inst->resume_state == JIT_INVALID_STATE)
+        return false;
+    switch(inst->op) {
+        case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64:
+            return inst->effects == JIT_EFFECT_NONE;
+        case JIT_OP_LOAD_FIELD:
+            return !loop->heap_dirty && inst->operands.count == 0 && inst->type.representation != JIT_TYPE_VOID &&
+                   licm_receiver_stable(inst, loop);
+        case JIT_OP_ITEM_DATA:
+            return !loop->heap_dirty && (inst->operands.count != 0 || licm_receiver_stable(inst, loop));
+        default: return false;
+    }
+}
+
+/* Reads of memory the loop never writes, without a guard. */
+static bool licm_read_candidate(const JitInst* inst, const LicmEffects* loop) {
+    return !inst->removed && inst->result != JIT_INVALID_VALUE && inst->resume_state == JIT_INVALID_STATE &&
+           inst->op == JIT_OP_ITEM_LENGTH && !loop->heap_dirty &&
+           (inst->operands.count > 1 || licm_receiver_stable(inst, loop));
+}
+
+/* The blocks of the natural loop with back edge latch -> header, or false when
+ * some predecessor of a member is not dominated by the header. */
+static bool licm_loop_members(const JitRegion* region, const JitOptFlow* flow, JitBlockId latch, JitBlockId header,
+                              bool* member) {
+    JitBlockId work[JIT_OPT_MAX_BLOCKS];
+    int count = 0;
+    memset(member, 0, sizeof(bool) * (size_t)JIT_OPT_MAX_BLOCKS);
+    member[header] = true;
+    if(latch != header) {
+        member[latch] = true;
+        work[count++] = latch;
+    }
+    while(count > 0) {
+        const JitBlock* block = jit_region_block_const(region, work[--count]);
+        c11__foreach(JitBlockId, &block->predecessors, pred) {
+            if(!flow->reachable[*pred] || member[*pred]) continue;
+            if(!opt_dominates(flow, header, *pred)) return false;
+            member[*pred] = true;
+            work[count++] = *pred;
+        }
+    }
+    return true;
+}
+
+/* The loop's one predecessor outside it, or INVALID. */
+static JitBlockId licm_outside_pred(const JitRegion* region, const bool* member, JitBlockId header) {
+    JitBlockId pred = JIT_INVALID_BLOCK;
+    const JitBlock* head = jit_region_block_const(region, header);
+    c11__foreach(JitBlockId, &head->predecessors, p) {
+        if(member[*p]) continue;
+        if(pred != JIT_INVALID_BLOCK) return JIT_INVALID_BLOCK;
+        pred = *p;
+    }
+    return pred;
+}
+
+/*
+ * A preheader of its own for a loop whose outside predecessor branches
+ * elsewhere too (an inner loop headed by `while`, a loop after an `if`):
+ * hoisted code must run only on the way into the loop. The new block takes
+ * the predecessor's place among the header's predecessors, so phis keep
+ * their operand order.
+ */
+static bool licm_split_preheaders(JitRegion* region, JitOptFlow* flow) {
+    bool changed = false;
+    for(int latch = 0; latch < region->blocks.length; latch++) {
+        if(!flow->reachable[latch]) continue;
+        const JitBlock* latch_block = jit_region_block_const(region, (JitBlockId)latch);
+        for(int si = 0; si < latch_block->successors.length; si++) {
+            const JitBlockId header = c11__getitem(JitBlockId, &latch_block->successors, si);
+            if(!opt_dominates(flow, header, (JitBlockId)latch) || flow->root[header]) continue;
+            bool member[JIT_OPT_MAX_BLOCKS];
+            if(!licm_loop_members(region, flow, (JitBlockId)latch, header, member)) continue;
+            const JitBlockId pred = licm_outside_pred(region, member, header);
+            if(pred == JIT_INVALID_BLOCK) continue;
+            if(jit_region_block_const(region, pred)->successors.length == 1) continue;
+            if(region->blocks.length >= JIT_OPT_MAX_BLOCKS) return changed;
+            const uint32_t frequency = jit_region_block_const(region, pred)->frequency;
+            const JitBlockId nb = jit_region_add_block(region, frequency, 0);
+            JitBuilder builder;
+            jit_builder_init(&builder, region, nb);
+            const JitBlock* head = jit_region_block_const(region, header);
+            if(head->insts.length > 0) {
+                const JitInst* first = jit_region_inst_const(region, c11__getitem(JitInstId, &head->insts, 0));
+                jit_builder_set_source(&builder, first->source.bytecode_ip, first->source.line);
+            }
+            jit_builder_jump(&builder, header);
+            JitBlock* p = jit_region_block(region, pred);
+            JitInst* term = jit_region_inst(region, c11_vector__back(JitInstId, &p->insts));
+            if(term->op == JIT_OP_JUMP) {
+                if(term->aux == header) term->aux = nb;
+            } else if(term->op == JIT_OP_BRANCH) {
+                if(term->imm.u32 == header) term->imm.u32 = nb;
+                if(term->aux == header) term->aux = nb;
+            } else {
+                continue; /* cannot retarget: leave the loop alone */
+            }
+            /* Predecessor lists follow block order (jit_region_rebuild_cfg, which
+             * other passes call): rebuild, then put the header's phi operands
+             * in the new order, the new block taking the predecessor's. */
+            JitBlockId old_preds[JIT_OPT_MAX_BLOCKS];
+            int old_count = 0;
+            c11__foreach(JitBlockId, &jit_region_block(region, header)->predecessors, op) {
+                if(old_count < JIT_OPT_MAX_BLOCKS) old_preds[old_count++] = *op;
+            }
+            jit_region_rebuild_cfg(region);
+            JitBlock* h = jit_region_block(region, header);
+            c11__foreach(JitInstId, &h->insts, hid) {
+                JitInst* phi = jit_region_inst(region, *hid);
+                if(phi->removed || phi->op != JIT_OP_PHI) continue;
+                if((int)phi->operands.count != old_count || h->predecessors.length != old_count) continue;
+                JitValueId* ops = c11__at(JitValueId, &region->operands, phi->operands.offset);
+                JitValueId old_ops[JIT_OPT_MAX_BLOCKS];
+                for(int k = 0; k < old_count; k++) old_ops[k] = ops[k];
+                for(int k = 0; k < h->predecessors.length; k++) {
+                    JitBlockId np = c11__getitem(JitBlockId, &h->predecessors, k);
+                    if(np == nb) np = pred;
+                    for(int o = 0; o < old_count; o++)
+                        if(old_preds[o] == np) ops[k] = old_ops[o];
+                }
+            }
+            changed = true;
+            /* Dominators changed: rebuild them before looking further. */
+            if(!opt_flow_init(region, flow)) return changed;
+            latch_block = jit_region_block_const(region, (JitBlockId)latch);
+        }
+    }
+    return changed;
+}
+
+/*
+ * A resume state for guards hoisted into the preheader: the header's state
+ * (the one on the latch's POLL, at the header's pc) with every loop-carried
+ * value replaced by what it is on the way in (the matching header phi's
+ * preheader operand). INVALID when some value has no entry-side equivalent.
+ */
+static JitStateId licm_hoist_state(JitRegion* region, const JitOptFlow* flow, const JitBlockId* owner,
+                                   const bool* member, JitBlockId header, JitBlockId preheader, int32_t* pc_out) {
+    JitStateId source = JIT_INVALID_STATE;
+    for(int b = 0; b < region->blocks.length && source == JIT_INVALID_STATE; b++) {
+        if(!member[b]) continue;
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        c11__foreach(JitInstId, &block->insts, id) {
+            const JitInst* inst = jit_region_inst_const(region, *id);
+            if(!inst->removed && inst->op == JIT_OP_POLL && inst->resume_state != JIT_INVALID_STATE) {
+                source = inst->resume_state;
+                break;
+            }
+        }
+    }
+    if(source == JIT_INVALID_STATE) return JIT_INVALID_STATE;
+    const JitBlock* head = jit_region_block_const(region, header);
+    int pre_index = -1;
+    for(int i = 0; i < head->predecessors.length; i++)
+        if(c11__getitem(JitBlockId, &head->predecessors, i) == preheader) pre_index = i;
+    if(pre_index < 0) return JIT_INVALID_STATE;
+    const JitState* state = c11__at(JitState, &region->states, source);
+    if(state->locals.count + state->stack.count > 256) return JIT_INVALID_STATE;
+    JitValueId mapped[256];
+    const JitValueId* lists[2] = {jit_state_locals(region, state), jit_state_stack(region, state)};
+    const uint32_t counts[2] = {state->locals.count, state->stack.count};
+    uint32_t n = 0;
+    for(int part = 0; part < 2; part++) {
+        for(uint32_t i = 0; i < counts[part]; i++) {
+            const JitValueId v = lists[part][i];
+            JitValueId out = v;
+            const JitInstId def = v < (JitValueId)region->values.length ? jit_region_value_const(region, v)->def : JIT_INVALID_INST;
+            if(def < (JitInstId)region->insts.length && owner[def] != JIT_INVALID_BLOCK) {
+                const JitInst* di = jit_region_inst_const(region, def);
+                if(di->op == JIT_OP_PHI && owner[def] == header) {
+                    out = jit_inst_operands(region, di)[pre_index];
+                } else if(member[owner[def]]) {
+                    /* Carried without being a phi itself: the phi it feeds on the backedge. */
+                    out = JIT_INVALID_VALUE;
+                    c11__foreach(JitInstId, &head->insts, hid) {
+                        const JitInst* phi = jit_region_inst_const(region, *hid);
+                        if(phi->removed || phi->op != JIT_OP_PHI) continue;
+                        const JitValueId* ops = jit_inst_operands(region, phi);
+                        for(uint32_t k = 0; k < phi->operands.count && out == JIT_INVALID_VALUE; k++) {
+                            const JitBlockId pk = c11__getitem(JitBlockId, &head->predecessors, (int)k);
+                            if(member[pk] && ops[k] == v) out = ops[pre_index];
+                        }
+                        if(out != JIT_INVALID_VALUE) break;
+                    }
+                    if(out == JIT_INVALID_VALUE) return JIT_INVALID_STATE;
+                } else if(!opt_dominates(flow, owner[def], preheader)) {
+                    return JIT_INVALID_STATE;
+                }
+            }
+            mapped[n++] = out;
+        }
+    }
+    *pc_out = state->bytecode_ip;
+    return jit_region_clone_state(region, source, mapped, counts[0], mapped + counts[0], counts[1]);
+}
+
 bool jit_opt_licm(JitRegion* region) {
     if(region->blocks.length <= 1 || region->insts.length > JIT_OPT_MAX_LICM_INSTS) return false;
     JitOptFlow flow;
     if(!opt_flow_init(region, &flow)) return false;
+    bool changed = licm_split_preheaders(region, &flow);
+    if(region->insts.length > JIT_OPT_MAX_LICM_INSTS) return changed;
     JitBlockId owner[JIT_OPT_MAX_LICM_INSTS];
     for(int i = 0; i < region->insts.length; i++) owner[i] = JIT_INVALID_BLOCK;
     c11__foreach(JitBlock, &region->blocks, block) {
         c11__foreach(JitInstId, &block->insts, id) owner[*id] = block->id;
     }
-    bool changed = false;
     for(int latch = 0; latch < region->blocks.length; latch++) {
         if(!flow.reachable[latch]) continue;
         const JitBlock* latch_block = jit_region_block_const(region, (JitBlockId)latch);
         c11__foreach(JitBlockId, &latch_block->successors, header_ptr) {
             const JitBlockId header = *header_ptr;
-            if(!opt_dominates(&flow, header, (JitBlockId)latch)) continue;
-            bool member[JIT_OPT_MAX_BLOCKS] = {false};
-            JitBlockId work[JIT_OPT_MAX_BLOCKS];
-            int count = 0;
-            member[header] = true;
-            if((JitBlockId)latch != header) {
-                member[latch] = true;
-                work[count++] = (JitBlockId)latch;
-            }
-            bool valid = true;
-            while(count > 0 && valid) {
-                const JitBlock* block = jit_region_block_const(region, work[--count]);
-                c11__foreach(JitBlockId, &block->predecessors, pred) {
-                    if(!flow.reachable[*pred] || member[*pred]) continue;
-                    if(!opt_dominates(&flow, header, *pred)) {
-                        valid = false;
-                        break;
-                    }
-                    member[*pred] = true;
-                    work[count++] = *pred;
-                }
-            }
-            if(!valid) continue;
-            JitBlockId preheader = JIT_INVALID_BLOCK;
-            const JitBlock* head = jit_region_block_const(region, header);
-            c11__foreach(JitBlockId, &head->predecessors, pred) {
-                if(member[*pred]) continue;
-                if(preheader != JIT_INVALID_BLOCK) {
-                    valid = false;
-                    break;
-                }
-                preheader = *pred;
-            }
-            if(!valid || preheader == JIT_INVALID_BLOCK || flow.root[header]) continue;
+            if(!opt_dominates(&flow, header, (JitBlockId)latch) || flow.root[header]) continue;
+            bool member[JIT_OPT_MAX_BLOCKS];
+            if(!licm_loop_members(region, &flow, (JitBlockId)latch, header, member)) continue;
+            const JitBlockId preheader = licm_outside_pred(region, member, header);
+            if(preheader == JIT_INVALID_BLOCK) continue;
             JitBlock* pre = jit_region_block(region, preheader);
             if(pre->successors.length != 1 || pre->insts.length == 0) continue;
+            /* Guards may move when an exit from the preheader can be expressed:
+             * the path from the entry can be re-run (entry_clean: restart at the
+             * entry pc), else through the header's state (licm_hoist_state). */
+            LicmEffects entry_effects, loop_effects;
+            licm_effects_init(&entry_effects);
+            licm_effects_init(&loop_effects);
+            for(int b = 0; b < region->blocks.length; b++) {
+                if(flow.reachable[b] && opt_dominates(&flow, (JitBlockId)b, preheader))
+                    licm_effects_add_block(&entry_effects, region, jit_region_block_const(region, (JitBlockId)b));
+                if(member[b]) licm_effects_add_block(&loop_effects, region, jit_region_block_const(region, (JitBlockId)b));
+            }
+            const bool entry_clean = region->entry_ip >= 0 && entry_effects.restartable;
+            JitStateId hoist_state = JIT_INVALID_STATE;
+            int32_t hoist_pc = -1;
+            bool hoist_state_tried = false;
             bool progress;
             do {
                 progress = false;
@@ -1008,7 +1281,9 @@ bool jit_opt_licm(JitRegion* region) {
                     for(int i = 0; i < block->insts.length; i++) {
                         const JitInstId id = c11__getitem(JitInstId, &block->insts, i);
                         const JitInst* inst = jit_region_inst_const(region, id);
-                        if(!licm_safe(inst)) continue;
+                        const bool guarded = licm_guarded_candidate(inst, &loop_effects);
+                        const bool read = licm_read_candidate(inst, &loop_effects);
+                        if(!guarded && !read && !licm_safe(inst)) continue;
                         const JitValueId* operands = jit_inst_operands(region, inst);
                         bool invariant = true;
                         for(uint32_t n = 0; n < inst->operands.count && invariant; n++) {
@@ -1019,6 +1294,18 @@ bool jit_opt_licm(JitRegion* region) {
                                 invariant = false;
                         }
                         if(!invariant) continue;
+                        if(guarded && !entry_clean) {
+                            if(!hoist_state_tried) {
+                                hoist_state_tried = true;
+                                hoist_state = licm_hoist_state(region, &flow, owner, member, header, preheader, &hoist_pc);
+                            }
+                            if(hoist_state == JIT_INVALID_STATE) continue;
+                        }
+                        if(guarded) {
+                            JitInst* moved = jit_region_inst(region, id);
+                            moved->resume_state = entry_clean ? JIT_INVALID_STATE : hoist_state;
+                            moved->source.bytecode_ip = entry_clean ? region->entry_ip : hoist_pc;
+                        }
                         c11_vector__erase(JitInstId, &block->insts, i);
                         jit_scratch_insert(JitInstId, region->use_scratch ? &region->scratch : NULL,
                                            &pre->insts, pre->insts.length - 1, id);
@@ -1031,6 +1318,7 @@ bool jit_opt_licm(JitRegion* region) {
             } while(progress);
         }
     }
+    if(changed) jit_region_recompute_uses(region);
     return changed;
 }
 
@@ -1153,7 +1441,8 @@ bool jit_opt_redundant_guards(JitRegion* region) {
  */
 static bool load_forwardable(const JitInst* inst) {
     return !inst->removed && inst->result != JIT_INVALID_VALUE &&
-           (inst->op == JIT_OP_LOAD_FIELD || inst->op == JIT_OP_ITEM_ADDR);
+           (inst->op == JIT_OP_LOAD_FIELD || inst->op == JIT_OP_ITEM_ADDR || inst->op == JIT_OP_ITEM_DATA ||
+            inst->op == JIT_OP_ITEM_LENGTH);
 }
 
 static bool load_clobbered(const JitInst* inst, uint32_t reg) {

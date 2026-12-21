@@ -296,6 +296,15 @@ typedef enum JitOpcode {
      * operand is a DictEntry* (from DICT_FIND): 0 exits, else its value.
      * Bits 20-21 carry ITEM_ADDR's storage for decoding the payload. */
     JIT_OP_ITEM_ADDR,
+    /* The invariant half of ITEM_ADDR, so that loops can hoist it. ITEM_DATA
+     * (ITEM_ADDR's imm and aux, operand 0 the object pointer with the POINTER
+     * bit, else register aux) runs the container's checks and gives its items
+     * pointer (a list's data, a tuple's first item). ITEM_LENGTH (operands:
+     * ITEM_DATA's result, for ordering, then the pointer when POINTER) reads
+     * the length. ITEM_ADDR with the SPLIT bit takes (index, data, length) and
+     * only checks the bounds. */
+    JIT_OP_ITEM_DATA,
+    JIT_OP_ITEM_LENGTH,
     JIT_OP_ITEM_LOAD,
     /* ITEM_STORE: a value into the list item at operand 0 (ITEM_ADDR's):
      * operand 1, an int / bool / float (imm.u32 kind 0 / 1 / 2), or with imm
@@ -386,6 +395,9 @@ typedef struct JitState {
     int32_t bytecode_ip;
     JitOperandRange locals;
     JitOperandRange stack;
+    /* A state made by an optimizer pass from another one (same entries, other
+     * values): the builders' per-state side tables are shared with it. */
+    JitStateId clone_of;
 } JitState;
 
 typedef struct JitLoop {
@@ -450,6 +462,13 @@ JitStateId jit_region_add_state(JitRegion* region,
                                 uint32_t locals_count,
                                 const JitValueId* stack,
                                 uint32_t stack_count);
+/* A copy of `source` with other values (same number of entries, same pc). */
+JitStateId jit_region_clone_state(JitRegion* region,
+                                  JitStateId source,
+                                  const JitValueId* locals,
+                                  uint32_t locals_count,
+                                  const JitValueId* stack,
+                                  uint32_t stack_count);
 JitLoopId jit_region_add_loop(JitRegion* region,
                               JitBlockId header,
                               JitBlockId latch,

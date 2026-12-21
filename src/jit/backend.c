@@ -563,7 +563,7 @@ static bool lower_instruction(const JitRegion* region,
                          NULL,
                          0,
                          inst->imm,
-                         inst->op == JIT_OP_CONST_BOOL ? 1u : 0u,
+                         inst->op == JIT_OP_CONST_BOOL ? 1u : inst->aux, /* 2: keep in a register */
                          0,
                          0,
                          0,

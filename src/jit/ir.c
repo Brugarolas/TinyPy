@@ -182,6 +182,8 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_RANGE_STORE:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_HEAP;
         case JIT_OP_ITEM_ADDR:
+        case JIT_OP_ITEM_DATA:
+        case JIT_OP_ITEM_LENGTH:
         case JIT_OP_ITEM_LOAD:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_ITEM_STORE:
@@ -320,6 +322,8 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(RANGE_LOAD);
         CASE(RANGE_STORE);
         CASE(ITEM_ADDR);
+        CASE(ITEM_DATA);
+        CASE(ITEM_LENGTH);
         CASE(ITEM_LOAD);
         CASE(ITEM_STORE);
         CASE(TRUTH);
@@ -445,6 +449,26 @@ JitStateId jit_region_add_state(JitRegion* region,
     state->bytecode_ip = bytecode_ip;
     state->locals = append_values(arena, &region->state_values, locals, locals_count);
     state->stack = append_values(arena, &region->state_values, stack, stack_count);
+    state->clone_of = JIT_INVALID_STATE;
+    return id;
+}
+
+static const JitState* jit_region_state_const(const JitRegion* region, JitStateId id) {
+    return c11__at(JitState, &region->states, id);
+}
+
+JitStateId jit_region_clone_state(JitRegion* region,
+                                  JitStateId source,
+                                  const JitValueId* locals,
+                                  uint32_t locals_count,
+                                  const JitValueId* stack,
+                                  uint32_t stack_count) {
+    const int32_t pc = jit_region_state_const(region, source)->bytecode_ip;
+    const JitStateId id = jit_region_add_state(region, pc, locals, locals_count, stack, stack_count);
+    JitState* state = c11__at(JitState, &region->states, id);
+    const JitState* from = c11__at(JitState, &region->states, source);
+    /* Clones of clones share the original's tables. */
+    state->clone_of = from->clone_of != JIT_INVALID_STATE ? from->clone_of : source;
     return id;
 }
 

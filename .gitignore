@@ -25,6 +25,8 @@ tinypy.lib
 APPS
 build-ts
 build-ts-*
+/build-mimalloc*/
+/build-system*/
 
 main
 *.dSYM
@@ -54,4 +56,5 @@ perf-results/
 
 /dist-npm/
 /.clank-cache/
+/.clank-lock/
 /*.clank-lock/

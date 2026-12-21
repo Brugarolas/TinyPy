@@ -1,5 +1,47 @@
 # TinyPy lightweight tracing-region JIT
 
+## JIT code quality, round 1 (2026-12-21)
+
+Tooling: `TINYPY_JIT_PERFMAP` + `TINYPY_JIT_CODEDUMP` dumps are disassembled
+with a `.incbin` stub (scratchpad `dis.sh`); `hyperfine --export-json` gives
+cycles and instruction counts, which separate stalls from extra work.
+
+- **LICM of guarded invariants** (`optimizer.c`, `jit_opt_licm`): checked
+  `ADD/SUB/MUL_I64`, `LOAD_FIELD` and `ITEM_DATA` move to the preheader. Their
+  exit is either "restart at the region entry" (no resume state, the entry
+  pc) when nothing on the way to the preheader has effects that re-running
+  would repeat (calls, allocations, barriers, heap writes other than list
+  items, iterator advances), or the loop header's state (the latch POLL's)
+  cloned with entry-side values in place of the loop-carried ones
+  (`JitState::clone_of`; the builders' per-state exit tables are extended for
+  clones, `exit_offsets_extend`). A loop whose single outside predecessor
+  branches elsewhere gets a preheader block (edge split; phi operands
+  re-ordered to the rebuilt predecessor order). Frame register writes only
+  invalidate loads of that register; the collector never runs inside native
+  code, so hoisted object pointers stay valid.
+- **`ITEM_ADDR` split** into `ITEM_DATA` (container checks, items pointer),
+  `ITEM_LENGTH` and a bounds-only `ITEM_ADDR` (`TINYJIT_ITEM_SPLIT`), so list
+  and tuple headers hoist and forward. `ITEM_LOAD/STORE/ADDR` use the address
+  register directly instead of copying it into R0/R1.
+- **Constant `//` and `%`** (AArch64): the magic multiplier becomes a
+  `CONST_I64` operand kept in a register (aux 2, `region_divmod_magic` after
+  the optimizer, then licm + gvn + dce) and the quotient/remainder is built
+  in the destination register.
+- `TINYJIT_LOOP_FUEL` 4096 -> 32768 (loop_0 0.90).
+
+primes' `loop_y` body went from 190 to 101 instructions, tuple_index 0.905,
+vec 0.932, primes 0.97; the rest of the JIT suite is within noise (these
+benchmarks are 4-20 ms and mostly memory/latency bound). All tests pass.
+
+Open (next session): the inner `while` loops of `benchmarks/sort.py`
+(`__qsort`, a region with 3 side entries and 2 inner loops) still reload the
+list header per iteration: LICM does not reach them (check loop detection
+with side entries and `licm_hoist_state` with a temporary trace); loop-carried
+phi copies at backedges (3-6 `mov` per iteration) are structural to deferred
+writes; module-level loops write the `for` variable to the frame every
+iteration (RT_COPY globals); a 2-operand SLJIT `sdiv` would drop 3 moves per
+variable division; entry checks of regions repeat the type-version compare.
+
 ## Threaded code, per-opcode handlers and replication (2026-12-21)
 
 Follow-up to the tail-call dispatch below, measured the same way (clang 23,
@@ -462,7 +504,7 @@ their asserts compiled out (the shape tests read a stub-only field inside
 
 - `tests_c/run_regvm_tests.sh [BUILD_DIR]` builds every `tests_c/*_smoke.c`
   that runs on the library against a real build (default
-  `build-ts-mimalloc/release-clang-arm64`, JIT builds too), with that build's
+  `build-mimalloc/release-clang-arm64`, JIT builds too), with that build's
   flags from `compile_commands.json`, `-Wall -Wextra -Werror` and asserts
   enabled. It also syntax-checks the VM's units and runs `dispatch_probe` and
   `hotloop_layout_smoke.py`. `run_hir_tests.sh` keeps the standalone HIR
@@ -1077,7 +1119,7 @@ Evidence under `tmp/perf`: `four-final-*-hyperfine.json`, `four-final-all.json`,
 `four-validation.json`, `four-pgo-validation.json`, `four-mir.txt`,
 `four-sequence-final-trace.txt` and `four-arm64-build.txt`. The measured binaries
 are `four-before-pgo.exe` and `four-final-pgo.exe`; the final executable is also
-at `build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+at `build-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
 
 ## Dictionary mutation, bulk realloc and platform compilation (2026-12-13)
 
@@ -1142,7 +1184,7 @@ Evidence under `tmp/perf`: `loop4-final-hyperfine.json`,
 `dict-loop-validation.json`, `dict-loop-pgo-validation.json`,
 `dict-loop-mir.txt`, `loop4-{before-pgo,final}.asm`, `immix-*.o` and
 `immix-before-linux.txt`. The final executable remains
-`build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+`build-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
 
 ## inline_builtins runtime optimization (2026-12-13)
 
@@ -1191,7 +1233,7 @@ This small difference remains in the final build and is not included in the
 inline_builtins speedup claim.
 
 The final executable is
-`build-ts-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
+`build-mimalloc-jit/release-mingw-x64-fulllto-pgo/bin/tinypy.exe`.
 Rebuild with
 `bun run build/tinypy.build.ts --release --lto full --pgo-train --compiler mingw --jit on --allocator mimalloc`.
 Raw evidence is under `tmp/perf`: `builtins-opt-final-comparison-hyperfine.json`,
@@ -2430,7 +2472,7 @@ Tests: `tests/jit/*.py` (run with the JIT build) and the RegVM -> MIR frontend t
 
 ```powershell
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on --mir-test
-.\build-ts-mimalloc-jit\release-mingw-x64\bin\tinypy-mir-test.exe
+.\build-mimalloc-jit\release-mingw-x64\bin\tinypy-mir-test.exe
 ```
 
 Not done yet (in priority order):
@@ -3243,8 +3285,8 @@ The `virtual_allocations` diagnostic counts compiled allocation sites, not dynam
 Reproduce after building the release JIT:
 
 ```powershell
-python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round6.json
-python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --benchmarks inline_branches escape_partial list_sroa --timing workload --repeat 7 --output tmp/perf/round6-workload.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round6.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round6/tinypy-before.exe --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --benchmarks inline_branches escape_partial list_sroa --timing workload --repeat 7 --output tmp/perf/round6-workload.json
 ```
 
 ## Optimization round 5 (2026-12-02): container reads and internal accessors
@@ -3348,7 +3390,7 @@ Reproduce after preserving the baseline executable:
 
 ```powershell
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
-python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round5/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round5.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round5/tinypy-before.exe --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round5.json
 ```
 
 ## Optimization round 4 (2026-12-02): calls and sequence iteration
@@ -3432,7 +3474,7 @@ Reproduce after preserving the previous executable:
 
 ```powershell
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
-python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round4/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round4.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-round4/tinypy-before.exe --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --all --timing wall --repeat 7 --output tmp/perf/round4.json
 ```
 
 ## Optimization round 3 (2026-12-02): numeric code and GC
@@ -3522,10 +3564,10 @@ pre-change build; when repeating this experiment elsewhere, save it before rebui
 
 ```powershell
 bun run build/tinypy.build.ts --release --compiler mingw --allocator mimalloc --jit on
-python tools/benchmark_compare.py --engine before=tmp/perf/optimization-dec01/tinypy-before.exe --engine after=build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --all --timing wall --repeat 7 --output tmp/perf/comparison.json
+python tools/benchmark_compare.py --engine before=tmp/perf/optimization-dec01/tinypy-before.exe --engine after=build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe --engine cpython=python --all --timing wall --repeat 7 --output tmp/perf/comparison.json
 ```
 
-The optimized CLI is `build-ts-mimalloc-jit/release-mingw-x64/bin/tinypy.exe`. Select `--jit on`
+The optimized CLI is `build-mimalloc-jit/release-mingw-x64/bin/tinypy.exe`. Select `--jit on`
 explicitly when rebuilding: the build system's default remains `--jit off`.
 
 ## Optimization round 2 (2026-11-20): every benchmark faster than CPython
@@ -3973,7 +4015,7 @@ function prologue.
 
 `tests/run_mir_tests.sh [JIT_BUILD_DIR]` builds the JIT's C tests (examples/)
 against a JIT build of the library (default
-`build-ts-mimalloc-jit/release-clang-arm64`), with that build's flags and
+`build-mimalloc-jit/release-clang-arm64`), with that build's flags and
 `-O2 -Wall -Wextra -Werror`, asserts enabled. (The stack-bytecode frontend
 tests, `frontend_smoke.c` and `frontend_edgecases.c`, were removed on
 2026-12-19: the library no longer builds that frontend.) It runs:

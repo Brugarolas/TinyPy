@@ -4,12 +4,12 @@
 #
 #   tests_c/run_regvm_tests.sh [BUILD_DIR]
 #
-# BUILD_DIR defaults to build-ts-mimalloc/release-clang-arm64 (a no-JIT
-# release); a JIT build (build-ts-mimalloc-jit/...) works too. The standalone
+# BUILD_DIR defaults to build-mimalloc/release-clang-arm64 (a no-JIT
+# release); a JIT build (build-mimalloc-jit/...) works too. The standalone
 # HIR tests that link only compiler sources are in run_hir_tests.sh.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-BUILD="${1:-$ROOT/build-ts-mimalloc/release-clang-arm64}"
+BUILD="${1:-$ROOT/build-mimalloc/release-clang-arm64}"
 CC="${CC:-cc}"
 if [ ! -f "$BUILD/lib/libtinypy.a" ] || [ ! -f "$BUILD/compile_commands.json" ]; then
     echo "error: $BUILD is not a library build (lib/libtinypy.a, compile_commands.json)" >&2
