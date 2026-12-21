@@ -18,3 +18,4 @@ Lista de cosas por hacer las siguientes cosas:
 - Añadir destructuring y rest operator de JS, y las dos cosas juntas
 - Valorar añadir los mismos dos módulos de reactividad y orientación a eventos que tengo en Napalm
 - Estudiar permitir añadir números a "continue" y a "break" rollo "continue 1" para señalar en bucles anidados a qué bucle nos estamos refiriendo, empezando por el más cercano
+- Forkear uno de estos LSPs rapidísimos hechos en Rust para meter la sintaxis y semántica nueva
