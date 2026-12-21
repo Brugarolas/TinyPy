@@ -73,6 +73,7 @@ static bool gc_stats(int argc, py_Ref argv) {
     GC_STAT("immix_blocks", heap->immix.block_count);
     GC_STAT("immix_free_blocks", heap->immix.free_count);
     GC_STAT("immix_recyclable_blocks", heap->immix.recyclable_count);
+    GC_STAT("python_finalizers", heap->python_finalizers.length);
     GC_STAT("finalizable_objects", heap->young_finalizers.length + heap->old_finalizers.length);
     GC_STAT("large_objects", heap->large_objects.length);
     /* Allocations that surely trigger a collection (the threshold is in bytes). */

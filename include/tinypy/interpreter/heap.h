@@ -4,6 +4,11 @@
 #include "tinypy/interpreter/immix.h"
 #include <time.h>
 
+typedef struct PythonFinalizer {
+    PyObject* object; /* weak, pinned; removed before its storage is reclaimed */
+    bool finalized;
+} PythonFinalizer;
+
 /*
  * Mark-region heap (Immix, immix.h) plus a large object space.
  *
@@ -26,6 +31,7 @@ typedef struct ManagedHeap {
     c11_vector /* PyObject* */ large_objects;
     c11_vector /* PyObject* */ young_finalizers; /* registered since the last collection */
     c11_vector /* PyObject* */ old_finalizers;
+    c11_vector /* PythonFinalizer */ python_finalizers;
     PkGcMarker marker;
     size_t large_total_size;
     size_t live_objects; /* marked by the last major collection plus promoted since */
@@ -135,6 +141,8 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback);
 /* `obj` acquired a native resource after allocation (a shape storage moved out
  * of its inline block): run PyObject__dtor when it dies. */
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj);
+void ManagedHeap__refresh_python_finalizers(ManagedHeap* self);
+void ManagedHeap__finalize_python(ManagedHeap* self);
 
 /* Trace from the roots and whatever is already on the mark stack. */
 void ManagedHeap__mark(ManagedHeap* self);

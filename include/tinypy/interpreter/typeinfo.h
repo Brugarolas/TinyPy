@@ -27,6 +27,7 @@ typedef struct py_TypeInfo {
     /* While constructing its instances can be deferred (hir_class.h): its id
      * in the VM's registry; else 0. */
     uint8_t virtual_id;
+    bool has_del;
 
     bool (*getattribute)(py_Ref self, py_Name name) PY_RAISE PY_RETURN;
     bool (*setattribute)(py_Ref self, py_Name name, py_Ref val) PY_RAISE;
@@ -73,6 +74,13 @@ py_TypeInfo* tinypy_descrtype(py_Ref descriptor);
 bool tinypy_is_data_descriptor(py_Ref descriptor);
 bool tinypy_call_descriptor(py_Ref method, py_Ref descriptor, py_Ref instance, py_Ref extra);
 bool tinypy_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bool class_access, py_Name name);
+bool tinypy_object_getattr(py_Ref self, py_Name name);
+bool tinypy_object_setattr(py_Ref self, py_Name name, py_Ref value);
+bool tinypy_object_delattr(py_Ref self, py_Name name);
+bool tinypy__object_getattribute(int argc, py_Ref argv);
+bool tinypy__object_setattr(int argc, py_Ref argv);
+bool tinypy__object_delattr(int argc, py_Ref argv);
+void tinypy_type_update_hooks(py_Type type);
 ShapeArena* tinypy_type_shape_arena(py_Type type);
 #define tinypy_tpfindmagic tinypy_tpfindmagic_cached
 

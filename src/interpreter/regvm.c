@@ -1026,7 +1026,7 @@ static bool reg_method_cache_fill(VM* self,
      */
     if(name == __new__ || object->type == tp_super || object->type == tp_type) return false;
     py_TypeInfo* ti = tinypy_typeinfo(object->type);
-    if(ti->getunboundmethod != NULL) return false;
+    if(ti->getunboundmethod != NULL || ti->getattribute != NULL) return false;
 
     py_Ref cls_var = tinypy_tpfindname(ti, name);
     if(cls_var == NULL) {
@@ -1717,6 +1717,9 @@ static bool reg_binary(VM* self,
 
     (void)self;
     frame->ip = source_ip;
+    PyHirSourceHeader source = PyHirSource__header(frame->co, source_ip);
+    if(source.opcode >= OP_BINARY_ADD && source.opcode <= OP_BINARY_MATMUL && source.immediate == BC_INPLACE)
+        return RegVM__slow_inplace(op, out, lhs, rhs);
     return RegVM__slow_binary(op, out, lhs, rhs);
 }
 

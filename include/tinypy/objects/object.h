@@ -236,7 +236,8 @@ static inline bool PyObject__gc_mark_plain(PyObject* obj, PkGcMarker* marker) {
 /* After evacuation: only redirect references to moved objects (in untracked
  * objects, whose references marking does not trace). */
 #define TINYPY_GC_SPECIAL_FIXUP 0x40
-#define TINYPY_GC_SPECIAL_VISITS (TINYPY_GC_SPECIAL_CENSUS | TINYPY_GC_SPECIAL_VERIFY)
+#define TINYPY_GC_SPECIAL_FINALIZERS 0x80 /* register live instances after __del__ is added */
+#define TINYPY_GC_SPECIAL_VISITS (TINYPY_GC_SPECIAL_CENSUS | TINYPY_GC_SPECIAL_VERIFY | TINYPY_GC_SPECIAL_FINALIZERS)
 
 /* Marking an object reached without a reference to update (never moves it). */
 static inline bool PyObject__gc_mark(PyObject* obj, c11_vector* p_stack) {

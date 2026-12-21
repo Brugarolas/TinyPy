@@ -8,8 +8,46 @@
 #include "tinypy/objects/exception.h"
 #include "tinypy/objects/iterator.h"
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/typeinfo.h"
 
 #include <assert.h>
+
+py_Name RegVM__inplace_name(RegOpcode op) {
+    switch(op) {
+        case RBC_ADD: return __iadd__;
+        case RBC_SUB: return __isub__;
+        case RBC_MUL: return __imul__;
+        case RBC_TRUEDIV: return __itruediv__;
+        case RBC_FLOORDIV: return __ifloordiv__;
+        case RBC_MOD: return __imod__;
+        case RBC_POW: return __ipow__;
+        case RBC_LSHIFT: return __ilshift__;
+        case RBC_RSHIFT: return __irshift__;
+        case RBC_BITAND: return __iand__;
+        case RBC_BITOR: return __ior__;
+        case RBC_BITXOR: return __ixor__;
+        case RBC_MATMUL: return __imatmul__;
+        default: return NULL;
+    }
+}
+
+TINYPY_CEVAL_COLD bool RegVM__slow_inplace(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs) {
+    py_Name name = RegVM__inplace_name(op);
+    py_Ref method = name ? py_tpfindmagic(lhs->type, name) : NULL;
+    if(method) {
+        /* Keep both operands alive even when a descriptor binds the hook. */
+        py_push(lhs);
+        py_push(rhs);
+        py_Ref args = py_peek(-2);
+        bool ok = tinypy_call_descriptor(method, args, args + 1, NULL);
+        if(ok && py_retval()->type == tp_NotImplementedType)
+            ok = RegVM__slow_binary(op, out, args, args + 1);
+        else if(ok) *out = *py_retval();
+        py_shrink(2);
+        return ok;
+    }
+    return RegVM__slow_binary(op, out, lhs, rhs);
+}
 
 TINYPY_CEVAL_COLD bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs) {
     bool ok;

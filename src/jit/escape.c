@@ -430,7 +430,7 @@ bool JitEa__object_valid(const JitEaVirtual* v) {
     VM* vm = tinypy_current_vm;
     py_TypeInfo* ti = tinypy_typeinfo(v->type);
     if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
-    if(!ti->is_python || ti->getattribute != NULL || ti->setattribute != NULL) return false;
+    if(!ti->is_python || ti->getattribute != NULL || ti->setattribute != NULL || ti->has_del) return false;
     if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != tinypy__object_new) return false;
     if(ti->cached_init.type != tp_function) return false;
     const Function* init = py_touserdata(&ti->cached_init);

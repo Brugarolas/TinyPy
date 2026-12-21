@@ -557,7 +557,7 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
             case ')': add_token(self, TK_RPAREN); return NULL;
             case '[': add_token(self, TK_LBRACKET); return NULL;
             case ']': add_token(self, TK_RBRACKET); return NULL;
-            case '@': add_token(self, TK_DECORATOR); return NULL;
+            case '@': add_token_2(self, '=', TK_DECORATOR, TK_IMATMUL); return NULL;
             case '\\': {
                 // line continuation character
                 char c = eatchar_include_newline(self);
@@ -630,7 +630,7 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
                 }
             case '*':
                 if(matchchar(self, '*')) {
-                    add_token(self, TK_POW);  // '**'
+                    add_token_2(self, '=', TK_POW, TK_IPOW);
                 } else {
                     add_token_2(self, '=', TK_MUL, TK_IMUL);
                 }
@@ -764,9 +764,11 @@ const char* TokenSymbols[] = {
     ":",
     ";",
     "**",
+    "**=",
     "->",
     "#",
     "@",
+    "@=",
     ">",
     "<",
     "=",

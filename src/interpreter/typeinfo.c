@@ -106,6 +106,7 @@ static void py_TypeInfo__common_init(py_Name name,
     self->is_python = is_python;
     self->is_final = is_final;
     self->virtual_id = 0;
+    self->has_del = base_ti && base_ti->has_del;
 
     self->getattribute = NULL;
     self->setattribute = NULL;
@@ -143,6 +144,7 @@ py_Type tinypy_newtype(const char* name,
     TypePointer* pointer = c11_vector__emplace(&tinypy_current_vm->types);
     pointer->ti = self;
     pointer->dtor = self->dtor;
+    tinypy_type_update_hooks(index);
     /* Native types are rescanned unless audited (VM__ctor); Python classes add
      * only shape-backed attributes, which are barriered. */
     pointer->gc_barriered = is_python && base != 0 &&
@@ -181,6 +183,7 @@ py_Type tinypy_newtypewithmode(py_Name name,
             TypePointer* pointer = c11__at(TypePointer, &tinypy_current_vm->types, index);
             pointer->ti = self;
             pointer->dtor = self->dtor;
+            tinypy_type_update_hooks(index);
             pointer->gc_barriered = is_python && base != 0 &&
                                     c11__getitem(TypePointer, &tinypy_current_vm->types, base).gc_barriered;
             pointer->gc_movable = is_python && base != 0 &&

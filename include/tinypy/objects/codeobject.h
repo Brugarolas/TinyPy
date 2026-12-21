@@ -11,6 +11,8 @@
 #include "tinypy/tinypy.h"
 
 #define BC_NOARG 0
+/* BINARY_* immediate: augmented assignment, with __i*__ dispatch. */
+#define BC_INPLACE 1
 #define BC_KEEPLINE -1
 #define BC_RETURN_VIRTUAL 5
 

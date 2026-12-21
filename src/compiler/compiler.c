@@ -914,6 +914,7 @@ static void BinaryExpr__emit_(Expr* self_, Ctx* ctx) {
         default: c11__unreachable();
     }
 
+    if(self->inplace) arg = BC_INPLACE;
     Ctx__emit_(ctx, opcode, arg, self->line);
 
     for(int i = 0; i < jmps.length; i++) {
@@ -3015,6 +3016,8 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
         case TK_IRSHIFT:
         case TK_IAND:
         case TK_IOR:
+        case TK_IPOW:
+        case TK_IMATMUL:
         case TK_IXOR: {
             if(Ctx__s_top(ctx())->vt->is_starred)
                 return SyntaxError(self, "can't use inplace operator with starred expression");
@@ -3025,7 +3028,7 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
             // a.x += 1;    a should be evaluated only once
             // -1 to remove =; inplace=true
             int line = prev()->line;
-            TokenIndex op = (TokenIndex)(prev()->type - 1);
+            TokenIndex op = prev()->type == TK_IMATMUL ? TK_DECORATOR : (TokenIndex)(prev()->type - 1);
             // [lhs]
             check(EXPR_TUPLE(self));  // [lhs, rhs]
             if(Ctx__s_top(ctx())->vt->is_starred)

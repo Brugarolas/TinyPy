@@ -3003,6 +3003,8 @@ static bool region_dunder_plan(const RegCode* code, const uint8_t* kind, const J
         return false;
     const py_Type left = (py_Type)(pair & 0xFFFFu);
     if(left == tp_int || left == tp_float || left == tp_bool || !tinypy_typeinfo(left)->is_python) return false;
+    py_Name inplace = RegVM__inplace_name(op);
+    if(inplace && py_tpfindmagic(left, inplace)) return false;
     py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(left), name);
     if(method == NULL || method->type != tp_function) return false;
     const Function* fn = py_touserdata((py_Ref)method);
@@ -11837,6 +11839,8 @@ static Function* factory_operator(py_Type type, RegOpcode op) {
         case RBC_SUB: case RBC_SUB_INT: case RBC_SUB_NUM: name = __sub__; break;
         default: return NULL;
     }
+    py_Name inplace = RegVM__inplace_name(op);
+    if(inplace && py_tpfindmagic(type, inplace)) return NULL;
     py_Ref method = tinypy_tpfindmagic(tinypy_typeinfo(type), name);
     if(method == NULL || method->type != tp_function) return NULL;
     Function* fn = py_touserdata(method);

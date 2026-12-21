@@ -39,6 +39,8 @@ typedef struct TypePointer {
     bool gc_barriered;
     /* Evacuation may move its instances (heap.c). Python classes inherit it. */
     bool gc_movable;
+    /* Mirrored here so allocation need not dereference the type's metadata. */
+    bool has_del;
 } TypePointer;
 
 struct RegJitHooks;

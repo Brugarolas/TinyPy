@@ -327,6 +327,7 @@ void VM__ctor(VM* self) {
 }
 
 void VM__dtor(VM* self) {
+    ManagedHeap__finalize_python(&self->heap);
 #if defined(TINYPY_ENABLE_JIT) && TINYPY_ENABLE_JIT
     TinyJit__detach(self);
 #endif

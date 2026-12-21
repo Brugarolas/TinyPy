@@ -16,6 +16,28 @@ bool tinypy__object_new(int argc, py_Ref argv) {
     return true;
 }
 
+bool tinypy__object_getattribute(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!py_checkstr(py_arg(1))) return false;
+    return tinypy_object_getattr(argv, py_name(py_tostr(py_arg(1))));
+}
+
+bool tinypy__object_setattr(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(3);
+    if(!py_checkstr(py_arg(1))) return false;
+    if(!tinypy_object_setattr(argv, py_name(py_tostr(py_arg(1))), py_arg(2))) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
+bool tinypy__object_delattr(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!py_checkstr(py_arg(1))) return false;
+    if(!tinypy_object_delattr(argv, py_name(py_tostr(py_arg(1))))) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
 static bool object__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     assert(argv->is_ptr);
@@ -145,6 +167,9 @@ static bool type__subclasses__(int argc, py_Ref argv) {
 
 void tinypy_object__register() {
     py_bindmagic(tp_object, __new__, tinypy__object_new);
+    py_bindmagic(tp_object, __getattribute__, tinypy__object_getattribute);
+    py_bindmagic(tp_object, __setattr__, tinypy__object_setattr);
+    py_bindmagic(tp_object, __delattr__, tinypy__object_delattr);
 
     py_bindmagic(tp_object, __hash__, object__hash__);
     py_bindmagic(tp_object, __eq__, object__eq__);

@@ -99,7 +99,7 @@ done:
 /* Does `ti` still construct its instances as `c` says (same __init__)? With
  * c->init NULL, analyzes the current __init__ for `argc` arguments into c. */
 static bool class_qualifies(VM* vm, py_TypeInfo* ti, unsigned argc, PyHirClass* c) {
-    if(!ti->is_python || ti->getattribute || ti->setattribute || ti->self.type != tp_type ||
+    if(!ti->is_python || ti->getattribute || ti->setattribute || ti->has_del || ti->self.type != tp_type ||
        argc > PY_HIR_CLASS_MAX_ARGS) return false;
     if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != tinypy__object_new ||

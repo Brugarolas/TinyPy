@@ -447,6 +447,39 @@ static bool list_extend(int argc, py_Ref argv) {
     return true;
 }
 
+static bool list__iadd__(int argc, py_Ref argv) {
+    if(!list_extend(argc, argv)) return false;
+    py_assign(py_retval(), argv);
+    return true;
+}
+
+static bool list__imul__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(py_arg(1)->type != tp_int && py_arg(1)->type != tp_bool) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    py_i64 n = py_arg(1)->type == tp_bool ? py_tobool(py_arg(1)) : py_toint(py_arg(1));
+    List* list = py_touserdata(argv);
+    if(n <= 0) py_list_clear(argv);
+    else if(n > 1 && list->length) {
+        if(n > INT_MAX / list->length ||
+           (uint64_t)n > SIZE_MAX / (unsigned)list->elem_size / (unsigned)list->length)
+            return ValueError("repeated list is too long");
+        int copied = list->length, length = (int)n * copied;
+        c11_vector__reserve(&list->vector, length);
+        char* data = list->data;
+        while(copied < length) {
+            int chunk = copied < length - copied ? copied : length - copied;
+            memcpy(data + (size_t)copied * list->elem_size, data, (size_t)chunk * list->elem_size);
+            copied += chunk;
+        }
+        list->length = length;
+    }
+    py_assign(py_retval(), argv);
+    return true;
+}
+
 static bool list_count(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     int count = 0;
@@ -671,6 +704,8 @@ py_Type tinypy_list__register() {
     py_bindmagic(type, __setitem__, tinypy_list__setitem__);
     py_bindmagic(type, __delitem__, list__delitem__);
     py_bindmagic(type, __add__, list__add__);
+    py_bindmagic(type, __iadd__, list__iadd__);
+    py_bindmagic(type, __imul__, list__imul__);
     py_bindmagic(type, __mul__, list__mul__);
     py_bindmagic(type, __rmul__, list__rmul__);
     py_bindmagic(type, __repr__, list__repr__);

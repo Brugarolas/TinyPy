@@ -2,10 +2,15 @@
  * Absolute path of the running executable (for sys.executable). Kept in its
  * own translation unit so <windows.h> does not leak into the interpreter.
  */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+    #define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "tinypy/common/executable_path.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN

@@ -54,6 +54,9 @@ ClankBuilder keeps active build locks in `.clank-lock/` beside the output direct
 | Exception       | `raise/try..except..`           | ✅       |
 | Dynamic Code    | `eval()/exec()`                 | ✅       |
 | Reflection      | `hasattr()/getattr()/setattr()` | ✅       |
+| Attribute Hooks | `__getattribute__/__setattr__/__delattr__` | ✅ |
+| In-place Hooks  | `__iadd__/__imul__/...` (including `**=` and `@=`) | ✅ |
+| Finalization    | Python `__del__` during GC and VM shutdown | ✅ |
 | Import          | `import/from..import`           | ✅       |
 | Context Block   | `with <expr> as <id>:`          | ✅       |
 | Type Annotation | `def f(a:int, b:float=1)`       | ✅       |
@@ -62,6 +65,26 @@ ClankBuilder keeps active build locks in `.clank-lock/` beside the output direct
 | Match Case      | `match code: case 200:`         | ✅       |
 | Async/Await     | `async def... await`            | ✅       |
 | Destructuring   | `x, y = my_dict.values()`       | ✅       |
+
+Python attribute hooks support inheritance, descriptors and runtime replacement.
+Delegate from an override to `object.__getattribute__(self, name)`,
+`object.__setattr__(self, name, value)` or `object.__delattr__(self, name)`.
+An `AttributeError` from ordinary attribute access invokes `__getattr__` when
+present; explicitly calling `object.__getattribute__` does not invoke it.
+
+Augmented assignment tries the corresponding `__i*__` method before the binary
+operator and its reflected fallback. A missing hook or `NotImplemented` uses the
+binary operation. List `+=` and `*=` retain the original list's identity.
+
+`__del__` follows TinyPy's tracing collector: dropping the last reference does
+not call it immediately. Collection handles cycles, ignores and reports errors,
+and allows resurrection without a second automatic finalization. Finalized
+objects and their referents may survive until a subsequent collection. VM
+shutdown finalizes a snapshot of remaining registered instances while Python
+runtime resources are still available. These lifetime rules follow the
+[Python data model](https://docs.python.org/3/reference/datamodel.html#object.__del__).
+Serialized code now uses format major version 2; regenerate older `.pyc` files
+so augmented assignments retain their distinct dispatch semantics.
 
 ## Performance
 

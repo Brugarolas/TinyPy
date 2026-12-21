@@ -43,6 +43,8 @@ void py_bindproperty(py_Type type, const char* name, py_CFunction getter, py_CFu
 }
 
 void py_bindmagic(py_Type type, py_Name name, py_CFunction f) {
-    py_Ref tmp = py_emplacedict(py_tpobject(type), name);
-    py_newnativefunc(tmp, f);
+    /* Publish the finished value before resolving inherited Python hooks. */
+    py_TValue tmp;
+    py_newnativefunc(&tmp, f);
+    py_setdict(py_tpobject(type), name, &tmp);
 }

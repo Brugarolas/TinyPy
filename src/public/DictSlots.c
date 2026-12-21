@@ -27,11 +27,17 @@ TINYPY_INLINE py_Ref py_getdict(py_Ref self, py_Name name) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline, cold))
 #endif
-static void tinypy_type_namespace_changed(py_Ref type) {
+static void tinypy_type_namespace_changed(py_Ref type, py_Name name) {
     VM* vm = tinypy_current_vm;
     vm->type_version++;
+    if(name == NULL || name == __getattribute__ || name == __setattr__ || name == __delattr__ || name == __del__) {
+        py_Type changed = py_totype(type);
+        for(py_Type i = 1; i < vm->types.length; i++)
+            if(py_issubclass(i, changed)) tinypy_type_update_hooks(i);
+    }
     if(vm->reg_versioned_ready) RegVM__refresh_versioned(vm, py_totype(type));
     if(vm->hir_classes) RegVM__class_changed(vm, py_totype(type));
+    if(name == __del__) ManagedHeap__refresh_python_finalizers(&vm->heap);
 }
 
 TINYPY_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
@@ -42,7 +48,7 @@ TINYPY_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
         return;
     }
     NameDict__set(PyObject__dict(obj), name, val);
-    if(self->type == tp_type) tinypy_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self, name);
 }
 
 bool py_deldict(py_Ref self, py_Name name) {
@@ -50,7 +56,7 @@ bool py_deldict(py_Ref self, py_Name name) {
     PyObject* obj = self->_obj;
     if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) return ShapeStorage__del(ShapeObject__storage(obj), name);
     const bool found = NameDict__del(PyObject__dict(obj), name);
-    if(self->type == tp_type) tinypy_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self, name);
     return found;
 }
 
@@ -89,7 +95,7 @@ void py_cleardict(py_Ref self) {
     }
     NameDict* dict = PyObject__dict(obj);
     NameDict__clear(dict);
-    if(self->type == tp_type) tinypy_type_namespace_changed(self);
+    if(self->type == tp_type) tinypy_type_namespace_changed(self, NULL);
 }
 
 py_Ref py_getslot(py_Ref self, int i) {

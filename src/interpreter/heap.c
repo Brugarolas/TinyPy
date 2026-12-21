@@ -80,6 +80,7 @@ void ManagedHeap__ctor(ManagedHeap* self) {
     c11_vector__ctor(&self->large_objects, sizeof(PyObject*));
     c11_vector__ctor(&self->young_finalizers, sizeof(PyObject*));
     c11_vector__ctor(&self->old_finalizers, sizeof(PyObject*));
+    c11_vector__ctor(&self->python_finalizers, sizeof(PythonFinalizer));
     c11_vector__ctor(&self->marker.stack, sizeof(PyObject*));
     c11_vector__ctor(&self->marker.rescan, sizeof(PyObject*));
     c11_vector__ctor(&self->marker.untracked, sizeof(PyObject*));
@@ -148,6 +149,7 @@ static void finalize_all(c11_vector* objects) {
 }
 
 void ManagedHeap__dtor(ManagedHeap* self) {
+    c11_vector__dtor(&self->python_finalizers);
     finalize_all(&self->young_finalizers);
     finalize_all(&self->old_finalizers);
     for(int i = 0; i < self->large_objects.length; i++) {
@@ -623,9 +625,21 @@ void tinypy__gc_mark_value_special(py_Ref val, PkGcMarker* marker) {
     }
 }
 
+static TINYPY_REGVM_COLD void register_python_finalizer(ManagedHeap* self, PyObject* obj) {
+    PyObject__pin(obj);
+    PythonFinalizer entry = {obj, false};
+    c11_vector__push(PythonFinalizer, &self->python_finalizers, entry);
+}
+
 bool tinypy__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
     if(!gc_visited_insert(marker->visited, (uintptr_t)obj)) return false;
-    if(marker->special == TINYPY_GC_SPECIAL_CENSUS) {
+    if(marker->special == TINYPY_GC_SPECIAL_FINALIZERS) {
+        if(tinypy_typeinfo(obj->type)->has_del) {
+            ManagedHeap* heap = &tinypy_current_vm->heap;
+            GcVisited* registered = (GcVisited*)marker->visited + 1;
+            if(gc_visited_insert(registered, (uintptr_t)obj)) register_python_finalizer(heap, obj);
+        }
+    } else if(marker->special == TINYPY_GC_SPECIAL_CENSUS) {
         marker->census[obj->type]++;
     } else if(!PyObject__gc_is_marked(obj, marker->mark_state)) {
         /* A reachable object the collection did not mark: it is about to be
@@ -645,7 +659,11 @@ bool tinypy__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
 
 /* Trace everything reachable in a side-table mode (census or verification). */
 static void gc_special_traversal(ManagedHeap* self, uint8_t mode, int* census) {
-    GcVisited visited = {NULL, 0, 0};
+    GcVisited visited[2] = {{0}};
+    if(mode == TINYPY_GC_SPECIAL_FINALIZERS) {
+        c11__foreach(PythonFinalizer, &self->python_finalizers, entry)
+            gc_visited_insert(&visited[1], (uintptr_t)entry->object);
+    }
     PkGcMarker saved = self->marker;
     const size_t work = self->last_mark_work;
     c11_vector rescan_unused;
@@ -653,13 +671,55 @@ static void gc_special_traversal(ManagedHeap* self, uint8_t mode, int* census) {
     self->marker.rescan = rescan_unused;
     self->marker.special = mode;
     self->marker.census = census;
-    self->marker.visited = &visited;
+    self->marker.visited = visited;
     ManagedHeap__mark(self);
     c11_vector__dtor(&self->marker.rescan);
     saved.stack = self->marker.stack; /* the worklist may have grown */
     self->marker = saved;
     self->last_mark_work = work;
-    py_free(visited.slots);
+    py_free(visited[0].slots);
+    py_free(visited[1].slots);
+}
+
+void ManagedHeap__refresh_python_finalizers(ManagedHeap* self) {
+    /* A class may acquire __del__ after its instances already exist. Only
+     * this rare namespace mutation needs a full traversal; allocation and
+     * ordinary collections inspect the registered types/instances only. */
+    bool collecting = self->gc_collecting;
+    self->gc_collecting = true;
+    gc_special_traversal(self, TINYPY_GC_SPECIAL_FINALIZERS, NULL);
+    self->gc_collecting = collecting;
+}
+
+static void call_python_finalizer(PyObject* obj) {
+    VM* vm = tinypy_current_vm;
+    py_Ref method = py_tpfindmagic(obj->type, __del__);
+    if(method == NULL) return;
+    py_TValue receiver = {.type = obj->type, .is_ptr = true, ._obj = obj};
+    py_push(&vm->last_retval);
+    py_push(&vm->unhandled_exc);
+    py_newnil(&vm->unhandled_exc);
+    if(!tinypy_call_descriptor(method, &receiver, NULL, NULL)) {
+        fprintf(stderr, "Exception ignored in __del__ of %s:\n", py_tpname(obj->type));
+        py_printexc();
+        py_clearexc(NULL);
+    }
+    vm->unhandled_exc = *py_peek(-1);
+    vm->last_retval = *py_peek(-2);
+    py_shrink(2);
+}
+
+void ManagedHeap__finalize_python(ManagedHeap* self) {
+    /* Shutdown runs while modules, types, JIT code and shape arenas still
+     * exist. A destructor may allocate, so process a bounded snapshot. */
+    self->gc_collecting = true;
+    int count = self->python_finalizers.length;
+    for(int i = 0; i < count; i++) {
+        PythonFinalizer* entry = c11__at(PythonFinalizer, &self->python_finalizers, i);
+        if(entry->finalized) continue;
+        entry->finalized = true;
+        call_python_finalizer(entry->object);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1210,6 +1270,34 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
     /* A pass as big as the last one of its kind is worth all the markers at once. */
     marker->parallel_hint = (major ? self->last_major_work : self->last_minor_work) >= TINYPY_GC_PARALLEL_HINT_WORK;
     ManagedHeap__mark(self);
+    c11_vector pending_python;
+    c11_vector__ctor(&pending_python, sizeof(PyObject*));
+    const int python_count = self->python_finalizers.length;
+    for(int i = 0; i < python_count; i++) {
+        PythonFinalizer* entry = c11__at(PythonFinalizer, &self->python_finalizers, i);
+        if(!entry->finalized && !PyObject__gc_is_marked(entry->object, marker->mark_state)) {
+            entry->finalized = true;
+            c11_vector__push(PyObject*, &pending_python, entry->object);
+        }
+    }
+    /* Preserve all candidates and their referents before sweeping anything.
+     * Python runs after the sweep, when allocations and resurrection are safe.
+     * Finalized objects are reclaimed by a later collection if still dead. */
+    if(pending_python.length) {
+        c11_vector* p_stack = &marker->stack;
+        c11__foreach(PyObject*, &pending_python, object) {
+            py_TValue value = {.type = (*object)->type, .is_ptr = true, ._obj = *object};
+            tinypy__mark_value(&value);
+        }
+        ManagedHeap__mark(self);
+    }
+    int kept_python = 0;
+    for(int i = 0; i < self->python_finalizers.length; i++) {
+        PythonFinalizer entry = c11__getitem(PythonFinalizer, &self->python_finalizers, i);
+        if(PyObject__gc_is_marked(entry.object, marker->mark_state))
+            c11__getitem(PythonFinalizer, &self->python_finalizers, kept_python++) = entry;
+    }
+    self->python_finalizers.length = kept_python;
     marker->parallel_hint = false;
     const size_t commit1 = gc_trace_enabled ? c11_process_commit_bytes() : 0;
     if(evacuating && marker->untracked.length > 0) {
@@ -1354,6 +1442,8 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         ManagedHeap__fire_debug_callback_stop(self, out_info);
         ManagedHeapSwpetInfo__delete(out_info);
     }
+    c11__foreach(PyObject*, &pending_python, object) call_python_finalizer(*object);
+    c11_vector__dtor(&pending_python);
     self->gc_collecting = false;
     return freed;
 }
@@ -1520,6 +1610,7 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
     if(!(obj->gc_marked & TINYPY_GC_LARGE) && (slots == TINYPY_OBJ_DICT_SLOTS || (tp != NULL && tp->dtor != NULL)))
         register_finalizer(self, obj);
 
+    if(tp != NULL && tp->has_del) register_python_finalizer(self, obj);
     if(self->census_alloc != NULL) census_count_alloc(self, type);
     return obj;
 }

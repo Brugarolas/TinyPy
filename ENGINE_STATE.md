@@ -1,5 +1,76 @@
 # TinyPy lightweight tracing-region JIT
 
+## Python attribute, in-place and finalization hooks (2026-12-21)
+
+`__getattribute__`, `__setattr__` and `__delattr__` occupy the existing attribute
+hook pointers only on types that override the corresponding `object` method.
+Type namespace edits refresh the class and its descendants and invalidate the
+existing interpreter/JIT caches. Method-cache filling also rejects getter
+hooks. Explicit `object` delegation skips overrides and `__getattr__`; ordinary
+access handles `AttributeError` from hooks, properties and descriptors through
+`__getattr__`, with descriptor binding for the fallback itself.
+
+Augmented `BINARY_*` source operations carry `BC_INPLACE`. Exact numeric
+interpreter handlers and generated arithmetic retain their existing paths;
+only generic binary dispatch reads the flag and tries the type's `__i*__`
+method. All thirteen arithmetic/bitwise hooks support inherited/descriptor
+binding and `NotImplemented` fallback. JIT operator inlining and factory fusion
+reject types with the corresponding in-place hook. The lexer also accepts
+`**=` and `@=`, and `operator` exposes both. Native list `+=` extends in place,
+including arbitrary iterables and self-extension; `*=` repeats the existing
+buffer. Code serialization major version 2 rejects older artifacts whose
+augmented operations are indistinguishable from ordinary binary operations.
+
+Python finalization uses a separate weak registry, with a finalized flag per
+registered object and no larger object header. The destructor-presence bit is
+mirrored in the existing type registry entry (using its padding), avoiding an
+extra metadata dereference on allocation. Only types with `__del__` join
+the finalizer registry on allocation. Adding a destructor later traverses reachable objects with
+side tables to register existing instances, after invalidating virtual class
+construction. Registered instances are pinned. A collection snapshots all
+unreachable unfinalized candidates before tracing their entire graphs, then
+sweeps and invokes Python with nested collection disabled. The objects survive
+that collection, so cyclic peers remain intact and resurrection is safe;
+later collections remove dead finalized entries. The caller's return value
+and exception are preserved, and finalizer failures are reported and cleared.
+Shutdown processes a bounded registry snapshot before detaching the JIT or
+releasing modules, type metadata and shape arenas. Classes with destructors
+are excluded from HIR/JIT allocation elimination. `gc.stats()` reports the
+separate registry as `python_finalizers`.
+
+Validation: 225 Python scripts with JIT and 225 without; the three new semantic
+suites also run on CPython and under GC stress, forced major evacuation,
+forced young copying and GC verification. The C suite covers shutdown across
+VM reinitialization and serialized augmented assignment.
+
+AddressSanitizer/UBSan validation is blocked by a startup crash in `reg_run`
+while importing the embedded array2d module, before any test script executes.
+The same null-write failure reproduces on an isolated HEAD snapshot compiled
+with identical debug/system/no-JIT sanitizer options. Normal release builds,
+the C suite and forced-GC verification pass. Logs are retained locally under
+`tmp/hooks-sanitize-baseline-run.log` and `tmp/hooks-build-sanitize*.log`.
+
+Release Clang ARM64/mimalloc/JIT comparison against a binary rebuilt before
+these changes, nine alternating serial trials (median workload seconds):
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| fib | 0.003718 | 0.003676 |
+| primes | 0.204804 | 0.204978 |
+| vec | 0.016677 | 0.016685 |
+| descriptors | 0.005696 | 0.005743 |
+| function_0 | 0.007066 | 0.007125 |
+| function_1 | 0.007067 | 0.007148 |
+| loop_0 | 0.007005 | 0.007033 |
+| dict_lookup | 0.010253 | 0.010118 |
+| gc_live_heap | 0.030946 | 0.031335 |
+
+Observed changes range from -1.3% to +1.3%; the
+numeric and attribute-cache fast paths are preserved. This comparison measures
+programs without Python overrides; invoking Python hooks necessarily pays for
+the method calls. Raw local samples are retained in
+`tmp/hooks-baseline/final-results.json`.
+
 ## JIT code quality, round 1 (2026-12-21)
 
 Tooling: `TINYPY_JIT_PERFMAP` + `TINYPY_JIT_CODEDUMP` dumps are disassembled

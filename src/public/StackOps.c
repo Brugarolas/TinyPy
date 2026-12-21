@@ -157,6 +157,7 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
     }
 
     py_TypeInfo* ti = tinypy_typeinfo(type);
+    if(self->type != tp_super && ti->getattribute) return false;
 
     /*
      * `Class.name(...)`: the class's own MRO comes before its metaclass, whose
