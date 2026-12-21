@@ -33,6 +33,19 @@ M3 Max, release, no PGO, geometric means over the 40 benchmarks):
   with two copies (+2 KB), 0.983 with four (+20 KB, two benchmarks worse).
 - `tools/gen_regvm_handler_table.py` regenerates the opcode tables from the
   handler file (run it after adding or renaming a handler).
+- **Pending items done afterwards**: `LIST_APPEND` stores in place when the
+  list has room and its storage accepts the value (comprehension_build 0.90);
+  the specialized `FOR_*` and arithmetic fast paths no longer reset the site's
+  `misses` counter on every hit (a site now dequickens after two misses since
+  it was last (de)quickened instead of two consecutive ones; the suite moved
+  0.975 together with the append change, with two placement-sensitive
+  benchmarks moving the other way); and JIT builds compile the handlers twice
+  (`TINYPY_REGVM_PROFILED_SET`): a profiling set (`reg_hp_*`, type/branch/call
+  feedback recorded, run while a body is cold) and a plain one (`reg_h_*`,
+  feedback compiled out), each with its own entry array in the RegCode
+  (`prof_handlers`); the backedge handler moves an activation between them
+  when the body's JIT state changes. The JIT suite moved 0.993 (+56 KB of binary); the
+  no-JIT build is unchanged (one set). All suites pass in both builds.
 
 Cumulative against the original switch loop (same machine, clang release,
 no PGO): the no-JIT suite's geometric mean is 0.632 (the loop-heavy

@@ -546,6 +546,7 @@ typedef struct RegCode {
      */
     void* handlers;
     void* slow_handlers;
+    void* prof_handlers; /* JIT builds: the profiling handler set (reg_hp_*) */
 } RegCode;
 
 /* Frame state of a body with scalar banks: register numbers in its frame. */

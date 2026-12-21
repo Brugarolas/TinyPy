@@ -40,18 +40,35 @@ static const RegHandler reg_tc_table[RBC__COUNT];
 /* Replica k (1-based) of each replicated handler, NULL where there is none. */
 static const RegHandler reg_tc_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT];
 #endif
+#if TINYPY_REGVM_PROFILED_SET
+/* The same two tables for the profiling handler set (reg_hp_*). */
+static const RegHandler reg_tcp_table[RBC__COUNT];
+#if TINYPY_REGVM_REPLICAS >= 2
+static const RegHandler reg_tcp_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT];
+#endif
+#endif
 /* The handler for `op` at instruction `pc`: the primary one or one of its replicas. */
-static TINYPY_INLINE RegHandler reg_tc_copy(RegOpcode op, int32_t pc) {
+static TINYPY_INLINE RegHandler reg_tc_copy(RegOpcode op, int32_t pc, bool profiled) {
+#if TINYPY_REGVM_PROFILED_SET
+    const RegHandler* table = profiled ? reg_tcp_table : reg_tc_table;
+#else
+    const RegHandler* table = reg_tc_table;
+    (void)profiled;
+#endif
 #if TINYPY_REGVM_REPLICAS >= 2
     const unsigned k = (unsigned)pc % (unsigned)TINYPY_REGVM_REPLICAS;
     if(k != 0) {
+#if TINYPY_REGVM_PROFILED_SET
+        RegHandler fn = profiled ? reg_tcp_replica[k - 1][op] : reg_tc_replica[k - 1][op];
+#else
         RegHandler fn = reg_tc_replica[k - 1][op];
+#endif
         if(fn != NULL) return fn;
     }
 #else
     (void)pc;
 #endif
-    return reg_tc_table[op];
+    return table[op];
 }
 #endif
 
@@ -162,11 +179,11 @@ void RegVM__opstats_report(void) {
 }
 
 /*
- * Userdata of a builtin iterator whose slot count is fixed by its type
- * (range: 0, list/tuple: 1): a constant offset instead of py_touserdata()'s
- * slot-count arithmetic, in the hottest loop handlers.
+ * Userdata of a builtin object whose slot count is fixed by its type (list and
+ * range iterator: 0, list/tuple iterators: 1): a constant offset instead of
+ * py_touserdata()'s slot-count arithmetic, in the hottest handlers.
  */
-static TINYPY_INLINE void* reg_iter_userdata(const py_TValue* v, int slots) {
+static TINYPY_INLINE void* reg_fixed_userdata(const py_TValue* v, int slots) {
     assert(v->is_ptr && v->_obj->slots == slots);
     return v->_obj->flex + sizeof(py_TValue) * (size_t)slots;
 }
@@ -205,7 +222,12 @@ static TINYPY_INLINE void reg_rewrite_opcode(RegCode* code, int32_t pc, RegOpcod
 #if TINYPY_REGVM_DISPATCH_TAILCALL
     if(code->handlers) {
         RegEntry* entry = (RegEntry*)code->handlers + pc;
-        entry->fn = reg_tc_copy(op, pc);
+        entry->fn = reg_tc_copy(op, pc, false);
+        entry->inst = *word;
+    }
+    if(code->prof_handlers) {
+        RegEntry* entry = (RegEntry*)code->prof_handlers + pc;
+        entry->fn = reg_tc_copy(op, pc, true);
         entry->inst = *word;
     }
     if(code->slow_handlers) ((RegEntry*)code->slow_handlers)[pc].inst = *word;
@@ -3058,14 +3080,23 @@ struct RegExec {
  */
 #if TINYPY_ENABLE_JIT
 #define REG_JIT_ACTIVE jit_enabled
-#define REG_PROFILING profile_enabled
 #define REG_JIT_OFF() (jit_enabled = profile_enabled = false)
-#define REG_REFRESH_PROFILE() (profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD)
+#define REG_PROFILING_RUNTIME profile_enabled
+#define REG_REFRESH_PROFILE_PROLOGUE() (profile_enabled = rc->function_jit_state == (uint8_t)REG_JIT_COLD)
+#if !TINYPY_REGVM_DISPATCH_TAILCALL
+/* Loop modes test the flag; tail-call mode compiles two handler sets instead. */
+#define REG_PROFILING profile_enabled
+#define REG_REFRESH_PROFILE() REG_REFRESH_PROFILE_PROLOGUE()
+#endif
 #else
 #define REG_JIT_ACTIVE false
-#define REG_PROFILING false
 #define REG_JIT_OFF() ((void)0)
+#define REG_PROFILING_RUNTIME false
+#define REG_REFRESH_PROFILE_PROLOGUE() ((void)0)
+#if !TINYPY_REGVM_DISPATCH_TAILCALL
+#define REG_PROFILING false
 #define REG_REFRESH_PROFILE() ((void)0)
+#endif
 #endif
 
 /* Attribute operands: three-address forms only exist without the JIT,
@@ -3186,10 +3217,7 @@ struct RegExec {
 #define REG_ENTER_SLOW_MODE()                                                                      \
     do {                                                                                           \
         slow_checks = true; REG_JIT_OFF();                                                         \
-        const RegEntry* _slow = reg_tc_slow_entries_for(rc);                                       \
-        nip = _slow + (nip - ipbase);                                                              \
-        ip = _slow + (ip - ipbase);                                                                \
-        ipbase = _slow;                                                                            \
+        REG_MOVE_TO_ENTRIES(reg_tc_slow_entries_for(rc));                                          \
     } while(0)
 /* reg_run's prologue: no instruction pointer yet, the arrays are chosen after it. */
 #define REG_ENTER_SLOW_MODE_PROLOGUE() do { slow_checks = true; REG_JIT_OFF(); } while(0)
@@ -3197,18 +3225,24 @@ struct RegExec {
     int32_t here = (int32_t)(ip - ipbase);                                                         \
     const RegEntry* nip = ip + 1;                                                                  \
     (void)here; (void)nip; (void)ex; (void)self; (void)frame; (void)R; (void)inst
+/* Handler names carry the set tag: reg_h_<name> (plain) or reg_hp_<name> (profiling). */
+#define REG_HNAME(name) REG_HNAME_(REG_SET_TAG, name)
+#define REG_HNAME_(tag, name) REG_HNAME__(tag, name)
+#define REG_HNAME__(tag, name) reg_h##tag##_##name
 #define REG_HANDLER_BEGIN(name)                                                                    \
-    static TINYPY_REGVM_PRESERVE_NONE TINYPY_REGVM_HANDLER_ALIGNED FrameResult reg_h_##name(           \
+    static TINYPY_REGVM_PRESERVE_NONE TINYPY_REGVM_HANDLER_ALIGNED FrameResult REG_HNAME(name)(       \
         REG_HANDLER_PARAMS) {                                                                      \
         REG_TC_PROLOGUE();
 #define REG_HANDLES(opcode)
 #define REG_HANDLER_BODY
 #define REG_LABEL(label)
 #define REG_HANDLER_END }
-#define REG_GOTO(label) TINYPY_REGVM_MUSTTAIL return reg_h_##label(REG_HANDLER_ARGS)
+#define REG_GOTO(label) TINYPY_REGVM_MUSTTAIL return REG_HNAME(label)(REG_HANDLER_ARGS)
 /* Shared entry points (REG_LABEL) are the handlers that contain them. */
 #define reg_h_generic_binary reg_h_ADD
 #define reg_h_for_specialized reg_h_FOR_GENERATOR
+#define reg_hp_generic_binary reg_hp_ADD
+#define reg_hp_for_specialized reg_hp_FOR_GENERATOR
 /* A handler without opcodes, reached only through REG_GOTO(): the slow part of a hot one. */
 #if TINYPY_REGVM_COLD_HANDLERS
 #define REG_COLD_ATTR TINYPY_REGVM_COLD
@@ -3216,16 +3250,28 @@ struct RegExec {
 #define REG_COLD_ATTR TINYPY_REGVM_NOINLINE
 #endif
 #define REG_COLD_BEGIN(name)                                                                       \
-    static TINYPY_REGVM_PRESERVE_NONE REG_COLD_ATTR FrameResult reg_h_##name(REG_HANDLER_PARAMS) {     \
+    static TINYPY_REGVM_PRESERVE_NONE REG_COLD_ATTR FrameResult REG_HNAME(name)(REG_HANDLER_PARAMS) { \
         REG_TC_PROLOGUE();
 #define REG_SET_OP(newop) (inst = (inst & ~UINT32_C(0xFF)) | (uint32_t)(newop))
 /* Run the current instruction as `newop` (a constant): its handler, directly. */
 #define REG_REDISPATCH_AS(newop)                                                                   \
     do {                                                                                           \
         REG_SET_OP(newop);                                                                         \
-        TINYPY_REGVM_MUSTTAIL return reg_tc_table[(newop)](REG_HANDLER_ARGS);                      \
+        TINYPY_REGVM_MUSTTAIL return REG_SET_TABLE[(newop)](REG_HANDLER_ARGS);                     \
     } while(0)
-#define REG_DECLARE_ONE(name) REG_TC_FUNC(reg_h_##name);
+#define REG_DECLARE_ONE(name) REG_TC_FUNC(REG_HNAME(name));
+/*
+ * Move the activation into another entry array of the same body (slow mode,
+ * or the plain/profiling set): the current and next instruction keep their
+ * positions.
+ */
+#define REG_MOVE_TO_ENTRIES(entries_expr)                                                          \
+    do {                                                                                           \
+        const RegEntry* _e = (entries_expr);                                                       \
+        nip = _e + (nip - ipbase);                                                                 \
+        ip = _e + (ip - ipbase);                                                                   \
+        ipbase = _e;                                                                               \
+    } while(0)
 #if TINYPY_REGVM_REPLICAS >= 2
 #define REG_DECLARE_R1() REG_REPLICA_NAMES(REG_DECLARE_ONE, 1)
 #else
@@ -3256,7 +3302,8 @@ REG_TC_FUNC(reg_tc_unreachable);
  * by reg_rewrite_opcode(); the slow-mode array (every handler reg_tc_slow) is
  * built when tracing first starts in it. RegCode__reset_runtime() drops both.
  */
-static RegEntry* reg_tc_entries_build(RegCode* body, bool slow) {
+enum { REG_ENTRIES_PLAIN, REG_ENTRIES_PROFILED, REG_ENTRIES_SLOW };
+static RegEntry* reg_tc_entries_build(RegCode* body, int kind) {
     const int32_t n = body->code.length;
     RegEntry* entries = py_malloc((size_t)(n > 0 ? n : 1) * sizeof(RegEntry));
     if(entries == NULL) c11__abort("out of memory building the dispatch entries");
@@ -3264,20 +3311,37 @@ static RegEntry* reg_tc_entries_build(RegCode* body, bool slow) {
     const int32_t* ips = reg_code_ips(body);
     const int32_t nips = reg_code_nips(body);
     for(int32_t i = 0; i < n; i++) {
-        entries[i].fn = slow ? reg_tc_slow : reg_tc_copy(RBC_OP(words[i]), i);
+        entries[i].fn = kind == REG_ENTRIES_SLOW
+                            ? reg_tc_slow
+                            : reg_tc_copy(RBC_OP(words[i]), i, kind == REG_ENTRIES_PROFILED);
         entries[i].inst = words[i];
         entries[i].source = i < nips ? ips[i] : -1;
     }
     return entries;
 }
 static TINYPY_INLINE const RegEntry* reg_tc_entries_for(RegCode* body) {
-    if(TINYPY_REGVM_UNLIKELY(body->handlers == NULL)) body->handlers = reg_tc_entries_build(body, false);
+    if(TINYPY_REGVM_UNLIKELY(body->handlers == NULL))
+        body->handlers = reg_tc_entries_build(body, REG_ENTRIES_PLAIN);
     return (const RegEntry*)body->handlers;
 }
 static TINYPY_REGVM_COLD const RegEntry* reg_tc_slow_entries_for(RegCode* body) {
-    if(body->slow_handlers == NULL) body->slow_handlers = reg_tc_entries_build(body, true);
+    if(body->slow_handlers == NULL) body->slow_handlers = reg_tc_entries_build(body, REG_ENTRIES_SLOW);
     return (const RegEntry*)body->slow_handlers;
 }
+#if TINYPY_REGVM_PROFILED_SET
+static TINYPY_INLINE const RegEntry* reg_tc_prof_entries_for(RegCode* body) {
+    if(TINYPY_REGVM_UNLIKELY(body->prof_handlers == NULL))
+        body->prof_handlers = reg_tc_entries_build(body, REG_ENTRIES_PROFILED);
+    return (const RegEntry*)body->prof_handlers;
+}
+/* The entries an activation should run: profiling while the body is cold. */
+#define REG_WANT_PROFILING() (REG_JIT_ACTIVE && rc->function_jit_state == (uint8_t)REG_JIT_COLD)
+#define REG_ENTRIES_FOR_START()                                                                    \
+    (slow_checks ? reg_tc_slow_entries_for(rc)                                                     \
+                 : REG_PROFILING_RUNTIME ? reg_tc_prof_entries_for(rc) : reg_tc_entries_for(rc))
+#else
+#define REG_ENTRIES_FOR_START() (slow_checks ? reg_tc_slow_entries_for(rc) : reg_tc_entries_for(rc))
+#endif
 #else /* switch / threaded */
 #define REG_FAIL()                                                                                 \
     do {                                                                                           \
@@ -3341,6 +3405,33 @@ static TINYPY_REGVM_COLD const RegEntry* reg_tc_slow_entries_for(RegCode* body) 
 #endif /* dispatch mode */
 
 #if TINYPY_REGVM_DISPATCH_TAILCALL
+#if TINYPY_REGVM_PROFILED_SET
+/* The profiling set: feedback recorded; a backedge that finds the body no longer cold moves on. */
+#define REG_SET_TAG p
+#define REG_SET_TABLE reg_tcp_table
+#define REG_PROFILING true
+#define REG_REFRESH_PROFILE()                                                                      \
+    do {                                                                                           \
+        if(!REG_WANT_PROFILING()) REG_MOVE_TO_ENTRIES(reg_tc_entries_for(rc));                    \
+    } while(0)
+#include "regvm_handlers.inc"
+#undef REG_SET_TAG
+#undef REG_SET_TABLE
+#undef REG_PROFILING
+#undef REG_REFRESH_PROFILE
+#endif
+/* The plain set. */
+#define REG_SET_TAG
+#define REG_SET_TABLE reg_tc_table
+#define REG_PROFILING false
+#if TINYPY_REGVM_PROFILED_SET
+#define REG_REFRESH_PROFILE()                                                                      \
+    do {                                                                                           \
+        if(REG_WANT_PROFILING()) REG_MOVE_TO_ENTRIES(reg_tc_prof_entries_for(rc));                \
+    } while(0)
+#else
+#define REG_REFRESH_PROFILE() ((void)0)
+#endif
 #include "regvm_handlers.inc"
 
 REG_TC_FUNC(reg_tc_unreachable) {
@@ -3396,6 +3487,25 @@ static const RegHandler reg_tc_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT] = 
 #endif
 };
 #undef X
+#endif
+#if TINYPY_REGVM_PROFILED_SET
+#define X(opcode, name) [opcode] = reg_hp_##name,
+static const RegHandler reg_tcp_table[RBC__COUNT] = {[0 ... RBC__COUNT - 1] = reg_tc_unreachable,
+                                                     REG_HANDLER_LIST(X)};
+#undef X
+#if TINYPY_REGVM_REPLICAS >= 2
+#define X(opcode, base, replica) [opcode] = reg_hp_##replica,
+static const RegHandler reg_tcp_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT] = {
+    {REG_HANDLER_REPLICAS(X, 1)},
+#if TINYPY_REGVM_REPLICAS >= 3
+    {REG_HANDLER_REPLICAS(X, 2)},
+#endif
+#if TINYPY_REGVM_REPLICAS >= 4
+    {REG_HANDLER_REPLICAS(X, 3)},
+#endif
+};
+#undef X
+#endif
 #endif
 #pragma GCC diagnostic pop
 #endif
@@ -3529,7 +3639,7 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
         reg_push_traceback(self, frame, pc > 0 ? source_ip[pc - 1] : -1);
 #if TINYPY_REGVM_DISPATCH_TAILCALL
         {
-            const RegEntry* ipbase = slow_checks ? reg_tc_slow_entries_for(rc) : reg_tc_entries_for(rc);
+            const RegEntry* ipbase = REG_ENTRIES_FOR_START();
             const RegEntry* ip = ipbase + pc;
             return reg_tc_unwind(ex, self, frame, R, ip, ip->inst, ipbase);
         }
@@ -3539,7 +3649,7 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
     }
 
     if(REG_JIT_ACTIVE && start_pc < 0) {
-        if(REG_PROFILING && RegProfile__function_entry(rc))
+        if(REG_PROFILING_RUNTIME && RegProfile__function_entry(rc))
             (void)RegJit__request_function(self, REG_DECL, rc);
         if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED) {
             RegJitExit exit;
@@ -3550,14 +3660,14 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
                 if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) REG_ENTER_SLOW_MODE_PROLOGUE();
             }
         }
-        if(REG_JIT_ACTIVE) REG_REFRESH_PROFILE();
+        if(REG_JIT_ACTIVE) REG_REFRESH_PROFILE_PROLOGUE();
     }
     (void)jit_enabled; (void)profile_enabled;
 
 #if TINYPY_REGVM_DISPATCH_TAILCALL
     {
         /* A normal call: this frame (and `ex`) outlives the handler chain. */
-        const RegEntry* ipbase = slow_checks ? reg_tc_slow_entries_for(rc) : reg_tc_entries_for(rc);
+        const RegEntry* ipbase = REG_ENTRIES_FOR_START();
         const RegEntry* ip = ipbase + pc;
         return ip->fn(ex, self, frame, R, ip, ip->inst, ipbase);
     }
@@ -3640,6 +3750,18 @@ reg_unwind:
 #undef REG_COLD_ATTR
 #undef reg_h_generic_binary
 #undef reg_h_for_specialized
+#undef reg_hp_generic_binary
+#undef reg_hp_for_specialized
+#undef REG_HNAME
+#undef REG_HNAME_
+#undef REG_HNAME__
+#undef REG_SET_TAG
+#undef REG_SET_TABLE
+#undef REG_MOVE_TO_ENTRIES
+#undef REG_ENTRIES_FOR_START
+#ifdef REG_WANT_PROFILING
+#undef REG_WANT_PROFILING
+#endif
 #undef REG_DECLARE_ONE
 #undef REG_DECLARE_R1
 #undef REG_DECLARE_R2
@@ -3687,6 +3809,8 @@ reg_unwind:
 #undef REG_PROFILING
 #undef REG_JIT_OFF
 #undef REG_REFRESH_PROFILE
+#undef REG_PROFILING_RUNTIME
+#undef REG_REFRESH_PROFILE_PROLOGUE
 #undef REG_ATTR_OBJECT
 #undef REG_ATTR_NAME
 

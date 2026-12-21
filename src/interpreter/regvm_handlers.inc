@@ -536,7 +536,6 @@ REG_HANDLER_BODY                                                                
             case RBC_MUL: py_newint(&R[A], lhs * rhs); break;                                     \
             default: py_newbool(&R[A], reg_compare_i64(OPC, lhs, rhs)); break;                   \
         }                                                                                          \
-        runtime_sites[here].misses = 0;                                                            \
         REG_DISPATCH_NEXT();                                                                       \
     }                                                                                              \
     if(reg_is_num_specialization(OPC) && reg_isnum(&R[B]) && reg_isnum(&R[C]) &&                  \
@@ -548,7 +547,6 @@ REG_HANDLER_BODY                                                                
             case RBC_MUL: py_newfloat(&R[A], lhs * rhs); break;                                   \
             default: py_newbool(&R[A], reg_compare_f64(OPC, lhs, rhs)); break;                   \
         }                                                                                          \
-        runtime_sites[here].misses = 0;                                                            \
         REG_DISPATCH_NEXT();                                                                       \
     }                                                                                              \
     REG_GOTO(binary_spec_slow);                                                                    \
@@ -871,11 +869,10 @@ REG_HANDLER_BEGIN(NAME)                                                         
 REG_HANDLES(RBC_FOR_RANGE)                                                                    \
 REG_HANDLER_BODY                                                                              \
     if(TINYPY_REGVM_LIKELY(R[A].type == tp_range_iterator)) {                                 \
-        RangeIterator* it = reg_iter_userdata(&R[A], 0);                                      \
+        RangeIterator* it = reg_fixed_userdata(&R[A], 0);                                      \
         const py_i64 current = it->current;                                                   \
         const bool more = it->range.step > 0 ? current < it->range.stop                       \
                                              : current > it->range.stop;                      \
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
         if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
         if(more) {                                                                            \
             it->current = RangeIterator__advance(it, current);                                \
@@ -895,9 +892,8 @@ REG_HANDLER_BEGIN(NAME)                                                         
 REG_HANDLES(RBC_FOR_LIST)                                                                     \
 REG_HANDLER_BODY                                                                              \
     if(TINYPY_REGVM_LIKELY(R[A].type == tp_list_iterator)) {                                  \
-        list_iterator* it = reg_iter_userdata(&R[A], 1);                                      \
+        list_iterator* it = reg_fixed_userdata(&R[A], 1);                                      \
         const bool more = it->index < it->vec->length;                                        \
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
         if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
         if(more) {                                                                            \
             List__load((List*)it->vec, it->index++, &R[A + 1]);                               \
@@ -916,9 +912,8 @@ REG_HANDLER_BEGIN(NAME)                                                         
 REG_HANDLES(RBC_FOR_TUPLE)                                                                    \
 REG_HANDLER_BODY                                                                              \
     if(TINYPY_REGVM_LIKELY(R[A].type == tp_tuple_iterator)) {                                 \
-        tuple_iterator* it = reg_iter_userdata(&R[A], 1);                                     \
+        tuple_iterator* it = reg_fixed_userdata(&R[A], 1);                                     \
         const bool more = it->index < it->length;                                             \
-        if(TINYPY_REGVM_UNLIKELY(runtime_sites[here].misses)) runtime_sites[here].misses = 0; \
         if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
         if(more) {                                                                            \
             R[A + 1] = it->p[it->index++];                                                    \
@@ -1092,6 +1087,16 @@ REG_HANDLER_END
 REG_HANDLER_BEGIN(NAME)                                                                     \
 REG_HANDLES(RBC_LIST_APPEND)                                                                \
 REG_HANDLER_BODY                                                                            \
+    /* Room left and a value the list's storage accepts: store in place. The first    \
+     * append (empty vector), a full vector or a storage change take py_list_append(). */ \
+    List* _list = reg_fixed_userdata(&R[A], 0);                                             \
+    if(TINYPY_REGVM_LIKELY(_list->length < _list->capacity)) {                                 \
+        PyObject__write_barrier_value(R[A]._obj, &R[B]);                                    \
+        if(TINYPY_REGVM_LIKELY(List__store(_list, _list->length, &R[B]))) {                    \
+            _list->length++;                                                                \
+            REG_DISPATCH_NEXT();                                                            \
+        }                                                                                   \
+    }                                                                                       \
     py_list_append(&R[A], &R[B]);                                                           \
     REG_DISPATCH_NEXT();                                                                    \
 REG_HANDLER_END

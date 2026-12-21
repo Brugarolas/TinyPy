@@ -117,6 +117,14 @@
     #ifndef TINYPY_REGVM_COLD_HANDLERS
         #define TINYPY_REGVM_COLD_HANDLERS 0
     #endif
+    /*
+     * With the JIT compiled in, the handlers exist in two sets: one that
+     * records type/branch/call feedback for the JIT (reg_hp_*, run while a
+     * body is still cold) and a plain one (reg_h_*), chosen per activation
+     * and switched at backedges, so profiling costs nothing once a body has
+     * been compiled or rejected.
+     */
+    #define TINYPY_REGVM_PROFILED_SET (TINYPY_ENABLE_JIT != 0)
     #define TINYPY_REGVM_PRESERVE_NONE __attribute__((preserve_none))
     #define TINYPY_REGVM_MUSTTAIL __attribute__((musttail))
     #undef TINYPY_REGVM_DISPATCH_THREADED
