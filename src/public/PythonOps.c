@@ -121,8 +121,9 @@ bool py_callable(py_Ref val) {
 }
 
 bool py_hash(py_Ref val, int64_t* out) {
-    py_TypeInfo* ti = tinypy_typeinfo(val->type);
-    do {
+    const py_TypeInfo* owner = tinypy_typeinfo(val->type);
+    for(int i = 0; i < owner->mro_count; i++) {
+        py_TypeInfo* ti = tinypy_typeinfo(owner->mro[i]);
         py_Ref slot_hash = py_getdict(&ti->self, __hash__);
         if(slot_hash && py_isnone(slot_hash)) break;
         py_Ref slot_eq = py_getdict(&ti->self, __eq__);
@@ -133,8 +134,7 @@ bool py_hash(py_Ref val, int64_t* out) {
             *out = py_toint(py_retval());
             return true;
         }
-        ti = ti->base_ti;
-    } while(ti);
+    }
     return TypeError("unhashable type: '%t'", val->type);
 }
 
@@ -262,11 +262,23 @@ bool tinypy_descriptor_get(py_Ref method, py_Ref descriptor, py_Ref receiver, bo
 }
 
 static bool super_getattr(py_Ref self, py_Name name) {
-    py_Type start = *(py_Type*)py_touserdata(self);
+    const py_Type start = *(py_Type*)py_touserdata(self);
     py_Ref instance = py_getslot(self, 0);
-    py_Ref owner = py_tpobject(instance->type);
-    py_Ref attr = tinypy_tpfindname(tinypy_typeinfo(start), name);
+    /* super() in a classmethod: the receiver is the class itself. */
+    const bool class_receiver = instance->type == tp_type;
+    py_Ref owner = class_receiver ? instance : py_tpobject(instance->type);
+    /* The classes after `start` in the receiver's MRO (cooperative super). */
+    const py_TypeInfo* owner_ti = tinypy_typeinfo(class_receiver ? py_totype(instance) : instance->type);
+    const int at = tinypy_mro_index(owner_ti, start);
+    py_Ref attr = at < 0 ? NULL : tinypy_tpfindname_from(owner_ti, at + 1, name);
     if(attr == NULL) return AttributeError(self, name);
+    if(class_receiver) {
+        switch(attr->type) {
+            case tp_classmethod: py_newboundmethod(py_retval(), owner, py_getslot(attr, 0)); return true;
+            case tp_staticmethod: py_assign(py_retval(), py_getslot(attr, 0)); return true;
+            default: py_assign(py_retval(), attr); return true; /* functions stay unbound */
+        }
+    }
     if(attr->type == tp_property) return py_call(py_getslot(attr, 0), 1, instance);
     py_Ref getter = tinypy_descrtype(attr)->descr_get;
     if(getter != NULL) return call_descr_get(getter, attr, instance, owner);

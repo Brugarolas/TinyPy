@@ -159,10 +159,29 @@ static bool type__subclasses__(int argc, py_Ref argv) {
 
     for(py_Type i = 1; i < tinypy_current_vm->types.length; i++) {
         py_TypeInfo* ti = tinypy_typeinfo(i);
-        if(ti->base == base_ti->index) {
-            py_list_append(py_retval(), &ti->self);
+        for(int j = 0; j < ti->base_count; j++) {
+            if(ti->bases[j] == base_ti->index) {
+                py_list_append(py_retval(), &ti->self);
+                break;
+            }
         }
     }
+    return true;
+}
+
+static bool type__bases__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_TypeInfo* ti = py_touserdata(argv);
+    py_Ref items = py_newtuple(py_retval(), ti->base_count);
+    for(int i = 0; i < ti->base_count; i++) items[i] = tinypy_typeinfo(ti->bases[i])->self;
+    return true;
+}
+
+static bool type__mro__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_TypeInfo* ti = py_touserdata(argv);
+    py_Ref items = py_newtuple(py_retval(), ti->mro_count);
+    for(int i = 0; i < ti->mro_count; i++) items[i] = tinypy_typeinfo(ti->mro[i])->self;
     return true;
 }
 
@@ -184,6 +203,8 @@ void tinypy_object__register() {
     py_bindproperty(tp_type, "__module__", type__module__, NULL);
 
     py_bindproperty(tp_type, "__base__", type__base__, NULL);
+    py_bindproperty(tp_type, "__bases__", type__bases__, NULL);
+    py_bindproperty(tp_type, "__mro__", type__mro__, NULL);
     py_bindproperty(tp_type, "__name__", type__name__, NULL);
     py_bindproperty(tp_object, "__dict__", object__dict__, NULL);
     py_bindproperty(tp_type, "__annotations__", type__annotations__, NULL);

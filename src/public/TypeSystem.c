@@ -19,12 +19,11 @@ bool py_isinstance(py_Ref obj, py_Type type) { return py_issubclass(obj->type, t
 
 bool py_issubclass(py_Type derived, py_Type base) {
     assert(derived != 0 && base != 0);
-    py_TypeInfo* derived_ti = tinypy_typeinfo(derived);
-    py_TypeInfo* base_ti = tinypy_typeinfo(base);
-    do {
-        if(derived_ti == base_ti) return true;
-        derived_ti = derived_ti->base_ti;
-    } while(derived_ti);
+    if(derived == base) return true;
+    const py_TypeInfo* derived_ti = tinypy_typeinfo(derived);
+    for(int i = 1; i < derived_ti->mro_count; i++) {
+        if(derived_ti->mro[i] == base) return true;
+    }
     return false;
 }
 

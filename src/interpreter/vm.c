@@ -356,9 +356,12 @@ void VM__dtor(VM* self) {
     c11_vector__ctor(&shape_arenas, sizeof(ShapeArena*));
     for(py_Type i = 1; i < self->types.length; i++) {
         py_TypeInfo* ti = c11__getitem(TypePointer, &self->types, i).ti;
-        if(ti != NULL && ti->shape_arena != NULL) {
-            c11_vector__push(ShapeArena*, &shape_arenas, ti->shape_arena);
-        }
+        if(ti == NULL) continue;
+        if(ti->shape_arena != NULL) c11_vector__push(ShapeArena*, &shape_arenas, ti->shape_arena);
+        free(ti->mro);
+        free(ti->bases);
+        ti->mro = ti->bases = NULL;
+        ti->mro_count = ti->base_count = 0;
     }
     RegVM__classes_destroy(self);
     // destroy all objects

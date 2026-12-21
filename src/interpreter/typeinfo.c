@@ -1,3 +1,5 @@
+#include <stdlib.h>
+#include <string.h>
 #include "tinypy/common/utils.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/vm.h"
@@ -25,12 +27,141 @@ void tinypy_tpresolvemagics(py_TypeInfo* ti) {
 
 py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name) {
     assert(ti != NULL);
-    do {
-        py_Ref res = py_getdict(&ti->self, name);
+    py_Ref res = py_getdict(&ti->self, name);
+    if(res) return res;
+    const TypePointer* types = (const TypePointer*)tinypy_current_vm->types.data;
+    for(int i = 1; i < ti->mro_count; i++) {
+        res = py_getdict(&types[ti->mro[i]].ti->self, name);
         if(res) return res;
-        ti = ti->base_ti;
-    } while(ti);
+    }
     return NULL;
+}
+
+py_ItemRef tinypy_tpfindname_from(const py_TypeInfo* ti, int from, py_Name name) {
+    const TypePointer* types = (const TypePointer*)tinypy_current_vm->types.data;
+    for(int i = from; i < ti->mro_count; i++) {
+        py_Ref res = py_getdict(&types[ti->mro[i]].ti->self, name);
+        if(res) return res;
+    }
+    return NULL;
+}
+
+int tinypy_mro_index(const py_TypeInfo* ti, py_Type cls) {
+    for(int i = 0; i < ti->mro_count; i++) {
+        if(ti->mro[i] == cls) return i;
+    }
+    return -1;
+}
+
+/* mro = [self] + base's MRO; bases = [base]. */
+static void type_single_base_mro(py_TypeInfo* self, py_Type base) {
+    free(self->mro);
+    free(self->bases);
+    const py_TypeInfo* base_ti = base ? tinypy_typeinfo(base) : NULL;
+    const int n = base_ti ? base_ti->mro_count : 0;
+    self->mro = (py_Type*)malloc((size_t)(n + 1) * sizeof(py_Type));
+    self->mro[0] = self->index;
+    if(n) memcpy(self->mro + 1, base_ti->mro, (size_t)n * sizeof(py_Type));
+    self->mro_count = n + 1;
+    self->bases = (py_Type*)malloc(sizeof(py_Type));
+    self->bases[0] = base;
+    self->base_count = base ? 1 : 0;
+}
+
+/*
+ * C3 linearization: merge the bases' MROs and the list of bases, taking at
+ * each step the first head that appears in no other sequence's tail.
+ */
+static bool mro_linearize(py_Type self_index, const py_Type* bases, int count, py_Type** out_mro, int* out_n) {
+    int total = 1 + count;
+    for(int i = 0; i < count; i++) total += tinypy_typeinfo(bases[i])->mro_count;
+    py_Type* out = (py_Type*)malloc((size_t)total * sizeof(py_Type));
+    /* The sequences: each base's MRO, then the bases themselves. */
+    const int nseq = count + 1;
+    const py_Type** seq = (const py_Type**)malloc((size_t)nseq * sizeof(py_Type*));
+    int* len = (int*)malloc((size_t)nseq * sizeof(int));
+    int* pos = (int*)calloc((size_t)nseq, sizeof(int));
+    if(out == NULL || seq == NULL || len == NULL || pos == NULL) {
+        free(out); free(seq); free(len); free(pos);
+        return false;
+    }
+    for(int i = 0; i < count; i++) {
+        const py_TypeInfo* b = tinypy_typeinfo(bases[i]);
+        seq[i] = b->mro;
+        len[i] = b->mro_count;
+    }
+    seq[count] = bases;
+    len[count] = count;
+    int n = 0;
+    out[n++] = self_index;
+    bool ok = true;
+    while(true) {
+        bool remaining = false;
+        py_Type pick = 0;
+        bool found = false;
+        for(int i = 0; i < nseq && !found; i++) {
+            if(pos[i] >= len[i]) continue;
+            remaining = true;
+            const py_Type head = seq[i][pos[i]];
+            bool in_tail = false;
+            for(int j = 0; j < nseq && !in_tail; j++) {
+                for(int k = pos[j] + 1; k < len[j]; k++) {
+                    if(seq[j][k] == head) {
+                        in_tail = true;
+                        break;
+                    }
+                }
+            }
+            if(!in_tail) {
+                pick = head;
+                found = true;
+            }
+        }
+        if(!remaining) break;
+        if(!found) {
+            ok = false;
+            break;
+        }
+        out[n++] = pick;
+        for(int i = 0; i < nseq; i++) {
+            if(pos[i] < len[i] && seq[i][pos[i]] == pick) pos[i]++;
+        }
+    }
+    free(seq); free(len); free(pos);
+    if(!ok) {
+        free(out);
+        return false;
+    }
+    *out_mro = out;
+    *out_n = n;
+    return true;
+}
+
+bool tinypy_mro_check(const py_Type* bases, int count) {
+    if(count <= 1) return true;
+    py_Type* mro;
+    int n;
+    if(!mro_linearize(0, bases, count, &mro, &n)) return false;
+    free(mro);
+    return true;
+}
+
+bool tinypy_type_set_bases(py_TypeInfo* ti, const py_Type* bases, int count) {
+    if(count <= 1) {
+        type_single_base_mro(ti, count ? bases[0] : 0);
+        return true;
+    }
+    py_Type* mro;
+    int n;
+    if(!mro_linearize(ti->index, bases, count, &mro, &n)) return false;
+    free(ti->mro);
+    free(ti->bases);
+    ti->mro = mro;
+    ti->mro_count = n;
+    ti->bases = (py_Type*)malloc((size_t)count * sizeof(py_Type));
+    memcpy(ti->bases, bases, (size_t)count * sizeof(py_Type));
+    ti->base_count = count;
+    return true;
 }
 
 py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
@@ -99,6 +230,7 @@ static void py_TypeInfo__common_init(py_Name name,
     self->index = index;
     self->base = base;
     self->base_ti = base_ti;
+    type_single_base_mro(self, base);
 
     py_assign(&self->self, typeobject);
     self->module = module ? module : py_NIL();
@@ -133,6 +265,8 @@ py_Type tinypy_newtype(const char* name,
                    bool is_final) {
     py_Type index = tinypy_current_vm->types.length;
     py_TypeInfo* self = py_newobject(py_retval(), tp_type, -1, sizeof(py_TypeInfo));
+    self->mro = NULL;
+    self->bases = NULL;
     py_TypeInfo__common_init(py_name(name),
                              base,
                              index,

@@ -779,11 +779,9 @@ static bool super__new__(int argc, py_Ref argv) {
         }
         if(class_arg == 0 || self_arg == NULL) return RuntimeError("super(): no arguments");
         if(self_arg->type == tp_type) {
-            // f(cls, ...)
-            class_arg = tinypy_typeinfo(class_arg)->base;
-            if(class_arg == 0) return RuntimeError("super(): base class is invalid");
-            py_assign(py_retval(), py_tpobject(class_arg));
-            return true;
+            // f(cls, ...): a proxy bound to the class; classmethods rebind to it
+            const py_TypeInfo* owner = tinypy_typeinfo(py_totype(self_arg));
+            if(tinypy_mro_index(owner, class_arg) < 0) return RuntimeError("super(): base class is invalid");
         }
     } else if(argc == 3) {
         // super(type[T], obj)
@@ -797,9 +795,10 @@ static bool super__new__(int argc, py_Ref argv) {
         return TypeError("super() takes 0 or 2 arguments");
     }
 
-    class_arg = tinypy_typeinfo(class_arg)->base;
-    if(class_arg == 0) return RuntimeError("super(): base class is invalid");
+    if(tinypy_typeinfo(class_arg)->base == 0) return RuntimeError("super(): base class is invalid");
 
+    /* The proxy remembers the class; lookups continue after it in the
+     * instance's MRO (super_getattr, tinypy_loadmethod). */
     py_Type* p_class_arg = py_newobject(py_retval(), tp_super, 1, sizeof(py_Type));
     *p_class_arg = class_arg;
     py_setslot(py_retval(), 0, self_arg);

@@ -16,8 +16,15 @@ typedef struct py_MagicCacheEntry {
 typedef struct py_TypeInfo {
     py_Name name;
     py_Type index;
-    py_Type base;
+    py_Type base;               /* the first base: instance layout, destructor */
     struct py_TypeInfo* base_ti;
+    /* Method resolution order (C3), mro[0] == index; and the direct bases.
+     * Name lookup, issubclass and super() walk the MRO; with one base it is
+     * the old base chain. Both arrays are malloc'd and freed with the VM. */
+    py_Type* mro;
+    int mro_count;
+    py_Type* bases;
+    int base_count;
 
     py_TValue self;
     py_GlobalRef module;
@@ -67,6 +74,15 @@ typedef struct py_TypeInfo {
 
 py_TypeInfo* tinypy_typeinfo(py_Type type);
 py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name);
+/* The name along ti's MRO starting at position `from` (super() lookups). */
+py_ItemRef tinypy_tpfindname_from(const py_TypeInfo* ti, int from, py_Name name);
+/* Position of `cls` in ti's MRO, or -1. */
+int tinypy_mro_index(const py_TypeInfo* ti, py_Type cls);
+/* Give a freshly created type several direct bases: its MRO becomes the C3
+ * linearization. False (no exception set) when no consistent order exists. */
+bool tinypy_type_set_bases(py_TypeInfo* ti, const py_Type* bases, int count);
+/* Whether these bases have a consistent C3 order (checked before creating the type). */
+bool tinypy_mro_check(const py_Type* bases, int count);
 py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name);
 /// Re-resolve `cached_new`/`cached_init` against the current `type_version`.
 void tinypy_tpresolvemagics(py_TypeInfo* ti);

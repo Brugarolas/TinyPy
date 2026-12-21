@@ -2197,23 +2197,55 @@ static TINYPY_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
 }
 
 /* BEGIN_CLASS: R[A] holds the base (or None) and becomes the new class. */
+#define REG_MAX_BASES 16
+
+/*
+ * BEGIN_CLASS: R[A] is None, a type, or a tuple of types (several bases). The
+ * first base gives the instance layout and destructor; the others must be
+ * pure Python classes (or object), as native payloads cannot be combined.
+ * The MRO is the C3 linearization (tinypy_type_set_bases).
+ */
 static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
-    py_Type base;
+    py_Type bases[REG_MAX_BASES];
+    int count = 0;
     if(py_isnone(slot)) {
-        base = tp_object;
+        bases[count++] = tp_object;
+    } else if(slot->type == tp_tuple) {
+        const int n = py_tuple_len(slot);
+        if(n == 0) {
+            bases[count++] = tp_object;
+        } else if(n > REG_MAX_BASES) {
+            return TypeError("too many base classes (at most %d)", REG_MAX_BASES);
+        }
+        for(int i = 0; i < n; i++) {
+            py_Ref item = py_tuple_getitem(slot, i);
+            if(!py_checktype(item, tp_type)) return false;
+            bases[count++] = py_totype(item);
+        }
     } else {
         if(!py_checktype(slot, tp_type)) return false;
-        base = py_totype(slot);
+        bases[count++] = py_totype(slot);
     }
-    py_TypeInfo* base_ti = tinypy_typeinfo(base);
-    if(base_ti->is_final) return TypeError("type '%t' is not an acceptable base type", base);
+    for(int i = 0; i < count; i++) {
+        const py_TypeInfo* ti = tinypy_typeinfo(bases[i]);
+        if(ti->is_final) return TypeError("type '%t' is not an acceptable base type", bases[i]);
+        for(int j = 0; j < i; j++) {
+            if(bases[j] == bases[i]) return TypeError("duplicate base class %n", ti->name);
+        }
+        if(i > 0 && !ti->is_python && bases[i] != tp_object)
+            return TypeError("multiple bases have instance lay-out conflict");
+    }
+    if(!tinypy_mro_check(bases, count))
+        return TypeError("Cannot create a consistent method resolution order (MRO) for bases");
+    const py_TypeInfo* first = tinypy_typeinfo(bases[0]);
     py_Type type = tinypy_newtypewithmode(name,
-                                      base,
+                                      bases[0],
                                       frame->module,
                                       NULL,
-                                      base_ti->is_python,
+                                      first->is_python,
                                       false,
                                       frame->co->src->mode);
+    if(count > 1 && !tinypy_type_set_bases(tinypy_typeinfo(type), bases, count)) return MemoryError("class bases");
     *slot = *py_tpobject(type);
     self->curr_class = slot;
     return true;

@@ -3314,23 +3314,31 @@ static Error* compile_class(Compiler* self, int decorators) {
     if(ctx()->level > 1) return SyntaxError(self, "class definition not allowed here");
     consume(TK_ID);
     py_Name name = py_namev(Token__sv(prev()));
-    bool has_base = false;
+    int base_count = 0;
     consume_pep695_py312(self);
     if(match(TK_LPAREN)) {
         if(is_expression(self, false)) {
             check(EXPR(self));
-            has_base = true;  // [base]
-        }
-        while(match(TK_COMMA)) {
-            // ignore extra bases
-            check(consume_type_hints(self));
+            base_count = 1;  // [base]
+            while(match(TK_COMMA)) {
+                if(curr()->type == TK_RPAREN) break; /* trailing comma */
+                check(EXPR(self));
+                base_count++;
+            }
         }
         consume(TK_RPAREN);
     }
-    if(!has_base) {
+    if(base_count == 0) {
         Ctx__emit_(ctx(), OP_LOAD_NONE, BC_NOARG, prev()->line);
-    } else {
+    } else if(base_count == 1) {
         Ctx__s_emit_top(ctx());  // []
+    } else {
+        /* Several bases: a tuple, in source order. */
+        if(base_count > 16) return SyntaxError(self, "too many base classes");
+        Expr* bases[16];
+        for(int i = base_count - 1; i >= 0; i--) bases[i] = Ctx__s_popx(ctx());
+        for(int i = 0; i < base_count; i++) vtemit_(bases[i], ctx());
+        Ctx__emit_(ctx(), OP_BUILD_TUPLE, base_count, prev()->line);
     }
     Ctx__emit_(ctx(), OP_BEGIN_CLASS, Ctx__add_name(ctx(), name), BC_KEEPLINE);
 

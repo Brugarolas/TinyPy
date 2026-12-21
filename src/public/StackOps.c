@@ -129,8 +129,16 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
             // T.__new__(...)
             type = py_totype(self);
         } else if(self->type == tp_super) {
-            // super(T, obj).__new__(...)
-            type = *(py_Type*)py_touserdata(self);
+            // super().__new__(...): the __new__ after the proxy's class in the receiver's MRO
+            const py_Type start = *(py_Type*)py_touserdata(self);
+            py_Ref receiver = py_getslot(self, 0);
+            const py_TypeInfo* owner = tinypy_typeinfo(receiver->type == tp_type ? py_totype(receiver) : receiver->type);
+            const int at = tinypy_mro_index(owner, start);
+            py_Ref cls_var = at < 0 ? NULL : tinypy_tpfindname_from(owner, at + 1, name);
+            if(cls_var == NULL) return false;
+            self[0] = *cls_var;
+            self[1] = *py_NIL();
+            return true;
         } else {
             // invalid usage of `__new__`
             return false;
@@ -145,12 +153,19 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
     }
 
     py_TValue self_bak;  // to avoid overlapping
-    // handle super() proxy
+    /* super(): the lookup starts after the proxy's class in the instance's MRO. */
+    const py_TypeInfo* super_owner = NULL;
+    int super_from = 0;
     if(py_istype(self, tp_super)) {
-        type = *(py_Type*)py_touserdata(self);
+        const py_Type start = *(py_Type*)py_touserdata(self);
         // BUG: here we modify `self` which refers to the stack directly
         // If `tinypy_loadmethod` fails, `self` will be corrupted
         self_bak = *py_getslot(self, 0);
+        super_owner = tinypy_typeinfo(self_bak.type == tp_type ? py_totype(&self_bak) : self_bak.type);
+        const int at = tinypy_mro_index(super_owner, start);
+        if(at < 0) return false;
+        super_from = at + 1;
+        type = super_from < super_owner->mro_count ? super_owner->mro[super_from] : tp_object;
     } else {
         type = self->type;
         self_bak = *self;
@@ -199,7 +214,8 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
         }
     }
 
-    py_Ref cls_var = tinypy_tpfindname(ti, name);
+    py_Ref cls_var = super_owner ? tinypy_tpfindname_from(super_owner, super_from, name)
+                                 : tinypy_tpfindname(ti, name);
     if(cls_var != NULL) {
         // Methods are non-data descriptors: an instance attribute with the same
         // name shadows them. Let the caller fall back to a full getattr.
@@ -207,11 +223,15 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
            PyObject__has_namespace(self_bak._obj) && py_getdict(&self_bak, name) != NULL) {
             return false;
         }
+        /* super() with a class receiver (a classmethod): functions stay
+         * unbound and classmethods bind to that class; with an instance,
+         * classmethods bind to the instance's class. */
+        const bool class_receiver = super_owner != NULL && self_bak.type == tp_type;
         switch(cls_var->type) {
             case tp_function:
             case tp_nativefunc: {
                 self[0] = *cls_var;
-                self[1] = self_bak;
+                self[1] = class_receiver ? *py_NIL() : self_bak;
                 break;
             }
             case tp_staticmethod:
@@ -220,7 +240,7 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
                 break;
             case tp_classmethod:
                 self[0] = *py_getslot(cls_var, 0);
-                self[1] = ti->self;
+                self[1] = class_receiver ? self_bak : super_owner ? super_owner->self : ti->self;
                 break;
             default: return false;
         }

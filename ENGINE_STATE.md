@@ -71,6 +71,50 @@ programs without Python overrides; invoking Python hooks necessarily pays for
 the method calls. Raw local samples are retained in
 `tmp/hooks-baseline/final-results.json`.
 
+## Multiple inheritance (2026-12-21)
+
+`class C(A, B)` used to drop every base but the first silently. Classes now
+take any number of bases with Python's method resolution order:
+
+- **MRO per type.** `py_TypeInfo` gained `mro[]` (C3 linearization,
+  `mro[0]` is the type itself) and `bases[]` (the direct bases), computed
+  at creation (`typeinfo.c`: `type_single_base_mro` for one base, the C3
+  merge in `mro_linearize` for several; `tinypy_mro_check` validates the
+  order *before* the type is created, so an inconsistent class leaves no
+  half-registered type behind). `base`/`base_ti` stay the first base: it
+  owns the instance layout, the destructor and the GC flags.
+- **Lookups walk the MRO**: `tinypy_tpfindname` (so the magic cache, the
+  inline caches and `cached_new/init` follow), `py_issubclass`/`isinstance`
+  (a scan of the array), `py_hash`'s `__eq__`/`__hash__` search, and the
+  virtual-class invalidation in `regclass.c`. With a single base the MRO is
+  the old base chain, read from an array instead of chased through
+  pointers, so single inheritance costs the same.
+- **Cooperative `super()`.** The proxy now remembers the class it was
+  created in (not its base) and looks the name up in the *receiver's* MRO
+  after that class (`super_getattr`, `tinypy_loadmethod`), which is what
+  makes diamonds work (`Both(M1, M2)` runs `Base, M2, M1, Both`). `super()`
+  inside a classmethod returns a proxy bound to the class: classmethods
+  rebind to the receiving class (`CN.make()` sees `cls is CN`, previously
+  the base), plain functions stay unbound; `super().__new__(cls, ...)`
+  resolves along the receiver's MRO too (`tinypy_loadmethod`'s `__new__`
+  branch). `tests/990_extras.py` asserted the old `super() is Base` quirk
+  and now only checks the calls. Benchmarks: JIT suite 1.0005, interpreter
+  0.995 (noise).
+- **Compiler**: every base expression is compiled, in source order, and
+  two or more become a tuple (`BUILD_TUPLE`) that `BEGIN_CLASS` accepts
+  along with a type or None; no new opcode.
+- **Rules** (`reg_begin_class`): a final base, a duplicate base, or an MRO
+  conflict raise TypeError; a native base (dict, a module's type) must be
+  the first one, since only the first base contributes a payload
+  ("multiple bases have instance lay-out conflict"; CPython accepts some of
+  these). `type.__bases__`, `type.__mro__` and `type.__subclasses__()`
+  (every direct base counts) are exposed. Virtual classes (`regclass.c`)
+  require a single base: a class with several is constructed normally.
+- **Tests**: `tests/411_multiple_inheritance.py` (diamonds, the classic C3
+  example, cooperative `__init__` and classmethods, a dict mixin, errors,
+  the single-base shape), run normally and under GC stress in release with
+  and without JIT and in debug; the full suites pass.
+
 ## Arbitrary-precision integers (2026-12-21)
 
 Python ints no longer wrap at 64 bits: an int64 overflow promotes to a big

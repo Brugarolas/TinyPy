@@ -100,7 +100,7 @@ done:
  * c->init NULL, analyzes the current __init__ for `argc` arguments into c. */
 static bool class_qualifies(VM* vm, py_TypeInfo* ti, unsigned argc, PyHirClass* c) {
     if(!ti->is_python || ti->getattribute || ti->setattribute || ti->has_del || ti->self.type != tp_type ||
-       argc > PY_HIR_CLASS_MAX_ARGS) return false;
+       argc > PY_HIR_CLASS_MAX_ARGS || ti->base_count > 1) return false;
     if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
     if(ti->cached_new.type != tp_nativefunc || ti->cached_new._cfunc != tinypy__object_new ||
        ti->cached_init.type != tp_function) return false;
@@ -206,7 +206,7 @@ void RegVM__class_changed(VM* self, py_Type type) {
         py_TypeInfo* ti = tinypy_typeinfo(c->type);
         if(!ti->virtual_id) continue;
         bool affected = false;
-        for(py_TypeInfo* t = ti; t && !affected; t = t->base_ti) affected = t->index == type;
+        affected = tinypy_mro_index(ti, type) >= 0;
         if(!affected || class_qualifies(self, ti, c->argc, c)) continue;
         ti->virtual_id = 0;
         py_setdict(self->builtins, PyHirClass__guard_name(c->id), py_None());

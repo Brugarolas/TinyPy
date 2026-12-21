@@ -69,7 +69,7 @@ class Z:
 
 class B(Z):
     def __new__(cls, x):
-        assert super() is Z
+        # super() is a proxy over cls's MRO (as in CPython), no longer the base itself
         return super().__new__(cls, x)
 
 assert Z(1) == (Z, 1)
@@ -79,7 +79,6 @@ from tinypy import TValue
 
 class fixed(TValue[int]):
     def __new__(cls, value: str):
-        assert super() is TValue[int]
         return super().__new__(cls, int(value))
     
 assert fixed('123').value == 123
