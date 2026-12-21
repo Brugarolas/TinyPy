@@ -1,5 +1,63 @@
 # TinyPy lightweight tracing-region JIT
 
+## JSON on yyjson: `JSON.parse` / `JSON.stringify` (2026-12-21)
+
+The `json` module (`loads`/`dumps`, Python's spacing, a hand-written
+reader with a fallback that evaluated the text as Python) is replaced by
+a JavaScript-style `JSON` object built on yyjson (`lib/yyjson`, 0.13.0,
+compiled with the file, incremental-reader and JSON Pointer/Patch
+utilities disabled; `src/modules/json.c`):
+
+- **API.** `JSON.parse(text)` and `JSON.stringify(value, indent=None)`;
+  the module is also importable (`import JSON`) and is a builtin, so no
+  import is needed. Output is compact (`{"a":1,"b":[1,2]}`); `indent` may
+  be 2, 4 or `'\t'` (yyjson's three pretty modes; anything else raises
+  ValueError). Non-finite floats are written as `null` like JavaScript;
+  `parse` still accepts `NaN`, `Infinity` and `-Infinity`. Dict keys must
+  be str (TypeError otherwise); tuples become arrays, `__dict__`
+  namespaces become objects. ints beyond int64 are written exactly (a raw
+  number) and read back as bigints (`YYJSON_READ_BIGNUM_AS_RAW`, then
+  `tinypy_int_from_text`); uint64 values above INT64_MAX go the same way.
+  Parse errors raise ValueError with yyjson's message and byte position;
+  nesting deeper than 512 levels raises ValueError in both directions
+  (the converters recurse on the C stack; a cycle in `stringify` hits
+  this limit). The C entry points `py_json_loads`/`py_json_dumps` remain
+  for the debugger and `tinypy` module.
+- **One arena per call.** Both directions allocate from a bump arena
+  (`JsonArena`: an 8 KB chunk on the C stack, then geometrically growing
+  chunks from `py_malloc`; the newest allocation grows in place; one loop
+  frees every chunk at the end). `parse` hands it to yyjson as its
+  allocator: the reader copies the input into it (no `INSITU`, so the
+  Python string is not modified) and its value pool, the newest
+  allocation, grows in place when the estimate falls short; a small
+  document never touches the heap. `stringify` builds the mutable yyjson
+  tree and the output text there, so yyjson's output buffer also grows
+  without copying, and the text is copied once into the Python string.
+  Strings are *referenced* from the tree, not copied (inline strings,
+  which live inside a `py_TValue`, are copied into the arena): nothing
+  allocates on the Python heap until the text exists, so the moving GC
+  cannot run meanwhile. Compact int/float/bool lists are converted with
+  yyjson's bulk constructors straight from their raw storage.
+- **Speed.** Writing is 5x faster: the `dumps_loads_json` payload
+  serializes in 5.5 us instead of 30 us (and is 14% smaller without
+  Python's spaces); the 2.5 MB ldtk document 3.8 ms instead of 6.7 ms.
+  Reading the small payload is 20% faster (14 us); the 2.5 MB document is
+  unchanged (11 ms): yyjson parses it in about 1 ms and the rest is
+  building 100k+ Python strings, dicts and lists, which the direct reader
+  already did in the same way. Making that conversion cheaper (interned
+  or shape-cached keys, pre-sized lists) is the remaining opportunity.
+  End to end (hyperfine, old binary with the old `json` scripts against the
+  new one): `dumps_loads_json` 0.50 s -> 0.20 s, `ldtk_json` 38.4 ms ->
+  36.0 ms, identical with and without JIT. The other 38 benchmarks: JIT
+  0.9993, interpreter 0.9997 (noise). The executable grows by 185 KB
+  (yyjson's reader and writer; `-Os` for that library alone is untried).
+- **Tests.** `tests/721_json.py`, `732_json_indent.py`, `734_json_parser.py`,
+  `011_bigint.py`, `051_list_storage.py`, `162_keyword_arguments.py`,
+  `672_exec_frames.py` and `tests/jit/shape_semantics.py` use the new
+  names (exact-format assertions moved to the compact form). Full suites
+  pass on release JIT, release interpreter and debug JIT, also under GC
+  stress with evacuation.
+
 ## Python attribute, in-place and finalization hooks (2026-12-21)
 
 `__getattribute__`, `__setattr__` and `__delattr__` occupy the existing attribute

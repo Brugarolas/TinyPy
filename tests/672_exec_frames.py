@@ -65,7 +65,7 @@ assert through_locals() in (1, 42)  # CPython keeps 1; TinyPy writes through
 
 # star imports and imports inside exec
 ns = {}
-exec('from math import *\nimport json\nr = floor(2.5) + len(json.dumps([1]))', ns)
+exec('from math import *\nr = floor(2.5) + len(JSON.stringify([1]))', ns)
 assert ns['r'] == 2 + 3
 
 # with statements: __enter__ result bound, __exit__ called on normal exit

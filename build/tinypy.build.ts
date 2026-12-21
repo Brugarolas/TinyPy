@@ -176,6 +176,12 @@ async function main(): Promise<void> {
     }
   }
 
+  for (const filename of ['lib/yyjson/src/yyjson.c', 'lib/yyjson/include/yyjson.h']) {
+    if (!existsSync(join(root, filename))) {
+      throw new Error(`yyjson integration requires ${filename}. Check lib/yyjson.`);
+    }
+  }
+
   const windows = process.platform === 'win32';
   const linux = process.platform === 'linux';
   const determinismFlags = windows ? [] : ['-ffp-contract=off', '-fno-fast-math'];
@@ -238,6 +244,16 @@ async function main(): Promise<void> {
     });
   }
 
+  // yyjson is a high-performance JSON library written in C (src/modules/json.c).
+  // Only the in-memory reader and writer are used: the file, incremental
+  // and JSON Pointer/Patch utilities stay out of the binary.
+  builder.addStaticLibrary('yyjson', {
+    sources: ['lib/yyjson/src/yyjson.c'],
+    includeDirs: ['lib/yyjson/include'],
+    defines: { YYJSON_DISABLE_FILE: 1, YYJSON_DISABLE_INCR_READER: 1, YYJSON_DISABLE_UTILS: 1 },
+    pic: true,
+  });
+
   /*
    * GCC's generic x86 tuning expanded many fixed-size py_TValue copies (24
    * bytes when measured, 16 since 2026-12-17) as `rep movs`, whose startup cost dominated object construction and the
@@ -288,12 +304,13 @@ async function main(): Promise<void> {
       'lib/xxhash',
       ...(useMimalloc ? ['lib/mimalloc/include'] : []),
       ...(jit === 'on' ? ['lib/sljit/sljit_src'] : []),
+      'lib/yyjson/include',
     ],
     cFlags: [...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
     defines: {
       TINYPY_ENABLE_JIT: jit === 'on' ? 1 : 0,
     },
-    dependencies: ['xxhash', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
+    dependencies: ['xxhash', 'yyjson', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
     pic: true,
   });
 

@@ -1,4 +1,3 @@
-import json
 
 data1 = [1, 2, 3] * 100
 data2 = [1.0, 2.0, 3.0] * 100
@@ -17,8 +16,8 @@ original = {
 }
 
 for i in range(10000):
-    encoded = json.dumps(original)
-    decoded = json.loads(encoded)
+    encoded = JSON.stringify(original)
+    decoded = JSON.parse(encoded)
     if i == 0:
         assert original == decoded
 

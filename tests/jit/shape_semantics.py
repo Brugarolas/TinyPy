@@ -2,7 +2,6 @@
 # semantics, and run hot so the RegVM inline caches (and the native JIT, when
 # enabled) exercise their shape guards, transitions and fallbacks.
 import pickle
-import json
 
 HOT = 40
 
@@ -170,8 +169,8 @@ assert dst.x == 1 and dst.y == 2 and dst.extra == [1, 2, 3]
 assert type(dst) is P
 
 # json through __dict__
-assert json.loads(json.dumps(P(3, 4).__dict__)) == {"x": 3, "y": 4}
-assert json.dumps(Bag().__dict__) == "{}"
+assert JSON.parse(JSON.stringify(P(3, 4).__dict__)) == {"x": 3, "y": 4}
+assert JSON.stringify(Bag().__dict__) == "{}"
 
 # Many objects: storage is freed by the GC without leaks or crashes.
 import gc

@@ -1,6 +1,5 @@
 import gc
 import math
-import json
 import pickle
 
 
@@ -42,7 +41,7 @@ for source in ([False, True, False], [1, 2, 3], [1.0, -0.0, 3.5]):
     values.extend(tuple(source))
     assert types(values) == [kind] * 6
     assert pickle.loads(pickle.dumps(values)) == values
-    assert json.loads(json.dumps(values)) == values
+    assert JSON.parse(JSON.stringify(values)) == values
     gc.collect()
     values.append(None)
     assert values[:-1] == sorted(source, key=int) + source

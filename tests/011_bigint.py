@@ -307,12 +307,11 @@ assert grow_pow(130) == 1361129467683753853853498429727072845823
 assert grow_floordiv(400) == 3689348814741910323200
 
 # json and pickle keep big values exact
-import json
 big = 2**70 * 3 - 1
-assert json.loads(json.dumps([big, -big, 9223372036854775808, -9223372036854775808])) == [big, -big, 2**63, -(2**63)]
-assert json.loads('123456789012345678901234567890') == 123456789012345678901234567890
-assert json.loads('-9223372036854775809') == -9223372036854775809
-assert json.dumps(big) == str(big)
+assert JSON.parse(JSON.stringify([big, -big, 9223372036854775808, -9223372036854775808])) == [big, -big, 2**63, -(2**63)]
+assert JSON.parse('123456789012345678901234567890') == 123456789012345678901234567890
+assert JSON.parse('-9223372036854775809') == -9223372036854775809
+assert JSON.stringify(big) == str(big)
 try:
     import pickle
     for v in (big, -big, 2**63, -(2**63) - 1, 10**40):

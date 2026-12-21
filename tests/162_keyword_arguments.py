@@ -74,9 +74,8 @@ assert bound(4) == (1, 4)
 
 
 # Declaration-based C bindings use the same argument binding path.
-import json
 
-assert json.loads(json.dumps(obj={'a': 1})) == {'a': 1}
+assert JSON.parse(JSON.stringify(value={'a': 1})) == {'a': 1}
 
 
 def assert_type_error(call):
@@ -100,7 +99,7 @@ for call in (
     lambda: optional(None, a=2),
     lambda: packed(1, a=2),
     lambda: entity.get(value=2, self=entity),
-    lambda: json.dumps({}, obj={}),
+    lambda: JSON.stringify({}, value={}),
     lambda: required(a=1, b=2, unknown=3),
     lambda: move_entity(entity_id=1, x=2.5, unknown=3),
     lambda: required(1, 2, 3),

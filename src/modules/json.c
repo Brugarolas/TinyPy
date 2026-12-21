@@ -1,3 +1,21 @@
+/*
+ * JSON module: `JSON.parse(text)` and `JSON.stringify(value, indent=None)`,
+ * the JavaScript API, built on yyjson (lib/yyjson).
+ *
+ * Each call works in its own bump arena (an 8 KB stack chunk, then
+ * geometrically growing chunks; the newest allocation grows in place, and
+ * everything is released in one operation at the end). `parse` reads the
+ * document into the arena and converts it to Python values; `stringify`
+ * builds a mutable yyjson tree and the output text there and copies the text
+ * into a Python string. Strings are referenced, not copied, while the tree is
+ * built: nothing allocates on the Python heap until the text exists, so the
+ * garbage collector cannot move them meanwhile.
+ *
+ * Output is compact (`{"a":1,"b":[1,2]}`) like JavaScript. Non-finite floats
+ * become `null`, as in JavaScript. ints beyond int64 are written exactly and
+ * read back as bigints. `parse` also accepts `NaN`, `Infinity` and
+ * `-Infinity`, like Python.
+ */
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/intops.h"
 
@@ -10,501 +28,425 @@
 #include "tinypy/common/floatconv.h"
 #include "tinypy/common/str.h"
 
+#include "yyjson.h"
+
+#include <stdalign.h>
+#include <stdio.h>
 #include <string.h>
 
-static bool json_loads(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(1);
-    PY_CHECK_ARG_TYPE(0, tp_str);
-    const char* source = py_tostr(argv);
-    return py_json_loads(source);
+/* Nesting the converters follow before giving up (they recurse on the C stack). */
+#define JSON_MAX_DEPTH 512
+
+/*============================================================================
+ * Arena: bump allocation in chunks, released in one operation.
+ *==========================================================================*/
+
+#define JSON_ARENA_STACK (8 * 1024)
+#define JSON_ARENA_MIN_CHUNK (64 * 1024)
+
+typedef struct JsonArenaChunk {
+    struct JsonArenaChunk* prev;
+    size_t used;
+    size_t capacity;
+    size_t padding_; /* keeps the data that follows 32-byte aligned */
+} JsonArenaChunk;
+
+typedef struct JsonArena {
+    JsonArenaChunk* chunk; /* the newest chunk; older ones hang from `prev` */
+    void* last;            /* newest allocation: the only one that grows in place */
+    alignas(16) char stack[JSON_ARENA_STACK];
+} JsonArena;
+
+static void json_arena_init(JsonArena* arena) {
+    JsonArenaChunk* chunk = (JsonArenaChunk*)arena->stack;
+    chunk->prev = NULL;
+    chunk->used = 0;
+    chunk->capacity = sizeof(arena->stack) - sizeof(JsonArenaChunk);
+    arena->chunk = chunk;
+    arena->last = NULL;
 }
 
-static bool json_dumps(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(2);
-    PY_CHECK_ARG_TYPE(1, tp_int);
-    int indent = py_toint(&argv[1]);
-    return py_json_dumps(argv, indent);
+static void json_arena_destroy(JsonArena* arena) {
+    JsonArenaChunk* chunk = arena->chunk;
+    const JsonArenaChunk* stack_chunk = (const JsonArenaChunk*)arena->stack;
+    while(chunk != stack_chunk) {
+        JsonArenaChunk* prev = chunk->prev;
+        py_free(chunk);
+        chunk = prev;
+    }
 }
 
-void tinypy__add_module_json() {
-    py_Ref mod = py_newmodule("json");
+static void* json_arena_malloc(void* ctx, size_t size) {
+    JsonArena* arena = ctx;
+    size = (size + 15) & ~(size_t)15;
+    JsonArenaChunk* chunk = arena->chunk;
+    if(chunk->capacity - chunk->used < size) {
+        size_t capacity = chunk->capacity * 2;
+        if(capacity < size) capacity = size;
+        if(capacity < JSON_ARENA_MIN_CHUNK) capacity = JSON_ARENA_MIN_CHUNK;
+        JsonArenaChunk* next = py_malloc(sizeof(JsonArenaChunk) + capacity);
+        if(!next) return NULL;
+        next->prev = chunk;
+        next->used = 0;
+        next->capacity = capacity;
+        arena->chunk = chunk = next;
+    }
+    void* p = (char*)(chunk + 1) + chunk->used;
+    chunk->used += size;
+    arena->last = p;
+    return p;
+}
 
-    py_setdict(mod, py_name("null"), py_None());
-    py_setdict(mod, py_name("true"), py_True());
-    py_setdict(mod, py_name("false"), py_False());
-    py_TValue tmp;
-    py_newfloat(&tmp, DMATH_NAN);
-    py_setdict(mod, py_name("NaN"), &tmp);
-    py_newfloat(&tmp, DMATH_INFINITY);
-    py_setdict(mod, py_name("Infinity"), &tmp);
+static void* json_arena_realloc(void* ctx, void* ptr, size_t old_size, size_t size) {
+    JsonArena* arena = ctx;
+    if(ptr == arena->last) {
+        /* The newest allocation (yyjson's output buffer) extends in place. */
+        JsonArenaChunk* chunk = arena->chunk;
+        size_t start = (size_t)((char*)ptr - (char*)(chunk + 1));
+        size_t aligned = (size + 15) & ~(size_t)15;
+        if(start + aligned <= chunk->capacity) {
+            chunk->used = start + aligned;
+            return ptr;
+        }
+    }
+    void* p = json_arena_malloc(ctx, size);
+    if(p) memcpy(p, ptr, old_size < size ? old_size : size);
+    return p;
+}
 
-    py_bindfunc(mod, "loads", json_loads);
-    py_bind(mod, "dumps(obj, indent=0)", json_dumps);
+static void json_arena_free(void* ctx, void* ptr) {
+    (void)ctx;
+    (void)ptr; /* everything goes with json_arena_destroy */
+}
+
+/*============================================================================
+ * stringify: Python values -> yyjson mutable tree -> text
+ *==========================================================================*/
+
+static yyjson_mut_val* json__to_mut(yyjson_mut_doc* doc, py_Ref obj, int depth);
+
+static yyjson_mut_val* json__out_of_memory(void) {
+    MemoryError("JSON.stringify: out of memory");
+    return NULL;
+}
+
+static yyjson_mut_val* json__mut_str(yyjson_mut_doc* doc, py_Ref s) {
+    c11_sv sv = py_tosv(s);
+    /* Heap strings are referenced; inline strings live in a value that may be
+     * a temporary of the caller, so they are copied into the arena. */
+    if(s->is_ptr) return yyjson_mut_strn(doc, sv.data, (size_t)sv.size);
+    return yyjson_mut_strncpy(doc, sv.data, (size_t)sv.size);
 }
 
 typedef struct {
-    c11_sbuf* buf;
-    bool first;
-    int indent;
+    yyjson_mut_doc* doc;
+    yyjson_mut_val* obj;
     int depth;
-} json__write_dict_kv_ctx;
+} json__obj_ctx;
 
-static bool json__write_object(c11_sbuf* buf, py_TValue* obj, int indent, int depth);
-
-static void json__write_indent(c11_sbuf* buf, int n_spaces) {
-    for(int i = 0; i < n_spaces; i++) {
-        c11_sbuf__write_char(buf, ' ');
-    }
+static bool json__dict_kv(py_Ref k, py_Ref v, void* ctx_) {
+    json__obj_ctx* ctx = ctx_;
+    if(!py_isstr(k)) return TypeError("JSON.stringify: keys must be str, not '%t'", k->type);
+    yyjson_mut_val* key = json__mut_str(ctx->doc, k);
+    if(!key) return json__out_of_memory() != NULL;
+    yyjson_mut_val* val = json__to_mut(ctx->doc, v, ctx->depth);
+    if(!val) return false;
+    return yyjson_mut_obj_add(ctx->obj, key, val);
 }
 
-static bool json__write_array(c11_sbuf* buf,
-                              py_TValue* arr,
-                              List* list,
-                              int length,
-                              int indent,
-                              int depth) {
-    c11_sbuf__write_char(buf, '[');
-    if(length == 0) {
-        c11_sbuf__write_char(buf, ']');
-        return true;
-    }
-    if(indent > 0) c11_sbuf__write_char(buf, '\n');
-    int n_spaces = indent * depth;
-    const char* sep = indent > 0 ? ",\n" : ", ";
-    for(int i = 0; i < length; i++) {
-        if(i != 0) c11_sbuf__write_cstr(buf, sep);
-        json__write_indent(buf, n_spaces);
-        py_TValue value;
-        if(list)
-            List__load(list, i, &value);
-        else
-            value = arr[i];
-        bool ok = json__write_object(buf, &value, indent, depth);
-        if(!ok) return false;
-    }
-    if(indent > 0) {
-        c11_sbuf__write_char(buf, '\n');
-        json__write_indent(buf, n_spaces - indent);
-    }
-    c11_sbuf__write_char(buf, ']');
-    return true;
+static bool json__namedict_kv(py_Name k, py_Ref v, void* ctx_) {
+    json__obj_ctx* ctx = ctx_;
+    c11_sv sv = py_name2sv(k); /* interned: referenced, never moves */
+    yyjson_mut_val* key = yyjson_mut_strn(ctx->doc, sv.data, (size_t)sv.size);
+    if(!key) return json__out_of_memory() != NULL;
+    yyjson_mut_val* val = json__to_mut(ctx->doc, v, ctx->depth);
+    if(!val) return false;
+    return yyjson_mut_obj_add(ctx->obj, key, val);
 }
 
-static bool json__write_dict_kv(py_Ref k, py_Ref v, void* ctx_) {
-    json__write_dict_kv_ctx* ctx = ctx_;
-    int n_spaces = ctx->indent * ctx->depth;
-    const char* sep = ctx->indent > 0 ? ",\n" : ", ";
-    if(!ctx->first) c11_sbuf__write_cstr(ctx->buf, sep);
-    ctx->first = false;
-    if(!py_isstr(k)) return TypeError("keys must be strings");
-    json__write_indent(ctx->buf, n_spaces);
-    c11_sbuf__write_quoted(ctx->buf, py_tosv(k), '"');
-    c11_sbuf__write_cstr(ctx->buf, ": ");
-    return json__write_object(ctx->buf, v, ctx->indent, ctx->depth);
+static yyjson_mut_val*
+    json__mut_array(yyjson_mut_doc* doc, py_TValue* items, int count, int depth) {
+    yyjson_mut_val* arr = yyjson_mut_arr(doc);
+    if(!arr) return json__out_of_memory();
+    for(int i = 0; i < count; i++) {
+        yyjson_mut_val* item = json__to_mut(doc, &items[i], depth);
+        if(!item) return NULL;
+        yyjson_mut_arr_append(arr, item);
+    }
+    return arr;
 }
 
-static bool json__write_namedict_kv(py_Name k, py_Ref v, void* ctx_) {
-    json__write_dict_kv_ctx* ctx = ctx_;
-    int n_spaces = ctx->indent * ctx->depth;
-    const char* sep = ctx->indent > 0 ? ",\n" : ", ";
-    if(!ctx->first) c11_sbuf__write_cstr(ctx->buf, sep);
-    ctx->first = false;
-    json__write_indent(ctx->buf, n_spaces);
-    c11_sbuf__write_quoted(ctx->buf, py_name2sv(k), '"');
-    c11_sbuf__write_cstr(ctx->buf, ": ");
-    return json__write_object(ctx->buf, v, ctx->indent, ctx->depth);
-}
-
-static bool json__write_object(c11_sbuf* buf, py_TValue* obj, int indent, int depth) {
+static yyjson_mut_val* json__to_mut(yyjson_mut_doc* doc, py_Ref obj, int depth) {
+    if(depth > JSON_MAX_DEPTH) {
+        ValueError("JSON.stringify: nesting deeper than %d levels (circular reference?)",
+                   JSON_MAX_DEPTH);
+        return NULL;
+    }
+    yyjson_mut_val* v;
     switch(obj->type) {
-        case tp_NoneType: c11_sbuf__write_cstr(buf, "null"); return true;
-        case tp_int: c11_sbuf__write_i64(buf, obj->_i64); return true;
-        case tp_bigint: return tinypy_int_write(buf, obj, 10, false);
-        case tp_float: {
-            if(dmath_isnan(obj->_f64)) {
-                c11_sbuf__write_cstr(buf, "NaN");
-            } else if(dmath_isinf(obj->_f64)) {
-                c11_sbuf__write_cstr(buf, obj->_f64 < 0 ? "-Infinity" : "Infinity");
-            } else {
-                c11_sbuf__write_f64(buf, obj->_f64, -1);
+        case tp_NoneType: v = yyjson_mut_null(doc); break;
+        case tp_bool: v = yyjson_mut_bool(doc, py_tobool(obj)); break;
+        case tp_int: v = yyjson_mut_sint(doc, obj->_i64); break;
+        case tp_bigint: {
+            c11_sbuf buf;
+            c11_sbuf__ctor(&buf);
+            if(!tinypy_int_write(&buf, obj, 10, false)) {
+                c11_sbuf__dtor(&buf);
+                return NULL;
             }
-            return true;
+            /* the stream keeps room for a c11_string header in front of the text */
+            v = yyjson_mut_rawncpy(doc,
+                                   (const char*)buf.data.data + sizeof(c11_string),
+                                   (size_t)(buf.data.length - (int)sizeof(c11_string)));
+            c11_sbuf__dtor(&buf);
+            break;
         }
-        case tp_bool: {
-            c11_sbuf__write_cstr(buf, py_tobool(obj) ? "true" : "false");
-            return true;
-        }
-        case tp_str: {
-            c11_sbuf__write_quoted(buf, py_tosv(obj), '"');
-            return true;
-        }
+        /* non-finite values become null when written (INF_AND_NAN_AS_NULL) */
+        case tp_float: v = yyjson_mut_real(doc, obj->_f64); break;
+        case tp_str: v = json__mut_str(doc, obj); break;
         case tp_list: {
-            return json__write_array(buf,
-                                     NULL,
-                                     py_touserdata(obj),
-                                     py_list_len(obj),
-                                     indent,
-                                     depth + 1);
+            List* list = py_touserdata(obj);
+            size_t n = (size_t)list->length;
+            switch(list->item_type) {
+                /* compact storage: raw payloads, converted in one pass */
+                case tp_int: v = yyjson_mut_arr_with_sint(doc, (const int64_t*)list->data, n); break;
+                case tp_float: v = yyjson_mut_arr_with_real(doc, (const double*)list->data, n); break;
+                case tp_bool: v = yyjson_mut_arr_with_bool(doc, (const bool*)list->data, n); break;
+                default: return json__mut_array(doc, (py_TValue*)list->data, list->length, depth + 1);
+            }
+            break;
         }
-        case tp_tuple: {
-            return json__write_array(buf,
-                                     py_tuple_data(obj),
-                                     NULL,
-                                     py_tuple_len(obj),
-                                     indent,
-                                     depth + 1);
-        }
+        case tp_tuple:
+            return json__mut_array(doc, py_tuple_data(obj), py_tuple_len(obj), depth + 1);
         case tp_dict: {
-            c11_sbuf__write_char(buf, '{');
-            if(py_dict_len(obj) == 0) {
-                c11_sbuf__write_char(buf, '}');
-                return true;
-            }
-            if(indent > 0) c11_sbuf__write_char(buf, '\n');
-            json__write_dict_kv_ctx ctx = {.buf = buf,
-                                           .first = true,
-                                           .indent = indent,
-                                           .depth = depth + 1};
-            bool ok = py_dict_apply(obj, json__write_dict_kv, &ctx);
-            if(!ok) return false;
-            if(indent > 0) {
-                c11_sbuf__write_char(buf, '\n');
-                json__write_indent(buf, indent * depth);
-            }
-            c11_sbuf__write_char(buf, '}');
-            return true;
+            v = yyjson_mut_obj(doc);
+            if(!v) return json__out_of_memory();
+            json__obj_ctx ctx = {doc, v, depth + 1};
+            if(!py_dict_apply(obj, json__dict_kv, &ctx)) return NULL;
+            return v;
         }
         case tp_namedict: {
             py_Ref original = py_getslot(obj, 0);
-            c11_sbuf__write_char(buf, '{');
-            if(PyObject__namespace_length(original->_obj) == 0) {
-                c11_sbuf__write_char(buf, '}');
-                return true;
-            }
-            if(indent > 0) c11_sbuf__write_char(buf, '\n');
-            json__write_dict_kv_ctx ctx = {.buf = buf,
-                                           .first = true,
-                                           .indent = indent,
-                                           .depth = depth + 1};
-            bool ok = py_applydict(original, json__write_namedict_kv, &ctx);
-            if(!ok) return false;
-            if(indent > 0) {
-                c11_sbuf__write_char(buf, '\n');
-                json__write_indent(buf, indent * depth);
-            }
-            c11_sbuf__write_char(buf, '}');
-            return true;
+            v = yyjson_mut_obj(doc);
+            if(!v) return json__out_of_memory();
+            json__obj_ctx ctx = {doc, v, depth + 1};
+            if(!py_applydict(original, json__namedict_kv, &ctx)) return NULL;
+            return v;
         }
-        default: return TypeError("'%t' object is not JSON serializable", obj->type);
+        default: TypeError("'%t' object is not JSON serializable", obj->type); return NULL;
     }
+    if(!v) return json__out_of_memory();
+    return v;
+}
+
+static bool json__stringify(py_Ref val, yyjson_write_flag flags) {
+    JsonArena arena;
+    json_arena_init(&arena);
+    yyjson_alc alc = {json_arena_malloc, json_arena_realloc, json_arena_free, &arena};
+    bool ok = false;
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
+    if(!doc) {
+        MemoryError("JSON.stringify: out of memory");
+        goto done;
+    }
+    yyjson_mut_val* root = json__to_mut(doc, val, 0);
+    if(!root) goto done;
+    yyjson_mut_doc_set_root(doc, root);
+    flags |= YYJSON_WRITE_INF_AND_NAN_AS_NULL | YYJSON_WRITE_ALLOW_INVALID_UNICODE;
+    size_t len;
+    yyjson_write_err err;
+    char* text = yyjson_mut_write_opts(doc, flags, &alc, &len, &err);
+    if(!text) {
+        if(err.code == YYJSON_WRITE_ERROR_MEMORY_ALLOCATION) {
+            MemoryError("JSON.stringify: out of memory");
+        } else {
+            ValueError("JSON.stringify: %s", err.msg);
+        }
+        goto done;
+    }
+    if(len > (size_t)INT32_MAX) {
+        ValueError("JSON.stringify: output too large");
+        goto done;
+    }
+    /* The tree only references Python strings; they are no longer needed once
+     * the text exists, so this allocation may collect. */
+    char* dst = py_newstrn(py_retval(), (int)len);
+    memcpy(dst, text, len);
+    ok = true;
+done:
+    json_arena_destroy(&arena); /* doc, tree and text live in the arena */
+    return ok;
 }
 
 bool py_json_dumps(py_Ref val, int indent) {
-    c11_sbuf buf;
-    c11_sbuf__ctor(&buf);
-    bool ok = json__write_object(&buf, val, indent, 0);
-    if(!ok) {
-        c11_sbuf__dtor(&buf);
-        return false;
-    }
-    c11_sbuf__py_submit(&buf, py_retval());
-    return true;
+    yyjson_write_flag flags = YYJSON_WRITE_NOFLAG;
+    if(indent == 2) flags = YYJSON_WRITE_PRETTY_TWO_SPACES;
+    else if(indent > 0) flags = YYJSON_WRITE_PRETTY;
+    return json__stringify(val, flags);
 }
 
-/*
- * Direct JSON parser. It builds the values in place, with every container and
- * pending key rooted on the value stack. Input it does not handle exactly like
- * the historical implementation (which evaluates the text as a Python
- * expression in the json module) makes it give up without side effects, and
- * that implementation then runs: extensions such as Python literal syntax,
- * ints beyond int64, lone surrogates and all error reporting stay unchanged.
- */
-#define JSON_MAX_DEPTH 512
+/*============================================================================
+ * parse: text -> yyjson document in the arena -> Python values
+ *==========================================================================*/
 
-typedef struct JsonParser {
-    const char* p;
-    const char* end;
-    int depth;
-} JsonParser;
+static bool json__to_object(yyjson_val* val, py_OutRef out, int depth);
 
-static bool json__parse_value(JsonParser* ps, py_OutRef out);
-
-static void json__skip_ws(JsonParser* ps) {
-    while(ps->p < ps->end) {
-        char c = *ps->p;
-        if(c != ' ' && c != '\n' && c != '\t' && c != '\r') break;
-        ps->p++;
-    }
-}
-
-static bool json__match(JsonParser* ps, const char* word, int n) {
-    if(ps->end - ps->p < n || memcmp(ps->p, word, (size_t)n) != 0) return false;
-    ps->p += n;
-    return true;
-}
-
-static int json__hex4(const char* p) {
-    int value = 0;
-    for(int i = 0; i < 4; i++) {
-        char c = p[i];
-        int digit;
-        if(c >= '0' && c <= '9') digit = c - '0';
-        else if(c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-        else if(c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-        else return -1;
-        value = value * 16 + digit;
-    }
-    return value;
-}
-
-static void json__write_utf8(c11_sbuf* buf, uint32_t cp) {
-    if(cp < 0x80) {
-        c11_sbuf__write_char(buf, (char)cp);
-    } else if(cp < 0x800) {
-        c11_sbuf__write_char(buf, (char)(0xC0 | (cp >> 6)));
-        c11_sbuf__write_char(buf, (char)(0x80 | (cp & 0x3F)));
-    } else if(cp < 0x10000) {
-        c11_sbuf__write_char(buf, (char)(0xE0 | (cp >> 12)));
-        c11_sbuf__write_char(buf, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        c11_sbuf__write_char(buf, (char)(0x80 | (cp & 0x3F)));
-    } else {
-        c11_sbuf__write_char(buf, (char)(0xF0 | (cp >> 18)));
-        c11_sbuf__write_char(buf, (char)(0x80 | ((cp >> 12) & 0x3F)));
-        c11_sbuf__write_char(buf, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        c11_sbuf__write_char(buf, (char)(0x80 | (cp & 0x3F)));
-    }
-}
-
-/* ps->p is just past the opening quote. */
-static bool json__parse_string(JsonParser* ps, py_OutRef out) {
-    const char* start = ps->p;
-    const char* p = start;
-    while(p < ps->end && *p != '"' && *p != '\\' && (unsigned char)*p >= 0x20) p++;
-    if(p >= ps->end || (unsigned char)*p < 0x20) return false;
-    if(*p == '"') {
-        py_newstrv(out, (c11_sv){start, (int)(p - start)});
-        ps->p = p + 1;
-        return true;
-    }
-    c11_sbuf buf;
-    c11_sbuf__ctor(&buf);
-    c11_sbuf__write_cstrn(&buf, start, (int)(p - start));
-    while(true) {
-        if(p >= ps->end || (unsigned char)*p < 0x20) goto fail;
-        char c = *p++;
-        if(c == '"') break;
-        if(c != '\\') {
-            c11_sbuf__write_char(&buf, c);
-            continue;
-        }
-        if(p >= ps->end) goto fail;
-        char e = *p++;
-        switch(e) {
-            case '"': c11_sbuf__write_char(&buf, '"'); break;
-            case '\\': c11_sbuf__write_char(&buf, '\\'); break;
-            case '/': c11_sbuf__write_char(&buf, '/'); break;
-            case 'b': c11_sbuf__write_char(&buf, '\b'); break;
-            case 'f': c11_sbuf__write_char(&buf, '\f'); break;
-            case 'n': c11_sbuf__write_char(&buf, '\n'); break;
-            case 'r': c11_sbuf__write_char(&buf, '\r'); break;
-            case 't': c11_sbuf__write_char(&buf, '\t'); break;
-            case 'u': {
-                if(ps->end - p < 4) goto fail;
-                int cp = json__hex4(p);
-                if(cp < 0) goto fail;
-                p += 4;
-                if(cp >= 0xD800 && cp <= 0xDBFF) {
-                    /* Only a complete surrogate pair is a valid code point. */
-                    if(ps->end - p < 6 || p[0] != '\\' || p[1] != 'u') goto fail;
-                    int low = json__hex4(p + 2);
-                    if(low < 0xDC00 || low > 0xDFFF) goto fail;
-                    p += 6;
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                } else if(cp >= 0xDC00 && cp <= 0xDFFF) {
-                    goto fail;
-                }
-                json__write_utf8(&buf, (uint32_t)cp);
-                break;
-            }
-            default: goto fail;
-        }
-    }
-    ps->p = p;
-    c11_sbuf__py_submit(&buf, out);
-    return true;
-fail:
-    c11_sbuf__dtor(&buf);
-    return false;
-}
-
-static bool json__parse_number(JsonParser* ps, py_OutRef out) {
-    bool negative = false;
-    if(*ps->p == '-') {
-        negative = true;
-        ps->p++;
-        if(json__match(ps, "Infinity", 8)) {
-            py_newfloat(out, -DMATH_INFINITY);
+/* A number outside int64/uint64, or a float that is not finite (BIGNUM_AS_RAW). */
+static bool json__raw_number(yyjson_val* val, py_OutRef out) {
+    c11_sv text = {yyjson_get_raw(val), (int)yyjson_get_len(val)};
+    for(int i = 0; i < text.size; i++) {
+        char c = text.data[i];
+        if(c == '.' || c == 'e' || c == 'E') {
+            char* end;
+            double d = strtod1(text.data, &end);
+            if(end != text.data + text.size) return ValueError("JSON.parse: invalid number");
+            py_newfloat(out, d);
             return true;
         }
     }
-    const char* start = ps->p;
-    const char* p = start;
-    if(p >= ps->end || *p < '0' || *p > '9') return false;
-    if(*p == '0' && p + 1 < ps->end && p[1] >= '0' && p[1] <= '9') return false; /* leading 0 */
-    while(p < ps->end && *p >= '0' && *p <= '9') p++;
-    bool is_float = false;
-    if(p < ps->end && *p == '.') {
-        is_float = true;
-        p++;
-        if(p >= ps->end || *p < '0' || *p > '9') return false;
-        while(p < ps->end && *p >= '0' && *p <= '9') p++;
-    }
-    if(p < ps->end && (*p == 'e' || *p == 'E')) {
-        is_float = true;
-        p++;
-        if(p < ps->end && (*p == '+' || *p == '-')) p++;
-        if(p >= ps->end || *p < '0' || *p > '9') return false;
-        while(p < ps->end && *p >= '0' && *p <= '9') p++;
-    }
-    if(!is_float) {
-        /* Same conversion as the lexer; a minus is a unary negation there too. */
-        int64_t value;
-        const c11_sv digits = {start, (int)(p - start)};
-        const IntParsingResult parsed = c11__parse_uint(digits, &value, 10);
-        if(parsed == IntParsing_SUCCESS) {
-            py_newint(out, negative ? -value : value);
-        } else if(parsed == IntParsing_OVERFLOW) {
-            /* beyond int64: a bigint, negated afterwards (-2^63 fits again) */
-            if(!tinypy_int_from_text(out, digits, 10)) return false;
-            if(negative) {
-                py_TValue positive = *out;
-                if(!tinypy_int_neg(out, &positive)) return false;
-            }
-        } else {
-            return false;
-        }
-    } else {
-        char* parsed_end;
-        double value = strtod1(start, &parsed_end);
-        if(parsed_end != p) return false;
-        py_newfloat(out, negative ? -value : value);
-    }
-    ps->p = p;
-    return true;
+    return tinypy_int_from_text(out, text, 10);
 }
 
-static bool json__parse_value(JsonParser* ps, py_OutRef out) {
-    json__skip_ws(ps);
-    if(ps->p >= ps->end) return false;
-    switch(*ps->p) {
-        case '{': {
-            if(++ps->depth > JSON_MAX_DEPTH) return false;
-            ps->p++;
-            py_StackRef dict = py_pushtmp();
-            py_newdict(dict);
-            json__skip_ws(ps);
-            if(ps->p < ps->end && *ps->p == '}') {
-                ps->p++;
-            } else {
-                py_StackRef key = py_pushtmp();
-                py_StackRef value = py_pushtmp();
-                while(true) {
-                    json__skip_ws(ps);
-                    if(ps->p >= ps->end || *ps->p != '"') return false;
-                    ps->p++;
-                    if(!json__parse_string(ps, key)) return false;
-                    json__skip_ws(ps);
-                    if(ps->p >= ps->end || *ps->p != ':') return false;
-                    ps->p++;
-                    if(!json__parse_value(ps, value)) return false;
-                    if(!py_dict_setitem(dict, key, value)) return false;
-                    json__skip_ws(ps);
-                    if(ps->p >= ps->end) return false;
-                    if(*ps->p == ',') {
-                        ps->p++;
-                        continue;
+static bool json__to_object(yyjson_val* val, py_OutRef out, int depth) {
+    switch(yyjson_get_type(val)) {
+        case YYJSON_TYPE_NULL: py_newnone(out); return true;
+        case YYJSON_TYPE_BOOL: py_newbool(out, yyjson_get_subtype(val) == YYJSON_SUBTYPE_TRUE); return true;
+        case YYJSON_TYPE_NUM: {
+            switch(yyjson_get_subtype(val)) {
+                case YYJSON_SUBTYPE_SINT: py_newint(out, yyjson_get_sint(val)); return true;
+                case YYJSON_SUBTYPE_REAL: py_newfloat(out, yyjson_get_real(val)); return true;
+                default: {
+                    uint64_t u = yyjson_get_uint(val);
+                    if(u <= (uint64_t)INT64_MAX) {
+                        py_newint(out, (int64_t)u);
+                        return true;
                     }
-                    if(*ps->p != '}') return false;
-                    ps->p++;
-                    break;
+                    char text[24];
+                    int n = snprintf(text, sizeof(text), "%llu", (unsigned long long)u);
+                    return tinypy_int_from_text(out, (c11_sv){text, n}, 10);
                 }
-                py_shrink(2);
             }
-            *out = *dict;
-            py_shrink(1);
-            ps->depth--;
-            return true;
         }
-        case '[': {
-            if(++ps->depth > JSON_MAX_DEPTH) return false;
-            ps->p++;
+        case YYJSON_TYPE_RAW: return json__raw_number(val, out);
+        case YYJSON_TYPE_STR:
+            py_newstrv(out, (c11_sv){yyjson_get_str(val), (int)yyjson_get_len(val)});
+            return true;
+        case YYJSON_TYPE_ARR: {
+            if(depth >= JSON_MAX_DEPTH) {
+                return ValueError("JSON.parse: nesting deeper than %d levels", JSON_MAX_DEPTH);
+            }
             py_StackRef list = py_pushtmp();
             py_newlist(list);
-            json__skip_ws(ps);
-            if(ps->p < ps->end && *ps->p == ']') {
-                ps->p++;
-            } else {
+            if(yyjson_arr_size(val) > 0) {
                 py_StackRef item = py_pushtmp();
-                while(true) {
-                    if(!json__parse_value(ps, item)) return false;
+                yyjson_arr_iter iter;
+                yyjson_arr_iter_init(val, &iter);
+                yyjson_val* child;
+                while((child = yyjson_arr_iter_next(&iter)) != NULL) {
+                    if(!json__to_object(child, item, depth + 1)) return false;
                     py_list_append(list, item);
-                    json__skip_ws(ps);
-                    if(ps->p >= ps->end) return false;
-                    if(*ps->p == ',') {
-                        ps->p++;
-                        continue;
-                    }
-                    if(*ps->p != ']') return false;
-                    ps->p++;
-                    break;
                 }
                 py_shrink(1);
             }
             *out = *list;
             py_shrink(1);
-            ps->depth--;
             return true;
         }
-        case '"': ps->p++; return json__parse_string(ps, out);
-        case 't':
-            if(!json__match(ps, "true", 4)) return false;
-            py_newbool(out, true);
+        case YYJSON_TYPE_OBJ: {
+            if(depth >= JSON_MAX_DEPTH) {
+                return ValueError("JSON.parse: nesting deeper than %d levels", JSON_MAX_DEPTH);
+            }
+            py_StackRef dict = py_pushtmp();
+            py_newdict(dict);
+            if(yyjson_obj_size(val) > 0) {
+                py_StackRef key = py_pushtmp();
+                py_StackRef value = py_pushtmp();
+                yyjson_obj_iter iter;
+                yyjson_obj_iter_init(val, &iter);
+                yyjson_val* k;
+                while((k = yyjson_obj_iter_next(&iter)) != NULL) {
+                    py_newstrv(key, (c11_sv){yyjson_get_str(k), (int)yyjson_get_len(k)});
+                    if(!json__to_object(yyjson_obj_iter_get_val(k), value, depth + 1)) return false;
+                    if(!py_dict_setitem(dict, key, value)) return false;
+                }
+                py_shrink(2);
+            }
+            *out = *dict;
+            py_shrink(1);
             return true;
-        case 'f':
-            if(!json__match(ps, "false", 5)) return false;
-            py_newbool(out, false);
-            return true;
-        case 'n':
-            if(!json__match(ps, "null", 4)) return false;
-            py_newnone(out);
-            return true;
-        case 'N':
-            if(!json__match(ps, "NaN", 3)) return false;
-            py_newfloat(out, DMATH_NAN);
-            return true;
-        case 'I':
-            if(!json__match(ps, "Infinity", 8)) return false;
-            py_newfloat(out, DMATH_INFINITY);
-            return true;
-        default: return json__parse_number(ps, out);
+        }
+        default: return ValueError("JSON.parse: unsupported value");
     }
 }
 
-bool py_json_loads(const char* source) {
-    VM* vm = tinypy_current_vm;
-    py_StackRef saved_sp = vm->stack.sp;
-    JsonParser ps = {source, source + strlen(source), 0};
-    py_StackRef result = py_pushtmp();
-    if(json__parse_value(&ps, result)) {
-        json__skip_ws(&ps);
-        if(ps.p == ps.end) {
-            vm->last_retval = *result;
-            vm->stack.sp = saved_sp;
-            return true;
+static bool json__parse(const char* source, int length) {
+    const yyjson_read_flag flags = YYJSON_READ_ALLOW_INF_AND_NAN | YYJSON_READ_BIGNUM_AS_RAW;
+    JsonArena arena;
+    json_arena_init(&arena);
+    yyjson_alc alc = {json_arena_malloc, json_arena_realloc, json_arena_free, &arena};
+    yyjson_read_err err;
+    /* Without INSITU the reader copies the input into the arena: `source` stays
+     * intact. Its value pool is the newest allocation, so it grows in place. */
+    yyjson_doc* doc = yyjson_read_opts((char*)source, (size_t)length, flags, &alc, &err);
+    bool ok;
+    if(!doc) {
+        if(err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION) {
+            ok = MemoryError("JSON.parse: out of memory");
+        } else {
+            ok = ValueError("JSON.parse: %s at position %d", err.msg, (int)err.pos);
         }
+    } else {
+        VM* vm = tinypy_current_vm;
+        py_StackRef saved_sp = vm->stack.sp;
+        py_StackRef result = py_pushtmp();
+        ok = json__to_object(yyjson_doc_get_root(doc), result, 0);
+        if(ok) vm->last_retval = *result;
+        vm->stack.sp = saved_sp;
     }
-    vm->stack.sp = saved_sp;
-    py_GlobalRef mod = py_getmodule("json");
-    return py_exec(source, "<json>", EVAL_MODE, mod);
+    json_arena_destroy(&arena); /* the document and its copy of the text */
+    return ok;
 }
 
+bool py_json_loads(const char* source) { return json__parse(source, (int)strlen(source)); }
+
+/*============================================================================
+ * module
+ *==========================================================================*/
+
+static bool JSON_parse(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    PY_CHECK_ARG_TYPE(0, tp_str);
+    c11_sv text = py_tosv(argv);
+    return json__parse(text.data, text.size);
+}
+
+static bool JSON_stringify(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref indent = &argv[1];
+    yyjson_write_flag flags = YYJSON_WRITE_NOFLAG;
+    if(py_isnone(indent)) {
+        flags = YYJSON_WRITE_NOFLAG;
+    } else if(py_isint(indent)) {
+        py_i64 n = py_toint(indent);
+        if(n == 0) flags = YYJSON_WRITE_NOFLAG;
+        else if(n == 2) flags = YYJSON_WRITE_PRETTY_TWO_SPACES;
+        else if(n == 4) flags = YYJSON_WRITE_PRETTY;
+        else return ValueError("JSON.stringify: indent must be None, 0, 2, 4 or '\\t'");
+    } else if(py_isstr(indent)) {
+        c11_sv sv = py_tosv(indent);
+        if(sv.size == 0) flags = YYJSON_WRITE_NOFLAG;
+        else if(sv.size == 1 && sv.data[0] == '\t') flags = YYJSON_WRITE_PRETTY_TABS;
+        else return ValueError("JSON.stringify: indent must be None, 0, 2, 4 or '\\t'");
+    } else {
+        return TypeError("JSON.stringify: indent must be int or str, not '%t'", indent->type);
+    }
+    return json__stringify(argv, flags);
+}
+
+void tinypy__add_module_json() {
+    py_Ref mod = py_newmodule("JSON");
+    py_bindfunc(mod, "parse", JSON_parse);
+    py_bind(mod, "stringify(value, indent=None)", JSON_stringify);
+    /* Available without import, as in JavaScript. */
+    py_setdict(tinypy_current_vm->builtins, py_name("JSON"), mod);
+}
