@@ -1,5 +1,62 @@
 # TinyPy lightweight tracing-region JIT
 
+## Inline storage for small lists (2026-12-21)
+
+A list used to be two allocations: the object (`PyObject` header plus the
+24-byte `List`) and a separate `c11_vector` buffer of at least four items
+(32 bytes for ints/floats, 64 for general values). The profile of
+`JSON.parse` on the ldtk document (82k lists of one or two ints) put a
+sixth of the time in those buffer mallocs, reallocs and frees, and every
+item read chased the extra pointer.
+
+- **Sized at creation.** `List` ends in a flexible `inline_buf` whose size,
+  `inline_bytes` (0, 16 or 32, `TINYPY_LIST_INLINE_MAX`), is chosen when
+  the object is allocated from the number and kind of items known at that
+  point: list literals and `BUILD_LIST` (`tinypy_list_from_values`),
+  `list(other_list)`, `copy()`, `+`, `*`, `py_newlistn` and the new
+  `tinypy_newlist_sized(out, count, elem_size)`. `[]`, comprehensions,
+  `list(iterable)` and `py_newlist()` get no inline buffer and grow on the
+  heap exactly as before (first buffer of four items), so the growing-list
+  idiom pays nothing. `data` points at `inline_buf` while the items fit
+  (`List__is_inline`); a fresh list keeps `capacity` 0 so the first append
+  still selects compact or general storage. The JIT and the interpreter's
+  fast paths read `data`, `length`, `capacity` and `item_type` at the same
+  offsets and did not change.
+- **Storage helpers** (`PyList.c`, declared in `types.h`): `List__ctor`,
+  `List__dtor` (the type's destructor: frees only a heap buffer),
+  `List__reserve` (inline while it fits, then a heap buffer of at least
+  four items, copying the inline items once), `List__grow`,
+  `List__extend_raw`, `List__release`, `List__move` (`sort()` moves the
+  items into a rooted working list and back). `pickle` filled lists through
+  `c11_vector__extend` on the raw userdata and now uses `List__extend_raw`;
+  nothing else touched the vector directly. `tinypy_list_generalize` keeps
+  up to two general values inline.
+- **Collector.** `gc_copy` (heap.c) redirects `data` to the copy's
+  `inline_buf` when it evacuates a list with inline items, next to the
+  inline `ShapeStorage` case; the list iterator already recomputes its
+  pointer after a move. Native regions were already safe: load forwarding
+  treats any allocation as a point where objects may move, and tuples kept
+  their items inline before. `external` byte accounting (vm.c) skips inline
+  buffers.
+- **Measurements** (300k live lists, peak RSS): `[i, i+1]` 36.0 -> 33.3
+  MB, `['a', 'b']` 44.0 -> 37.3 MB, `[]` 27.0 -> 27.0, eight ints 43.6 ->
+  43.7, the parsed ldtk document 48.2 -> 47.8. Creating two-item lists in
+  a loop is 7-9% faster (JIT and interpreter); lists grown from `[]` are
+  unchanged. A first variant gave every list a fixed 32-byte buffer: 7-12%
+  faster on the same loops but +32 bytes on empty lists and on every list
+  that outgrows it (`[]` 27 -> 37 MB, eight ints 43.6 -> 52.8 MB), which is
+  why the size is decided per object.
+  Benchmark suite against the previous binaries: JIT 0.9970, interpreter
+  0.9972 (no benchmark creates many small lists; `ldtk_json` moved +3%
+  with the JIT and -2% without it, its usual noise).
+- **Tests.** The list, GC (immix, evacuation, young copy, external,
+  parallel), JSON and pickle tests pass on release JIT, release
+  interpreter and debug JIT, also under GC stress with forced evacuation
+  and young copying (`718_gc_evacuation.py` takes 76 s in that mode, as
+  before). Not yet done: `JSON.parse` still creates lists with
+  `py_newlist` and could size them from `yyjson_arr_size` (the local json
+  optimizations wait).
+
 ## JSON on yyjson: `JSON.parse` / `JSON.stringify` (2026-12-21)
 
 The `json` module (`loads`/`dumps`, Python's spacing, a hand-written

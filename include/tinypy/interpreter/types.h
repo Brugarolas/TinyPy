@@ -31,7 +31,17 @@ typedef struct {
 /* The vector prefix keeps length/data offsets shared with native list
  * iterators. Only general storage contains TValues; compact storage contains
  * exact bool/int/float payloads. Exposing a mutable C-API pointer permanently
- * selects general storage for this list. */
+ * selects general storage for this list.
+ *
+ * A list created with a known size keeps its items inside the object when
+ * they fit: `data` points at `inline_buf`, whose capacity `inline_bytes` is
+ * 0, 16 or 32 (TINYPY_LIST_INLINE_MAX) and is fixed at allocation. `[]` and
+ * the C constructors of unknown size get no inline buffer and grow on the
+ * heap as before (minimum capacity 4). A fresh list has `capacity` 0, so the
+ * first append still selects the storage kind. The collector follows `data`
+ * when it moves a list (heap.c: gc_copy). */
+#define TINYPY_LIST_INLINE_MAX 32
+
 typedef struct List {
     union {
         c11_vector vector;
@@ -46,7 +56,23 @@ typedef struct List {
 
     py_Type item_type; /* 0: general, otherwise tp_bool/tp_int/tp_float */
     bool exposed;
+    uint8_t inline_bytes; /* size of inline_buf: 0, 16 or 32 */
+    _Alignas(8) char inline_buf[];
 } List;
+
+static inline bool List__is_inline(const List* self) { return self->data == (const void*)self->inline_buf; }
+
+/* Storage management (PyList.c). Raw buffer work only: nothing here runs
+ * Python code or collects. */
+void List__ctor(List* self, int inline_bytes);     /* empty, general */
+void List__dtor(List* self);                       /* frees a heap buffer */
+void List__reserve(List* self, int capacity);      /* room for `capacity` items of the current kind */
+void List__grow(List* self);                       /* room for one more item */
+void List__extend_raw(List* self, const void* items, int count); /* append raw items of the current kind */
+void List__release(List* self);                    /* back to empty storage; keeps the kind */
+void List__move(List* dst, List* src);             /* dst (empty) takes src's items; src becomes empty */
+/* A list object sized for `count` items of `elem_size` bytes (its inline buffer, if they fit). */
+void tinypy_newlist_sized(py_OutRef out, int count, int elem_size);             /* dst takes src's items; src becomes empty */
 
 static inline TINYPY_ALWAYS_INLINE void List__load(const List* self, int index, py_TValue* out) {
     switch(self->item_type) {

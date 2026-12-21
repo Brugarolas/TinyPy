@@ -21,16 +21,142 @@ static void list_select_type(List* self, py_Type type) {
                                                            : sizeof(py_TValue);
 }
 
+void List__ctor(List* self, int inline_bytes) {
+    self->data = self->inline_buf;
+    self->length = 0;
+    self->capacity = 0;
+    self->elem_size = sizeof(py_TValue);
+    self->item_type = 0;
+    self->exposed = false;
+    self->inline_bytes = (uint8_t)inline_bytes;
+}
+
+/* The inline buffer for `bytes` of items: none when they do not fit. */
+static int list_inline_bytes(size_t bytes) {
+    if(bytes == 0) return 0;
+    if(bytes <= 16) return 16;
+    if(bytes <= TINYPY_LIST_INLINE_MAX) return TINYPY_LIST_INLINE_MAX;
+    return 0;
+}
+
+static List* list_alloc(py_OutRef out, int inline_bytes) {
+    List* ud = py_newobject(out, tp_list, 0, (int)sizeof(List) + inline_bytes);
+    List__ctor(ud, inline_bytes);
+    return ud;
+}
+
+void tinypy_newlist_sized(py_OutRef out, int count, int elem_size) {
+    list_alloc(out, list_inline_bytes((size_t)count * (size_t)elem_size));
+}
+
+void List__dtor(List* self) {
+    if(!List__is_inline(self) && self->data != NULL) py_free(self->data);
+    self->data = self->inline_buf;
+    self->length = 0;
+    self->capacity = 0;
+}
+
+void List__release(List* self) { List__dtor(self); }
+
+void List__reserve(List* self, int capacity) {
+    if(capacity <= self->capacity) return;
+    if(List__is_inline(self)) {
+        const int inline_capacity = self->inline_bytes / self->elem_size;
+        if(capacity <= inline_capacity) {
+            self->capacity = inline_capacity;
+            return;
+        }
+    }
+    if(capacity < 4) capacity = 4; /* the heap minimum, kept for speed */
+    const size_t bytes = (size_t)capacity * (size_t)self->elem_size;
+    if(List__is_inline(self)) {
+        void* data = py_malloc(bytes);
+        if(data == NULL) c11__abort("List__reserve(): out of memory");
+        memcpy(data, self->inline_buf, (size_t)self->length * (size_t)self->elem_size);
+        self->data = data;
+        if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
+    } else {
+        self->data = py_realloc(self->data, bytes);
+        if(self->data == NULL) c11__abort("List__reserve(): out of memory");
+        if(c11__vector_growth_hook != NULL)
+            c11__vector_growth_hook(bytes - (size_t)self->capacity * (size_t)self->elem_size);
+    }
+    self->capacity = capacity;
+}
+
+void List__grow(List* self) {
+    /* The first growth of an inline list takes the whole inline buffer. */
+    List__reserve(self, self->capacity ? c11_vector__nextcap(&self->vector) : 1);
+}
+
+void List__extend_raw(List* self, const void* items, int count) {
+    if(count <= 0) return;
+    if(self->length + count > self->capacity) {
+        int capacity = self->capacity ? c11_vector__nextcap(&self->vector) : 1;
+        if(capacity < self->length + count) capacity = self->length + count;
+        List__reserve(self, capacity);
+    }
+    memcpy((char*)self->data + (size_t)self->length * (size_t)self->elem_size,
+           items,
+           (size_t)count * (size_t)self->elem_size);
+    self->length += count;
+}
+
+void List__move(List* dst, List* src) {
+    assert(dst->length == 0 && List__is_inline(dst));
+    const int dst_inline = dst->inline_bytes;
+    dst->length = src->length;
+    dst->capacity = src->capacity;
+    dst->elem_size = src->elem_size;
+    dst->item_type = src->item_type;
+    dst->exposed = src->exposed;
+    if(List__is_inline(src)) {
+        const size_t used = (size_t)src->length * (size_t)src->elem_size;
+        if(used <= (size_t)dst_inline) {
+            memcpy(dst->inline_buf, src->inline_buf, used);
+            dst->data = dst->inline_buf;
+            dst->capacity = dst_inline / dst->elem_size;
+        } else {
+            int capacity = src->length < 4 ? 4 : src->length;
+            const size_t bytes = (size_t)capacity * (size_t)dst->elem_size;
+            dst->data = py_malloc(bytes);
+            if(dst->data == NULL) c11__abort("List__move(): out of memory");
+            memcpy(dst->data, src->inline_buf, used);
+            dst->capacity = capacity;
+            if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
+        }
+    } else {
+        dst->data = src->data;
+    }
+    List__ctor(src, src->inline_bytes);
+}
+
 void tinypy_list_generalize(List* self) {
     if(self->item_type == 0) return;
-    size_t bytes = (size_t)self->capacity * sizeof(py_TValue);
-    py_TValue* data = bytes ? py_malloc(bytes) : NULL;
-    if(bytes && data == NULL) c11__abort("list generalization: out of memory");
-    for(int i = 0; i < self->length; i++)
+    const int n = self->length;
+    if((size_t)n * sizeof(py_TValue) <= self->inline_bytes) {
+        /* The general values fit inline: convert through a scratch copy. */
+        py_TValue tmp[TINYPY_LIST_INLINE_MAX / sizeof(py_TValue)];
+        for(int i = 0; i < n; i++)
+            List__load(self, i, &tmp[i]);
+        if(!List__is_inline(self)) {
+            py_free(self->data);
+            self->data = self->inline_buf;
+        }
+        memcpy(self->inline_buf, tmp, (size_t)n * sizeof(py_TValue));
+        list_select_type(self, 0);
+        self->capacity = self->inline_bytes / sizeof(py_TValue);
+        return;
+    }
+    if(self->capacity < 4) self->capacity = 4;
+    const size_t bytes = (size_t)self->capacity * sizeof(py_TValue);
+    py_TValue* data = py_malloc(bytes);
+    if(data == NULL) c11__abort("list generalization: out of memory");
+    for(int i = 0; i < n; i++)
         List__load(self, i, &data[i]);
-    if(c11__vector_growth_hook != NULL)
-        c11__vector_growth_hook(bytes - (size_t)self->capacity * (size_t)self->elem_size);
-    py_free(self->data);
+    const size_t before = List__is_inline(self) ? 0 : (size_t)self->capacity * (size_t)self->elem_size;
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes - before);
+    if(!List__is_inline(self)) py_free(self->data);
     self->data = data;
     list_select_type(self, 0);
 }
@@ -39,7 +165,7 @@ void tinypy_list_generalize(List* self) {
 static void list_prepare_value(List* self, const py_TValue* value) {
     py_Type type = compact_type(value);
     if(self->length == 0 && !self->exposed && self->item_type != type) {
-        c11_vector__dtor(&self->vector);
+        List__release(self);
         list_select_type(self, type);
     } else if(self->item_type != 0 && self->item_type != type) {
         tinypy_list_generalize(self);
@@ -51,16 +177,12 @@ void tinypy_list_read(py_Ref self, int index, py_OutRef out) {
 }
 
 void py_newlist(py_OutRef out) {
-    List* ud = py_newobject(out, tp_list, 0, sizeof(List));
-    c11_vector__ctor(&ud->vector, sizeof(py_TValue));
-    ud->item_type = 0;
-    ud->exposed = false;
+    list_alloc(out, 0);
 }
 
 void py_newlistn(py_OutRef out, int n) {
-    py_newlist(out);
-    List* ud = py_touserdata(out);
-    c11_vector__reserve(&ud->vector, n);
+    List* ud = list_alloc(out, list_inline_bytes((size_t)n * sizeof(py_TValue)));
+    List__reserve(ud, n);
     ud->length = n;
     ud->exposed = true; /* The C caller initializes the general-value cells. */
 }
@@ -68,13 +190,13 @@ void py_newlistn(py_OutRef out, int n) {
 void tinypy_list_from_values(py_OutRef out, const py_TValue* values, int count) {
     /* A register destination may overlap one of the source values. */
     py_TValue result;
-    py_newlist(&result);
-    List* list = py_touserdata(&result);
     py_Type type = count ? compact_type(&values[0]) : 0;
     for(int i = 1; type && i < count; i++)
         if(compact_type(&values[i]) != type) type = 0;
+    const int elem_size = type == tp_bool ? 1 : type ? 8 : (int)sizeof(py_TValue);
+    List* list = list_alloc(&result, list_inline_bytes((size_t)count * (size_t)elem_size));
     list_select_type(list, type);
-    if(count) c11_vector__reserve(&list->vector, count);
+    List__reserve(list, count);
     for(int i = 0; i < count; i++)
         List__store(list, i, &values[i]);
     list->length = count;
@@ -134,8 +256,7 @@ void py_list_append(py_Ref self, py_Ref val) {
     py_TValue value = *val;
     PyObject__write_barrier_value(self->_obj, val);
     list_prepare_value(ud, &value);
-    if(ud->length == ud->capacity)
-        c11_vector__reserve(&ud->vector, c11_vector__nextcap(&ud->vector));
+    if(ud->length == ud->capacity) List__grow(ud);
     List__store(ud, ud->length++, &value);
 }
 
@@ -144,8 +265,8 @@ py_ItemRef py_list_emplace(py_Ref self) {
     py_list_data(self);
     /* The caller stores into the new item. */
     PyObject__write_barrier(self->_obj);
-    c11_vector__emplace(&ud->vector);
-    return &c11_vector__back(py_TValue, ud);
+    if(ud->length == ud->capacity) List__grow(ud);
+    return (py_TValue*)ud->data + ud->length++;
 }
 
 void py_list_clear(py_Ref self) {
@@ -158,8 +279,7 @@ void py_list_insert(py_Ref self, int i, py_Ref val) {
     py_TValue value = *val;
     PyObject__write_barrier_value(self->_obj, val);
     list_prepare_value(ud, &value);
-    if(ud->length == ud->capacity)
-        c11_vector__reserve(&ud->vector, c11_vector__nextcap(&ud->vector));
+    if(ud->length == ud->capacity) List__grow(ud);
     char* at = (char*)ud->data + (size_t)i * ud->elem_size;
     memmove(at + ud->elem_size, at, (size_t)(ud->length - i) * ud->elem_size);
     List__store(ud, i, &value);
@@ -195,10 +315,9 @@ static bool list__new__(int argc, py_Ref argv) {
     if(argc == 2) {
         if(py_arg(1)->type == tp_list) {
             List* source = py_touserdata(py_arg(1));
-            py_newlist(py_retval());
-            List* target = py_touserdata(py_retval());
+            List* target = list_alloc(py_retval(), list_inline_bytes((size_t)source->length * (size_t)source->elem_size));
             list_select_type(target, source->item_type);
-            c11_vector__extend(&target->vector, source->data, source->length);
+            List__extend_raw(target, source->data, source->length);
             return true;
         }
         py_TValue* p;
@@ -247,7 +366,7 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
         List* list = py_touserdata(py_retval());
         list_select_type(list, self->item_type);
         TINYPY_SLICE_LOOP(i, start, stop, step) {
-            c11_vector__extend(&list->vector, (char*)self->data + (size_t)i * self->elem_size, 1);
+            List__extend_raw(list, (char*)self->data + (size_t)i * self->elem_size, 1);
         }
         return true;
     } else {
@@ -302,12 +421,14 @@ static bool list__add__(int argc, py_Ref argv) {
     if(py_istype(_1, tp_list)) {
         List* list_0 = py_touserdata(_0);
         List* list_1 = py_touserdata(_1);
-        py_newlist(py_retval());
-        List* list = py_touserdata(py_retval());
+        List* list = list_alloc(py_retval(),
+                                list_0->item_type == list_1->item_type
+                                    ? list_inline_bytes((size_t)(list_0->length + list_1->length) * (size_t)list_0->elem_size)
+                                    : 0);
         if(list_0->item_type == list_1->item_type) {
             list_select_type(list, list_0->item_type);
-            c11_vector__extend(&list->vector, list_0->data, list_0->length);
-            c11_vector__extend(&list->vector, list_1->data, list_1->length);
+            List__extend_raw(list, list_0->data, list_0->length);
+            List__extend_raw(list, list_1->data, list_1->length);
         } else {
             py_TValue value;
             for(int i = 0; i < list_0->length; i++) {
@@ -331,16 +452,16 @@ static bool list__mul__(int argc, py_Ref argv) {
     py_Ref _1 = py_arg(1);
     if(py_istype(_1, tp_int)) {
         py_i64 n = py_toint(_1);
-        py_newlist(py_retval());
-        List* list = py_touserdata(py_retval());
         List* list_0 = py_touserdata(_0);
+        const size_t total = n > 0 ? (size_t)n * (size_t)list_0->length * (size_t)list_0->elem_size : 0;
+        List* list = list_alloc(py_retval(), n > 0 && n <= TINYPY_LIST_INLINE_MAX ? list_inline_bytes(total) : 0);
         if(n <= 0 || list_0->length == 0) return true;
         if(n > INT_MAX / list_0->length ||
            (uint64_t)n > SIZE_MAX / (unsigned)list_0->elem_size / (unsigned)list_0->length)
             return ValueError("repeated list is too long");
         const int length = (int)n * list_0->length;
         list_select_type(list, list_0->item_type);
-        c11_vector__reserve(&list->vector, length);
+        List__reserve(list, length);
         /* Reserve once and double the initialized prefix. This preserves
          * shallow references without a call/growth check for every repeat.
          * Raw buffer allocation/copying cannot execute Python or collect. */
@@ -404,11 +525,11 @@ static bool list_extend(int argc, py_Ref argv) {
         if(length > INT_MAX - self->length) return ValueError("extended list is too long");
         PyObject__write_barrier(py_arg(0)->_obj);
         if(self->length == 0 && !self->exposed && self->item_type != source->item_type) {
-            c11_vector__dtor(&self->vector);
+            List__release(self);
             list_select_type(self, source->item_type);
         }
         if(self->item_type == source->item_type) {
-            c11_vector__reserve(&self->vector, self->length + length);
+            List__reserve(self, self->length + length);
             /* Re-read source->data after reserve: extend(self) may realloc. */
             if(length)
                 memcpy((char*)self->data + (size_t)self->length * self->elem_size,
@@ -467,7 +588,7 @@ static bool list__imul__(int argc, py_Ref argv) {
            (uint64_t)n > SIZE_MAX / (unsigned)list->elem_size / (unsigned)list->length)
             return ValueError("repeated list is too long");
         int copied = list->length, length = (int)n * copied;
-        c11_vector__reserve(&list->vector, length);
+        List__reserve(list, length);
         char* data = list->data;
         while(copied < length) {
             int chunk = copied < length - copied ? copied : length - copied;
@@ -503,11 +624,10 @@ static bool list_clear(int argc, py_Ref argv) {
 
 static bool list_copy(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
-    py_newlist(py_retval());
     List* self = py_touserdata(py_arg(0));
-    List* list = py_touserdata(py_retval());
+    List* list = list_alloc(py_retval(), list_inline_bytes((size_t)self->length * (size_t)self->elem_size));
     list_select_type(list, self->item_type);
-    c11_vector__extend(&list->vector, self->data, self->length);
+    List__extend_raw(list, self->data, self->length);
     return true;
 }
 
@@ -642,10 +762,8 @@ static bool list_sort(int argc, py_Ref argv) {
     py_Ref work = py_pushtmp();
     py_newlist(work);
     List* working = py_touserdata(work);
-    *working = *self;
+    List__move(working, self);
     if(working->exposed) work->_obj->gc_marked |= TINYPY_GC_RESCAN;
-    c11_vector__ctor(&self->vector, sizeof(py_TValue));
-    self->item_type = 0;
     CompactSort sort = {working->item_type, key};
     bool ok = c11__stable_sort(working->data,
                                working->length,
@@ -657,11 +775,9 @@ static bool list_sort(int argc, py_Ref argv) {
     working = py_touserdata(work);
     bool modified = self->length != 0 || self->capacity != 0;
     bool exposed = self->exposed || working->exposed;
-    c11_vector__dtor(&self->vector);
-    *self = *working;
+    List__dtor(self);
+    List__move(self, working);
     self->exposed = exposed;
-    c11_vector__ctor(&working->vector, sizeof(py_TValue));
-    working->item_type = 0;
     if(exposed) tinypy_list_generalize(self);
     PyObject__write_barrier(py_arg(0)->_obj);
     py_pop();
@@ -694,7 +810,7 @@ static bool list__contains__(int argc, py_Ref argv) {
 
 py_Type tinypy_list__register() {
     py_Type type =
-        tinypy_newtype("list", tp_object, NULL, (void (*)(void*))c11_vector__dtor, false, true);
+        tinypy_newtype("list", tp_object, NULL, (void (*)(void*))List__dtor, false, true);
 
     py_bindmagic(type, __len__, tinypy_list__len__);
     py_bindmagic(type, __eq__, list__eq__);

@@ -3,6 +3,7 @@
 #include "tinypy/interpreter/shape.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/regvm.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/common/sstream.h"
@@ -471,6 +472,10 @@ static PyObject* gc_copy(PyObject* obj, py_Type type, uint8_t bits, PkGcMarker* 
         ShapeStorage* storage = *(ShapeStorage**)obj->flex;
         if((char*)storage == obj->flex + sizeof(void*))
             *(ShapeStorage**)copy->flex = (ShapeStorage*)(copy->flex + sizeof(void*));
+    } else if(type == tp_list) {
+        /* A small list keeps its items inside the object (types.h): follow them. */
+        const List* list = (const List*)obj->flex;
+        if(List__is_inline(list)) ((List*)copy->flex)->data = ((List*)copy->flex)->inline_buf;
     }
     if((bits & TINYPY_GC_MARK_MASK) == 0) marker->young_copied++;
     marker->evacuated++;
