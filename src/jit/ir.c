@@ -93,6 +93,8 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_FLOORDIV_F64:
         case JIT_OP_MOD_F64:
             return JIT_EFFECT_CALL | JIT_EFFECT_RAISE;
+        case JIT_OP_POW_F64:
+            return JIT_EFFECT_CALL;
 
         case JIT_OP_LOAD_LOCAL:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_RAISE;
@@ -169,6 +171,7 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_INLINE_CHECK:
         case JIT_OP_CHECK_METHOD:
         case JIT_OP_CHECK_TYPE:
+        case JIT_OP_UNPACK_CHECK:
         case JIT_OP_LOAD_FIELD:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_CONSTRUCT:
@@ -273,6 +276,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(DIV_F64);
         CASE(FLOORDIV_F64);
         CASE(MOD_F64);
+        CASE(POW_F64);
         CASE(NEG_F64);
         CASE(I64_TO_F64);
         CASE(EQ_VALUE);
@@ -321,6 +325,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(CHECK_METHOD);
         CASE(LOAD_FIELD);
         CASE(CHECK_TYPE);
+        CASE(UNPACK_CHECK);
         CASE(CONSTRUCT);
         CASE(MATERIALIZE);
         CASE(RANGE_LOAD);

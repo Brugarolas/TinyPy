@@ -1,6 +1,7 @@
 #pragma once
 
 #include <float.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -38,6 +39,9 @@ static inline double tinypy_dmath_from_bits(uint64_t u) {
 #define DMATH_RAD2DEG 57.29577951308232
 #define DMATH_EPSILON 1e-10
 #define DMATH_LOG2_E 1.4426950408889634
+/* dmath_pow takes its sqrt/multiply shortcuts for bases in this range (dmath_openlibm.c). */
+#define DMATH_POW_FAST_MIN 1e-150
+#define DMATH_POW_FAST_MAX 1e150
 
 // All dmath functions require round-to-nearest-even, gradual
 // underflow (FTZ/DAZ disabled), and no fast-math or excess intermediate precision.
@@ -56,6 +60,8 @@ double dmath_log10(double x);
 double dmath_log_base(double x, double base);
 double dmath_pow(double base, double exp);
 double dmath_sqrt(double x);
+/* Exponents dmath_pow computes with multiplications and a square root (native.c emits the same). */
+bool dmath_pow_fast_exponent(double y);
 double dmath_cbrt(double x);
 
 void dmath_sincos(double x, double* sin, double* cos);

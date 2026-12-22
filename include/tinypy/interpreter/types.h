@@ -106,6 +106,7 @@ bool tinypy_int__neg__(int argc, py_Ref argv);
 bool tinypy_float__neg__(int argc, py_Ref argv);
 /* True only while all exact-number floor/mod dispatch methods are canonical. */
 bool tinypy_number_divmod_native(bool modulo);
+bool tinypy_number_pow_native(void);
 bool tinypy_list__getitem__(int argc, py_Ref argv);
 bool tinypy_list__setitem__(int argc, py_Ref argv);
 bool tinypy_tuple__getitem__(int argc, py_Ref argv);

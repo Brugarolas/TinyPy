@@ -1133,6 +1133,8 @@ REG_HANDLER_BEGIN(UNPACK_SEQUENCE)
 REG_HANDLES(RBC_UNPACK_SEQUENCE)
 REG_HANDLER_BODY
     REG_SYNC_IP();
+    /* Sequence type, length and list storage: native regions unpack in place. */
+    if(REG_PROFILING) RegProfile__record_shape(rc, here, R[B].type, reg_unpack_identity(&R[B]));
     if(!RegVM__slow_unpack_sequence(&R[B], &R[A], C)) REG_FAIL();
     REG_DISPATCH_NEXT();
 REG_HANDLER_END

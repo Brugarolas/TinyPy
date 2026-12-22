@@ -339,6 +339,7 @@ bool jit_opt_type_propagation(JitRegion* region) {
                 case JIT_OP_DIV_F64:
                 case JIT_OP_FLOORDIV_F64:
                 case JIT_OP_MOD_F64:
+                case JIT_OP_POW_F64:
                 case JIT_OP_NEG_F64:
                 case JIT_OP_I64_TO_F64:
                     next = jit_type_exact(JIT_TYPE_F64, JIT_KNOWN_FLOAT);
@@ -2580,7 +2581,7 @@ bool jit_opt_redundant_guards(JitRegion* region) {
 static bool load_forwardable(const JitInst* inst) {
     return !inst->removed && inst->result != JIT_INVALID_VALUE &&
            (inst->op == JIT_OP_LOAD_FIELD || inst->op == JIT_OP_ITEM_ADDR || inst->op == JIT_OP_ITEM_DATA ||
-            inst->op == JIT_OP_ITEM_LENGTH);
+            inst->op == JIT_OP_ITEM_LENGTH || inst->op == JIT_OP_UNPACK_CHECK);
 }
 
 static bool load_clobbered(const JitInst* inst, uint32_t reg) {

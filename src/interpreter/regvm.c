@@ -211,6 +211,35 @@ static TINYPY_INLINE uintptr_t reg_call_identity(py_Ref callable) {
     return (uintptr_t)(uint16_t)callable->type;
 }
 
+/* UNPACK_SEQUENCE profile (a shape observation): the sequence's length in the
+ * low 16 bits and, for a list, its compact item type above. Native regions
+ * unpack a tuple or list the interpreter always saw with the unpacked count
+ * in place (native.c profile_unpack_imm). */
+static TINYPY_INLINE uintptr_t reg_unpack_identity(py_Ref value) {
+    if(value->type == tp_tuple) {
+        const int n = py_tuple_len(value);
+        return (uintptr_t)(n > 0xFFFF ? 0xFFFF : n);
+    }
+    if(value->type == tp_list) {
+        const List* list = py_touserdata(value);
+        const int n = list->length;
+        return (uintptr_t)(n > 0xFFFF ? 0xFFFF : n) | ((uintptr_t)(uint16_t)list->item_type << 16);
+    }
+    return (uintptr_t)0xFFFFFFFFu;
+}
+
+/* FOR_UNPACK profile (a shape observation): the iterator type and, for a list
+ * iterator, its list's compact item type (bit 16 set). Native regions iterate
+ * a list the interpreter always saw in registers (native.c profile_list_iterator). */
+static TINYPY_INLINE uintptr_t reg_iter_identity(py_Ref it) {
+    if(it->type == tp_list_iterator && it->is_ptr && it->_obj->slots == 1) {
+        py_TValue* list = PyObject__slots(it->_obj);
+        if(list->type == tp_list)
+            return (uintptr_t)(uint16_t)((const List*)py_touserdata(list))->item_type | 0x10000u;
+    }
+    return (uintptr_t)0xFFFFFFFFu;
+}
+
 
 static TINYPY_INLINE RegRuntimeSite* reg_runtime_site(RegCode* code, int32_t pc) {
     assert(pc >= 0 && pc < code->runtime_sites.length);
@@ -2766,6 +2795,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_load_subscr(VM* self, py_Frame* frame,
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     frame->ip = ip;
+    RegProfile__record_type_pair(rc, pc, R[RBC_B(inst)].type, R[RBC_C(inst)].type);
     if(reg_fast_getitem(self, &R[RBC_B(inst)], &R[RBC_C(inst)], &R[RBC_A(inst)])) return true;
     if(!py_getitem(&R[RBC_B(inst)], &R[RBC_C(inst)])) return false;
     R[RBC_A(inst)] = self->last_retval;
@@ -2779,6 +2809,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_unpack_sequence(VM* self, py_Frame* fr
     (void)op;
     (void)self;
     frame->ip = ip;
+    RegProfile__record_shape(rc, pc, R[RBC_B(inst)].type, reg_unpack_identity(&R[RBC_B(inst)]));
     return RegVM__slow_unpack_sequence(&R[RBC_B(inst)], &R[RBC_A(inst)], RBC_C(inst));
 }
 
@@ -2788,6 +2819,7 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_store_subscr(VM* self, py_Frame* frame
     REG_JIT_HELPER_PROLOGUE();
     (void)op;
     frame->ip = ip;
+    RegProfile__record_type_pair(rc, pc, R[RBC_B(inst)].type, R[RBC_C(inst)].type);
     return reg_exec_store_subscr(self, &R[RBC_B(inst)], &R[RBC_C(inst)], &R[RBC_A(inst)]);
 }
 
@@ -2847,6 +2879,9 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_binary(VM* self, py_Frame* frame, RegC
         base = (op >= RBC_ADD && op <= RBC_CMP_GE) ? op : reg_specialized_base(op);
         rhs = &R[RBC_C(inst)];
     }
+    /* Native code does not profile: feed the site so a loop compiled after
+     * this one ran as helper steps gets its numeric islands. */
+    RegProfile__record_type_pair(rc, pc, R[B].type, rhs->type);
     return reg_binary(self, frame, ip, base, &R[A], &R[B], rhs);
 }
 
@@ -2958,6 +2993,14 @@ static TINYPY_REGVM_NOINLINE int reg_for_unpack(VM* self, py_Frame* frame, RegCo
         reg_rewrite_opcode(rc, for_pc, fused);
     reg_iter_unpack_prep(frame, R, code, for_pc + 1, for_pc + offset);
     frame->ip = c11__getitem(int32_t, &rc->source_ip, for_pc + offset);
+    /* The fused unpack's own profile (its handler never runs): native regions
+     * unpack the item in place when every item had the same shape. */
+#if TINYPY_ENABLE_JIT
+    if(rc->function_jit_state == (uint8_t)REG_JIT_COLD) {
+        RegProfile__record_shape(rc, for_pc, R[A].type, reg_iter_identity(&R[A]));
+        RegProfile__record_shape(rc, for_pc + offset, R[A + 1].type, reg_unpack_identity(&R[A + 1]));
+    }
+#endif
     if(!RegVM__slow_unpack_sequence(&R[A + 1], &R[RBC_A(next)], RBC_C(next))) return -offset;
     return offset;
 }
@@ -2971,6 +3014,7 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
     const RegBytecode unpack = c11__getitem(RegBytecode, &rc->code, pc + offset);
     const unsigned dst = RBC_A(unpack);
     frame->ip = ip;
+    RegProfile__record_shape(rc, pc, R[A].type, reg_iter_identity(&R[A]));
     if(offset == 1 && RBC_C(unpack) == 2 &&
        R[A].type == tp_dict_iterator) {
         int res = dict_items__iternext2(&R[A], &R[dst]);
@@ -2984,6 +3028,7 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
     if(reg_slow_checks(self)) return 3;
     reg_iter_unpack_prep(frame, R, (const RegBytecode*)rc->code.data, pc + 1, pc + offset);
     frame->ip = c11__getitem(int32_t, &rc->source_ip, pc + offset);
+    RegProfile__record_shape(rc, pc + offset, R[A + 1].type, reg_unpack_identity(&R[A + 1]));
     return RegVM__slow_unpack_sequence(&R[A + 1], &R[dst], RBC_C(unpack)) ? 1 : 0;
 }
 

@@ -1,6 +1,7 @@
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/objects/base.h"
 #include "tinypy/objects/object.h"
 #include "tinypy/objects/exception.h"
@@ -139,6 +140,9 @@ bool py_hash(py_Ref val, int64_t* out) {
 }
 
 bool py_iter(py_Ref val) {
+    /* Exact lists and tuples: their iterator without the method lookup and call. */
+    if(val->type == tp_list) return tinypy_list__iter__(1, val);
+    if(val->type == tp_tuple) return tinypy_tuple__iter__(1, val);
     py_Ref tmp = py_tpfindmagic(val->type, __iter__);
     if(!tmp) return TypeError("'%t' object is not iterable", val->type);
     return py_call(tmp, 1, val);

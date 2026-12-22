@@ -6,9 +6,6 @@
 # modified by Maciej Fijalkowski
 # 2to3
 
-import sys
-
-
 def combinations(l):
     result = []
     for x in range(len(l) - 1):
@@ -16,7 +13,6 @@ def combinations(l):
         for y in ls:
             result.append((l[x], y))
     return result
-
 
 PI = 3.14159265358979323
 SOLAR_MASS = 4 * PI * PI
@@ -57,13 +53,10 @@ BODIES = {
                  -9.51592254519715870e-05 * DAYS_PER_YEAR],
                 5.15138902046611451e-05 * SOLAR_MASS)}
 
-
 SYSTEM = list(BODIES.values())
 PAIRS = combinations(SYSTEM)
 
-
 def advance(dt, n, bodies=SYSTEM, pairs=PAIRS):
-
     for i in range(n):
         for (([x1, y1, z1], v1, m1),
              ([x2, y2, z2], v2, m2)) in pairs:
@@ -84,9 +77,7 @@ def advance(dt, n, bodies=SYSTEM, pairs=PAIRS):
             r[1] += dt * vy
             r[2] += dt * vz
 
-
 def report_energy(bodies=SYSTEM, pairs=PAIRS, e=0.0):
-
     for (((x1, y1, z1), v1, m1),
          ((x2, y2, z2), v2, m2)) in pairs:
         dx = x1 - x2
@@ -97,9 +88,7 @@ def report_energy(bodies=SYSTEM, pairs=PAIRS, e=0.0):
         e += m * (vx * vx + vy * vy + vz * vz) / 2.
     print(f"{e:.9f}")
 
-
 def offset_momentum(ref, bodies=SYSTEM, px=0.0, py=0.0, pz=0.0):
-
     for (r, [vx, vy, vz], m) in bodies:
         px -= vx * m
         py -= vy * m
@@ -109,12 +98,10 @@ def offset_momentum(ref, bodies=SYSTEM, px=0.0, py=0.0, pz=0.0):
     v[1] = py / m
     v[2] = pz / m
 
-
 def main(n, ref='sun'):
     offset_momentum(BODIES[ref])
     report_energy()
     advance(0.01, n)
     report_energy()
-
 
 main(500000)

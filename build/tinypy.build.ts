@@ -365,7 +365,7 @@ async function main(): Promise<void> {
   if (automaticPgo && !inspectionOnly) {
     // The error regression deliberately prints a traceback. Final-binary
     // validation captures it; streamed PGO output would create a false annotation.
-    const workloads = ['tests', 'tests/jit', 'benchmarks'].flatMap(directory =>
+    const workloads = ['tests', 'tests/jit', 'benchmarks', 'competitive'].flatMap(directory =>
       readdirSync(join(root, directory))
         .filter(filename => filename.endsWith('.py'))
         .map(filename => `${directory}/${filename}`),

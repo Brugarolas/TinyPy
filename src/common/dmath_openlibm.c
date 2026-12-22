@@ -2301,7 +2301,36 @@ double dmath_log2(double x) { return dmath_ol_result(dmath_ol_log2(x)); }
 
 double dmath_log10(double x) { return dmath_ol_result(dmath_ol_log10(x)); }
 
-double dmath_pow(double x, double y) { return dmath_ol_result(dmath_ol_pow(x, y)); }
+/*
+ * Exponents that are a few multiplications and a square root away: the
+ * sqrt, products and quotient are each correctly rounded on every target
+ * (dmath_sqrt is the hardware instruction or its exact software twin), so
+ * the result is deterministic across platforms like the rest of dmath,
+ * though within an ulp or two of openlibm's pow rather than equal to it.
+ * x ** -1.5 in nbody went from 43 ns to under 2 ns. Only a positive finite
+ * base away from the overflow/underflow of the products takes these paths;
+ * everything else (zero, negative, infinite, NaN, other exponents) keeps
+ * openlibm's exact behaviour. The JIT emits the same operations in the
+ * same order for a constant exponent (native.c emit_region_pow_fast):
+ * keep both in step, or interpreted and native results diverge.
+ */
+bool dmath_pow_fast_exponent(double y) {
+    return y == -1.5 || y == 1.5 || y == -0.5 || y == 0.5 || y == 2.0 || y == -2.0 || y == 3.0 || y == -1.0;
+}
+
+double dmath_pow(double x, double y) {
+    if(x >= DMATH_POW_FAST_MIN && x <= DMATH_POW_FAST_MAX) {
+        if(y == -1.5) return 1.0 / (x * dmath_sqrt(x));
+        if(y == 1.5) return x * dmath_sqrt(x);
+        if(y == -0.5) return 1.0 / dmath_sqrt(x);
+        if(y == 0.5) return dmath_sqrt(x);
+        if(y == 2.0) return x * x;
+        if(y == -2.0) return 1.0 / (x * x);
+        if(y == 3.0) return (x * x) * x;
+        if(y == -1.0) return 1.0 / x;
+    }
+    return dmath_ol_result(dmath_ol_pow(x, y));
+}
 
 double dmath_exp10(double x) { return dmath_pow(10.0, x); }
 

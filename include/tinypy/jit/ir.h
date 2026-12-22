@@ -188,6 +188,7 @@ typedef enum JitOpcode {
     JIT_OP_DIV_F64,
     JIT_OP_FLOORDIV_F64,
     JIT_OP_MOD_F64,
+    JIT_OP_POW_F64, /* dmath_pow(lhs, rhs): a call, never raises */
     JIT_OP_NEG_F64,
     JIT_OP_I64_TO_F64, /* exact conversion of an int to a float (Python's int + float) */
 
@@ -291,6 +292,11 @@ typedef enum JitOpcode {
      * arguments), stored into its register; exits when the class changed. */
     JIT_OP_LOAD_FIELD,
     JIT_OP_CHECK_TYPE,
+    /* UNPACK_CHECK: exits unless register aux holds exactly a tuple (imm.u32
+     * low 16 bits = tp_tuple) with imm.u32 >> 24 slots, or a list of that
+     * length whose storage is the TINYJIT_ITEM_STORAGE flags of imm.u32. Its
+     * result is the items pointer: ITEM_LOAD (items, index) reads the fields. */
+    JIT_OP_UNPACK_CHECK,
     JIT_OP_CONSTRUCT,
     /* A region's virtual object made real: virtual plan imm.u32 built from the
      * operands (its fields) into register aux, or global slot aux & 0xFF when

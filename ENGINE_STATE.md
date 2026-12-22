@@ -1,5 +1,171 @@
 # TinyPy lightweight tracing-region JIT
 
+## nbody: destructuring loops, compact lists and float power in native code (2026-12-22)
+
+`competitive/nbody.py` ran in 860 ms against LuaJIT's 35 ms. The JIT
+statistics (`TINYPY_JIT_STATS=1`) showed about 110 helper calls per outer
+iteration, 55 million in all: the nested `for (([x1, y1, z1], v1, m1),
+...) in pairs` destructuring, `** -1.5`, and the whole second loop
+(`r[0] += dt * vx`), whose ops never got a type profile because the
+function was compiled while that loop had only run as helper steps.
+
+- **FOR_UNPACK fused natively** (`emit_iter_unpack_native`): an exact
+  list iterator over a list of values whose next item is a tuple, or a
+  general list, of the expected length advances in place and copies the
+  fields straight into the targets, skipping the UNPACK_SEQUENCE that
+  follows. Every check runs before the index moves; anything else (another
+  iterator, a compact or short item, errors) takes the previous helper.
+- **UNPACK_SEQUENCE of compact lists** (`emit_unpack_into`): int/float
+  storage is boxed on the way (the header word is the item type); bool
+  lists stay with the interpreter. Native tuple/list unpacking was already
+  there for general storage.
+- **Island LOAD/STORE_SUBSCR on compact lists** (`emit_list_subscr`): the
+  8-byte payload is boxed/unboxed; a store of another type misses (the
+  interpreter generalizes the list).
+- **`**` with floats**: `JIT_OP_POW_F64`, a region/island op like float
+  `//` and `%`, calls `dmath_pow` directly (the same function the builtin
+  uses, so results are bit-identical); `tinypy_number_pow_native` checks
+  the builtin is intact. The per-opcode emitter has the same fast path
+  (`emit_pow_float`) outside regions. It never raises for floats (TinyPy
+  returns inf for `0.0 ** -1.5`, where CPython raises: a known gap).
+- **Helpers record types; code recompiles once with the profile.** Native
+  code never profiled, so a loop compiled before its sites saw types kept
+  calling `reg_jit_binary`/`reg_jit_load_subscr`/`reg_jit_store_subscr`
+  forever. Those helpers now record the type pair at their site, and
+  `tinyjit_helper_step` counts type-dependent helper steps (arithmetic,
+  comparisons, subscripts): after 4096 the next entry recompiles the
+  function (`reprofile_code`) if `typed_site_count` grew since compilation
+  (islands or exact-container subscripts the profile now types); otherwise
+  the code is marked and never retried. `reprofiled=` in the stats line.
+  Without the gate, `inline_builtins` recompiled four times for nothing
+  (+23%); with it, only functions whose helpers are about types pay one
+  compile.
+- **Result**: nbody 859 -> 604 ms (hyperfine), 24x -> 17x LuaJIT. Of the
+  remaining time ~13% is `dmath_pow`, ~10% the two `GET_ITER` iterator
+  allocations per outer iteration, the rest native code that still
+  enters and leaves the arithmetic region every pair: the destructuring
+  `for` is a region *effect*, not a region loop head, so its values are
+  boxed through the frame each iteration (28 deferred writes). Making
+  FOR_UNPACK a region loop head with typed field loads is the next step
+  towards LuaJIT, a region-builder project. A flat-lists variant
+  (`scratchpad nb_flat.py`) exposed another pre-existing limit: the inner
+  loop's region fails (`conflict=`) because every global list is loaded
+  into the same temporary register before each subscript, and the loop
+  then side-exits at every LOAD_SUBSCR (1.3 s). Worth its own round.
+  The benchmark suite against the binary before this round: JIT 1.004
+  (`string_build` +6%: its one recompile, a millisecond, on an 11 ms run).
+- **Tests**: `tests/jit/compact_unpack.py` (the nbody shapes: fused unpack
+  over tuples and lists, compact int/float/bool items, mixed kinds and a
+  length error after valid items, pow bit-equality between interpreted and
+  native runs, int `**` staying integral, a compact store generalizing,
+  collections in the loop), checked against CPython.
+
+## nbody, third round: `**` by square root, list iterators, float registers (2026-12-22)
+
+~290 ms -> ~75 ms (LuaJIT 35 ms). User decision: compute the exponents a
+square root and a few multiplications away like `nbody.lua` does, giving up
+bit-equality with openlibm's `pow` for them.
+
+- **`dmath_pow` shortcuts** (`src/common/dmath_openlibm.c`): for a positive
+  finite base in [1e-150, 1e150] (`DMATH_POW_FAST_MIN/MAX`), `y` in
+  {-1.5, 1.5, -0.5, 0.5, 2, -2, 3, -1} is `1/(x*sqrt(x))`, `x*sqrt(x)`,
+  `1/sqrt(x)`, `sqrt(x)`, `x*x`, `1/(x*x)`, `(x*x)*x`, `1/x`. Each operation
+  is correctly rounded on every target (hardware sqrt or its exact software
+  twin), so results stay deterministic across platforms, within an ulp or two
+  of openlibm's (`2 ** -1.5` and `1e200 ** 1.5` differ from CPython in the last
+  digit; nbody's printed energies do not). Zero, negative, infinite, NaN and
+  out-of-range bases keep openlibm's exact answers. 43 ns -> under 2 ns;
+  interpreter, `math.pow` and the JIT share the function.
+- **Regions compute them inline** (`mark_pow_fast`, `emit_region_pow_fast`):
+  a POW_F64 whose exponent is one of those constants carries it as its
+  immediate, loses its CALL effect, guards the base range (a side exit, so
+  the interpreter computes the rare cases) and emits the same operations in
+  the same order, with `fsqrt`/`sqrtsd` through `sljit_emit_op_custom`
+  (`emit_fsqrt`; SLJIT has no square root). Keep the two in step: the test
+  `tests/jit/pow_fast.py` checks hot loops against `math.pow` bit for bit and
+  the special bases across tiers. POW_F64 now has a resume state
+  (`mir_op_can_exit`): a guard exit on an instruction without one resumed
+  the interpreter with stale registers (compact_unpack caught it), a trap
+  for any op that emits `emit_guard_exit` without a state.
+- **Float registers**: with the call gone, 16 float values were live at
+  once and the 12 allocatable registers spilled 34 times per pair; the
+  allocator now colors every caller-saved float register, 22 on AArch64
+  (`TINYJIT_LIR_FPRS`), 14 on x86-64 System V. Zero spills in both loops.
+- **`GET_ITER` of a list** (`tinyjit_list_iter`, `emit_get_iter`): native
+  code checks the exact type and allocates the iterator straight from the
+  heap, no helper dispatch, method lookup, call or thread-local lookup;
+  `py_iter` itself takes exact lists and tuples to their `__iter__` directly
+  for the interpreter. The two allocations per outer iteration had become
+  20% of the run. Not allocating at all (a virtual iterator materialized
+  only on a side exit, or the whole function as one region with the
+  destructuring loop as an inner loop) is the remaining structural step; the
+  region builder supports neither yet.
+- **Recompile latency**: a function that never returns (nbody's `advance`
+  loops 500k times inside one call) only recompiles with its profile when
+  native code exits to the interpreter, which the backedge fuel does after
+  1024 iterations: ~100k warm-up helper calls here (~5% of the run). A
+  helper could ask for an exit when the recompile becomes due; not done.
+- **Validation**: suites (release/debug JIT, interpreter), GC stress sample,
+  benchmark suite neutral; the x86-64 `sqrtsd` encoding is untested here.
+
+## nbody, second round: destructuring loops as region heads, lazy locals (2026-12-22)
+
+The step the previous section called "a region-builder project": 604 ms
+-> ~290 ms (2x, 8x LuaJIT). Both loops of `advance` now run as regions
+iterated in registers; what is left is half `dmath_pow`.
+
+- **FOR_UNPACK heads a region** (`region_capable`, `region_range_fits`,
+  `range_kind` RANGE_ITER_LIST, `region_unpack`): the destructuring `for`
+  is a loop head like FOR_LIST, and the UNPACK_SEQUENCEs in its body are
+  region ops (`JIT_OP_UNPACK_CHECK`: exact type, length and list storage
+  guards, then typed `ITEM_LOAD`s of the fields). Nested unpacks
+  (`[x, y, z], v, m`) work the same way.
+- **Unpack and iterator profiles.** The frame being compiled could only
+  vouch for the outermost unpack (the nested ones hold stale values at the
+  loop header), so the interpreter now records, as a shape observation at
+  the site, the sequence type/length/list item type of every
+  UNPACK_SEQUENCE (`reg_unpack_identity`, also from the fused FOR_UNPACK
+  step and the JIT helpers) and the iterator type/list storage at every
+  FOR_UNPACK (`reg_iter_identity`). `profile_unpack_imm` /
+  `profile_list_iterator` read them; the frame is the fallback.
+- **Unprofiled sites call the helper first.** A LOAD_SUBSCR, STORE_SUBSCR,
+  UNPACK_SEQUENCE or fused FOR_UNPACK with no profile site at all (a loop
+  earlier in the function got hot in the first call, so the interpreter
+  never ran these) is emitted as a helper call instead of its native form,
+  because the native form never records anything; the helpers profile, and
+  the one-shot recompile (`reprofile_code`, now also counting iterator
+  steps and FOR_UNPACK/UNPACK sites in `typed_site_count`) turns the
+  second loop into a region. ~1000 calls run with helpers in nbody.
+- **Locals dead at the loop header are not written back**
+  (`region_header_liveness`, `RegionBuild::header_dead`): a backward
+  liveness over the whole function's bytecode (`instruction_registers`;
+  unmodelled instructions read everything, register windows read from
+  their base up) finds the named locals that every path from the header
+  rewrites before reading, exits included. Such a local written in the
+  loop body skips the per-iteration frame store (`region_write`) and the
+  backedge write-back (`region_edge`); only a side exit taken while it is
+  pending materializes it (the resume state already did). The pair loop
+  went from 34 frame stores per iteration to 1. Every float/int loop with
+  temporaries named in Python benefits.
+- **Float registers**: the LIR allocator colors 14 scratch float registers
+  instead of 6 where the target has that many caller-saved ones
+  (`TINYJIT_LIR_FPRS`). Callee-saved ones (`JIT_PHYS_FPR_SAVED`, FS0.. on
+  AArch64) are wired through the allocator and emitter but off
+  (`TINYJIT_LIR_FSAVED 0`): with them nbody's pair loop lost 17 of its 28
+  spill operations (the values live across the `pow` call) and ran at the
+  same speed, while `float_divmod`, two helper calls per iteration with
+  three values in d8-d11 across them, ran 20% slower than with stack slots
+  on an Apple M core. Cause not understood; retest on x86-64 Windows.
+- **What remains** (sampled: 49% `dmath_pow`, 45% native code, 6% rest):
+  openlibm's `pow` costs 43 ns here against 6 ns for Apple's libm and
+  0.8 ns for `1/(x*sqrt(x))`, which is how `nbody.lua` computes the same
+  quantity. The deterministic math library is a design choice; a strength
+  reduction of `** -1.5` would change results by an ulp or two (the
+  benchmark's printed output is unchanged under CPython with either form)
+  and is the user's call. The two `GET_ITER` allocations per call (~3%),
+  the remaining guards per pair (type, length and storage of five
+  sequences) and the eleven spills are the native-code side.
+
 ## Keyword defaults as expressions (2026-12-21)
 
 `def advance(dt, n, bodies=SYSTEM, pairs=PAIRS)` failed with "expected a

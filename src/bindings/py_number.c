@@ -370,6 +370,12 @@ static bool float__rmod__(int argc, py_Ref argv) {
     return true;
 }
 
+/* float ** float still runs the builtin method (the JIT calls dmath_pow directly). */
+bool tinypy_number_pow_native(void) {
+    py_ItemRef method = tinypy_tpfindmagic(tinypy_typeinfo(tp_float), __pow__);
+    return method != NULL && method->type == tp_nativefunc && method->_cfunc == number__pow__;
+}
+
 bool tinypy_number_divmod_native(bool modulo) {
     py_ItemRef integer = tinypy_tpfindmagic(tinypy_typeinfo(tp_int), modulo ? __mod__ : __floordiv__);
     py_ItemRef direct = tinypy_tpfindmagic(tinypy_typeinfo(tp_float), modulo ? __mod__ : __floordiv__);
