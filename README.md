@@ -805,6 +805,18 @@ TinyPy's PGO build process is automated through Clank Builder.
 
 The build system can compile an instrumented version of the runtime, execute a training workload, collect profiling information, and rebuild the final optimized executable.
 
+To validate and package that executable with Clank Builder 0.6 or newer:
+
+```sh
+bun run build/tinypy.build.ts --release --lto full --jit on --pgo auto --allocator mimalloc --package
+```
+
+Clank tests the staged executable, confirms native JIT execution, includes runtime
+licenses and Windows DLLs, and writes the archive and checksum to
+`tmp/ci-artifacts/`. Captured validation logs go to `tmp/ci-validation/`.
+`--pgo use --package` reuses existing training data; the build result supplies the
+actual profile paths, including profiles in the configuration cache.
+
 PGO optimization applies to the runtime implementation itself, complementing the optimizations performed by TinyPy's Python compiler and JIT.
 
 ## Link-Time Optimization

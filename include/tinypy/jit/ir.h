@@ -297,6 +297,9 @@ typedef enum JitOpcode {
      * yields operand 1 (the payload word, the object pointer) so that repeats
      * over the same words merge. */
     JIT_OP_CHECK_HEADER,
+    /* RANGE_MATERIALIZE: register aux (low byte) gets a new list/tuple
+     * iterator (kind aux >> 8) over sequence operand 0 at index operand 1. */
+    JIT_OP_RANGE_MATERIALIZE,
     /* UNPACK_CHECK: exits unless register aux holds exactly a tuple (imm.u32
      * low 16 bits = tp_tuple) with imm.u32 >> 24 slots, or a list of that
      * length whose storage is the TINYJIT_ITEM_STORAGE flags of imm.u32. Its

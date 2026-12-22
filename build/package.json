@@ -4,7 +4,7 @@
   "description": "The compilation configuration for TinyPy",
   "main": "tinypy.build.ts",
   "dependencies": {
-    "clank-builder": "^0.5.0"
+    "clank-builder": "^0.6.0"
   },
   "type": "module",
   "author": "Andrés Brugarolas",

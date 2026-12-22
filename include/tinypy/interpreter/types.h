@@ -125,6 +125,10 @@ bool tinypy_list__iter__(int argc, py_Ref argv);
 bool tinypy_tuple__iter__(int argc, py_Ref argv);
 bool tinypy_range__new__(int argc, py_Ref argv);
 bool tinypy_range__iter__(int argc, py_Ref argv);
+/* dict.keys/values/items (and dict.__iter__ == keys): a dict_iterator over the dict. */
+bool tinypy_dict_keys(int argc, py_Ref argv);
+bool tinypy_dict_values(int argc, py_Ref argv);
+bool tinypy_dict_items(int argc, py_Ref argv);
 
 bool tinypy_dict__getitem__(int argc, py_Ref argv);
 bool tinypy_dict__setitem__(int argc, py_Ref argv);

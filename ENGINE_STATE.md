@@ -60,6 +60,210 @@ function was compiled while that loop had only run as helper steps.
   native runs, int `**` staying integral, a compact store generalizing,
   collections in the loop), checked against CPython.
 
+## Range loops inside regions, virtual iterators (2026-12-22)
+
+User's pick after the nbody rounds ("meter range en las regiones"): an
+inner loop no longer steps its iterator object in memory (`ITER_NEXT`) but
+is iterated in registers like the region's own loop, and `iter(list)`
+right before such a loop makes no iterator object at all. nbody's `advance`
+is now one region (outer `for i in range(n)` as the head, the two
+destructuring loops inside): 5M steps 0.52 s -> 0.43 s, 500k steps 0.06 s
+(startup-bound now). nested_loops -13% on the suite.
+
+- **One range record per loop header** (`RegionRange`, `rb->ranges[]`,
+  `range_of_block`): the former `rb->range_*` singleton, now also set up for
+  inner headers (`region_inner_range`) when `region_range_fits` holds for
+  them: FOR_RANGE/FOR_LIST/FOR_TUPLE, or FOR_UNPACK with list iterator
+  evidence; no side entry inside the loop body (one at the header itself is
+  fine, `region_entry_state` loads the state there); every forward edge into
+  the header from a single-successor block. The block before the header
+  loads the iterator's state (`region_range_entry` with a resume state: the
+  frame has pending values there; the iterator register is flushed first,
+  a MOVE after GET_ITER leaves it a pending copy), the header phis carry all
+  four states (`inner_written`), exits and write-backs find the range by
+  state index (`region_range_of_state`). The region's own range off for
+  side entries keeps its state slots so inner bases stay valid. Dicts stay
+  outer-only.
+- **`RANGE_LIST`**, a fourth state: the list/tuple object (RANGE_LOAD field
+  1, the iterator's slot), so a side exit can make an iterator of it.
+- **Virtual iterators** (`region_virtual_iter`, `region_capable` for
+  GET_ITER): `GET_ITER a, b; MOVE r, a; FOR_* r` with `a` dead after the MOVE
+  and `r` read only by iteration steps (`iter_register_private`) sets the
+  range's states from the sequence itself (CHECK_HEADER/CHECK_TYPE, pointer
+  ITEM_DATA/ITEM_LENGTH, index 0) and emits nothing for the GET_ITER and the
+  MOVE. A side exit materializes the iterator in its stub
+  (`TINYJIT_EXIT_RANGE_LIST` + `TINYJIT_EXIT_RANGE_VIRTUAL`,
+  `tinyjit_materialize_iter`, after every other write since it calls); a
+  write-back of the index at an edge (`region_store`) materializes only if
+  the register is live at the edge's target and at the loop's own exit
+  (`rb->flush_target`, `region_live_at`); a state whose register is dead
+  where it resumes skips the entry. Both GET_ITERs of `advance` are virtual:
+  no allocation left in nbody.
+- **Liveness is now function-wide state** (`rb->live`, `function_liveness`):
+  besides `header_dead`, a named local dead where paths join is dropped at
+  the join (`region_merge`) and at inner backedges
+  (`region_check_inner_backedges`) instead of written: the inner loops'
+  body locals stopped reaching the frame on every iteration (the whole
+  function region was slower than two regions until then). Registers the
+  region's header carries in a phi (hoisted for a side entry, carried raw,
+  virtual) are never dropped: the backedge must feed the phi (dropping `j`
+  after an inner loop made the first attempt conflict and the retry gave up
+  its hoisted check: nested_loops +90% until fixed). A CALL reads every
+  register in the model (`locals()`, `f_locals`, exec/eval rebinding fast
+  locals), which `escape_paths.py` enforces. The table is malloc'd
+  (`rb->live`): the scratch arena is reset per attempt.
+- **Pitfalls met**: `branch_targets` fills two targets and a CMP_BRANCH also
+  falls through (a `targets[2]` overflow the debug build's stack protector
+  caught); `nstate -= RANGE_STATES` when turning the outer range off
+  orphaned inner states; a stale pending index of a finished inner loop
+  materialized iterators at every edge where the register was live for the
+  next loop's iterator.
+
+## Virtual `range(...)` iterators inside regions (2026-12-22)
+
+`for j in range(m)` nested in a region used to leave three holes per outer
+iteration (LOAD_NONLOCAL `range` through the shared IC, CALL and GET_ITER
+helpers: a Range and a RangeIterator allocated and freed per outer step).
+`range(...)` whose result only the GET_ITER/MOVE/FOR_RANGE right after it
+read is now a call plan of its own (`CALL_RANGE`, `region_range_call`,
+`region_virtual_range`): the inner range's states come straight from the
+arguments (`RANGE_CUR` = start or 0, `RANGE_STEP` = the constant step,
+`RANGE_COUNT` = `region_range_count`: the span, rounded up and divided for
+|step| != 1, or 0 when not positive; the span and the rounding add are
+overflow-checked and resume at the window's start) and neither object is
+made. 400k calls of `range(6)` in a hot loop: 19.6 ms -> 3.2 ms.
+
+- **Planned without the call cache**: the loop a `range()` feeds gets hot
+  before the call site has run REG_ADAPTIVE_WARMUP times, so the site has
+  no CALL cache and the LOAD_NONLOCAL site no filled GLOBAL cache either.
+  `region_call_plan` now computes the window before looking at the cache
+  and decides `range` from the namespaces (`region_module_dict`: the site's
+  cache, the code's other global caches, else the compiled frame's module;
+  `region_builtin_dict`: the name absent from the module and bound in the
+  builtins). The step must be a LOAD_I16/LOAD_CONST int in the window
+  (`region_window_const`); `range.__new__`/`__iter__` must be canonical and
+  `__init__` object's (a VERSION_CHECK at the call guards them).
+- **Builtins in region global slots** (`TinyRegionGlobal::builtins`,
+  `emit_region_global_slot`): the entry guard checks the module namespace's
+  identity, that its version is still the one a module cell saw the name
+  absent at (`TinyGlobalCell::builtin`, refreshed by
+  `tinyjit_refresh_cells` while the name stays absent), then the builtins
+  namespace's identity and slot (its own cell), then the slot's value as for
+  a constructed class (`tp_type` and the `range` type object). Shadowing
+  `range` in the module makes every later entry fail into the interpreter,
+  which is correct and rare.
+- **Exits** (`region_state`, `emit_exit_stubs`, `region_store`): a virtual
+  range's current goes out with `TINYJIT_EXIT_RANGE_STEP` (the step),
+  `TINYJIT_EXIT_RANGE_LIST` (the count left) and `TINYJIT_EXIT_RANGE_VIRTUAL`;
+  the stub stores the step in `TinyJitRun::iter_step` (the materializer's
+  four arguments are taken) and `tinyjit_materialize_iter` builds a
+  RangeIterator whose stop is current + count * step, saturated when that
+  overflows (the advance reaching it overflows and stops the iterator the
+  same). The loop's own exit emits `RANGE_MATERIALIZE` with three operands
+  only where the iterator register is live. The "add the step in the stub"
+  shortcut (`TINYJIT_EXIT_RANGE_ADVANCE`) is skipped for virtual ranges.
+- **Graceful fallback** (`region_range_demote`): planning sees bytecode and
+  namespaces; a window whose loop header lies outside the region (or is not
+  a member) is demoted before the first attempt, and the conditions only the
+  build knows (the header iterated in registers, the result register dead
+  after the MOVE, the iterator register private, a block ending at the
+  header) demote it with a retry when they fail. Demotion restores exactly
+  the former membership (the global load, LOAD_NIL, CALL and GET_ITER as
+  holes, then region_form's rule dropping member runs between holes that do
+  no work, which the window's argument loads are), so region shapes
+  elsewhere are unchanged (string_index's module regions were the check:
+  with the argument loads kept, one region got 6 side entries for 4). The
+  compiled frame's module namespace is used only for this builtin lookup;
+  module globals keep the cache-based rule for the same reason.
+- Tests: `tests/jit/virtual_range.py` (steps, negative ranges, `break`, an
+  exit inside the loop that rebuilds the iterator, span overflow, a float
+  stop, a shadowed `range`).
+
+## Recompile latency and a compact-pair miscompile (2026-12-22)
+
+- **Recompiling as soon as the profile is in.** A function compiled before
+  some of its sites ran (the loop that got hot first) runs those sites
+  through type-dependent helpers that record a profile; after
+  TINYJIT_REPROFILE_STEPS such steps it is recompiled, but only at the next
+  entry, and the running activation kept going until its loop fuel ran out
+  (TINYJIT_LOOP_FUEL, 32768 backedges): nbody's `advance` ran 112,640 helper
+  steps before its recompile. `helper_step_done` now also cuts the fuel
+  (`run->fuel = 1`); the helper wrappers hand the fuel register through
+  memory around the call (a store before, a load after), so the activation
+  leaves at its next backedge poll, with its state, and the interpreter's
+  re-entry recompiles. The threshold went from 4096 to 1024 steps. nbody:
+  ~1k helper steps instead of 112k, 57.7 -> 56.5 ms.
+- **`TINYPY_JIT_FUEL=<n>`** (`tinyjit_loop_fuel`) shrinks the fuel of every
+  entry: a test knob that makes loops leave and re-enter constantly, which
+  exercises every exit state and entry path (the validation chain runs
+  tests/jit with it at 5).
+- **Miscompile found by it, present since the compact-list unpack round**:
+  `emit_region_item_load` folded a constant item index into the load's
+  addressing (`baseoff`) but the compact int/bool branch for `expected ==
+  storage` still loaded at offset 0, so `for (p, q) in pairs` over compact
+  int pairs read `p` for `q`. `tests/jit/compact_unpack.py` passed by the
+  shape of its combined loop; it now checks the pair sums on their own.
+
+## Dict loops as inner ranges and virtual dict iterators (2026-12-22)
+
+Dict loops (`for k in d`, `d.keys()`, `d.values()`, `for k, v in d.items()`)
+could only head the region's own loop; nested in another loop they stepped
+their iterator through the generic helper, and `iter(d)` / `d.items()` left
+three holes per outer iteration (method load, CALL, GET_ITER: a DictIterator
+allocated each time). Nested dict loops are now inner ranges and, fed by
+one of those forms, virtual: 50-entry dict, 40k outer iterations: keys 3.3
+-> 2.0 ms, items 4.0 -> 2.4 ms, values 3.3 -> 2.0 ms.
+
+- **Inner dict ranges**: `region_range_fits` no longer requires the outer
+  header for dicts; `region_inner_range` maps FOR_DICT to RANGE_ITER_DICT
+  and FOR_DICT_UNPACK (with the items unpack fused, `region_dict_items_unpack`)
+  to RANGE_ITER_ITEMS; `region_iter_item` takes the range (it used
+  `rb->ranges[0]`), and the two places that keyed the fused UNPACK_SEQUENCE
+  on `rb->first + 1` use `region_range_at(pc - 1)`.
+- **Virtual dict iterators** (`region_dict_states`): the states a fresh
+  DictIterator would hold, from the dict object: `ITEM_DATA` and
+  `ITEM_LENGTH` now accept `tp_dict` in their pointer form (entries.data and
+  entries.length, tombstones included: the header's DICT_NEXT skips them),
+  the end is data + length * sizeof(DictEntry), the step the key/value
+  offset (items: 0), RANGE_LIST the dict object. Two sources:
+  `GET_ITER a, d; MOVE r, a; FOR_DICT r` with the compiled frame holding an
+  exact dict in d (`frame_exact_dict`: evidence, since the GET_ITER site has
+  no shape profile) and dict.__iter__ canonical (`region_virtual_iter`); and
+  the call plan `CALL_DICT_VIEW` (`region_dict_view_call`,
+  `region_virtual_dict`): `LOAD_METHOD a` naming keys/values/items of an
+  exact dict, `CALL a, 0`, GET_ITER (a dict_iterator is its own iterator),
+  MOVE, FOR_DICT / FOR_DICT_UNPACK matching the mode; the receiver's object
+  is taken at the window's start (`rb->window_object`,
+  `region_exact_object`), dict's methods must be canonical
+  (`tinypy_dict_keys/values/items`, exported from PyDict.c) and a
+  VERSION_CHECK guards them. A type_version or exact-type miss resumes at
+  the window's start.
+- **Exits** rebuild a DictIterator (`tinyjit_materialize_iter`, kinds DICT
+  and ITEMS: curr = the current entry, end and backup from the dict now,
+  mode from the step passed through `TinyJitRun::iter_step`), both in stubs
+  (`TINYJIT_EXIT_RANGE_STEP` + `_LIST` (the dict) + `_VIRTUAL`) and at the
+  loop's exit (RANGE_MATERIALIZE with three operands). A side entry at the
+  header (a real iterator in the register) loads the dict object too
+  (RANGE_LOAD field 1 for dict kinds, the iterator's slot): without it the
+  header phi for RANGE_LIST met a NONE from the entry and dropped the
+  object, so exits never materialized (the first symptom was the outer
+  loop's item int, left in the shared register, taken for the iterator).
+- **Bugs met on the way, fixed for every kind**: the register the MOVE after
+  GET_ITER would write is forgotten when a virtual iterator takes it over
+  (`region_forget(rb, r)` in all three virtual builders): the register
+  allocator shares it with the outer loop's item register, whose pending int
+  was otherwise stored into it at exits. The materialize calls moved their
+  two arguments into R2/R3 in a fixed order, clobbering an argument that
+  lived in R2 (`emit_args_r2_r3` orders or swaps them).
+- **Fallbacks**: a GET_ITER the build cannot virtualize (no evidence, header
+  not iterated in registers) is demoted to a hole with a retry instead of
+  cutting the region (lists and tuples included); `region_build_once`
+  demotes dict view windows and GET_ITERs whose loop lies outside the
+  region before the first attempt.
+- Tests: `tests/jit/virtual_dict.py` (all four forms, tombstones, an exit
+  inside the loop that rebuilds the iterator, an empty dict, string keys, a
+  dict changed between loops).
+
 ## nbody, fourth round: destructured objects in registers (2026-12-22)
 
 ~75 ms -> ~55 ms on 500k steps (5M steps: 0.70 s -> 0.51 s). LuaJIT 35 ms.

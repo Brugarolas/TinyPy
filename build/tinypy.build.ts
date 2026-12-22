@@ -21,6 +21,7 @@ interface TinyPyOptions {
   readonly jit: JitMode;
   readonly mirTest: boolean;
   readonly hashTest: boolean;
+  readonly packageRelease: boolean;
   readonly cliArgs: string[];
 }
 
@@ -31,6 +32,7 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   let mirTest = false;
   let hashTest = false;
   let pgoTrain = false;
+  let packageRelease = false;
   let allocatorSelected = false;
   let jitSelected = false;
   const cliArgs: string[] = [];
@@ -57,6 +59,12 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     if (arg === '--pgo-train') {
       if (pgoTrain) throw new Error('Specify --pgo-train only once.');
       pgoTrain = true;
+      continue;
+    }
+
+    if (arg === '--package') {
+      if (packageRelease) throw new Error('Specify --package only once.');
+      packageRelease = true;
       continue;
     }
 
@@ -113,17 +121,22 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     }
     cliArgs.unshift('--pgo', 'auto');
   }
-  return { allocator, jit, mirTest, hashTest, cliArgs };
+  return { allocator, jit, mirTest, hashTest, packageRelease, cliArgs };
 }
 
 async function main(): Promise<void> {
-  const { allocator, jit, mirTest, hashTest, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
+  const { allocator, jit, mirTest, hashTest, packageRelease, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
   const options = parseCli(cliArgs);
   const inspectionOnly = options === 'help' || options.doctor || options.clean;
   const automaticPgo = options !== 'help' && options.pgo === true;
 
   if (!inspectionOnly && automaticPgo && (mirTest || hashTest)) {
     throw new Error('--pgo auto trains tinypy-cli; do not combine it with --mir-test or --hash-test.');
+  }
+  if (packageRelease && !inspectionOnly && (mirTest || hashTest || jit !== 'on' || allocator !== 'mimalloc' ||
+    options.dryRun || options.lto !== 'full' || (options.profile !== 'release' && !(automaticPgo && options.profile === undefined)) ||
+    (options.pgo !== true && options.pgo !== 'use'))) {
+    throw new Error('--package requires --release --lto full --jit on --pgo auto (or --pgo use) --allocator mimalloc.');
   }
 
   const cwd = process.cwd();
@@ -389,12 +402,17 @@ async function main(): Promise<void> {
     '  --mir-test               build the standalone RegVM -> MIR C test\n' +
     '  --hash-test              build the xxHash runtime dispatch C test\n' +
     '  --pgo-train              compatibility alias for --pgo auto\n' +
+    '  --package                validate and archive the optimized JIT + mimalloc CLI\n' +
     '  Automatic PGO defaults to release and trains the TinyPy CLI.\n';
 
-  await runBuildCli(builder, hashTest ? 'tinypy-hash-test' : mirTest ? 'tinypy-mir-test' : 'tinypy-cli', cliArgs, tinypyHelp);
+  const result = await runBuildCli(builder, hashTest ? 'tinypy-hash-test' : mirTest ? 'tinypy-mir-test' : 'tinypy-cli', cliArgs, tinypyHelp);
+  if (packageRelease && result) {
+    const { packageTinyPy } = await import('./tinypy.release.ts');
+    await packageTinyPy(root, result);
+  }
 }
 
-main().catch(error => {
+await main().catch(error => {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 });

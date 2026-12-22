@@ -668,7 +668,7 @@ static bool dict_popitem(int argc, py_Ref argv) {
     return KeyError(py_None());
 }
 
-static bool dict_keys(int argc, py_Ref argv) {
+bool tinypy_dict_keys(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
     DictIterator* ud = py_newobject(py_retval(), tp_dict_iterator, 1, sizeof(DictIterator));
@@ -677,7 +677,7 @@ static bool dict_keys(int argc, py_Ref argv) {
     return true;
 }
 
-static bool dict_values(int argc, py_Ref argv) {
+bool tinypy_dict_values(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
     DictIterator* ud = py_newobject(py_retval(), tp_dict_iterator, 1, sizeof(DictIterator));
@@ -686,7 +686,7 @@ static bool dict_values(int argc, py_Ref argv) {
     return true;
 }
 
-static bool dict_items(int argc, py_Ref argv) {
+bool tinypy_dict_items(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
     DictIterator* ud = py_newobject(py_retval(), tp_dict_iterator, 1, sizeof(DictIterator));
@@ -708,7 +708,7 @@ py_Type tinypy_dict__register() {
     py_bindmagic(type, __repr__, dict__repr__);
     py_bindmagic(type, __eq__, dict__eq__);
     py_bindmagic(type, __ne__, dict__ne__);
-    py_bindmagic(type, __iter__, dict_keys);
+    py_bindmagic(type, __iter__, tinypy_dict_keys);
 
     py_bindmethod(type, "clear", dict_clear);
     py_bindmethod(type, "copy", dict_copy);
@@ -716,9 +716,9 @@ py_Type tinypy_dict__register() {
     py_bindmethod(type, "get", dict_get);
     py_bindmethod(type, "pop", dict_pop);
     py_bindmethod(type, "popitem", dict_popitem);
-    py_bindmethod(type, "keys", dict_keys);
-    py_bindmethod(type, "values", dict_values);
-    py_bindmethod(type, "items", dict_items);
+    py_bindmethod(type, "keys", tinypy_dict_keys);
+    py_bindmethod(type, "values", tinypy_dict_values);
+    py_bindmethod(type, "items", tinypy_dict_items);
 
     py_setdict(py_tpobject(type), __hash__, py_None());
     return type;

@@ -89,3 +89,15 @@ for k in range(20):
     gc.collect()
 assert len(keep) == 20 * 40 and keep[0][0] == 1.0
 print('ok')
+
+# the second item of a compact int pair, read by its constant index (it read
+# the first one when the index was folded into the load's addressing)
+pairs = [[1, 2], [3, 4]] * 30
+total = 0
+qs = 0
+for k in range(30):
+    for (p, q) in pairs:
+        total += p * q
+        qs += q
+assert total == 30 * 30 * 14 and qs == 30 * 30 * 6
+print("ok")

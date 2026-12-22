@@ -64,11 +64,6 @@ jobs:
         with:
           bun-version: '1.5.0'
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-          architecture: ${{ matrix.arch }}
-
       - name: Require native Bun (PGO executes the target binary)
         run: bun -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error("Bun architecture mismatch"); console.log(process.platform, process.arch, Bun.version)'
 
@@ -159,18 +154,11 @@ jobs:
             qemu-aarch64 -cpu "max,sve-default-vector-length=$bytes" "$hash_test" 6
           done
 
-      - name: Build, train PGO, and rebuild with the profile
+      - name: Build, train PGO, validate the final binary, and package
         run: >-
           bun run build/tinypy.build.ts --release
-          --lto full --jit on --pgo auto --allocator mimalloc
+          --lto full --jit on --pgo auto --allocator mimalloc --package
           --compiler "${{ matrix.compiler }}" --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
-
-      # Training tolerates failing workloads; this separate gate does not.
-      - name: Verify architecture, test final binary, and package
-        run: >-
-          python scripts/ci/package_optimized.py --platform "${{ matrix.platform }}"
-          --arch "${{ matrix.arch }}" --compiler "${{ matrix.compiler }}"
-          --toolchain-dir "${{ env.TINYPY_TOOLCHAIN_DIR }}"
 
       - name: Upload tested binary and checksum
         uses: actions/upload-artifact@v7

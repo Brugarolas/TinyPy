@@ -185,6 +185,8 @@ uint32_t jit_opcode_effects(JitOpcode op) {
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_RANGE_STORE:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_HEAP;
+        case JIT_OP_RANGE_MATERIALIZE:
+            return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_ALLOCATE | JIT_EFFECT_CALL;
         case JIT_OP_RANGE_BOUND:
             return JIT_EFFECT_READ_RUNTIME;
         case JIT_OP_RANGE_VAR_SYNC:
@@ -327,6 +329,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(LOAD_FIELD);
         CASE(CHECK_TYPE);
         CASE(CHECK_HEADER);
+        CASE(RANGE_MATERIALIZE);
         CASE(UNPACK_CHECK);
         CASE(CONSTRUCT);
         CASE(MATERIALIZE);
