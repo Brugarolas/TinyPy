@@ -60,6 +60,53 @@ function was compiled while that loop had only run as helper steps.
   native runs, int `**` staying integral, a compact store generalizing,
   collections in the loop), checked against CPython.
 
+## nbody, fourth round: destructured objects in registers (2026-12-22)
+
+~75 ms -> ~55 ms on 500k steps (5M steps: 0.70 s -> 0.55 s). LuaJIT 35 ms.
+
+- **Raw-word object fields** (`region_raw_field`, `region_raw_object`,
+  `JIT_OP_CHECK_HEADER`): a destructured field that is not a number used to
+  be copied into its frame register (two loads, two stores) and read back
+  with type checks by every consumer; so did the loop variable of a
+  destructuring `for`, and every MOVE of it. Such a field is now held as its
+  two raw words (header and payload, `RT_RAW` with a GPR payload: the
+  machinery that already carried untyped numerics through loops, so exits,
+  write-backs and merges needed nothing new) and consumers that know what
+  it must be, nested UNPACK_SEQUENCE (`UNPACK_CHECK` pointer form) and list
+  subscripts (`ITEM_DATA` pointer form, `TINYJIT_ITEM_TYPE_CHECKED`), check
+  the header word once (`CHECK_HEADER` yields the pointer, so repeats merge
+  by load forwarding) and use the pointer. MOVE of raw words copies the
+  state, no memory. The pair loop kept 2 frame stores per iteration (the
+  loop variable at the backedge) instead of 54; `header_dead` now covers
+  temporaries too. Registers dead at the header that hold raw words are
+  dropped at the backedge like numbers.
+- **Registers**: 12 integer registers for the allocator on AArch64
+  (`TINYJIT_LIR_GPRS`; x86-64 keeps 8), a constant item index folds into
+  the load's offset (`emit_region_item_load`): the raw words of `items[2]`
+  are two loads, not two address computations and two loads.
+- **The stateless-guard trap, made visible**: `TINYPY_JIT_TRACE` now names
+  every guard exit emitted for a RUNTIME instruction without a resume state
+  (`TinyJitEmitter::stateless_op`). Such an exit resumes the interpreter
+  from the frame's memory, which is right only where nothing is pending:
+  region entries and their checks (RANGE_LOAD, RANGE_BOUND, GLOBAL_SLOT,
+  INLINE_CHECK, LOAD_FIELD at the entry, the RETURN of an inlined call).
+  POW_F64 was the one wrong case (fixed by giving it a state). Rejecting
+  compilation instead was tried and refused: those entry ops are legitimate
+  and the emitter cannot tell pending state apart; a builder-side assertion
+  (no pending register when a state is left INVALID) is the right follow-up.
+- **What remains**, per the sample: 87% native code, 13% the two list
+  iterator allocations per outer iteration (`ManagedHeap__gcnew` plus
+  `tinyjit_list_iter`). Per pair the region runs ~220 instructions: the
+  Python program's three levels of indirection (pair tuple -> body list ->
+  position/velocity lists) cost a header check, a length check and a
+  storage check per level, where `nbody.lua` reads `bi.x` from one table.
+  Not allocating the iterator needs either a virtual iterator materialized
+  on side exits (the region would have to start at the GET_ITER, before the
+  loop header) or the whole function as one region with the destructuring
+  loops as inner loops (inner loops have no "range in registers" support).
+  The recompile latency (backedge fuel, ~5%) and nine remaining stack spills
+  in the pair loop on x86-64's smaller register file are the small items.
+
 ## nbody, third round: `**` by square root, list iterators, float registers (2026-12-22)
 
 ~290 ms -> ~75 ms (LuaJIT 35 ms). User decision: compute the exponents a

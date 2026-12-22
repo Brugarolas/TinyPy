@@ -2581,7 +2581,7 @@ bool jit_opt_redundant_guards(JitRegion* region) {
 static bool load_forwardable(const JitInst* inst) {
     return !inst->removed && inst->result != JIT_INVALID_VALUE &&
            (inst->op == JIT_OP_LOAD_FIELD || inst->op == JIT_OP_ITEM_ADDR || inst->op == JIT_OP_ITEM_DATA ||
-            inst->op == JIT_OP_ITEM_LENGTH || inst->op == JIT_OP_UNPACK_CHECK);
+            inst->op == JIT_OP_ITEM_LENGTH || inst->op == JIT_OP_UNPACK_CHECK || inst->op == JIT_OP_CHECK_HEADER);
 }
 
 static bool load_clobbered(const JitInst* inst, uint32_t reg) {

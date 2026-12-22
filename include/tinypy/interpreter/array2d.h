@@ -34,7 +34,7 @@ typedef struct c11_array2d_view {
 c11_array2d* c11_newarray2d(py_OutRef out, int n_cols, int n_rows);
 
 /* chunked_array2d */
-SMALL_MAP_DEFINE(c11_chunked_array2d_chunks, c11_vec2i, py_TValue*, 4);
+SMALL_MAP_DEFINE(c11_chunked_array2d_chunks, c11_vec2i, py_TValue*, 16);
 
 typedef struct c11_chunked_array2d {
     c11_chunked_array2d_chunks chunks;

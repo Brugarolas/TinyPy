@@ -171,6 +171,7 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_INLINE_CHECK:
         case JIT_OP_CHECK_METHOD:
         case JIT_OP_CHECK_TYPE:
+        case JIT_OP_CHECK_HEADER:
         case JIT_OP_UNPACK_CHECK:
         case JIT_OP_LOAD_FIELD:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
@@ -325,6 +326,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(CHECK_METHOD);
         CASE(LOAD_FIELD);
         CASE(CHECK_TYPE);
+        CASE(CHECK_HEADER);
         CASE(UNPACK_CHECK);
         CASE(CONSTRUCT);
         CASE(MATERIALIZE);

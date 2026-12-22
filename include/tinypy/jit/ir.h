@@ -292,6 +292,11 @@ typedef enum JitOpcode {
      * arguments), stored into its register; exits when the class changed. */
     JIT_OP_LOAD_FIELD,
     JIT_OP_CHECK_TYPE,
+    /* CHECK_HEADER: exits unless the value header word (operand 0: the first
+     * word of a py_TValue, held in a register) names exactly type imm.u32;
+     * yields operand 1 (the payload word, the object pointer) so that repeats
+     * over the same words merge. */
+    JIT_OP_CHECK_HEADER,
     /* UNPACK_CHECK: exits unless register aux holds exactly a tuple (imm.u32
      * low 16 bits = tp_tuple) with imm.u32 >> 24 slots, or a list of that
      * length whose storage is the TINYJIT_ITEM_STORAGE flags of imm.u32. Its

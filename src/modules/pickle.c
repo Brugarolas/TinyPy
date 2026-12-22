@@ -41,7 +41,7 @@ typedef enum {
 
 /* Object address -> memo index. A hash map: pickles of many containers memoize
  * each of them, and a sorted vector's O(n) insertions made that quadratic. */
-SMALL_MAP_DEFINE(pkl_memo, PyObject*, int, 8);
+SMALL_MAP_DEFINE(pkl_memo, PyObject*, int, 16);
 
 typedef struct {
     bool* used_types;
@@ -543,7 +543,7 @@ static py_i64 pkl__header_read_int(const unsigned char** p, char sep) {
     return out;
 }
 
-SMALL_MAP_DEFINE(PickleTypeMap, int, int, 4);
+SMALL_MAP_DEFINE(PickleTypeMap, int, int, 16);
 
 bool py_pickle_loads_body(const unsigned char* p, int memo_length, PickleTypeMap* type_mapping);
 
