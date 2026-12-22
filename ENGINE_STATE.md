@@ -62,7 +62,7 @@ function was compiled while that loop had only run as helper steps.
 
 ## nbody, fourth round: destructured objects in registers (2026-12-22)
 
-~75 ms -> ~55 ms on 500k steps (5M steps: 0.70 s -> 0.55 s). LuaJIT 35 ms.
+~75 ms -> ~55 ms on 500k steps (5M steps: 0.70 s -> 0.51 s). LuaJIT 35 ms.
 
 - **Raw-word object fields** (`region_raw_field`, `region_raw_object`,
   `JIT_OP_CHECK_HEADER`): a destructured field that is not a number used to
@@ -94,9 +94,23 @@ function was compiled while that loop had only run as helper steps.
   compilation instead was tried and refused: those entry ops are legitimate
   and the emitter cannot tell pending state apart; a builder-side assertion
   (no pending register when a state is left INVALID) is the right follow-up.
-- **What remains**, per the sample: 87% native code, 13% the two list
-  iterator allocations per outer iteration (`ManagedHeap__gcnew` plus
-  `tinyjit_list_iter`). Per pair the region runs ~220 instructions: the
+- **Dead iterators are recycled** (`get_iter_recycles`,
+  `tinyjit_list_iter_reuse`): a GET_ITER whose result the next MOVE hands to
+  a register that only FOR_* steps read, and whose every reaching definition
+  is such a GET_ITER/MOVE pair (reaching definitions backwards from the
+  site, the reads each definition reaches forwards; the register dead at the
+  site), may reinitialize the list iterator object it finds in that register
+  instead of allocating: no other reference to it can exist, and every path
+  keeps seeing a real iterator. In `advance` the bodies loop recycles the
+  pairs loop's iterator; the pairs loop cannot recycle because the outer
+  range loop's item lands in the same register first. Half the allocations.
+- **Small things**: the pow range test is on the exponent bits
+  (`DMATH_POW_FAST_BASE`, 2^-498 <= x < 2^499, 5 instructions instead of
+  two 64-bit immediates and compares), and the liveness pass kills a FOR_*
+  step's item register on the continue edge only (`function_liveness`), so
+  the destructured loop variable no longer reaches the frame at the backedge.
+- **What remains**, per the sample: ~90% native code, the rest one list
+  iterator allocation per outer iteration. Per pair the region runs ~220 instructions: the
   Python program's three levels of indirection (pair tuple -> body list ->
   position/velocity lists) cost a header check, a length check and a
   storage check per level, where `nbody.lua` reads `bi.x` from one table.

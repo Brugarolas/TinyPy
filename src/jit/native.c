@@ -2827,7 +2827,7 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
                 break;
             case RBC_CMP_BRANCH: case RBC_LIST_APPEND: READ(a); READ(b); break;
             case RBC_STORE_SUBSCR: READ(a); READ(b); READ(c); break;
-            case RBC_GET_ITER: READ(b); break;
+            case RBC_GET_ITER: READ(b); WRITE(a); break;
             case RBC_UNPACK_SEQUENCE:
                 READ(b);
                 for(unsigned i = 0; i < c; i++) WRITE(a + i);
@@ -2857,19 +2857,29 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
  * the JIT never sees code with exception handlers or suspension
  * (RegCode::no_jit), so every edge is a branch or a fall-through.
  */
-static void region_header_liveness(RegionBuild* rb) {
-    memset(rb->header_dead, 0, sizeof(rb->header_dead));
-    const RegCode* code = rb->code;
+/* The FOR_* steps: read the iterator in A, write the item into A + 1 when the loop goes on. */
+static bool iter_step_op(RegOpcode op) {
+    return op == RBC_FOR_ITER || op == RBC_FOR_LIST || op == RBC_FOR_TUPLE || op == RBC_FOR_UNPACK ||
+           op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_RANGE || op == RBC_FOR_STR ||
+           op == RBC_FOR_GENERATOR || op == RBC_FOR_ARRAY2D;
+}
+
+/*
+ * Backward liveness over the whole function's bytecode (instruction_registers;
+ * every edge is a branch or a fall-through: the JIT never sees handlers or
+ * suspension, RegCode::no_jit): live[pc] is the set of registers read before
+ * written on some path from pc. Returned table of code->code.length entries
+ * (free() it), NULL when the code is too large or memory ran out.
+ */
+static uint64_t (*function_liveness(const RegCode* code))[4] {
     const int length = code->code.length;
-    if(!rb->loop || length <= 0 || length > TINYJIT_MAX_CODE || code->nregs > TINYJIT_MAX_REGS ||
-       rb->first < 0 || rb->first >= length)
-        return;
+    if(length <= 0 || length > TINYJIT_MAX_CODE || code->nregs > TINYJIT_MAX_REGS) return NULL;
     uint64_t(*live)[4] = calloc((size_t)length, sizeof(*live));
     int* starts = malloc(sizeof(int) * (size_t)length);
     if(live == NULL || starts == NULL) {
         free(live);
         free(starts);
-        return;
+        return NULL;
     }
     int count = 0;
     for(int pc = 0; pc < length; pc += instruction_width(code, pc)) starts[count++] = pc;
@@ -2880,8 +2890,14 @@ static void region_header_liveness(RegionBuild* rb) {
             const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
             const int width = instruction_width(code, pc);
             uint64_t out[4] = {0}, reads[4], writes[4], in[4];
-            if(falls_through(op) && pc + width < length)
+            if(falls_through(op) && pc + width < length) {
                 for(int w = 0; w < 4; w++) out[w] |= live[pc + width][w];
+                /* An iteration step writes its item (A + 1) on the continue edge only. */
+                const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
+                if(iter_step_op(op) && op != RBC_FOR_DICT_UNPACK &&
+                   RBC_A(word) + 1u < (unsigned)code->nregs && RBC_A(word) + 1u < TINYJIT_MAX_REGS)
+                    out[(RBC_A(word) + 1u) >> 6] &= ~(UINT64_C(1) << ((RBC_A(word) + 1u) & 63u));
+            }
             int targets[2];
             const int ntargets = branch_targets(code, pc, targets);
             for(int k = 0; k < ntargets; k++) {
@@ -2897,9 +2913,138 @@ static void region_header_liveness(RegionBuild* rb) {
             }
         }
     }
+    free(starts);
+    return live;
+}
+
+/*
+ * Registers dead at a loop region's header (RegionBuild::header_dead): written
+ * before read on every path from it, the loop's exits included (an exit
+ * resumes the interpreter at a bytecode PC, whose liveness this is), so not
+ * read after the loop either. Such a register written in the body need not
+ * reach the frame when written (region_write) or at the backedge
+ * (region_edge): only a side exit taken while its value is pending writes it
+ * (the resume state).
+ */
+static void region_header_liveness(RegionBuild* rb) {
+    memset(rb->header_dead, 0, sizeof(rb->header_dead));
+    const RegCode* code = rb->code;
+    if(!rb->loop || rb->first < 0 || rb->first >= code->code.length) return;
+    uint64_t(*live)[4] = function_liveness(code);
+    if(live == NULL) return;
     for(unsigned reg = 0; reg < (unsigned)code->nregs; reg++) rb->header_dead[reg] = !rset_test(live[rb->first], reg);
     free(live);
-    free(starts);
+}
+
+/*
+ * GET_ITER at `pc` whose result the MOVE after it hands to register
+ * `*iter_reg`, when whatever that register holds at `pc` is a dead, private
+ * list iterator or no iterator at all: every definition of the register
+ * reaching `pc` is such a GET_ITER/MOVE pair whose iterator only FOR_* steps
+ * ever read (reaching definitions backwards from `pc`, then the reads each
+ * definition reaches forwards), and the register is dead at `pc`. The native
+ * GET_ITER may then reinitialize that object instead of allocating one
+ * (tinyjit_list_iter_reuse) when it finds a list iterator there; a step
+ * never leaks its iterator, so no other reference exists, and every path
+ * still sees a real iterator object. nbody's `advance`: the bodies loop's
+ * iterator recycles the pairs loop's (the outer range loop's item lands in
+ * the same register before the pairs GET_ITER, which therefore allocates).
+ */
+static bool get_iter_recycles(const RegCode* code, int pc, unsigned* iter_reg) {
+    const int length = code->code.length;
+    if(pc + 1 >= length || length > TINYJIT_MAX_CODE) return false;
+    const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
+    const RegBytecode next = c11__getitem(RegBytecode, &code->code, pc + 1);
+    if(RBC_OP(inst) != RBC_GET_ITER || RBC_OP(next) != RBC_MOVE || RBC_B(next) != RBC_A(inst)) return false;
+    const unsigned temp = RBC_A(inst), reg = RBC_A(next), nregs = (unsigned)code->nregs;
+    if(reg >= nregs || temp >= nregs || reg == temp || reg >= TINYJIT_MAX_REGS) return false;
+    uint64_t(*live)[4] = function_liveness(code);
+    if(live == NULL) return false;
+    bool ok = !rset_test(live[pc], reg) && pc > 0; /* at the entry an argument or nil reaches */
+    /* Predecessors: fall-throughs and branch targets. */
+    int* pred_head = calloc((size_t)length, sizeof(int));
+    int* pred_next = calloc((size_t)length * 3u, sizeof(int));
+    int* pred_from = calloc((size_t)length * 3u, sizeof(int));
+    uint8_t* seen = calloc((size_t)length, 1);
+    int* work = malloc(sizeof(int) * (size_t)length * 3u);
+    if(pred_head == NULL || pred_next == NULL || pred_from == NULL || seen == NULL || work == NULL) ok = false;
+    int edges = 1; /* 0 is the end of a list */
+    for(int p = 0; ok && p < length; p += instruction_width(code, p)) {
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, p));
+        int targets[3]; /* two branch targets and the fall-through of a CMP_BRANCH */
+        int n = branch_targets(code, p, targets);
+        const int width = instruction_width(code, p);
+        if(falls_through(op) && p + width < length) targets[n++] = p + width;
+        for(int k = 0; k < n; k++) {
+            if(targets[k] < 0 || targets[k] >= length || edges >= length * 3) continue;
+            pred_from[edges] = p;
+            pred_next[edges] = pred_head[targets[k]];
+            pred_head[targets[k]] = edges++;
+        }
+    }
+    /* Backwards from `pc`: the definitions of `reg` that reach it. */
+    int defs[64], ndefs = 0, top = 0;
+    if(ok) {
+        memset(seen, 0, (size_t)length);
+        for(int e = pred_head[pc]; e != 0; e = pred_next[e]) work[top++] = pred_from[e];
+        while(ok && top > 0) {
+            const int p = work[--top];
+            if(seen[p]) continue;
+            seen[p] = 1;
+            uint64_t reads[4], writes[4];
+            bool reads_all;
+            instruction_registers(code, p, reads, writes, &reads_all);
+            if(rset_test(writes, reg) || (iter_step_op(RBC_OP(c11__getitem(RegBytecode, &code->code, p))) &&
+                                          RBC_A(c11__getitem(RegBytecode, &code->code, p)) + 1u == reg)) {
+                if(ndefs == 64) ok = false;
+                else defs[ndefs++] = p;
+                continue; /* the step writes its item register (A + 1), a definition too */
+            }
+            if(p == 0) ok = false; /* the entry: the register's argument or nil value reaches */
+            for(int e = pred_head[p]; e != 0; e = pred_next[e]) work[top++] = pred_from[e];
+        }
+        if(pred_head[pc] == 0) ok = false;
+    }
+    /* Each definition: a GET_ITER/MOVE pair whose iterator only steps read. */
+    for(int d = 0; ok && d < ndefs; d++) {
+        const int p = defs[d];
+        const RegBytecode word = c11__getitem(RegBytecode, &code->code, p);
+        ok = RBC_OP(word) == RBC_MOVE && RBC_A(word) == reg && p > 0 && p + 1 < length;
+        if(!ok) break;
+        const RegBytecode prev = c11__getitem(RegBytecode, &code->code, p - 1);
+        ok = RBC_OP(prev) == RBC_GET_ITER && RBC_A(prev) == RBC_B(word) && !rset_test(live[p + 1], RBC_B(word));
+        if(!ok) break;
+        /* Forwards from the definition: reads of `reg` until it is written again. */
+        memset(seen, 0, (size_t)length);
+        top = 0;
+        work[top++] = p + 1;
+        while(ok && top > 0) {
+            const int q = work[--top];
+            if(q < 0 || q >= length || seen[q]) continue;
+            seen[q] = 1;
+            const RegBytecode w = c11__getitem(RegBytecode, &code->code, q);
+            const RegOpcode op = RBC_OP(w);
+            uint64_t reads[4], writes[4];
+            bool reads_all;
+            instruction_registers(code, q, reads, writes, &reads_all);
+            if(reads_all || rset_test(reads, reg)) ok = !reads_all && iter_step_op(op) && RBC_A(w) == reg;
+            if(!ok) break;
+            if(rset_test(writes, reg) || (iter_step_op(op) && RBC_A(w) + 1u == reg)) continue; /* redefined */
+            int targets[3];
+            int n = branch_targets(code, q, targets);
+            const int width = instruction_width(code, q);
+            if(falls_through(op) && q + width < length) targets[n++] = q + width;
+            for(int k = 0; k < n; k++) work[top++] = targets[k];
+        }
+    }
+    free(live);
+    free(pred_head);
+    free(pred_next);
+    free(pred_from);
+    free(seen);
+    free(work);
+    *iter_reg = reg;
+    return ok;
 }
 
 /* Inner loop headers: profiled headers and targets of backward jumps. */
@@ -9718,10 +9863,11 @@ static bool emit_region_pow_fast(TinyJitEmitter* out, const JitLirFunction* lir,
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
                                         SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
     sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, x, xw);
-    sljit_emit_fset64(c, SLJIT_FR0, DMATH_POW_FAST_MIN);
-    emit_guard_exit(out, sljit_emit_fcmp(c, SLJIT_UNORDERED_OR_LESS, SLJIT_FR1, 0, SLJIT_FR0, 0), pc);
-    sljit_emit_fset64(c, SLJIT_FR0, DMATH_POW_FAST_MAX);
-    emit_guard_exit(out, sljit_emit_fcmp(c, SLJIT_UNORDERED_OR_GREATER, SLJIT_FR1, 0, SLJIT_FR0, 0), pc);
+    /* DMATH_POW_FAST_BASE on the raw bits: (bits >> 52) - LO < SPAN, unsigned. */
+    sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, SLJIT_FR1, SLJIT_R0);
+    sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 52);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)DMATH_POW_FAST_EXP_LO);
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)DMATH_POW_FAST_EXP_SPAN), pc);
     bool ok = true;
     switch(inst->imm.u32) {
         case 1u: /* 1.0 / (x * sqrt(x)) */
@@ -16783,14 +16929,54 @@ static sljit_sw SLJIT_FUNC tinyjit_list_iter(TinyJitRun* run, sljit_sw a, sljit_
     return 1;
 }
 
+/*
+ * GET_ITER of an exact list when register `r` holds a dead, private list
+ * iterator (get_iter_recycles): that object becomes the new iterator. Same
+ * layout (one slot, a list_iterator), so only its fields change; the write
+ * barrier covers an old object pointing at a young list.
+ */
+static sljit_sw SLJIT_FUNC tinyjit_list_iter_reuse(TinyJitRun* run, sljit_sw a, sljit_sw b, sljit_sw r) {
+    py_TValue* R = run->frame->locals;
+    PyObject* obj = R[r]._obj;
+    list_iterator* ud = PyObject__userdata(obj);
+    ud->vec = &((List*)py_touserdata(&R[b]))->vector;
+    ud->index = 0;
+    PyObject__write_barrier_value(obj, &R[b]);
+    PyObject__slots(obj)[0] = R[b];
+    R[a] = R[r];
+    return 1;
+}
+
 static void emit_helper_call(TinyJitEmitter* out, int pc);
 
-/* GET_ITER: an exact list takes tinyjit_list_iter, anything else the generic helper. */
+/* GET_ITER: an exact list takes tinyjit_list_iter (or recycles the frame's
+ * dead iterator, tinyjit_list_iter_reuse), anything else the generic helper. */
 static void emit_get_iter(TinyJitEmitter* out, RegBytecode inst, int pc) {
     struct sljit_compiler* c = out->compiler;
     const unsigned a = RBC_A(inst), b = RBC_B(inst);
+    unsigned recycle = 0;
+    const bool recycles = get_iter_recycles(out->code, pc, &recycle);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(b, offsetof(py_TValue, type)));
     struct sljit_jump* other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)tp_list);
+    struct sljit_jump* fresh = NULL;
+    struct sljit_jump* reused = NULL;
+    if(recycles) {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
+                       field_offset(recycle, offsetof(py_TValue, type)));
+        fresh = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)tp_list_iterator);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)a);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)b);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)recycle);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS4(W, P, W, W, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_list_iter_reuse));
+        reused = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* alloc = sljit_emit_label(c);
+        if(fresh == NULL || alloc == NULL) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(fresh, alloc);
+    }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)a);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)b);
@@ -16805,6 +16991,7 @@ static void emit_get_iter(TinyJitEmitter* out, RegBytecode inst, int pc) {
     }
     sljit_set_label(other, generic);
     sljit_set_label(done, after);
+    if(reused != NULL) sljit_set_label(reused, after);
 }
 
 static void emit_helper_call(TinyJitEmitter* out, int pc) {

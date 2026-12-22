@@ -39,9 +39,14 @@ static inline double tinypy_dmath_from_bits(uint64_t u) {
 #define DMATH_RAD2DEG 57.29577951308232
 #define DMATH_EPSILON 1e-10
 #define DMATH_LOG2_E 1.4426950408889634
-/* dmath_pow takes its sqrt/multiply shortcuts for bases in this range (dmath_openlibm.c). */
-#define DMATH_POW_FAST_MIN 1e-150
-#define DMATH_POW_FAST_MAX 1e150
+/* dmath_pow takes its sqrt/multiply shortcuts for positive bases with a
+ * biased exponent in [DMATH_POW_FAST_EXP_LO, +SPAN): 2^-498 <= x < 2^499
+ * (about 1e-150..1e150); the test on the raw bits is what the JIT emits too
+ * (native.c emit_region_pow_fast). A sign bit makes the shifted word exceed
+ * the span, so negatives, NaN and infinities fall through. */
+#define DMATH_POW_FAST_EXP_LO 525u
+#define DMATH_POW_FAST_EXP_SPAN 997u
+#define DMATH_POW_FAST_BASE(bits) ((unsigned)(((bits) >> 52) - DMATH_POW_FAST_EXP_LO) < DMATH_POW_FAST_EXP_SPAN)
 
 // All dmath functions require round-to-nearest-even, gradual
 // underflow (FTZ/DAZ disabled), and no fast-math or excess intermediate precision.

@@ -2308,7 +2308,8 @@ double dmath_log10(double x) { return dmath_ol_result(dmath_ol_log10(x)); }
  * the result is deterministic across platforms like the rest of dmath,
  * though within an ulp or two of openlibm's pow rather than equal to it.
  * x ** -1.5 in nbody went from 43 ns to under 2 ns. Only a positive finite
- * base away from the overflow/underflow of the products takes these paths;
+ * base away from the overflow/underflow of the products (DMATH_POW_FAST_BASE,
+ * a test on the exponent bits) takes these paths;
  * everything else (zero, negative, infinite, NaN, other exponents) keeps
  * openlibm's exact behaviour. The JIT emits the same operations in the
  * same order for a constant exponent (native.c emit_region_pow_fast):
@@ -2319,7 +2320,7 @@ bool dmath_pow_fast_exponent(double y) {
 }
 
 double dmath_pow(double x, double y) {
-    if(x >= DMATH_POW_FAST_MIN && x <= DMATH_POW_FAST_MAX) {
+    if(DMATH_POW_FAST_BASE(tinypy_dmath_bits(x))) {
         if(y == -1.5) return 1.0 / (x * dmath_sqrt(x));
         if(y == 1.5) return x * dmath_sqrt(x);
         if(y == -0.5) return 1.0 / dmath_sqrt(x);
