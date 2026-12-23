@@ -678,6 +678,68 @@ static bool ranges_is_range_load(const JitInst* inst, uint32_t field) {
            ((inst->imm.u32 >> 8) & 0xFFu) == JIT_IMM_RANGE_KIND_RANGE;
 }
 
+/*
+ * The bounds of a region's range loops (RANGE_BOUND with the loop's k, or a
+ * virtual entry's marker, which a trial assumes placed: placing converts them
+ * all). A virtual entry gives the header phis its computed states (a prologue's
+ * start, step and count), whose own intervals say nothing; the bound checked
+ * them, so a phi input that comes through an edge every path to which passes
+ * the bound gets the interval a loaded state would.
+ */
+#define RANGES_MAX_BOUNDS 8
+typedef struct RangeBounds {
+    int count;
+    JitBlockId block[RANGES_MAX_BOUNDS];
+    JitValueId op[RANGES_MAX_BOUNDS][3]; /* current, step, count */
+} RangeBounds;
+
+static void ranges_collect_bounds(const JitRegion* region, RangeFacts facts, RangeBounds* out) {
+    out->count = 0;
+    if(facts.k < 0) return;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        c11__foreach(JitInstId, &block->insts, id) {
+            const JitInst* inst = jit_region_inst_const(region, *id);
+            if(inst->removed || inst->op != JIT_OP_RANGE_BOUND || inst->operands.count != 3) continue;
+            const uint32_t k = inst->imm.u32 & 0xFFu;
+            if(k != (uint32_t)facts.k && k != JIT_RANGE_BOUND_UNPLACED) continue;
+            if(out->count == RANGES_MAX_BOUNDS) return;
+            const JitValueId* ops = jit_inst_operands(region, inst);
+            out->block[out->count] = block->id;
+            for(int j = 0; j < 3; j++) out->op[out->count][j] = ops[j];
+            out->count++;
+        }
+    }
+}
+
+/* Every path into block `from` passes `target`: a chain of blocks with one
+ * predecessor each and no entry from outside the region leads back to it. */
+static bool ranges_passes(const JitRegion* region, JitBlockId from, JitBlockId target) {
+    for(int depth = 0; depth < 8; depth++) {
+        if(from == target) return true;
+        const JitBlock* block = jit_region_block_const(region, from);
+        if(block->predecessors.length != 1 || (block->flags & JIT_BLOCK_ENTRY) != 0 || from == region->entry_block)
+            return false;
+        from = c11__getitem(JitBlockId, &block->predecessors, 0);
+    }
+    return false;
+}
+
+/* The interval of phi input `v` arriving from block `pred`: `in`, narrowed to
+ * a bounded state's when a bound checked `v` on every way there. */
+static Interval ranges_phi_input(const JitRegion* region, const RangeBounds* bounds, const Interval* role,
+                                 JitValueId v, JitBlockId pred, Interval in) {
+    for(int b = 0; b < bounds->count; b++) {
+        for(int j = 0; j < 3; j++) {
+            if(bounds->op[b][j] != v || !ranges_passes(region, pred, bounds->block[b])) continue;
+            if(!iv_set(in)) return in; /* not known yet */
+            const Interval r = role[j];
+            const Interval meet = iv_make(in.lo > r.lo ? in.lo : r.lo, in.hi < r.hi ? in.hi : r.hi);
+            return iv_set(meet) ? meet : IV_UNSET; /* empty: the bound always exits there */
+        }
+    }
+    return in;
+}
+
 /* The intervals of every value; `fits` marks checked ADD/SUB/MUL that cannot overflow. */
 static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval* iv, bool* fits) {
     for(int i = 0; i < region->values.length; i++) {
@@ -688,6 +750,21 @@ static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval
     memset(phi_changes, 0, sizeof(uint8_t) * (size_t)region->values.length);
     const int64_t bound = facts.k >= 0 ? (INT64_C(1) << facts.k) : 0;
     const Interval yielded = facts.k < 0 ? IV_TOP : facts.nonneg ? iv_make(0, bound - 1) : iv_make(-bound, bound);
+    /* Bounded phi inputs (ranges_phi_input): the block of each phi. */
+    RangeBounds bounds;
+    ranges_collect_bounds(region, facts, &bounds);
+    static JitBlockId phi_block[JIT_OPT_MAX_SCCP_VALUES];
+    const Interval role[3] = {yielded, facts.nonneg ? iv_make(1, bound - 1) : iv_make(-bound, bound),
+                              iv_make(0, bound - 1)};
+    if(bounds.count > 0) {
+        c11__foreach(JitBlock, &region->blocks, block) {
+            c11__foreach(JitInstId, &block->insts, id) {
+                const JitInst* inst = jit_region_inst_const(region, *id);
+                if(!inst->removed && inst->op == JIT_OP_PHI && inst->result != JIT_INVALID_VALUE)
+                    phi_block[inst->result] = block->id;
+            }
+        }
+    }
     bool changed;
     int rounds = 0;
     do {
@@ -715,7 +792,14 @@ static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval
                     break;
                 case JIT_OP_PHI: {
                     Interval j = IV_UNSET;
-                    for(uint32_t k = 0; k < n; k++) j = iv_join(j, iv[ops[k]]);
+                    const JitBlock* home = bounds.count > 0 ? jit_region_block_const(region, phi_block[inst->result]) : NULL;
+                    for(uint32_t k = 0; k < n; k++) {
+                        Interval in = iv[ops[k]];
+                        if(home != NULL && k < (uint32_t)home->predecessors.length)
+                            in = ranges_phi_input(region, &bounds, role, ops[k],
+                                                  c11__getitem(JitBlockId, &home->predecessors, (int)k), in);
+                        j = iv_join(j, in);
+                    }
                     if(!iv_set(j)) continue;
                     next = j;
                     break;
@@ -798,7 +882,11 @@ static bool ranges_range_loop(const JitRegion* region, RangeFacts* existing, boo
     bool any = false;
     c11__foreach(JitInst, &region->insts, inst) {
         if(inst->removed) continue;
-        if(inst->op == JIT_OP_RANGE_BOUND) {
+        if(inst->op == JIT_OP_RANGE_BOUND && (inst->imm.u32 & 0xFFu) == JIT_RANGE_BOUND_UNPLACED) {
+            /* A virtual entry (its states computed): an entry like the loads. */
+            any = true;
+            if((inst->imm.u32 & 0x100u) == 0) *hint = false;
+        } else if(inst->op == JIT_OP_RANGE_BOUND) {
             existing->k = (int)(inst->imm.u32 & 0xFFu);
             existing->nonneg = (inst->imm.u32 & 0x100u) != 0;
         } else if(ranges_is_range_load(inst, 0)) {
@@ -809,15 +897,31 @@ static bool ranges_range_loop(const JitRegion* region, RangeFacts* existing, boo
     return any;
 }
 
-/* RANGE_BOUND after each entry's three loads. */
-static bool ranges_place_bounds(JitRegion* region, RangeFacts facts) {
+/* Every virtual entry's marker made a bound with the loop's k. */
+static bool ranges_convert_markers(JitRegion* region, RangeFacts facts) {
     bool placed = false;
+    c11__foreach(JitInst, &region->insts, marker) {
+        if(marker->removed || marker->op != JIT_OP_RANGE_BOUND ||
+           (marker->imm.u32 & 0xFFu) != JIT_RANGE_BOUND_UNPLACED)
+            continue;
+        marker->imm.u32 = (uint32_t)facts.k | (facts.nonneg ? 0x100u : 0u);
+        placed = true;
+    }
+    return placed;
+}
+
+/* RANGE_BOUND after each entry's three loads, and on every virtual entry's
+ * marker: then every value a range loop yields came through a bound, which
+ * the interval of its advance (JIT_IMM_INT_RANGE_STEP) relies on. */
+static bool ranges_place_bounds(JitRegion* region, RangeFacts facts) {
+    bool placed = ranges_convert_markers(region, facts);
     for(int b = 0; b < region->blocks.length; b++) {
         JitBlock* block = jit_region_block(region, (JitBlockId)b);
         JitValueId field[4] = {JIT_INVALID_VALUE, JIT_INVALID_VALUE, JIT_INVALID_VALUE, JIT_INVALID_VALUE};
         int last = -1;
         uint32_t aux = 0;
         JitSourceLocation source = {0};
+        JitStateId state = JIT_INVALID_STATE;
         for(int i = 0; i < block->insts.length; i++) {
             const JitInst* inst = jit_region_inst_const(region, c11__getitem(JitInstId, &block->insts, i));
             if(inst->removed || inst->op != JIT_OP_RANGE_LOAD || !ranges_is_range_load(inst, inst->imm.u32 & 0xFFu))
@@ -826,6 +930,7 @@ static bool ranges_place_bounds(JitRegion* region, RangeFacts facts) {
             last = i;
             aux = inst->aux;
             source = inst->source;
+            state = inst->resume_state; /* an inner loop's preheader resumes with its pending values */
         }
         if(last < 0 || field[0] == JIT_INVALID_VALUE || field[2] == JIT_INVALID_VALUE || field[3] == JIT_INVALID_VALUE)
             continue;
@@ -839,6 +944,7 @@ static bool ranges_place_bounds(JitRegion* region, RangeFacts facts) {
         jit_builder_set_source(&builder, source.bytecode_ip, source.line);
         const JitInstId id = jit_builder_emit(&builder, JIT_OP_RANGE_BOUND, jit_type_unknown(JIT_TYPE_VOID), operands, 3,
                                               imm, aux);
+        jit_region_inst(region, id)->resume_state = state;
         block = jit_region_block(region, (JitBlockId)b);
         block->insts.length--;
         FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
@@ -859,6 +965,9 @@ bool jit_opt_integer_ranges(JitRegion* region) {
         RangeFacts facts;
         bool hint;
         const bool range_loop = ranges_range_loop(region, &facts, &hint);
+        /* Bounds an earlier run placed: a marker left unplaced (none should be)
+         * is bounded like them, as the intervals below take it to be. */
+        if(range_loop && facts.k >= 0 && ranges_convert_markers(region, facts)) changed = true;
         memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
         bool have = ranges_intervals(region, facts, iv, fits);
         if(range_loop && facts.k < 0 && have) {

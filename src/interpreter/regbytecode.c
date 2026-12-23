@@ -107,6 +107,7 @@ void RegCode__ctor(RegCode* self) {
     self->nregs = 0;
     self->max_stack = 0;
     self->temp_base = 0;
+    self->nlocals = UINT16_MAX;
     self->max_call_window = 0;
     self->inplace_calls = NULL;
     self->fusion = NULL;
@@ -1576,6 +1577,7 @@ static bool lower_impl(RegCode* out,
     b.last_def_code_index = -1;
     b.stored_global_ip = -2;
     out->temp_base = b.temp_base;
+    out->nlocals = (uint16_t)co->nlocals;
 
 
     bool ok = true;

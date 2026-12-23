@@ -443,7 +443,11 @@ static bool emit_simple(const JitRegion* region,
             def_count = 1u;
         }
     }
-    JitLirStateId state = inst->resume_state == JIT_INVALID_STATE
+    /* Wrapping arithmetic never leaves: its resume state would only keep the
+     * state's values live across (interfering with) the result. */
+    const bool wraps = (op == JIT_LIR_ADD_I64 || op == JIT_LIR_SUB_I64 || op == JIT_LIR_MUL_I64) &&
+                       inst->imm.u32 == JIT_IMM_INT_WRAPS;
+    JitLirStateId state = inst->resume_state == JIT_INVALID_STATE || wraps
                               ? JIT_INVALID_LIR_STATE
                               : (JitLirStateId)inst->resume_state;
     jit_lir_emit(lir,

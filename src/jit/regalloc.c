@@ -39,7 +39,43 @@ typedef struct ColorGraph {
     FrontendArena* arena;
     c11_vector moves; /* MovePair, arena-backed */
     uint32_t edge_count;
+    uint32_t* neighbors; /* color_graph: active neighbor roots, by node (scratch) */
+    /* node_degree of a root, valid while degree_epoch[r] == epoch: degrees only
+     * change when groups merge (merge_roots starts a new epoch), so the
+     * coalescing tests, which mostly refuse, stop recounting them. */
+    uint32_t* degree_value;
+    uint32_t* degree_epoch;
+    uint32_t epoch;
 } ColorGraph;
+
+/* A set of node ids cleared in O(1): a node is in it when its stamp is the
+ * current generation (the scratch rows the degree counts used to memset). */
+typedef struct Marks {
+    uint32_t* stamp;
+    uint32_t gen;
+    uint32_t n;
+} Marks;
+
+static bool marks_init(Marks* m, FrontendArena* arena, uint32_t n) {
+    m->stamp = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(uint32_t));
+    m->gen = 0u;
+    m->n = n;
+    return m->stamp != NULL;
+}
+
+static void marks_clear(Marks* m) {
+    if(++m->gen == 0u) { /* wrapped: every stale stamp must read as absent */
+        memset(m->stamp, 0, sizeof(uint32_t) * m->n);
+        m->gen = 1u;
+    }
+}
+
+/* Adds `i`; true when it was already there. */
+static bool marks_add(Marks* m, uint32_t i) {
+    if(m->stamp[i] == m->gen) return true;
+    m->stamp[i] = m->gen;
+    return false;
+}
 
 typedef struct Replacement {
     JitVRegId original;
@@ -340,9 +376,13 @@ static bool graph_init(ColorGraph* graph, FrontendArena* arena, uint32_t n) {
     graph->parent = FrontendArena__alloc(arena, sizeof(uint32_t) * (n == 0u ? 1u : n));
     graph->color = FrontendArena__alloc(arena, sizeof(int32_t) * (n == 0u ? 1u : n));
     graph->spilled = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(bool));
+    graph->degree_value = FrontendArena__alloc(arena, sizeof(uint32_t) * (n == 0u ? 1u : n));
+    graph->degree_epoch = FrontendArena__calloc(arena, n == 0u ? 1u : n, sizeof(uint32_t));
+    graph->epoch = 1u;
     if((matrix_words != 0u && graph->adjacency == NULL) || graph->allocatable == NULL || graph->reg_class == NULL ||
        graph->crosses_call == NULL || graph->allowed == NULL || graph->cost == NULL ||
-       graph->parent == NULL || graph->color == NULL || graph->spilled == NULL) {
+       graph->parent == NULL || graph->color == NULL || graph->spilled == NULL || graph->degree_value == NULL ||
+       graph->degree_epoch == NULL) {
         return false;
     }
     for(uint32_t i = 0; i < n; i++) {
@@ -556,8 +596,8 @@ static bool groups_interfere(ColorGraph* graph, uint32_t a, uint32_t b) {
     return false;
 }
 
-static uint32_t union_degree(ColorGraph* graph, uint32_t a, uint32_t b, uint8_t* seen) {
-    memset(seen, 0, graph->n);
+static uint32_t union_degree(ColorGraph* graph, uint32_t a, uint32_t b, Marks* seen) {
+    marks_clear(seen);
     uint32_t count = 0u;
     uint32_t roots[2] = {find_root(graph, a), find_root(graph, b)};
     for(uint32_t r = 0; r < 2u; r++) {
@@ -569,10 +609,7 @@ static uint32_t union_degree(ColorGraph* graph, uint32_t a, uint32_t b, uint8_t*
                 uint32_t n = (w << 6) + bit;
                 if(n < graph->n) {
                     uint32_t nr = find_root(graph, n);
-                    if(nr != roots[0] && nr != roots[1] && graph->allocatable[nr] && !seen[nr]) {
-                        seen[nr] = 1u;
-                        count++;
-                    }
+                    if(nr != roots[0] && nr != roots[1] && graph->allocatable[nr] && !marks_add(seen, nr)) count++;
                 }
                 bits &= bits - 1u;
             }
@@ -585,6 +622,10 @@ static void merge_roots(ColorGraph* graph, uint32_t a, uint32_t b) {
     a = find_root(graph, a);
     b = find_root(graph, b);
     if(a == b) return;
+    if(++graph->epoch == 0u) { /* wrapped: no cached degree may look current */
+        memset(graph->degree_epoch, 0, sizeof(uint32_t) * graph->n);
+        graph->epoch = 1u;
+    }
     graph->parent[b] = a;
     graph->allowed[a] &= graph->allowed[b];
     graph->cost[a] += graph->cost[b];
@@ -597,8 +638,9 @@ static void merge_roots(ColorGraph* graph, uint32_t a, uint32_t b) {
 }
 
 /* Distinct allocatable neighbor groups of root `r`. */
-static uint32_t node_degree(ColorGraph* graph, uint32_t r, uint8_t* seen) {
-    memset(seen, 0, graph->n);
+static uint32_t node_degree(ColorGraph* graph, uint32_t r, Marks* seen) {
+    if(graph->degree_epoch[r] == graph->epoch) return graph->degree_value[r];
+    marks_clear(seen);
     uint32_t count = 0u;
     const uint64_t* adj = row_const(graph->adjacency, graph->words, r);
     for(uint32_t w = 0; w < graph->words; w++) {
@@ -608,21 +650,20 @@ static uint32_t node_degree(ColorGraph* graph, uint32_t r, uint8_t* seen) {
             uint32_t n = (w << 6) + bit;
             if(n < graph->n) {
                 uint32_t nr = find_root(graph, n);
-                if(nr != r && graph->allocatable[nr] && !seen[nr]) {
-                    seen[nr] = 1u;
-                    count++;
-                }
+                if(nr != r && graph->allocatable[nr] && !marks_add(seen, nr)) count++;
             }
             bits &= bits - 1u;
         }
     }
+    graph->degree_value[r] = count;
+    graph->degree_epoch[r] = graph->epoch;
     return count;
 }
 
 /* Briggs: the merged node has fewer than k neighbors of significant degree
  * (>= k), so it still colors. `seen` and `seen2` are scratch rows. */
-static bool briggs_ok(ColorGraph* graph, uint32_t a, uint32_t b, uint32_t k, uint8_t* seen, uint8_t* seen2) {
-    memset(seen, 0, graph->n);
+static bool briggs_ok(ColorGraph* graph, uint32_t a, uint32_t b, uint32_t k, Marks* seen, Marks* seen2) {
+    marks_clear(seen);
     uint32_t significant = 0u;
     uint32_t roots[2] = {a, b};
     for(uint32_t r = 0; r < 2u && significant < k; r++) {
@@ -634,8 +675,7 @@ static bool briggs_ok(ColorGraph* graph, uint32_t a, uint32_t b, uint32_t k, uin
                 uint32_t n = (w << 6) + bit;
                 if(n < graph->n) {
                     uint32_t nr = find_root(graph, n);
-                    if(nr != a && nr != b && graph->allocatable[nr] && !seen[nr]) {
-                        seen[nr] = 1u;
+                    if(nr != a && nr != b && graph->allocatable[nr] && !marks_add(seen, nr)) {
                         /* Its degree once a and b are one node: a neighbor of both counts them once. */
                         uint32_t d = node_degree(graph, nr, seen2);
                         if(graph_has_edge(graph, nr, a) && graph_has_edge(graph, nr, b)) d--;
@@ -651,8 +691,8 @@ static bool briggs_ok(ColorGraph* graph, uint32_t a, uint32_t b, uint32_t k, uin
 
 /* George: every neighbor of `x` already interferes with `y` or has fewer than
  * k neighbors, so merging x into y adds no coloring difficulty. */
-static bool george_ok(ColorGraph* graph, uint32_t x, uint32_t y, uint32_t k, uint8_t* seen, uint8_t* seen2) {
-    memset(seen, 0, graph->n);
+static bool george_ok(ColorGraph* graph, uint32_t x, uint32_t y, uint32_t k, Marks* seen, Marks* seen2) {
+    marks_clear(seen);
     const uint64_t* adj = row_const(graph->adjacency, graph->words, x);
     for(uint32_t w = 0; w < graph->words; w++) {
         uint64_t bits = adj[w];
@@ -661,10 +701,9 @@ static bool george_ok(ColorGraph* graph, uint32_t x, uint32_t y, uint32_t k, uin
             uint32_t n = (w << 6) + bit;
             if(n < graph->n) {
                 uint32_t nr = find_root(graph, n);
-                if(nr != x && nr != y && graph->allocatable[nr] && !seen[nr]) {
-                    seen[nr] = 1u;
-                    if(!graph_has_edge(graph, nr, y) && node_degree(graph, nr, seen2) >= k) return false;
-                }
+                if(nr != x && nr != y && graph->allocatable[nr] && !marks_add(seen, nr) && !graph_has_edge(graph, nr, y) &&
+                   node_degree(graph, nr, seen2) >= k)
+                    return false;
             }
             bits &= bits - 1u;
         }
@@ -677,9 +716,10 @@ static bool coalesce_graph(JitLirFunction* lir,
                            JitRegAllocStats* stats,
                            bool enabled) {
     if(!enabled || graph->n == 0u) return true;
-    uint8_t* seen = FrontendArena__alloc(graph->arena, graph->n);
-    uint8_t* seen2 = FrontendArena__alloc(graph->arena, graph->n);
-    if(seen == NULL || seen2 == NULL) return false;
+    Marks marks, marks2;
+    if(!marks_init(&marks, graph->arena, graph->n) || !marks_init(&marks2, graph->arena, graph->n)) return false;
+    Marks* seen = &marks;
+    Marks* seen2 = &marks2;
     /* Conservative coalescing: a pair merges when Briggs' or George's test
      * says the result still colors. Pairs refused on one pass may pass once
      * others merged (their neighbors are then shared), so go round again. */
@@ -707,28 +747,6 @@ static bool coalesce_graph(JitLirFunction* lir,
     return true;
 }
 
-static uint32_t active_degree(ColorGraph* graph, uint32_t root_id, const bool* active, uint8_t* seen) {
-    memset(seen, 0, graph->n);
-    uint32_t degree = 0u;
-    const uint64_t* adj = row_const(graph->adjacency, graph->words, root_id);
-    for(uint32_t w = 0; w < graph->words; w++) {
-        uint64_t bits = adj[w];
-        while(bits != 0u) {
-            uint32_t bit = ctz64(bits);
-            uint32_t n = (w << 6) + bit;
-            if(n < graph->n) {
-                uint32_t nr = find_root(graph, n);
-                if(nr != root_id && active[nr] && !seen[nr]) {
-                    seen[nr] = 1u;
-                    degree++;
-                }
-            }
-            bits &= bits - 1u;
-        }
-    }
-    return degree;
-}
-
 static int32_t preferred_move_color(ColorGraph* graph, uint32_t root_id, uint64_t available) {
     c11__foreach(MovePair, &graph->moves, move) {
         uint32_t a = find_root(graph, move->dst);
@@ -751,10 +769,14 @@ static int32_t preferred_move_color(ColorGraph* graph, uint32_t root_id, uint64_
 static bool color_graph(ColorGraph* graph) {
     if(graph->n == 0u) return true;
     bool* active = FrontendArena__calloc(graph->arena, graph->n, sizeof(bool));
-    uint8_t* seen = FrontendArena__alloc(graph->arena, graph->n);
     uint32_t* stack = FrontendArena__alloc(graph->arena, sizeof(uint32_t) * graph->n);
+    uint32_t* degree = FrontendArena__calloc(graph->arena, graph->n, sizeof(uint32_t));
+    uint32_t* first = FrontendArena__calloc(graph->arena, graph->n + 1u, sizeof(uint32_t));
+    Marks marks;
     uint32_t stack_length = 0u;
-    if(active == NULL || seen == NULL || stack == NULL) return false;
+    if(active == NULL || stack == NULL || degree == NULL || first == NULL || !marks_init(&marks, graph->arena, graph->n))
+        return false;
+    Marks* seen = &marks;
 
     uint32_t remaining = 0u;
     for(uint32_t i = 0; i < graph->n; i++) {
@@ -763,14 +785,47 @@ static bool color_graph(ColorGraph* graph) {
             remaining++;
         }
     }
+    /* The distinct active neighbor groups of every active root, once: removing
+     * a node only lowers its neighbors' degrees (roots no longer change), so
+     * the simplify loop keeps them exactly instead of recounting every node
+     * at every step (cubic in the values of a large region). */
+    uint32_t total = 0u;
+    for(uint32_t pass = 0; pass < 2u; pass++) {
+        uint32_t* list = pass == 0u ? NULL : FrontendArena__alloc(graph->arena, sizeof(uint32_t) * (total == 0u ? 1u : total));
+        if(pass == 1u && list == NULL) return false;
+        uint32_t at = 0u;
+        for(uint32_t i = 0; i < graph->n; i++) {
+            if(pass == 0u) first[i] = total;
+            if(!active[i]) continue;
+            marks_clear(seen);
+            const uint64_t* adj = row_const(graph->adjacency, graph->words, i);
+            for(uint32_t w = 0; w < graph->words; w++) {
+                uint64_t bits = adj[w];
+                while(bits != 0u) {
+                    const uint32_t n = (w << 6) + ctz64(bits);
+                    bits &= bits - 1u;
+                    if(n >= graph->n) continue;
+                    const uint32_t nr = find_root(graph, n);
+                    if(nr == i || !active[nr] || marks_add(seen, nr)) continue;
+                    if(pass == 0u) total++;
+                    else list[at++] = nr;
+                }
+            }
+        }
+        if(pass == 0u) {
+            first[graph->n] = total;
+            for(uint32_t i = 0; i < graph->n; i++) degree[i] = first[i + 1u] - first[i];
+        } else {
+            graph->neighbors = list;
+        }
+    }
 
     while(remaining != 0u) {
         int32_t chosen = -1;
         for(uint32_t i = 0; i < graph->n; i++) {
             if(!active[i]) continue;
             uint32_t k = popcount64(graph->allowed[i]);
-            uint32_t degree = active_degree(graph, i, active, seen);
-            if(k != 0u && degree < k) {
+            if(k != 0u && degree[i] < k) {
                 chosen = (int32_t)i;
                 break;
             }
@@ -779,8 +834,7 @@ static bool color_graph(ColorGraph* graph) {
             double best = DBL_MAX;
             for(uint32_t i = 0; i < graph->n; i++) {
                 if(!active[i]) continue;
-                uint32_t degree = active_degree(graph, i, active, seen);
-                double score = graph->allowed[i] == 0u ? -1.0 : graph->cost[i] / (double)(degree + 1u);
+                double score = graph->allowed[i] == 0u ? -1.0 : graph->cost[i] / (double)(degree[i] + 1u);
                 if(score < best) {
                     best = score;
                     chosen = (int32_t)i;
@@ -792,12 +846,14 @@ static bool color_graph(ColorGraph* graph) {
         stack[stack_length++] = node;
         active[node] = false;
         remaining--;
+        for(uint32_t e = first[node]; e < first[node + 1u]; e++)
+            if(active[graph->neighbors[e]]) degree[graph->neighbors[e]]--;
     }
 
     for(int si = (int)stack_length - 1; si >= 0; si--) {
         uint32_t node = stack[si];
         uint64_t available = graph->allowed[node];
-        memset(seen, 0, graph->n);
+        marks_clear(seen);
         const uint64_t* adj = row_const(graph->adjacency, graph->words, node);
         for(uint32_t w = 0; w < graph->words; w++) {
             uint64_t bits = adj[w];
@@ -806,8 +862,7 @@ static bool color_graph(ColorGraph* graph) {
                 uint32_t n = (w << 6) + bit;
                 if(n < graph->n) {
                     uint32_t nr = find_root(graph, n);
-                    if(nr != node && !seen[nr]) {
-                        seen[nr] = 1u;
+                    if(nr != node && !marks_add(seen, nr)) {
                         if(graph->color[nr] >= 0) {
                             uint32_t color = (uint32_t)graph->color[nr];
                             if(color < 64u) available &= ~(UINT64_C(1) << color);

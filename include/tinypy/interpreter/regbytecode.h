@@ -512,6 +512,9 @@ typedef struct RegCode {
     uint16_t nregs;
     uint16_t max_stack;
     uint16_t temp_base;
+    /* co->nlocals: the registers locals(), f_locals and exec/eval reach (by
+     * name); the rest are the compiler's own. UINT16_MAX when unknown. */
+    uint16_t nlocals;
     uint16_t max_call_window;
     /* Indexed by compiler bytecode ip. The call consumes all live temporaries
      * at or above its window; an interpreted caller may lend this storage. */

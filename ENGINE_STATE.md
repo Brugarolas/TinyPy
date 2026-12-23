@@ -179,6 +179,199 @@ made. 400k calls of `range(6)` in a hot loop: 19.6 ms -> 3.2 ms.
   exit inside the loop that rebuilds the iterator, span overflow, a float
   stop, a shadowed `range`).
 
+## Variable-step range() and the stateless-exit assertion (2026-12-23)
+
+- **Steps known only at run time** (`region_range_count_var`): a virtual
+  `range(start, stop, step)` whose step is not a constant in the call window
+  used to be left to the helpers (a Range and a RangeIterator per outer
+  iteration). Its count is now Python's `max(0, (stop - start + step -
+  sign(step)) // step)` in checked arithmetic: the span and the rounding are
+  overflow-checked, and floor division (`DIV_I64`) exits on a zero step, so in
+  every such case the interpreter runs the call from the window's start and
+  raises ValueError or computes with big ints itself. A constant zero or
+  INT64_MIN step still leaves the call to the helpers. 200k outer iterations
+  over `range(0, 40, i % 7 + 1)`: 11-18 ms -> 2.3-6 ms.
+- **Staged call windows** (`region_staged_window`): when an argument needs a
+  temporary, the lowering stages the callee and its nil slot in temporaries
+  and moves them into the call window (`LOAD_GLOBAL x; LOAD_NIL x+1; ...;
+  MOVE a, x; MOVE a+1, x+1; ...; CALL a`), so the window started at a MOVE and
+  no plan matched (`range(m, 0, -k)`). For range() only, the window now starts
+  at the load, holds only the pure instructions a window may, and every
+  register it writes outside the call's own must be dead after the call (the
+  build leaves the staged callee stale), checked with the compile's liveness
+  (`region_code_liveness`, computed once per compile). `region_call_from_start`
+  accepts the first call whose plan starts at the load. Descending case:
+  11-15 ms -> 2.7-6 ms.
+- **Debug builds catch exits without a resume state**
+  (`region_check_stateless_exits`): after each bytecode instruction is built,
+  any MIR operation it emitted that can exit (`region_inst_may_exit`: all but
+  constants, compares, float arithmetic, stores, wrapping int arithmetic,
+  untyped loads, materialization) and has no resume state is an assertion
+  failure while a register pending before the instruction (observable where
+  the exit resumes; for a range only its current) is still pending. Such an
+  exit resumes from the frame and loses the value: the POW_F64 miscompile of
+  2026-12-22. With POW_F64 taken out of `mir_op_can_exit` again, the debug
+  build stops at both tests that once found it; the suite and the tiny-fuel
+  pass run clean with it.
+- Tests: `tests/jit/virtual_range.py` (positive, negative and sign-changing
+  steps, an empty range, a zero step raising ValueError, a span beyond 64
+  bits, a float step, an exit inside the loop).
+
+## range() at the head of a function's loop: the range prologue (2026-12-23)
+
+Inside regions `range(...)` calls were already virtual (CALL_RANGE). The call
+that feeds a function's own loop was not: it ran before the region as two
+helper calls (CALL, GET_ITER: a Range and a RangeIterator per call), and the
+region was entered at the loop header, loading the iterator. Functions that
+run short loops many times paid that on every call.
+
+- **Entered at the call** (`region_prologue_header`, `region_build_prologue`):
+  `CALL a; GET_ITER a, a; MOVE r, a; FOR_RANGE r` whose call plans as range()
+  and whose window is dead at the header becomes the region's first block. It
+  checks the callee is still the builtin (GLOBAL_SLOT with klass identity, the
+  type version), reads the arguments as ints and computes the count (the
+  constant-step or the variable-step formula). Every failed check or overflow
+  restarts the interpreter at the CALL: nothing was written yet. The header is
+  still an entry (a call compiled mid-loop goes on there).
+- **No iterator at all when nothing else reads it** (`pro_virtual`): with the
+  range in registers and the iterator private, the prologue hands its states
+  to the header phis through its own entry checks (`pro_check`, `pro_out`);
+  exits make the iterator when the interpreter needs it. Otherwise (the outer
+  range kept in memory by side entries at inner headers, an iterator read by
+  something else) it makes the one RangeIterator the loop needs directly
+  (RANGE_MATERIALIZE) and goes through the preheader.
+- **Two bugs found on the way.** Hoisted registers the loop never writes took
+  the preheader's value at the header, which does not dominate the prologue:
+  the step came out as garbage (`region_hoist_phi` now gives them phis under a
+  virtual prologue, as it did for side entries). And guards LICM hoists onto
+  the prologue's side restarted at `region->entry_ip`, still the header pc,
+  where the interpreter found no iterator (a crash in `region_objects.py`):
+  the region's entry pc is the call now.
+- **The same loop code as before through the new entry.** The loop variable
+  is still synced only when the loop ends (RANGE_VAR_SYNC), now comparing with
+  the current the loop was entered with, carried in the range's unused
+  RANGE_LIST slot (`region_range_entry_cur`, a third operand), instead of the
+  iterator in memory; without it the variable was carried lazily, two copies
+  per iteration. Body exits of virtual ranges name the iteration's starting
+  current and the stub adds the step (TINYJIT_EXIT_RANGE_ADVANCE on
+  RANGE_VIRTUAL entries), so the advance sinks to the latch as it did for real
+  iterators; inner virtual ranges get this too. Wrapping ADD/SUB/MUL no longer
+  carry their resume state into the LIR (`emit_simple`): it only kept the
+  state's values live across the result, which cost the count decrement its
+  register (a copy per iteration).
+- **The loop bound through computed states** (`ranges_phi_input`): a
+  prologue's start is an argument, so the header phi of the current joined an
+  unknown interval and `range(a, b)` loops lost the bound that removes their
+  overflow checks. A phi input that a placed RANGE_BOUND checked on every way
+  into that edge (a chain of single predecessors, no outside entry) now gets
+  the interval a loaded state would. Markers left unplaced are converted
+  whenever bounds exist (`ranges_convert_markers`).
+- **Where it is not built**: a loop the compiled frame is running over 4096
+  values or more (`region_prologue_long_loop`: the call's own cost is noise,
+  and the second entry costs 0.02-0.05 ms of compile time, 2-3% of a 1.5 ms
+  benchmark), and a module-level loop's outline (it runs once).
+- **An older bug the tiny-fuel pass found on the new test**: the loop
+  variable is written only when the region's loop ends, and the backedge
+  poll's exit dropped it ("the next FOR_RANGE rewrites it"). Leaving at the
+  last iteration's poll, the interpreter found the range exhausted and ended
+  the loop without writing it: `i` after the loop kept its value from before
+  the loop. Present since the loop variable stopped being stored on each
+  iteration; a poll leaves on a GC request or a signal, so rare outside
+  `TINYPY_JIT_FUEL`. The poll's state now writes it from the advanced current
+  and the step (TINYJIT_EXIT_RANGE_VAR), values the loop keeps live anyway.
+- **Liveness of the build opcodes** (`instruction_registers`): BUILD_TUPLE,
+  BUILD_LIST, BUILD_SET, BUILD_STRING read their C values from B (BUILD_DICT
+  2C) and write A; BUILD_SLICE reads A..A+2 and writes A (hir_regalloc's
+  model). They read every register from B and wrote nothing, so a `return t, i`
+  building into a call window register kept the window live at the header.
+
+Steady state (ns per call, 8 or 16 iterations per call; scratchpad `rng_steady.py`, `rng_ab.py`):
+
+| Call | Before | Now |
+|---|---|---|
+| `for i in range(n)`, n = 8 | 94 | 57 |
+| nested `range(4)` x `range(4)` | 115 | 80 |
+| `range(k & 3, n, 2)`, n = 16 | 102 | 67 |
+| `range(a, b)`, 100 iterations | 131 | 92 |
+| `range(n)`, 100 iterations | 134 | 94-103 (code layout) |
+
+Tests: `tests/jit/range_prologue.py` (counts from negative to long, every
+argument form, zero and variable steps, non-int arguments, ends of the int
+range, the loop variable after the loop, return/break/exceptions in the
+body, nested loops, a hoisted guard failing on a later call, a shared
+iterator, exits inside the body that the interpreter goes on from, a rebound
+`range`).
+
+## nb_flat: module-level flat lists in nested range loops (2026-12-23)
+
+`nb_flat.py` (scratchpad) is nbody with seven flat module-level float lists
+indexed by `for i in range(5)` / `for j in range(i + 1, 5)` loops: the JIT's
+"ideal" shape, which ran at 1.05 s for 500k steps because no region formed
+around the inner loops (`conflict=` on every attempt) and the loop exited at
+every subscript. Now `advance` is one region with all three `range()` calls
+virtual and no allocation: 500k steps 1.05 s -> 0.09 s, 5M steps 0.55 s.
+
+- **Module globals as containers** (`subscript_origin`, `frame_origin_value`):
+  a subscript or store whose container comes from a LOAD_GLOBAL/NONLOCAL is
+  traced to the global (`TINYJIT_ORIGIN_GLOBAL | name`), and the compiled
+  frame's module namespace gives the evidence (list storage, `tp_list`) that
+  locals already had; `region_capable` accepts a global list load feeding a
+  store. 1.05 -> 0.19 s.
+- **Fused subscripts profile first**: LOAD_SUBSCR_OP/BRANCH that never ran
+  were emitted natively (no profile ever recorded); they now go through the
+  helper first like LOAD_SUBSCR (`classify_site`). 0.19 -> 0.12 s.
+- **Raw-carried registers across holes and side entries**: a register last
+  written before a hole reaches the backedge in memory and is not carried
+  raw; side entries inside the loop load raw-carried registers as words; joins
+  whose words differ by path get raw phis (`region_merge`, `phi_here` seen by
+  `region_enter_inner`) instead of falling back to memory.
+- **Calls read named locals, not temporaries** (`instruction_registers`,
+  new `RegCode::nlocals` set at lowering): `locals()`, `f_locals` and
+  exec/eval reach a frame by name, so a CALL reads its window and the named
+  locals; the compiler's registers (operand slots, loop iterators) stay
+  private across calls. This made the `for i` iterator private
+  (`iter_register_private`) across the `range(i + 1, 5)` call in its body.
+  Making calls blind to named locals too (for `range()` calls only) was
+  measured: about 3% on nb_flat for a semantic risk (a rebinding of `range`
+  to `locals` after an exit would see stale locals), not done.
+- **Profiled inner headers as side entries** (`RegionBuild::side_header`):
+  every profiled inner loop header is a side entry (the interpreter may enter
+  a long inner loop there). They no longer prevent an enclosing inner loop
+  from being a range in registers: `region_entry_state` loads the state of
+  every range whose loop contains the entry. 5M steps 0.83 -> 0.61 s. They
+  still keep the region's own range in memory: in registers it carried three
+  more values through the inner loops and measured 0.82-0.9 s.
+- **Several virtual iterators per exit** (`TinyJitRun::make_args`): nested
+  virtual loops each need an iterator at an exit inside both. The stub saves
+  each one's operands to the run as it meets them and makes them all at the
+  end; before, it supported one, and kept its operands in registers across
+  the object builds that come later in the stub (calls), a latent clobber.
+- **Unquickened FOR_ITER** (`region_for_op`): a loop the interpreter never ran
+  since native code took it keeps FOR_ITER; it now stands for FOR_RANGE (or
+  FOR_LIST/FOR_TUPLE) when the compiled frame holds that iterator, or when a
+  range(...) call right before it makes one. RANGE_LOAD checks the type
+  anyway.
+- **Smaller fixes**: a range kind has no RANGE_LIST state, so it is not
+  hoisted (with side entries its phi met NONE and `energy` retried 16 times);
+  a conflict on a range state turns that range off instead of excluding the
+  slot again; a compact int/float list's item is typed as its number when its
+  use is further away (`region_subscript`, and the hoist analysis's write
+  type); a raw-carried register read as a number checks its header word in a
+  register (`region_raw_number`, CHECK_HEADER with a float payload) instead of
+  a frame round trip on every iteration.
+- **Register allocation 65 -> 18 ms on this function, same allocation**
+  (`regalloc.c`): the degree counts cleared an n-byte array per call
+  (generation stamps now), the simplify loop recounted every node's degree
+  after every removal (kept incrementally now), and the coalescing tests
+  recounted each neighbor's degree for every move on every pass (cached per
+  merge epoch now). Allocated LIR is identical line for line on the JIT tests.
+  The first 50k steps of nb_flat went from 75 ms to 23 ms.
+- **Measurement notes**: `spills=` in TINYPY_JIT_STATS is cumulative over all
+  compiles (the final region had none); warm-up dominated the 500k-step
+  numbers, so time a function in chunks; in zsh, `env $v` with two
+  assignments in `$v` passes one argument (use a script or `sh -c`).
+- Tests: `tests/jit/virtual_range.py` gained variable-step cases (below).
+
 ## Recompile latency and a compact-pair miscompile (2026-12-22)
 
 - **Recompiling as soon as the profile is in.** A function compiled before

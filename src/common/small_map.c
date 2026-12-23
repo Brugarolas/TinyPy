@@ -35,7 +35,7 @@
 #define CLANK_CPU_ARM_AES false
 #endif
 #ifndef CLANK_CPU_ARM_NEON
-#define CLANK_CPU_ARM_NEON false
+#define CLANK_CPU_ARM_NEON true
 #endif
 #ifndef CLANK_CPU_ARM_SVE2
 #define CLANK_CPU_ARM_SVE2 false

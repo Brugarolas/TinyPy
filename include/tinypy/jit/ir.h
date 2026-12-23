@@ -41,6 +41,7 @@ typedef uint32_t JitLoopId;
  * region was compiled, the live iterator had current >= 0 and step > 0. */
 #define JIT_IMM_RANGE_KIND_RANGE 0u
 #define JIT_IMM_RANGE_HINT_NONNEG 0x1000000u
+#define JIT_RANGE_BOUND_UNPLACED 0xFFu
 #define JIT_INVALID_INST UINT32_MAX
 #define JIT_INVALID_BLOCK UINT32_MAX
 #define JIT_INVALID_STATE UINT32_MAX
@@ -324,13 +325,18 @@ typedef enum JitOpcode {
      * and |current| < 2^k and current + count * step is within 2^k too (imm.u32
      * & 0xFF = k; bit 8: current >= 0 and step > 0 instead of the magnitude
      * checks, so every value the loop yields is in [0, 2^k)). Exits resume at
-     * the entry like the loads. */
+     * the entry like the loads. k == JIT_RANGE_BOUND_UNPLACED marks an entry
+     * whose states the region computed instead of loading (a virtual range):
+     * the optimizer makes it a bound with the others' k when it places them,
+     * and it emits nothing otherwise; bit 8 there is the entry's own hint. */
     JIT_OP_RANGE_BOUND,
     /* The range loop's variable (register aux & 0xFF, named by the MOVE after
      * FOR_RANGE) written back when the loop ends: operands (current, step) as
      * the header holds them; the iterator in register aux >> 8 still holds the
      * current the region entered with, so the variable gets current - step
-     * unless the two are equal (no iteration ran here: the frame is right). */
+     * unless the two are equal (no iteration ran here: the frame is right).
+     * A third operand is that entry current itself, for a region whose entry
+     * may come without an iterator (a range prologue made none). */
     JIT_OP_RANGE_VAR_SYNC,
     /* list/tuple[int] in an active native region. ITEM_ADDR: the address of
      * the item the operand (an index, negative from the end) selects in the
