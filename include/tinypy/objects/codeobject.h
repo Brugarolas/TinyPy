@@ -131,6 +131,10 @@ typedef struct FuncDeclKwArg {
 
 typedef struct RegCode RegCode;
 
+/* Methods a memoized function may call on its receiver, and `Global.m(...)`
+ * calls, each (interpreter/memo.h). */
+#define FUNCDECL_MEMO_METHODS 4
+
 typedef struct FuncDecl {
     RefCounted rc;
     CodeObject code;
@@ -166,6 +170,21 @@ typedef struct FuncDecl {
         uint16_t small[4];
         uint16_t* large;
     } memo_globals;
+    /* The memo key: the parameters the body reads (local indexes), the
+     * receiver excepted. memo_receiver: MEMO_RECEIVER_CALLS when the first
+     * parameter is read only as the receiver of method calls (`self.m(...)`,
+     * resolved through its class at run time, not part of the key),
+     * MEMO_RECEIVER_READ when it is read as a value. memo_methods: the names
+     * called on it; memo_gmethods: `Global.m(...)` calls as (global, name)
+     * pairs. Indexes into code.names. */
+    uint8_t memo_key_count;
+    uint8_t memo_key[2];
+    uint8_t memo_receiver;
+    uint8_t memo_loops; /* the body loops (else only calls can make a hit pay) */
+    uint8_t memo_method_count;
+    uint8_t memo_gmethod_count;
+    uint16_t memo_methods[FUNCDECL_MEMO_METHODS];
+    uint16_t memo_gmethods[FUNCDECL_MEMO_METHODS][2];
     struct MemoTable* memo;
 } FuncDecl;
 

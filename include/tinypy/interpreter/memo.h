@@ -10,11 +10,26 @@
  *    iteration, immutable tuples/subscripts/unpacking, asserts, and calls of
  *    values it reads from globals. No attribute access, no global/subscript
  *    stores, no mutable containers, no closures, no try/with/yield/import.
- *  - a memoization candidate: pure, 1 or 2 parameters (no *args or **kwargs,
- *    immutable defaults), and worth a lookup: it calls something or loops.
+ *  - a memoization candidate: pure, 1 or 2 parameters it reads (no *args or
+ *    **kwargs, immutable defaults), and worth a lookup: it loops, or calls a
+ *    Python function (itself included; known at the first call, when the
+ *    calls are resolved: builtins alone are cheaper than the lookup).
+ *    Parameters it never reads are not part of the key.
+ *
+ * Methods: a first parameter the body only calls methods on (`self.m(...)`)
+ * is the receiver, not part of the key. The table belongs to the receiver's
+ * class at the first call: each `self.m` is resolved through that class's MRO
+ * at run time and must be a pure function (bound to the same receiver) or a
+ * staticmethod of one, and only receivers of exactly that class whose own
+ * attributes do not shadow those names are looked up (others run normally).
+ * `Global.m(...)` on a class read from globals (a recursive staticmethod)
+ * resolves the same way, unbound. Classes overriding __getattribute__ are
+ * left alone. A receiver read as a value (`self.x`, passing `self`) makes the
+ * method impure, as before.
  *
  * Globals are checked at runtime, when a candidate is first called and again
- * whenever a namespace it depends on changes: every global it (and,
+ * whenever a namespace it depends on changes (type namespaces: whenever
+ * VM::type_version moves): every global it (and,
  * transitively, every pure Python function it calls) reads must be a pure
  * Python function, one of a fixed set of builtins as they were at startup, or
  * an immutable scalar/str. Any rebinding of such a name clears the table.
@@ -50,6 +65,13 @@ enum {
     MEMO_OFF = 0,     /* calls never consult a table */
     MEMO_PENDING = 1, /* candidate; its table is created on the first call */
     MEMO_ACTIVE = 2,
+};
+
+/* FuncDecl::memo_receiver */
+enum {
+    MEMO_RECEIVER_NONE = 0,
+    MEMO_RECEIVER_CALLS = 1, /* the first parameter only receives method calls */
+    MEMO_RECEIVER_READ = 2,  /* the first parameter is read as a value */
 };
 
 enum {

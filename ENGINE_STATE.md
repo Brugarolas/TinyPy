@@ -1,5 +1,56 @@
 # TinyPy lightweight tracing-region JIT
 
+## Pure methods are memoized too (2026-12-23)
+
+Automatic memoization (below, 2026-12-09) left every method out, as Napalm's
+does ("receiver-bearing methods have hidden inputs"): reading `self.m`
+counted as attribute access, and `self`, an object, could never be a key.
+Now a method that only calls methods on `self` is memoized like a function.
+
+- **The receiver** (`FuncDecl::memo_receiver`, `memo_analyze_body`): a first
+  parameter the body only uses as `self.m(...)` (LOAD_FAST then LOAD_METHOD,
+  with no branch reaching that LOAD_METHOD) is the receiver, not part of the
+  key. Reading it otherwise (`self.x`, passing or rebinding it) together with
+  such calls makes the method impure.
+- **Resolved per receiver class** (`memo_resolve`): the table belongs to the
+  class of its first receiver. Each `self.m` is looked up through that class's
+  MRO as `tinypy_loadmethod` does, and must be a pure function, which is then
+  resolved bound to the same receiver, or a staticmethod of one. The class
+  must be a plain Python class with no `__getattribute__` of its own. Any type
+  namespace write (`type_version`) redoes the resolution, so a method rebound
+  to an impure function switches the table off.
+- **Receivers checked on every call** (`memo_receiver_ok`): exactly that
+  class (subclass instances run the call), and no instance attribute named
+  like a method called on it. Shapes are immutable, so one receiver shape
+  known to have none of those names is remembered and the check is a pointer
+  compare.
+- **`Class.m(...)`** on a class read from globals (a recursive staticmethod):
+  the global is a dependency like any other, the method is resolved unbound
+  through the class.
+- **Keys from what is read**: parameters the body never reads are not part
+  of the key (`FuncDecl::memo_key`), so `def area(self, r)` that ignores `self`
+  is keyed on `r`, and so is a classmethod that ignores `cls`.
+- **Worth a lookup**: a function without a loop is memoized only if it calls
+  a Python function, itself included. A body whose only calls are builtins
+  (`abs(a - b)`) is cheaper than the lookup; such a method had become a
+  candidate once `self` left the key, and its table cost `inline_builtins` 4%
+  (2048 calls without a hit, its caller's compile deferred meanwhile).
+  Decided at the first call, when the calls are resolved.
+
+| Call | Before | Now |
+|---|---|---|
+| `s.fib(27)`, recursion through `self` | 15.5 ms | 0.03 ms |
+| `Solver.sfib(27)`, staticmethod through its class | 29.7 ms | 0.03 ms |
+| `s.area(300)` from a loop, `self` unused | 194 ns | 31 ns |
+
+The benchmark suite does not change: its methods read their instance state.
+Tests: `tests/jit/auto_memo_methods.py` (recursion through `self` and through
+the class, mutual recursion, a subclass overriding a called method either way
+round, an instance attribute shadowing one, a method rebound in the class to
+a pure and to an impure function, impure methods, a rebound class global,
+classmethods, exceptions, defaults and keywords, `__getattribute__`, a class
+deriving from a native type).
+
 ## nbody: destructuring loops, compact lists and float power in native code (2026-12-22)
 
 `competitive/nbody.py` ran in 860 ms against LuaJIT's 35 ms. The JIT
@@ -3757,6 +3808,7 @@ table got a cacheable call (`Memo__guards_calls`) the JIT does not inline the fu
 (`native_call`); it never builds the scalar tier of a memoized function; its body is still compiled. Compile requests of callers wait (up to `TINYPY_MEMO_JIT_DEFER` extra
 hotness) while a cached callee's table is undecided, so a table switched off later does not leave its
 callers compiled without inlining. `TINYPY_MEMO=0` disables it; `TINYPY_MEMO_STATS=1` prints each table.
+Methods: see "Pure methods are memoized too (2026-12-23)".
 Tests: `tests/jit/auto_memo.py`. Benchmarks (same binary, memo off vs on, work time): `fib.py` 50.9 -> 0.03 ms,
 `nested_loops` 6.4 -> 3.4 ms; `recursive.py` (no repeated argument, so no hit is possible) 0.9 -> 0.5 ms only
 because its one-shot recursion is no longer compiled while undecided; `simple.py` ~3% slower (`is_prime`

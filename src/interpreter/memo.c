@@ -4,6 +4,8 @@
 #include "tinypy/interpreter/heap.h"
 #include "tinypy/interpreter/perf.h"
 #include "tinypy/interpreter/regbytecode.h"
+#include "tinypy/interpreter/shape.h"
+#include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/objects/namedict.h"
 #include "tinypy/objects/object.h"
@@ -126,11 +128,45 @@ static bool memo_pure_opcode(Opcode op, bool* worth) {
 
 #define MEMO_MAX_DEPS 32
 
+/* Source operation `i` of a function: its parser HIR, or reconstructed. */
+static bool memo_source_op(const CodeObject* co, const PyHirSourceOp* source, int count, int i, PyHirSourceOp* out) {
+    if(i < 0 || i >= count) return false;
+    if(source) {
+        *out = source[i];
+        return true;
+    }
+    return PyHirSource__get(co, i, out);
+}
+
+static bool memo_add_method(uint16_t* names, uint8_t* count, uint16_t name) {
+    for(unsigned j = 0; j < *count; j++)
+        if(names[j] == name) return true;
+    if(*count == FUNCDECL_MEMO_METHODS) return false;
+    names[(*count)++] = name;
+    return true;
+}
+
+static bool memo_add_gmethod(FuncDecl* decl, uint16_t global, uint16_t name) {
+    for(unsigned j = 0; j < decl->memo_gmethod_count; j++)
+        if(decl->memo_gmethods[j][0] == global && decl->memo_gmethods[j][1] == name) return true;
+    if(decl->memo_gmethod_count == FUNCDECL_MEMO_METHODS) return false;
+    decl->memo_gmethods[decl->memo_gmethod_count][0] = global;
+    decl->memo_gmethods[decl->memo_gmethod_count++][1] = name;
+    return true;
+}
+
+static void memo_analyze_body(FuncDecl* decl, const PyHirSourceOp* source, int count, uint8_t* targets);
+
 static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int count) {
     if(decl->memo_analyzed || count <= 0) return;
     decl->memo_analyzed = 1;
     decl->memo_pure = 0;
     decl->memo_state = MEMO_OFF;
+    decl->memo_receiver = MEMO_RECEIVER_NONE;
+    decl->memo_loops = 0;
+    decl->memo_method_count = 0;
+    decl->memo_gmethod_count = 0;
+    decl->memo_key_count = 0;
     if(decl->type != FuncType_SIMPLE && decl->type != FuncType_NORMAL) return;
     /* Nested functions read every free name through closures/LOAD_NONLOCAL. */
     if(decl->nested || decl->code.is_outline) return;
@@ -139,23 +175,48 @@ static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int c
          * at definition time differs per function object. */
         if(kv->dynamic || !memo_immutable_const(&kv->value, 0)) return;
     }
+    /* Branch targets: a LOAD_METHOD one of them reaches may find any object
+     * below it, not the receiver loaded right before. */
+    uint8_t* targets = calloc((size_t)count, 1);
+    if(targets == NULL) return; /* Optional optimization: fail closed. */
+    memo_analyze_body(decl, source, count, targets);
+    free(targets);
+}
+
+static void memo_analyze_body(FuncDecl* decl, const PyHirSourceOp* source, int count, uint8_t* targets) {
     const CodeObject* co = &decl->code;
-    bool worth = false;
+    for(int i = 0; i < count; ++i) {
+        PyHirSourceOp entry;
+        if(!memo_source_op(co, source, count, i, &entry)) return;
+        if(entry.target >= 0 && entry.target < count) targets[entry.target] = 1;
+    }
+    const int receiver = decl->args.length > 0 ? c11__getitem(int, &decl->args, 0) : -1;
+    bool worth = false, receiver_calls = false, receiver_read = false;
+    uint64_t read[4] = {0, 0, 0, 0}; /* locals LOAD_FAST reads (the first 256) */
     uint16_t globals[MEMO_MAX_DEPS];
     unsigned global_count = 0;
     for(int i = 0; i < count; ++i) {
-        Opcode op;
-        uint16_t arg;
-        if(source) {
-            op = (Opcode)source[i].opcode;
-            arg = source[i].immediate;
-        } else {
-            PyHirSourceOp entry;
-            if(!PyHirSource__get(co, i, &entry)) return;
-            op = (Opcode)entry.opcode;
-            arg = entry.immediate;
+        PyHirSourceOp entry, next;
+        if(!memo_source_op(co, source, count, i, &entry)) return;
+        const Opcode op = (Opcode)entry.opcode;
+        const uint16_t arg = entry.immediate;
+        /* A method called on the receiver or on a global (a class): the
+         * LOAD_METHOD right after the load, which no branch reaches. */
+        if(((op == OP_LOAD_FAST && (int)arg == receiver) || op == OP_LOAD_GLOBAL || op == OP_LOAD_NONLOCAL) &&
+           memo_source_op(co, source, count, i + 1, &next) && next.opcode == OP_LOAD_METHOD && !targets[i + 1]) {
+            if(next.immediate >= co->names.length) return;
+            if(op == OP_LOAD_FAST) {
+                if(!memo_add_method(decl->memo_methods, &decl->memo_method_count, next.immediate)) return;
+                receiver_calls = true;
+            } else {
+                if(arg >= co->names.length || !memo_add_gmethod(decl, arg, next.immediate)) return;
+            }
+            worth = true; /* a call follows */
+            ++i;
+            continue;
         }
         if(!memo_pure_opcode(op, &worth)) return;
+        if(op == OP_FOR_ITER || op == OP_LOOP_CONTINUE) decl->memo_loops = 1;
         if(op == OP_LOAD_CONST &&
            (arg >= co->consts.length ||
             !memo_immutable_const(c11__at(py_TValue, &co->consts, arg), 0))) return;
@@ -170,7 +231,16 @@ static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int c
                 globals[global_count++] = arg;
             }
         }
+        if(op == OP_LOAD_FAST) {
+            if((int)arg == receiver) receiver_read = true;
+            if(arg < 256) read[arg >> 6] |= UINT64_C(1) << (arg & 63u);
+        }
+        /* Rebinding the receiver makes later calls on it go elsewhere. */
+        if((op == OP_STORE_FAST || op == OP_DELETE_FAST) && (int)arg == receiver) receiver_read = true;
     }
+    /* Methods called on the receiver and the receiver read as a value besides:
+     * its state is an input no key holds. */
+    if(receiver_calls && receiver_read) return;
     if(global_count <= 4) {
         memcpy(decl->memo_globals.small, globals, global_count * sizeof(*globals));
     } else {
@@ -181,9 +251,25 @@ static void memo_analyze_decl(FuncDecl* decl, const PyHirSourceOp* source, int c
     }
     decl->memo_global_count = (uint8_t)global_count;
     decl->memo_pure = 1;
-    const int params = decl->args.length + decl->kwargs.length;
-    if(tinypy_memo_enabled && worth && params >= 1 && params <= 2 && decl->starred_arg == -1 &&
-       decl->starred_kwarg == -1)
+    decl->memo_receiver = receiver_calls ? MEMO_RECEIVER_CALLS
+                          : receiver_read ? MEMO_RECEIVER_READ : MEMO_RECEIVER_NONE;
+    /* The key: the parameters the body reads, in order (not a receiver). */
+    unsigned keys = 0;
+    bool fits = true;
+    for(int k = 0; k < decl->args.length + decl->kwargs.length && fits; k++) {
+        const int index = k < decl->args.length ? c11__getitem(int, &decl->args, k)
+                                                : c11__at(FuncDeclKwArg, &decl->kwargs, k - decl->args.length)->index;
+        if(index == receiver && receiver_calls) continue;
+        if(index < 0 || index >= 256) {
+            fits = false;
+            break;
+        }
+        if((read[index >> 6] & (UINT64_C(1) << (index & 63))) == 0) continue; /* never read */
+        if(keys == 2) fits = false;
+        else decl->memo_key[keys++] = (uint8_t)index;
+    }
+    decl->memo_key_count = (uint8_t)keys;
+    if(tinypy_memo_enabled && worth && fits && keys >= 1 && decl->starred_arg == -1 && decl->starred_kwarg == -1)
         decl->memo_state = MEMO_PENDING;
 }
 
@@ -205,6 +291,8 @@ void Memo__analyze_code(CodeObject* co) {
 /* Runtime tables                                                             */
 
 #define MEMO_MAX_FUNCS 16
+/* Distinct names a method table's functions call on the receiver. */
+#define MEMO_MAX_SELF_NAMES 8
 #define MEMO_MIN_CAPACITY 64u
 /* Calls (cacheable or not) after which a table that never hit is switched off. */
 #define MEMO_WINDOW 2048u
@@ -244,6 +332,15 @@ struct MemoTable {
     uint8_t nparams;
     uint8_t param_index[2];
     bool recursive, stale, disabled, full;
+    /* A method's table (FuncDecl::memo_receiver): the receiver's local, and the
+     * class its calls on it resolved in (the first receiver's). `types`: some
+     * lookup went through a class namespace, redone when type_version moves. */
+    bool receiver, types;
+    uint8_t recv_index;
+    py_Type owner;
+    uint8_t self_name_count;
+    py_Name self_names[MEMO_MAX_SELF_NAMES]; /* called on the receiver: its attributes must not shadow them */
+    const Shape* clean_shape;                /* a receiver shape known to have none of them */
 };
 
 static bool memo_same(const py_TValue* x, const py_TValue* y) {
@@ -302,8 +399,11 @@ typedef struct MemoResolve {
     MemoDep deps[MEMO_MAX_DEPS];
     int count;
     const Function* funcs[MEMO_MAX_FUNCS];
+    bool bound[MEMO_MAX_FUNCS]; /* called with the table's receiver as its first argument */
     int nfuncs;
-    bool recursive;
+    py_Name self_names[MEMO_MAX_SELF_NAMES];
+    int self_name_count;
+    bool recursive, types;
 } MemoResolve;
 
 static bool memo_add_dep(MemoResolve* r, PyObject* owner, NameDict* dict, py_Name name, int index) {
@@ -321,6 +421,21 @@ static bool memo_add_dep(MemoResolve* r, PyObject* owner, NameDict* dict, py_Nam
     return true;
 }
 
+/* Pure function `g` is reached (bound: with the receiver as its first
+ * argument); its own globals and calls are resolved in turn. */
+static bool memo_add_func(MemoResolve* r, const FuncDecl* root, const Function* g, bool bound) {
+    if(g->decl == NULL || !g->decl->memo_pure || g->cfunc != NULL || g->closure != NULL ||
+       g->globals.type != tp_module)
+        return false;
+    if(g->decl == root) r->recursive = true;
+    for(int i = 0; i < r->nfuncs; i++)
+        if(r->funcs[i] == g && r->bound[i] == bound) return true;
+    if(r->nfuncs == MEMO_MAX_FUNCS) return false;
+    r->bound[r->nfuncs] = bound;
+    r->funcs[r->nfuncs++] = g;
+    return true;
+}
+
 /* May a memoized function call or read this global value? */
 static bool memo_allowed_value(VM* vm, MemoResolve* r, const FuncDecl* root, const py_TValue* v) {
     switch(v->type) {
@@ -334,50 +449,111 @@ static bool memo_allowed_value(VM* vm, MemoResolve* r, const FuncDecl* root, con
     for(int i = 0; i < vm->memo_builtin_count; i++)
         if(memo_same(v, &vm->memo_builtins[i])) return true;
     if(v->type != tp_function) return false;
-    const Function* g = py_touserdata((py_Ref)v);
-    if(g->decl == NULL || !g->decl->memo_pure || g->cfunc != NULL || g->closure != NULL ||
-       g->globals.type != tp_module)
-        return false;
-    if(g->decl == root) r->recursive = true;
-    for(int i = 0; i < r->nfuncs; i++)
-        if(r->funcs[i] == g) return true;
-    if(r->nfuncs == MEMO_MAX_FUNCS) return false;
-    r->funcs[r->nfuncs++] = g; /* its own globals are resolved in turn */
+    return memo_add_func(r, root, py_touserdata((py_Ref)v), false);
+}
+
+/* May a memoized function call this class attribute? A pure function, bound to
+ * the receiver when read from it (else unbound), or a staticmethod of one. */
+static bool memo_allowed_method(MemoResolve* r, const FuncDecl* root, py_Ref v, bool bound) {
+    if(v->type == tp_staticmethod) {
+        v = py_getslot(v, 0);
+        bound = false;
+    }
+    if(v->type != tp_function) return false;
+    return memo_add_func(r, root, py_touserdata(v), bound);
+}
+
+/* A Python class whose instances and class attributes are looked up as
+ * tinypy_loadmethod does it for them, with no hook of its own. */
+static bool memo_class_ok(const py_TypeInfo* ti) {
+    return ti != NULL && ti->is_python && ti->getattribute == NULL && ti->getunboundmethod == NULL;
+}
+
+static bool memo_add_self_name(MemoResolve* r, py_Name name) {
+    for(int i = 0; i < r->self_name_count; i++)
+        if(r->self_names[i] == name) return true;
+    if(r->self_name_count == MEMO_MAX_SELF_NAMES) return false;
+    r->self_names[r->self_name_count++] = name;
+    return true;
+}
+
+/* The global `name` as a function of module `owner` sees it (its namespace,
+ * then builtins) into *out, with the dependencies that keep it so; *out NULL
+ * when it is undefined (a NameError: such calls never return). */
+static bool memo_lookup_global(MemoResolve* r, PyObject* owner, NameDict* dict, PyObject* builtins_owner,
+                               NameDict* builtins, py_Name name, py_TValue** out) {
+    *out = NULL;
+    int index = NameDict__find_index(dict, name);
+    if(index >= 0) {
+        if(!memo_add_dep(r, owner, dict, name, index)) return false;
+        *out = &dict->items[index].value;
+        return true;
+    }
+    /* A builtin, as long as the module does not define the name. */
+    if(!memo_add_dep(r, owner, dict, name, -1)) return false;
+    index = NameDict__find_index(builtins, name);
+    if(index < 0) return true;
+    if(!memo_add_dep(r, builtins_owner, builtins, name, index)) return false;
+    *out = &builtins->items[index].value;
     return true;
 }
 
 /* The dependencies of `fn`: every global read by it and by the pure functions
- * it reaches. False when one of them is not allowed. */
-static bool memo_resolve(VM* vm, const Function* fn, MemoResolve* r) {
+ * it reaches, and the methods they call, on the receiver (of class `owner`)
+ * and on classes read from globals. False when one of them is not allowed. */
+static bool memo_resolve(VM* vm, const Function* fn, py_Type owner, MemoResolve* r) {
     memset(r, 0, sizeof(*r));
+    r->bound[0] = fn->decl->memo_receiver == MEMO_RECEIVER_CALLS;
     r->funcs[r->nfuncs++] = fn;
     PyObject* builtins_owner = vm->builtins->_obj;
     NameDict* builtins = PyObject__dict(builtins_owner);
     for(int f = 0; f < r->nfuncs; f++) {
         const Function* g = r->funcs[f];
         if(g->globals.type != tp_module) return false;
-        PyObject* owner = g->globals._obj;
-        NameDict* dict = PyObject__dict(owner);
-        const CodeObject* co = &g->decl->code;
-        if(!g->decl->memo_analyzed || !g->decl->memo_pure) return false;
-        const uint16_t* globals = g->decl->memo_global_count <= 4 ?
-            g->decl->memo_globals.small : g->decl->memo_globals.large;
-        for(unsigned j = 0; j < g->decl->memo_global_count; ++j) {
-            py_Name name = c11__getitem(py_Name, &co->names, globals[j]);
-            int index = NameDict__find_index(dict, name);
-            if(index >= 0) {
-                if(!memo_add_dep(r, owner, dict, name, index) ||
-                   !memo_allowed_value(vm, r, fn->decl, &dict->items[index].value))
-                    return false;
-                continue;
-            }
-            /* A builtin, as long as the module does not define the name. */
-            if(!memo_add_dep(r, owner, dict, name, -1)) return false;
-            index = NameDict__find_index(builtins, name);
-            if(index < 0) continue; /* NameError: such calls never return */
-            if(!memo_add_dep(r, builtins_owner, builtins, name, index) ||
-               !memo_allowed_value(vm, r, fn->decl, &builtins->items[index].value))
+        PyObject* module = g->globals._obj;
+        NameDict* dict = PyObject__dict(module);
+        const FuncDecl* d = g->decl;
+        const CodeObject* co = &d->code;
+        if(!d->memo_analyzed || !d->memo_pure) return false;
+        /* Bound to the receiver, a function may only call methods on it; called
+         * unbound, none on its first argument (an arbitrary value then). */
+        if(r->bound[f] ? d->memo_receiver == MEMO_RECEIVER_READ : d->memo_method_count > 0) return false;
+        const uint16_t* globals = d->memo_global_count <= 4 ? d->memo_globals.small : d->memo_globals.large;
+        for(unsigned j = 0; j < d->memo_global_count; ++j) {
+            py_TValue* v;
+            if(!memo_lookup_global(r, module, dict, builtins_owner, builtins,
+                                   c11__getitem(py_Name, &co->names, globals[j]), &v) ||
+               (v != NULL && !memo_allowed_value(vm, r, fn->decl, v)))
                 return false;
+        }
+        if(r->bound[f] && d->memo_method_count > 0) {
+            /* self.m(...): through the receiver's class, as tinypy_loadmethod. */
+            py_TypeInfo* ti = owner > 0 ? tinypy_typeinfo(owner) : NULL;
+            if(!memo_class_ok(ti)) return false;
+            r->types = true;
+            for(unsigned j = 0; j < d->memo_method_count; ++j) {
+                const py_Name name = c11__getitem(py_Name, &co->names, d->memo_methods[j]);
+                if(!memo_add_self_name(r, name)) return false;
+                py_ItemRef v = tinypy_tpfindname(ti, name);
+                if(v != NULL && !memo_allowed_method(r, fn->decl, v, true)) return false; /* NULL: AttributeError */
+            }
+        }
+        for(unsigned j = 0; j < d->memo_gmethod_count; ++j) {
+            /* Class.m(...) on a class read from globals: m unbound. */
+            py_TValue* cls;
+            if(!memo_lookup_global(r, module, dict, builtins_owner, builtins,
+                                   c11__getitem(py_Name, &co->names, d->memo_gmethods[j][0]), &cls))
+                return false;
+            if(cls == NULL) continue; /* NameError */
+            const py_Name name = c11__getitem(py_Name, &co->names, d->memo_gmethods[j][1]);
+            /* A plain class (no metaclass of its own) that defines a name its
+             * metaclass does not (whose data descriptors would come first). */
+            if(cls->type != tp_type || tinypy_tpfindname(tinypy_typeinfo(tp_type), name) != NULL) return false;
+            py_TypeInfo* ti = py_touserdata(cls);
+            if(!memo_class_ok(ti)) return false;
+            r->types = true;
+            py_ItemRef v = tinypy_tpfindname(ti, name);
+            if(v != NULL && !memo_allowed_method(r, fn->decl, v, false)) return false;
         }
     }
     return true;
@@ -393,6 +569,10 @@ static void memo_adopt(MemoTable* t, const MemoResolve* r) {
         memcpy(t->deps, r->deps, (size_t)r->count * sizeof(MemoDep));
     }
     t->recursive = r->recursive;
+    t->types = r->types;
+    t->self_name_count = (uint8_t)r->self_name_count;
+    memcpy(t->self_names, r->self_names, sizeof(py_Name) * (size_t)r->self_name_count);
+    t->clean_shape = NULL;
     t->stale = false;
 }
 
@@ -410,7 +590,7 @@ static bool memo_deps_current(const MemoTable* t) {
  * the same value. */
 static TINYPY_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Function* fn) {
     MemoResolve r;
-    if(!memo_resolve(vm, fn, &r)) {
+    if(!memo_resolve(vm, fn, t->owner, &r)) {
         memo_disable(t);
         return false;
     }
@@ -425,7 +605,7 @@ static TINYPY_REGVM_NOINLINE bool memo_refresh(VM* vm, MemoTable* t, const Funct
     return true;
 }
 
-static TINYPY_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn) {
+static TINYPY_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn, const py_TValue* locals) {
     FuncDecl* decl = fn->decl;
     MemoTable* t = calloc(1, sizeof(MemoTable));
     if(t == NULL) c11__abort("memo: out of memory");
@@ -436,13 +616,21 @@ static TINYPY_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn
     decl->memo = t;
     decl->memo_state = MEMO_ACTIVE;
 
-    int n = 0;
-    c11__foreach(int, &decl->args, index) t->param_index[n++] = (uint8_t)*index;
-    c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) t->param_index[n++] = (uint8_t)kv->index;
-    t->nparams = (uint8_t)n;
+    for(int i = 0; i < decl->memo_key_count && i < 2; i++) t->param_index[i] = decl->memo_key[i];
+    t->nparams = decl->memo_key_count < 2 ? decl->memo_key_count : 2;
+    if(decl->memo_receiver == MEMO_RECEIVER_CALLS) {
+        /* A method: its table is for the class of this first receiver. */
+        t->receiver = true;
+        t->recv_index = (uint8_t)c11__getitem(int, &decl->args, 0);
+        t->owner = locals[t->recv_index].type;
+    }
 
     MemoResolve r;
-    if(fn->globals.type != tp_module || !memo_resolve(vm, fn, &r)) {
+    /* Without a loop, a hit saves only calls: worth it when one goes to a
+     * Python function (itself included), not when all are builtins (abs, min,
+     * a constructor), cheaper than the lookup. */
+    if(fn->globals.type != tp_module || !memo_resolve(vm, fn, t->owner, &r) ||
+       (!decl->memo_loops && !r.recursive && r.nfuncs <= 1)) {
         memo_disable(t);
         return t;
     }
@@ -462,9 +650,31 @@ static int memo_bypass(MemoTable* t) {
     return MEMO_BYPASS;
 }
 
+/* A method's receiver: of the table's class, with no attribute of its own
+ * named like a method called on it (an instance attribute shadows those). */
+static bool memo_receiver_ok(MemoTable* t, const py_TValue* recv) {
+    if(recv->type != t->owner) return false;
+    if(t->self_name_count == 0 || !recv->is_ptr) return true;
+    PyObject* obj = recv->_obj;
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
+        /* Shapes are immutable: one without the names stays without them. */
+        const Shape* shape = ShapeStorage__shape(ShapeObject__storage(obj));
+        if(shape == t->clean_shape) return true;
+        for(int i = 0; shape != NULL && i < t->self_name_count; i++)
+            if(Shape__lookup(shape, t->self_names[i]) >= 0) return false;
+        t->clean_shape = shape;
+        return true;
+    }
+    if(obj->slots == TINYPY_OBJ_DICT_SLOTS) {
+        for(int i = 0; i < t->self_name_count; i++)
+            if(py_getdict((py_Ref)recv, t->self_names[i]) != NULL) return false;
+    }
+    return true;
+}
+
 int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* call, py_TValue* out) {
     MemoTable* t = fn->decl->memo;
-    if(t == NULL) t = memo_activate(vm, fn);
+    if(t == NULL) t = memo_activate(vm, fn, locals);
     if(t->disabled || t->vm != vm || vm->trace_info.func != NULL) return MEMO_BYPASS;
     if(fn->closure != NULL || fn->cfunc != NULL || fn->globals.type != tp_module ||
        PyObject__dict(fn->globals._obj) != t->globals)
@@ -479,11 +689,14 @@ int Memo__probe(VM* vm, const Function* fn, const py_TValue* locals, MemoCall* c
     }
     if(!memo_deps_current(t) && !memo_refresh(vm, t, fn)) return MEMO_BYPASS;
     /* Any write to a type's namespace may change what an operator, subscript or
-     * builtin does on these values (e.g. tuple.__getitem__ replaced). */
+     * builtin does on these values (e.g. tuple.__getitem__ replaced), and what
+     * the method calls find. */
     if(TINYPY_REGVM_UNLIKELY(t->type_version != vm->type_version)) {
+        if(t->types && !memo_refresh(vm, t, fn)) return MEMO_BYPASS;
         memo_clear(t);
         t->type_version = vm->type_version;
     }
+    if(t->receiver && !memo_receiver_ok(t, &locals[t->recv_index])) return memo_bypass(t);
 
     const uint64_t key[3] = {words[0], words[1], kinds};
     const uint64_t hash = XXH3_64bits(key, sizeof(key));
@@ -642,9 +855,9 @@ void Memo__report(VM* vm) {
     if(!memo_stats) return;
     for(MemoTable* t = vm->memo_tables; t != NULL; t = t->next) {
         fprintf(stderr,
-                "[memo] %s: %s%s probes=%llu hits=%llu bypasses=%llu entries=%u%s\n",
+                "[memo] %s: %s%s%s probes=%llu hits=%llu bypasses=%llu entries=%u%s\n",
                 t->decl->code.name->data, t->disabled ? "off" : "on",
-                t->recursive ? " recursive" : "", (unsigned long long)t->probes,
+                t->recursive ? " recursive" : "", t->receiver ? " method" : "", (unsigned long long)t->probes,
                 (unsigned long long)t->hits, (unsigned long long)t->bypasses, t->count,
                 t->full ? " (full)" : "");
     }

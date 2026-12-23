@@ -44,6 +44,14 @@ FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     self->memo_analyzed = 0;
     self->memo_global_count = 0;
     memset(&self->memo_globals, 0, sizeof(self->memo_globals));
+    self->memo_key_count = 0;
+    memset(self->memo_key, 0, sizeof(self->memo_key));
+    self->memo_receiver = 0;
+    self->memo_loops = 0;
+    self->memo_method_count = 0;
+    self->memo_gmethod_count = 0;
+    memset(self->memo_methods, 0, sizeof(self->memo_methods));
+    memset(self->memo_gmethods, 0, sizeof(self->memo_gmethods));
     self->memo = NULL;
 
     c11_smallmap_n2d__ctor(&self->kw_to_index);
