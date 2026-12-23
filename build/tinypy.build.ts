@@ -209,7 +209,12 @@ async function main(): Promise<void> {
     // TINYPY_EXTRA_CFLAGS (space separated) is for local profiling builds, e.g. -fno-omit-frame-pointer.
     cFlags: [...determinismFlags, ...(process.env.TINYPY_EXTRA_CFLAGS ?? '').split(' ').filter(Boolean)],
     threads: true,
+    // Portable binaries: disable CPU-specific features to ensure compatibility across different machines.
+    cpuFeatures: false,
     defines: {
+      CLANK_CPU_ARM_NEON: 1,
+      CLANK_CPU_ARM_AES: 1,
+      CLANK_CPU_X86_AES: 1,
       TINYPY_ENABLE_OS: 1,
       TINYPY_ENABLE_THREADS: 1,
       TINYPY_ENABLE_DLL: 1,
