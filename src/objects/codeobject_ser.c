@@ -7,7 +7,7 @@
 
 // Magic number for CodeObject serialization: "CO" = 0x434F
 #define CODEOBJECT_MAGIC 0x434F
-#define CODEOBJECT_VER_MAJOR 2 /* BINARY_* now distinguishes augmented assignment. */
+#define CODEOBJECT_VER_MAJOR 3 /* Nested functions carry their captures (FuncCapture). */
 #define CODEOBJECT_VER_MINOR 2 /* Parameter kinds: kw_positional, posonly, required. */
 #define CODEOBJECT_VER_MINOR_MIN 1
 
@@ -318,6 +318,13 @@ static void FuncDecl__serialize(c11_serializer* s,
     // nested (bit 0) and outlined module loop (bit 1); older files only use bit 0
     c11_serializer__write_i8(s, (decl->nested ? 1 : 0) | (decl->code.is_outline ? 2 : 0));
 
+    // captures: (name, slot)
+    c11_serializer__write_i32(s, decl->captures.length);
+    c11__foreach(FuncCapture, &decl->captures, cap) {
+        c11_serializer__write_cstr(s, py_name2str(cap->name));
+        c11_serializer__write_i32(s, cap->slot);
+    }
+
     // docstring
     int has_docstring = decl->docstring != NULL ? 1 : 0;
     c11_serializer__write_i8(s, has_docstring);
@@ -337,6 +344,7 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
 
     c11_vector__ctor(&self->args, sizeof(int32_t));
     c11_vector__ctor(&self->kwargs, sizeof(FuncDeclKwArg));
+    c11_vector__ctor(&self->captures, sizeof(FuncCapture));
     c11_smallmap_n2d__ctor(&self->kw_to_index);
 
     // CodeObject (embedded)
@@ -344,6 +352,7 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
     if(!CodeObject__deserialize(d, NULL, embedded_src, &self->code)) {
         c11_vector__dtor(&self->args);
         c11_vector__dtor(&self->kwargs);
+        c11_vector__dtor(&self->captures);
         c11_smallmap_n2d__dtor(&self->kw_to_index);
         py_free(self);
         return NULL;
@@ -397,6 +406,15 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
     int nested_flags = c11_deserializer__read_i8(d);
     self->nested = (nested_flags & 1) != 0;
     self->code.is_outline = (nested_flags & 2) != 0;
+
+    // captures: (name, slot)
+    int captures_len = c11_deserializer__read_i32(d);
+    for(int i = 0; i < captures_len; i++) {
+        FuncCapture cap;
+        cap.name = py_name(c11_deserializer__read_cstr(d));
+        cap.slot = c11_deserializer__read_i32(d);
+        c11_vector__push(FuncCapture, &self->captures, cap);
+    }
 
     // docstring
     int has_docstring = c11_deserializer__read_i8(d);

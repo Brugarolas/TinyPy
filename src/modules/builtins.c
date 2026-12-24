@@ -273,6 +273,42 @@ static bool builtins_divmod(int argc, py_Ref argv) {
     return tinypy_callmagic(__divmod__, 2, argv);
 }
 
+/* pow(base, exp[, mod]): `base ** exp`, or modular exponentiation of integers. */
+static bool builtins_pow(int argc, py_Ref argv) {
+    if(argc == 2 || (argc == 3 && py_isnone(py_arg(2)))) return py_binarypow(py_arg(0), py_arg(1));
+    if(argc != 3) return TypeError("pow expected at most 3 arguments, got %d", argc);
+    for(int i = 0; i < 3; i++) {
+        if(py_arg(i)->type != tp_int && py_arg(i)->type != tp_bigint)
+            return TypeError("unsupported operand type(s) for pow(): '%t', '%t', '%t'", py_arg(0)->type,
+                             py_arg(1)->type, py_arg(2)->type);
+    }
+    if(py_arg(1)->type != tp_int) return OverflowError("pow() exponent too large");
+    py_i64 exponent = py_toint(py_arg(1));
+    if(exponent < 0) return ValueError("pow() 2nd argument cannot be negative when 3rd argument specified");
+    if(py_arg(2)->type == tp_int && py_toint(py_arg(2)) == 0) return ValueError("pow() 3rd argument cannot be 0");
+    py_StackRef result = py_pushtmp();
+    py_newint(result, 1);
+    py_StackRef base = py_pushtmp();
+    *base = *py_arg(0);
+    bool ok = py_binarymod(result, py_arg(2));
+    if(ok) *result = *py_retval();
+    ok = ok && py_binarymod(base, py_arg(2));
+    if(ok) *base = *py_retval();
+    for(; ok && exponent > 0; exponent >>= 1) {
+        if(exponent & 1) {
+            ok = py_binarymul(result, base) && (*result = *py_retval(), py_binarymod(result, py_arg(2)));
+            if(ok) *result = *py_retval();
+        }
+        if(ok && exponent > 1) {
+            ok = py_binarymul(base, base) && (*base = *py_retval(), py_binarymod(base, py_arg(2)));
+            if(ok) *base = *py_retval();
+        }
+    }
+    if(ok) py_assign(py_retval(), result);
+    py_shrink(2);
+    return ok;
+}
+
 static bool builtins_round(int argc, py_Ref argv) {
     py_i64 ndigits;
 
@@ -473,6 +509,31 @@ static bool builtins_locals(int argc, py_Ref argv) {
     return true;
 }
 
+static bool builtins_format(int argc, py_Ref argv) {
+    // format(value, format_spec='')
+    if(argc != 1 && argc != 2) return TypeError("format expected at most 2 arguments, got %d", argc);
+    if(argc == 1) return tinypy_format_spec(py_arg(0), (c11_sv){"", 0});
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    return tinypy_format_spec(py_arg(0), py_tosv(py_arg(1)));
+}
+
+/* `@format(value, spec)`: an f-string field whose specification has fields of
+ * its own (`{x:{width}}`), built at run time; `spec` as FORMAT_STRING takes it. */
+static bool builtins_format_field(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    return tinypy_format_object(tinypy_current_vm, py_arg(0), py_tosv(py_arg(1)));
+}
+
+static bool builtins_vars(int argc, py_Ref argv) {
+    // vars() is locals(); vars(object) is object.__dict__
+    if(argc == 0) return builtins_locals(argc, argv);
+    PY_CHECK_ARGC(1);
+    if(py_getattr(py_arg(0), py_name("__dict__"))) return true;
+    py_clearexc(NULL);
+    return TypeError("vars() argument must have __dict__ attribute");
+}
+
 static void tinypy_push_special_locals() {
     py_Frame* frame = tinypy_current_vm->top_frame;
     /* An outlined module loop evaluates like module code: names go to globals. */
@@ -481,6 +542,12 @@ static void tinypy_push_special_locals() {
         return;
     }
     if(frame->is_locals_special) {
+        if(frame->locals->type == tp_locals && frame->locals->extra == TINYPY_LOCALS_OVERFLOW) {
+            /* exec inside exec'd code: both share the names they create. */
+            py_StackRef outer = frame->locals - 2;
+            if(py_isnil(outer)) py_newdict(outer);
+            *py_peek(-2) = *outer;
+        }
         py_push(frame->locals);
     } else {
         /* eval/exec read and write this frame's locals by name from now on. */
@@ -489,7 +556,8 @@ static void tinypy_push_special_locals() {
         py_StackRef out = py_pushtmp();
         out->type = tp_locals;
         out->is_ptr = false;
-        out->extra = 0;
+        /* The slot two below holds the names the code creates (see reg_store_name). */
+        out->extra = TINYPY_LOCALS_OVERFLOW;
         // this is a weak reference
         // which will expire when the frame is destroyed
         out->_ptr = frame;
@@ -497,6 +565,9 @@ static void tinypy_push_special_locals() {
 }
 
 static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_CompileMode mode) {
+    /* Below the globals: the dict of the names exec'd code creates when its
+     * locals are a function's (nil until the first one). */
+    py_pushnil();
     switch(argc) {
         case 1: {
             py_newglobals(py_pushtmp());
@@ -547,7 +618,7 @@ static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_
     CodeObject* code = py_touserdata(py_peek(-1));
     if(code->src->is_dynamic) {
         bool ok = tinypy_execdyn(code, frame ? frame->module : NULL, py_peek(-3), py_peek(-2));
-        py_shrink(3);
+        py_shrink(4);
         return ok;
     } else {
         if(argc != 1) {
@@ -555,7 +626,7 @@ static bool _builtins_execdyn(const char* title, int argc, py_Ref argv, enum py_
                 "code object is not dynamic, `globals` and `locals` must not be specified");
         }
         bool ok = tinypy_exec(code, frame ? frame->module : NULL);
-        py_shrink(3);
+        py_shrink(4);
         return ok;
     }
 }
@@ -669,6 +740,7 @@ py_GlobalRef tinypy_builtins__register() {
     py_bind(builtins, "min(*args, key=None)", tinypy_builtins_min);
     py_bind(builtins, "max(*args, key=None)", tinypy_builtins_max);
     py_bindfunc(builtins, "divmod", builtins_divmod);
+    py_bindfunc(builtins, "pow", builtins_pow);
     py_bindfunc(builtins, "round", builtins_round);
 
     py_bind(builtins, "print(*args, sep=' ', end='\\n', flush=False)", builtins_print);
@@ -688,6 +760,9 @@ py_GlobalRef tinypy_builtins__register() {
 
     py_bindfunc(builtins, "globals", builtins_globals);
     py_bindfunc(builtins, "locals", builtins_locals);
+    py_bindfunc(builtins, "vars", builtins_vars);
+    py_bindfunc(builtins, "format", builtins_format);
+    py_bindfunc(builtins, "@format", builtins_format_field);
     py_bindfunc(builtins, "exec", builtins_exec);
     py_bindfunc(builtins, "eval", builtins_eval);
     py_bindfunc(builtins, "compile", builtins_compile);

@@ -1,8 +1,13 @@
-# Consecutive global reads can share the value just stored by a comprehension.
+# Consecutive reads of a comprehension target share the value just stored.
 result = {}
 for key, values in {item: (item, item, item) for item in range(10)}.items():
     result[key] = values
 assert result == {i: (i, i, i) for i in range(10)}
+
+# Consecutive global reads can share the value just stored by a loop.
+for item in range(10):
+    triple = (item, item, item)
+    assert triple == (item, item, item)
 assert item == 9
 
 value = 0

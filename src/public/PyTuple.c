@@ -221,6 +221,43 @@ static bool tuple__contains__(int argc, py_Ref argv) {
     return tinypy_arraycontains(py_arg(0), py_arg(1));
 }
 
+static bool tuple_index(int argc, py_Ref argv) {
+    // index(value, start=0, stop=len)
+    if(argc < 2 || argc > 4) return TypeError("index() takes 1 to 3 arguments (%d given)", argc - 1);
+    int length = py_tuple_len(argv);
+    int start = 0, stop = length;
+    for(int i = 2; i < argc; i++) {
+        PY_CHECK_ARG_TYPE(i, tp_int);
+        py_i64 bound = py_toint(py_arg(i));
+        if(bound < 0) bound += length;
+        if(bound < 0) bound = 0;
+        if(bound > length) bound = length;
+        if(i == 2) start = (int)bound;
+        else stop = (int)bound;
+    }
+    for(int i = start; i < stop && i < py_tuple_len(argv); i++) {
+        int equal = py_equal(py_tuple_getitem(argv, i), py_arg(1));
+        if(equal < 0) return false;
+        if(equal) {
+            py_newint(py_retval(), i);
+            return true;
+        }
+    }
+    return ValueError("tuple.index(x): x not in tuple");
+}
+
+static bool tuple_count(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    int count = 0;
+    for(int i = 0; i < py_tuple_len(argv); i++) {
+        int equal = py_equal(py_tuple_getitem(argv, i), py_arg(1));
+        if(equal < 0) return false;
+        count += equal;
+    }
+    py_newint(py_retval(), count);
+    return true;
+}
+
 static bool tuple__hash__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     int length = py_tuple_len(argv);
@@ -255,5 +292,7 @@ py_Type tinypy_tuple__register() {
     py_bindmagic(type, __iter__, tinypy_tuple__iter__);
     py_bindmagic(type, __contains__, tuple__contains__);
     py_bindmagic(type, __hash__, tuple__hash__);
+    py_bindmethod(type, "index", tuple_index);
+    py_bindmethod(type, "count", tuple_count);
     return type;
 }

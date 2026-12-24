@@ -164,6 +164,7 @@ void function__gc_mark(void* ud, c11_vector* p_stack);
 
 typedef struct {
     FILE* file;
-    const char* path;
-    const char* mode;
+    char* path;   /* owned copy */
+    char mode[8]; /* as given to open() */
+    bool binary;
 } io_FileIO;

@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
 
         if(data) {
             bool ok;
+            py_newstr(py_emplacedict(py_getmodule("__main__"), py_name("__file__")), filename);
             if(is_pyc) {
                 ok = py_execo(data, data_size, filename, NULL);
             } else {

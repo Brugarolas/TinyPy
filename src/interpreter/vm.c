@@ -119,6 +119,7 @@ void VM__ctor(VM* self) {
 
     self->ctx = NULL;
     self->curr_class = NULL;
+    self->outer_class_count = 0;
     self->curr_function = NULL;
 
     self->regjit_hooks = NULL;

@@ -105,7 +105,10 @@ TINYPY_CEVAL_COLD bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref beg
     c11_sbuf ss;
     c11_sbuf__ctor(&ss);
     for(uint8_t i = 0; i < count; i++) {
-        if(!py_str(begin + i)) {
+        /* A field is format(value, ''): str(), unless a class has its own __format__. */
+        const py_Type type = begin[i].type;
+        if(!(type == tp_str || type == tp_int || type == tp_float || type == tp_bool || type == tp_NoneType
+                 ? py_str(begin + i) : tinypy_format_spec(begin + i, (c11_sv){"", 0}))) {
             c11_sbuf__dtor(&ss);
             return false;
         }
@@ -248,6 +251,72 @@ static bool pattern_snapshot_entry(py_Ref key, py_Ref value, void* context) {
     return true;
 }
 
+/* The builtin types whose instances match one positional sub-pattern as a whole (`int(n)`). */
+static bool pattern_matches_self(py_Type type) {
+    static const py_Type types[] = {tp_bool, tp_int, tp_float, tp_str, tp_bytes, tp_list, tp_tuple, tp_dict};
+    for(unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+        if(py_issubclass(type, types[i])) return true;
+    /* Builtin types without a predefined id. */
+    static const char* const names[] = {"set", "frozenset", "bytearray"};
+    for(unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        py_Ref builtin = py_getbuiltin(py_name(names[i]));
+        if(builtin != NULL && builtin->type == tp_type && py_issubclass(type, py_totype(builtin))) return true;
+    }
+    return false;
+}
+
+/* Class(positional..., name=pattern...): an instance of the class whose
+ * attributes match; positional patterns name attributes through the class's
+ * __match_args__. A missing attribute is no match, not an error. */
+static int match_class_pattern(py_Ref subject, py_Ref pattern, py_Ref captures, int positional) {
+    py_Ref cls = py_tuple_getitem(pattern, 2);
+    if(cls->type != tp_type) {
+        TypeError("class pattern must refer to a class");
+        return -1;
+    }
+    const py_Type type = py_totype(cls);
+    if(!py_isinstance(subject, type)) return 0;
+    const int length = py_tuple_len(pattern);
+    int at = 3;
+    if(positional > 0 && pattern_matches_self(type)) {
+        if(positional > 1) {
+            TypeError("%t() accepts 1 positional sub-pattern (%d given)", type, positional);
+            return -1;
+        }
+        int result = match_pattern(subject, py_tuple_getitem(pattern, at++), captures);
+        if(result != 1) return result;
+        positional = 0;
+    }
+    py_Ref names = positional > 0 ? py_tpfindname(type, py_name("__match_args__")) : NULL;
+    if(positional > 0 && (names == NULL || names->type != tp_tuple || py_tuple_len(names) < positional)) {
+        TypeError("%t() accepts %d positional sub-patterns (%d given)", type,
+                  names != NULL && names->type == tp_tuple ? py_tuple_len(names) : 0, positional);
+        return -1;
+    }
+    for(int i = 0; at < length; i++) {
+        py_Ref name;
+        if(i < positional) {
+            name = py_tuple_getitem(py_tpfindname(type, py_name("__match_args__")), i);
+            if(!py_isstr(name)) {
+                TypeError("__match_args__ elements must be strings");
+                return -1;
+            }
+        } else name = py_tuple_getitem(pattern, at++);
+        py_StackRef p0 = py_peek(0);
+        if(!py_getattr(subject, py_namev(py_tosv(name)))) {
+            if(!py_matchexc(tp_AttributeError)) return -1;
+            py_clearexc(p0);
+            return 0;
+        }
+        py_Ref value = py_pushtmp();
+        *value = *py_retval();
+        int result = match_pattern(value, py_tuple_getitem(pattern, at++), captures);
+        py_pop();
+        if(result != 1) return result;
+    }
+    return 1;
+}
+
 static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
     const int kind = (int)py_toint(py_tuple_getitem(pattern, 0));
     if(kind == TINYPY_PATTERN_WILDCARD) return 1;
@@ -266,6 +335,15 @@ static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
         if(result == 1) py_list_setitem(captures, index, subject);
         return result;
     }
+    if(kind == TINYPY_PATTERN_OR) {
+        const int count = py_tuple_len(pattern) - 2;
+        for(int i = 0; i < count; i++) {
+            int result = match_pattern(subject, py_tuple_getitem(pattern, i + 2), captures);
+            if(result != 0) return result;
+        }
+        return 0;
+    }
+    if(kind == TINYPY_PATTERN_CLASS) return match_class_pattern(subject, pattern, captures, index);
     if(kind == TINYPY_PATTERN_SEQUENCE) {
         /* Iterators and text are not structural sequences. Assignment
          * unpacking, unlike matching, accepts arbitrary iterables. */
@@ -379,7 +457,8 @@ TINYPY_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
      * body; it only dies with that frame. An exception that a class body
      * catches from a callee must leave it intact.
      */
-    if(self->curr_class != NULL && self->curr_class >= frame->p0) self->curr_class = NULL;
+    while(self->curr_class != NULL && self->curr_class >= frame->p0)
+        self->curr_class = self->outer_class_count ? self->outer_classes[--self->outer_class_count] : NULL;
     VM__pop_frame(self);
     return RES_ERROR;
 }

@@ -216,29 +216,10 @@ REG_HANDLER_BODY
     }
     Function* fn = py_newobject(&R[A], tp_function, 0, sizeof(Function));
     Function__ctor(fn, decl, frame->module, frame->globals);
-    if(decl->nested) {
-        Function* parent = py_touserdata(frame->p0);
-        if(!selective) fn->closure = FastLocals__to_namedict(frame->locals, frame->co);
-        for(int i = decl->code.source_words.length - 1; i >= 0; i--) {
-            PyHirSourceHeader h = PyHirSource__header(&decl->code, i);
-            if(h.opcode == OP_NO_OP || h.opcode == OP_CAPTURE_SCOPE) continue;
-            if(h.opcode != OP_CAPTURE_NAME) break;
-            py_Name name = c11__getitem(py_Name, &decl->code.names, h.immediate);
-            if(fn->closure && NameDict__contains(fn->closure, name)) continue;
-            int index = c11_smallmap_n2d__get(&frame->co->varnames_inv, name, -1);
-            py_Ref value = index >= 0 ? &frame->locals[index] :
-                parent->closure ? NameDict__try_get(parent->closure, name) : NULL;
-            if(value && !py_isnil(value)) {
-                if(!fn->closure) fn->closure = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
-                NameDict__set(fn->closure, name, value);
-            }
-        }
-        if(!selective) {
-            py_Name name = py_name(decl->code.name->data);
-            py_Ref recursive = NameDict__try_get(fn->closure, name);
-            if(!recursive || recursive->type != tp_cell) NameDict__set(fn->closure, name, &R[A]);
-        }
-    } else if(self->curr_class && !selective) {
+    if(decl->nested && decl->captures.length) reg_capture(self, frame, &R[A], decl);
+    /* Defined by the class body running in this frame: a method of that class. */
+    if(self->curr_class != NULL && !selective && self->curr_class >= frame->p0) {
+        fn = py_touserdata(&R[A]);
         fn->clazz = self->curr_class->_obj;
     }
     REG_DISPATCH_NEXT();
@@ -1502,6 +1483,10 @@ REG_HANDLER_BODY
     if(TINYPY_REGVM_UNLIKELY(C == 1 && value.type != tp_list && value.type != tp_tuple)) {
         REG_SYNC_IP();
         if(!reg_star_iterable(self, frame_limit, &R[B])) REG_FAIL();
+        value = self->last_retval;
+    } else if(TINYPY_REGVM_UNLIKELY(C == 2 && value.type != tp_dict)) {
+        REG_SYNC_IP();
+        if(!reg_star_mapping(self, frame_limit, &R[B])) REG_FAIL();
         value = self->last_retval;
     }
     int* level = py_newobject(&R[A], tp_star_wrapper, 1, sizeof(int));

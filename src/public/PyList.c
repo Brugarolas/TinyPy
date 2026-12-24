@@ -374,8 +374,79 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
     }
 }
 
+/* Is index `i` one of the slice's (already normalized by tinypy__parse_int_slice)? */
+static bool slice_selects(int i, int start, int stop, int step) {
+    if(step > 0) return i >= start && i < stop && (i - start) % step == 0;
+    return i <= start && i > stop && (start - i) % -step == 0;
+}
+
+/* list[slice] = iterable. A plain slice is replaced by any number of items;
+ * an extended one (a step) item by item, and the counts must agree. */
+static bool list_assign_slice(py_Ref list, py_Ref slice, py_Ref iterable) {
+    /* The items first: the iterable may be this list, or run code that changes it. */
+    py_StackRef values = py_pushtmp();
+    py_newlist(values);
+    if(!py_iter(iterable)) {
+        py_clearexc(NULL);
+        py_pop();
+        return TypeError("must assign iterable to extended slice");
+    }
+    py_StackRef iterator = py_pushtmp();
+    *iterator = *py_retval();
+    while(true) {
+        int status = py_next(iterator);
+        if(status < 0) {
+            py_shrink(2);
+            return false;
+        }
+        if(status == 0) break;
+        py_list_append(values, py_retval());
+    }
+    py_pop();
+    List* self = py_touserdata(list);
+    int start, stop, step;
+    if(!tinypy__parse_int_slice(slice, self->length, &start, &stop, &step)) {
+        py_pop();
+        return false;
+    }
+    const int count = py_list_len(values);
+    py_TValue item;
+    if(step != 1) {
+        int selected = 0;
+        TINYPY_SLICE_LOOP(i, start, stop, step) selected++;
+        if(selected != count) {
+            py_pop();
+            return ValueError("attempt to assign sequence of size %d to extended slice of size %d", count, selected);
+        }
+        int k = 0;
+        TINYPY_SLICE_LOOP(i, start, stop, step) py_list_setitem(list, i, py_list_getitem(values, k++));
+        py_pop();
+        return true;
+    }
+    if(stop < start) stop = start;
+    py_StackRef tail = py_pushtmp();
+    py_newlist(tail);
+    for(int i = stop; i < self->length; i++) {
+        self = py_touserdata(list);
+        List__load(self, i, &item);
+        py_list_append(tail, &item);
+    }
+    self = py_touserdata(list);
+    self->length = start;
+    for(int i = 0; i < count; i++) py_list_append(list, py_list_getitem(values, i));
+    const int rest = py_list_len(tail);
+    for(int i = 0; i < rest; i++) py_list_append(list, py_list_getitem(tail, i));
+    py_shrink(2);
+    return true;
+}
+
 bool tinypy_list__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
+    if(py_istype(py_arg(1), tp_slice)) {
+        if(!list_assign_slice(py_arg(0), py_arg(1), py_arg(2))) return false;
+        py_newnone(py_retval());
+        return true;
+    }
     PY_CHECK_ARG_TYPE(1, tp_int);
     List* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
@@ -393,7 +464,25 @@ static bool list__delitem__(int argc, py_Ref argv) {
         int start, stop, step;
         bool ok = tinypy__parse_int_slice(py_arg(1), self->length, &start, &stop, &step);
         if(!ok) return false;
-        if(step != 1) return ValueError("slice step must be 1 for deletion");
+        if(step != 1) {
+            /* Keep the items the slice does not select. */
+            py_StackRef kept = py_pushtmp();
+            py_newlist(kept);
+            py_TValue item;
+            for(int i = 0; i < self->length; i++) {
+                if(slice_selects(i, start, stop, step)) continue;
+                self = py_touserdata(py_arg(0));
+                List__load(self, i, &item);
+                py_list_append(kept, &item);
+            }
+            self = py_touserdata(py_arg(0));
+            self->length = 0;
+            const int count = py_list_len(kept);
+            for(int i = 0; i < count; i++) py_list_append(py_arg(0), py_list_getitem(kept, i));
+            py_pop();
+            py_newnone(py_retval());
+            return true;
+        }
         int n = stop - start;
         if(n > 0) {
             char* p = self->data;
@@ -764,6 +853,11 @@ static bool list_sort(int argc, py_Ref argv) {
     List* working = py_touserdata(work);
     List__move(working, self);
     if(working->exposed) work->_obj->gc_marked |= TINYPY_GC_RESCAN;
+    /* Descending and still stable (equal items keep their order): sort the
+     * reversed list ascending, then reverse the result below. */
+    if(py_tobool(py_arg(2))) {
+        for(int i = 0, n = working->length; i < n / 2; i++) py_list_swap(work, i, n - i - 1);
+    }
     CompactSort sort = {working->item_type, key};
     bool ok = c11__stable_sort(working->data,
                                working->length,

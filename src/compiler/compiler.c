@@ -95,12 +95,33 @@ typedef struct Ctx {
     c11_vector /*T=FinallyClause, arena-owned*/ finalizers;
     c11_smallmap_n2d capture_requests;  // arena-owned names requiring shared cells
     c11_smallmap_n2d walrus_targets;    // assignments to the enclosing scope
-    /* Nonzero while a comprehension's loop targets are being stored. */
-    int comp_targets;
-    /* Locals bound only as comprehension targets (value 1). CPython scopes
-     * those to the comprehension: a read placed before it resolves outside. */
-    c11_smallmap_n2d comp_locals;
+    c11_smallmap_n2d nonlocal_names;    // `nonlocal` declarations of this function
+    /* Targets of the comprehensions being emitted inline, innermost last:
+     * inside one, the name is the hidden local `slot` (comp_scope_push). */
+    c11_vector /*T=CompVar, arena-owned*/ comp_vars;
+    /* Result locals in use by inline comprehensions with several clauses. */
+    int comp_acc;
+    /* The names the class body being compiled has bound so far: inside a
+     * function they are read from the class, not from the function. */
+    c11_smallmap_n2d class_names;
 } Ctx;
+
+/* The class body binds `name` (STORE_CLASS_ATTR). */
+static void Ctx__emit_class_attr(Ctx* self, py_Name name, int line);
+
+typedef struct CompVar {
+    py_Name name;
+    int slot;
+} CompVar;
+
+/* The hidden local of comprehension target `name` at this point, or -1. */
+static int Ctx__comp_slot(const Ctx* self, py_Name name) {
+    for(int i = self->comp_vars.length - 1; i >= 0; i--) {
+        const CompVar* var = c11__at(CompVar, &self->comp_vars, i);
+        if(var->name == name) return var->slot;
+    }
+    return -1;
+}
 
 typedef struct Expr Expr;
 
@@ -139,6 +160,19 @@ typedef struct NameExpr {
 
 void NameExpr__emit_(Expr* self_, Ctx* ctx) {
     NameExpr* self = (NameExpr*)self_;
+    if(ctx->comp_vars.length) {
+        int slot = Ctx__comp_slot(ctx, self->name);
+        if(slot >= 0) {
+            Ctx__emit_(ctx, OP_LOAD_FAST, slot, self->line);
+            return;
+        }
+    }
+    if(ctx->is_compiling_class && self->scope != NAME_GLOBAL &&
+       c11_smallmap_n2d__contains(&ctx->class_names, self->name)) {
+        /* A class body inside a function reads what it has bound itself. */
+        Ctx__emit_(ctx, OP_LOAD_CLASS_GLOBAL, Ctx__add_name(ctx, self->name), self->line);
+        return;
+    }
     int index = c11_smallmap_n2d__get(&ctx->co->varnames_inv, self->name, -1);
     if(self->scope == NAME_LOCAL && index >= 0) {
         // we know this is a local variable
@@ -164,6 +198,13 @@ void NameExpr__emit_(Expr* self_, Ctx* ctx) {
 
 bool NameExpr__emit_del(Expr* self_, Ctx* ctx) {
     NameExpr* self = (NameExpr*)self_;
+    if(ctx->comp_vars.length) {
+        int slot = Ctx__comp_slot(ctx, self->name);
+        if(slot >= 0) {
+            Ctx__emit_(ctx, OP_DELETE_FAST, slot, self->line);
+            return true;
+        }
+    }
     switch(self->scope) {
         case NAME_LOCAL:
             Ctx__emit_(ctx, OP_DELETE_FAST, Ctx__add_varname(ctx, self->name), self->line);
@@ -173,6 +214,11 @@ bool NameExpr__emit_del(Expr* self_, Ctx* ctx) {
             Ctx__emit_(ctx, op, Ctx__add_name(ctx, self->name), self->line);
             break;
         }
+        case NAME_CLOSURE:
+            /* An empty cell is an unbound name. */
+            Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, self->line);
+            Ctx__emit_(ctx, OP_STORE_CLOSURE, Ctx__add_name(ctx, self->name), self->line);
+            break;
         default: c11__unreachable();
     }
     return true;
@@ -180,8 +226,15 @@ bool NameExpr__emit_del(Expr* self_, Ctx* ctx) {
 
 bool NameExpr__emit_store(Expr* self_, Ctx* ctx) {
     NameExpr* self = (NameExpr*)self_;
+    if(ctx->comp_vars.length) {
+        int slot = Ctx__comp_slot(ctx, self->name);
+        if(slot >= 0) {
+            Ctx__emit_(ctx, OP_STORE_FAST, slot, self->line);
+            return true;
+        }
+    }
     if(ctx->is_compiling_class) {
-        Ctx__emit_(ctx, OP_STORE_CLASS_ATTR, Ctx__add_name(ctx, self->name), self->line);
+        Ctx__emit_class_attr(ctx, self->name, self->line);
         return true;
     }
     Ctx__emit_store_name(ctx, self->scope, self->name, self->line);
@@ -267,6 +320,32 @@ void FStringSpecExpr__emit_(Expr* self_, Ctx* ctx) {
     vtemit_(self->child, ctx);
     int index = Ctx__add_const_string(ctx, self->spec);
     Ctx__emit_(ctx, OP_FORMAT_STRING, index, self->line);
+}
+
+/* `{child:spec}` where the specification is computed: `@format(child, spec)`. */
+typedef struct FStringFieldExpr {
+    EXPR_COMMON_HEADER
+    Expr* child;
+    Expr* spec;
+} FStringFieldExpr;
+
+static void FStringFieldExpr__emit_(Expr* self_, Ctx* ctx) {
+    FStringFieldExpr* self = (FStringFieldExpr*)self_;
+    Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, py_name("@format")), self->line);
+    Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+    vtemit_(self->child, ctx);
+    vtemit_(self->spec, ctx);
+    Ctx__emit_(ctx, OP_CALL, 2, self->line);
+}
+
+static FStringFieldExpr* FStringFieldExpr__new(FrontendArena* arena, int line, Expr* child, Expr* spec) {
+    const static ExprVt Vt = {.emit_ = FStringFieldExpr__emit_};
+    FStringFieldExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(FStringFieldExpr));
+    self->vt = &Vt;
+    self->line = line;
+    self->child = child;
+    self->spec = spec;
+    return self;
 }
 
 FStringSpecExpr* FStringSpecExpr__new(FrontendArena* arena, int line, Expr* child, c11_sv spec) {
@@ -679,41 +758,142 @@ SequenceExpr* TupleExpr__new(FrontendArena* arena, int line, int count) {
     return SequenceExpr__new(arena, line, &TupleExprVt, count, OP_BUILD_TUPLE);
 }
 
+/* One `for target in iter [if filter]...` clause of a comprehension. */
+typedef struct GeneratorClause {
+    Expr *target, *iter;
+    c11_vector /*T=Expr*, arena-owned*/ filters;
+    bool asynchronous;
+} GeneratorClause;
+
+/* A list/set/dict comprehension emitted inline in its function. */
 typedef struct CompExpr {
     EXPR_COMMON_HEADER
-    Expr* expr;  // loop expr
-    Expr* vars;  // loop vars
-    Expr* iter;  // loop iter
-    Expr* cond;  // optional if condition
-
+    Expr* expr;  // what each iteration adds (a DictItemExpr for a dict)
+    c11_vector /*T=GeneratorClause, arena-owned*/ clauses;
     Opcode op0;
     Opcode op1;
 } CompExpr;
 
+bool GroupedExpr__emit_store(Expr* self_, Ctx* ctx);
+static Expr* GroupedExpr__child(Expr* self_);
+
+/*
+ * The names a clause of an inline comprehension binds live in hidden locals
+ * of their own (`.x`; `..x` when an enclosing comprehension already has a
+ * target `x`): the loop neither reads nor clobbers a variable `x` of the
+ * function, and nothing of it is left behind under that name.
+ */
+static void comp_scope_push(Ctx* ctx, Expr* target) {
+    if(target->vt->is_name) {
+        py_Name name = ((NameExpr*)target)->name;
+        int dots = 1;
+        c11__foreach(CompVar, &ctx->comp_vars, var) if(var->name == name) dots++;
+        c11_sv sv = py_name2sv(name);
+        char* hidden = FrontendArena__alloc_or_abort(ctx->arena, (size_t)sv.size + (size_t)dots);
+        memset(hidden, '.', (size_t)dots);
+        memcpy(hidden + dots, sv.data, (size_t)sv.size);
+        CompVar var = {name, Ctx__add_varname(ctx, py_namev((c11_sv){hidden, sv.size + dots}))};
+        FrontendArena__push(CompVar, ctx->arena, &ctx->comp_vars, var);
+    } else if(target->vt->emit_store == GroupedExpr__emit_store) {
+        comp_scope_push(ctx, GroupedExpr__child(target));
+    } else if(target->vt->is_starred) {
+        comp_scope_push(ctx, ((StarredExpr*)target)->child);
+    } else if(target->vt->emit_store == TupleExpr__emit_store) {
+        SequenceExpr* tuple = (SequenceExpr*)target;
+        for(int i = 0; i < tuple->itemCount; i++) comp_scope_push(ctx, tuple->items[i]);
+    }
+}
+
+/* The local holding the result of a comprehension with several clauses. */
+static int comp_acc_slot(Ctx* ctx) {
+    char name[16];
+    snprintf(name, sizeof(name), ".%d", ++ctx->comp_acc);
+    return Ctx__add_varname(ctx, py_name(name));
+}
+
+/*
+ * The loops of a comprehension or generator expression, clause `index`
+ * inwards. `scoped`: the body of a function of its own, whose argument is the
+ * first iterator and whose targets are its plain locals; otherwise inline,
+ * with hidden targets. One clause keeps the result on the stack under the
+ * iterator, where LIST_APPEND/SET_ADD/DICT_ADD expect it; with several, the
+ * result lives in the local `acc` and is pushed again for every element.
+ */
+typedef struct CompEmit {
+    const c11_vector* clauses; /* T=GeneratorClause */
+    Expr* element;
+    Opcode add; /* OP_YIELD_VALUE for a generator expression */
+    int acc;
+    bool scoped;
+} CompEmit;
+
+static void emit_comp_clause(Ctx* context, const CompEmit* e, int index) {
+    const GeneratorClause* clause = c11__at(GeneratorClause, e->clauses, index);
+    if(index == 0 && e->scoped) Ctx__emit_(context, OP_LOAD_FAST, 0, clause->target->line);
+    else {
+        vtemit_(clause->iter, context);
+        Ctx__emit_(context, clause->asynchronous ? OP_GET_AITER : OP_GET_ITER, 0, BC_KEEPLINE);
+    }
+    int loop = Ctx__enter_block(context, CodeBlockType_FOR_LOOP);
+    int start = Ctx__count(context);
+    if(clause->asynchronous) {
+        Ctx__enter_block(context, CodeBlockType_TRY);
+        Ctx__emit_(context, OP_BEGIN_TRY, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_GET_ANEXT, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_GET_AWAITABLE, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_AWAIT, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_END_TRY, 0, BC_KEEPLINE);
+        int body = Ctx__emit_(context, OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+        Ctx__exit_block(context);
+        Ctx__emit_(context, OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_END_ASYNC_FOR, loop, BC_KEEPLINE);
+        Ctx__patch_jump(context, body);
+    } else Ctx__emit_(context, OP_FOR_ITER, loop, BC_KEEPLINE);
+    if(!e->scoped) comp_scope_push(context, clause->target);
+    bool stored = vtemit_store(clause->target, context);
+    assert(stored);
+    (void)stored;
+    c11_vector skip = Ctx__patches();
+    c11__foreach(Expr*, &clause->filters, filter) Ctx__emit_cond(context, *filter, false, &skip);
+    if(index + 1 < e->clauses->length) emit_comp_clause(context, e, index + 1);
+    else if(e->add == OP_YIELD_VALUE) {
+        vtemit_(e->element, context);
+        Ctx__emit_(context, OP_YIELD_VALUE, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_YIELD_RESUME, 0, BC_KEEPLINE);
+        Ctx__emit_(context, OP_POP_TOP, 0, BC_KEEPLINE);
+    } else if(e->acc < 0) {
+        vtemit_(e->element, context);
+        Ctx__emit_(context, e->add, BC_NOARG, BC_KEEPLINE);
+    } else {
+        Ctx__emit_(context, OP_LOAD_FAST, e->acc, BC_KEEPLINE);
+        Ctx__emit_(context, OP_DUP_TOP, BC_NOARG, BC_KEEPLINE); /* where the iterator would be */
+        vtemit_(e->element, context);
+        Ctx__emit_(context, e->add, BC_NOARG, BC_KEEPLINE);
+        Ctx__emit_(context, OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
+        Ctx__emit_(context, OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
+    }
+    Ctx__patch_jumps(context, &skip);
+    Ctx__emit_jump(context, start, BC_KEEPLINE);
+    Ctx__exit_block(context);
+}
+
 void CompExpr__emit_(Expr* self_, Ctx* ctx) {
     CompExpr* self = (CompExpr*)self_;
+    CompEmit e = {&self->clauses, self->expr, self->op1, -1, false};
+    const int scope = ctx->comp_vars.length;
     Ctx__emit_(ctx, self->op0, 0, self->line);
-    vtemit_(self->iter, ctx);
-    Ctx__emit_(ctx, OP_GET_ITER, BC_NOARG, BC_KEEPLINE);
-    int block = Ctx__enter_block(ctx, CodeBlockType_FOR_LOOP);
-    int block_start = Ctx__emit_(ctx, OP_FOR_ITER, block, BC_KEEPLINE);
-    ctx->comp_targets++;
-    bool ok = vtemit_store(self->vars, ctx);
-    ctx->comp_targets--;
-    // this error occurs in `vars` instead of this line, but...nevermind
-    assert(ok);  // this should raise a SyntaxError, but we just assert it
-    if(self->cond) {
-        c11_vector skip = Ctx__patches();
-        Ctx__emit_cond(ctx, self->cond, false, &skip);
-        vtemit_(self->expr, ctx);
-        Ctx__emit_(ctx, self->op1, BC_NOARG, BC_KEEPLINE);
-        Ctx__patch_jumps(ctx, &skip);
-    } else {
-        vtemit_(self->expr, ctx);
-        Ctx__emit_(ctx, self->op1, BC_NOARG, BC_KEEPLINE);
+    if(self->clauses.length > 1) {
+        e.acc = comp_acc_slot(ctx);
+        Ctx__emit_(ctx, OP_STORE_FAST, e.acc, self->line);
     }
-    Ctx__emit_jump(ctx, block_start, BC_KEEPLINE);
-    Ctx__exit_block(ctx);
+    emit_comp_clause(ctx, &e, 0);
+    ctx->comp_vars.length = scope;
+    if(e.acc >= 0) {
+        ctx->comp_acc--;
+        Ctx__emit_(ctx, OP_LOAD_FAST, e.acc, BC_KEEPLINE);
+        Ctx__emit_(ctx, OP_LOAD_NONE, BC_NOARG, BC_KEEPLINE); /* the local keeps nothing alive */
+        Ctx__emit_(ctx, OP_STORE_FAST, e.acc, BC_KEEPLINE);
+    }
 }
 
 CompExpr* CompExpr__new(FrontendArena* arena, int line, Opcode op0, Opcode op1) {
@@ -724,9 +904,7 @@ CompExpr* CompExpr__new(FrontendArena* arena, int line, Opcode op0, Opcode op1) 
     self->op0 = op0;
     self->op1 = op1;
     self->expr = NULL;
-    self->vars = NULL;
-    self->iter = NULL;
-    self->cond = NULL;
+    c11_vector__ctor(&self->clauses, sizeof(GeneratorClause));
     return self;
 }
 
@@ -821,6 +999,10 @@ typedef struct GroupedExpr {
 void GroupedExpr__emit_(Expr* self_, Ctx* ctx) {
     GroupedExpr* self = (GroupedExpr*)self_;
     vtemit_(self->child, ctx);
+}
+
+static Expr* GroupedExpr__child(Expr* self_) {
+    return ((GroupedExpr*)self_)->child;
 }
 
 /* Jumps to patch to one target (Ctx__emit_cond), in the frontend arena. */
@@ -1141,6 +1323,7 @@ static bool is_self_xxx(Expr* child, Ctx* ctx) {
     if(child->vt->is_name) {
         NameExpr* ne = (NameExpr*)child;
         if(ne->scope == NAME_LOCAL && ne->name == ctx->n_self) {
+            if(ctx->comp_vars.length && Ctx__comp_slot(ctx, ne->name) >= 0) return false;
             int index = c11_smallmap_n2d__get(&ctx->co->varnames_inv, ne->name, -1);
             if(index == 0) return true;
         }
@@ -1296,8 +1479,10 @@ static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl*
     c11_vector__ctor(&self->finalizers, sizeof(FinallyClause));
     c11_vector__ctor(&self->capture_requests, sizeof(c11_smallmap_n2d_KV));
     c11_vector__ctor(&self->walrus_targets, sizeof(c11_smallmap_n2d_KV));
-    self->comp_targets = 0;
-    c11_vector__ctor(&self->comp_locals, sizeof(c11_smallmap_n2d_KV));
+    c11_vector__ctor(&self->nonlocal_names, sizeof(c11_smallmap_n2d_KV));
+    c11_vector__ctor(&self->comp_vars, sizeof(CompVar));
+    self->comp_acc = 0;
+    c11_vector__ctor(&self->class_names, sizeof(c11_smallmap_n2d_KV));
 }
 
 
@@ -1419,21 +1604,15 @@ static int Ctx__add_const(Ctx* self, py_Ref v) {
     return self->co->consts.length - 1;
 }
 
+static void Ctx__emit_class_attr(Ctx* self, py_Name name, int line) {
+    FrontendArena__ensure_spare(self->arena, &self->class_names);
+    c11_smallmap_n2d__set(&self->class_names, name, 1);
+    Ctx__emit_(self, OP_STORE_CLASS_ATTR, Ctx__add_name(self, name), line);
+}
+
 static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int line) {
-    if(name == py_name("_") && !self->is_genexpr) {
-        Ctx__emit_(self, OP_POP_TOP, BC_NOARG, line);
-        return;
-    }
     switch(scope) {
         case NAME_LOCAL:
-            if(self->comp_targets) {
-                if(!c11_smallmap_n2d__contains(&self->co->varnames_inv, name)) {
-                    FrontendArena__ensure_spare(self->arena, &self->comp_locals);
-                    c11_smallmap_n2d__set(&self->comp_locals, name, 1);
-                }
-            } else if(self->comp_locals.length && c11_smallmap_n2d__contains(&self->comp_locals, name)) {
-                c11_smallmap_n2d__set(&self->comp_locals, name, 0);
-            }
             Ctx__emit_(self, OP_STORE_FAST, Ctx__add_varname(self, name), line);
             break;
         case NAME_CLOSURE: Ctx__emit_(self, OP_STORE_CLOSURE, Ctx__add_name(self, name), line); break;
@@ -1502,6 +1681,9 @@ typedef struct Compiler {
 
     int i;  // current token index
     int comprehension_iter;
+    /* Inside the later alternatives of an or-pattern: the first capture the
+     * alternatives share (they bind the same names); else -1. */
+    int pattern_reuse;
     c11_vector /*T=CodeEmitContext*/ contexts;
 } Compiler;
 
@@ -1513,6 +1695,7 @@ static void Compiler__ctor(Compiler* self, SourceData_ src, FrontendArena* arena
     self->n_self = py_name("self");
     self->i = 0;
     self->comprehension_iter = 0;
+    self->pattern_reuse = -1;
     c11_vector__ctor(&self->contexts, sizeof(Ctx));
 }
 
@@ -1544,6 +1727,15 @@ static void Compiler__ctor(Compiler* self, SourceData_ src, FrontendArena* arena
 static NameScope name_scope(Compiler* self) {
     if(self->contexts.length <= 1 || ctx()->is_outline) return NAME_GLOBAL;
     return NAME_LOCAL;
+}
+
+/* The scope a statement binds `name` in (def, import, except/with ... as):
+ * the current one unless the function declared the name global or nonlocal. */
+static NameScope binding_scope(Compiler* self, py_Name name) {
+    if(c11_smallmap_n2d__contains(&ctx()->global_names, name)) return NAME_GLOBAL;
+    if(ctx()->nonlocal_names.length && c11_smallmap_n2d__contains(&ctx()->nonlocal_names, name))
+        return NAME_CLOSURE;
+    return name_scope(self);
 }
 
 /* True inside a real function body (module code and outlined module loops are not). */
@@ -1712,94 +1904,241 @@ static void push_global_context(Compiler* self, CodeObject* co) {
     Ctx__ctor(ctx, self->arena, co, NULL, self->contexts.length, self->n_self);
 }
 
-static void request_capture(Ctx* context, py_Name name) {
-    if(c11_smallmap_n2d__contains(&context->capture_requests, name)) return;
+/* What the functions nested in a scope do with one of its names. */
+#define CAPTURE_READ 1
+#define CAPTURE_WRITE 2
+
+static void request_capture(Ctx* context, py_Name name, int flags) {
+    int old = c11_smallmap_n2d__get(&context->capture_requests, name, 0);
+    if((old | flags) == old) return;
     FrontendArena__ensure_spare(context->arena, &context->capture_requests);
-    c11_smallmap_n2d__set(&context->capture_requests, name, 1);
+    c11_smallmap_n2d__set(&context->capture_requests, name, old | flags);
 }
 
-static void child_uses_global(CodeObject* co, py_Name name) {
-    if(c11_smallmap_n2d__contains(&co->varnames_inv, name)) return;
+/* `name` reaches no function scope from `decl`: there, and in the functions
+ * nested in it that do not bind the name, it is a global. A function has a
+ * capture for every free name it or its descendants read, so one without it
+ * has nothing to patch. */
+static void child_uses_global(FuncDecl* decl, py_Name name) {
+    CodeObject* co = &decl->code;
+    int at = -1;
+    for(int i = 0; i < decl->captures.length; i++) {
+        if(c11__at(FuncCapture, &decl->captures, i)->name == name) { at = i; break; }
+    }
+    if(at < 0) return;
+    c11_vector__erase(FuncCapture, &decl->captures, at);
     for(int i = 0; i < co->source_words.length; i++) {
         PyHirSourceHeader h = PyHirSource__header(co, i);
-        if((h.opcode == OP_LOAD_NONLOCAL || h.opcode == OP_CAPTURE_NAME || h.opcode == OP_STORE_CLOSURE) &&
+        if((h.opcode == OP_LOAD_NONLOCAL || h.opcode == OP_STORE_CLOSURE) &&
            c11__getitem(py_Name, &co->names, h.immediate) == name) {
-            Opcode replacement = h.opcode == OP_CAPTURE_NAME ? OP_NO_OP :
-                                 h.opcode == OP_STORE_CLOSURE ? OP_STORE_GLOBAL : OP_LOAD_GLOBAL;
+            Opcode replacement = h.opcode == OP_STORE_CLOSURE ? OP_STORE_GLOBAL : OP_LOAD_GLOBAL;
             if(co->source_packed) {
                 uint32_t* word = c11__at(uint32_t, &co->source_words, i);
                 *word = (*word & ~UINT32_C(255)) | replacement;
             } else c11__at(Bytecode, &co->source_words, i)->op = replacement;
         }
     }
-    c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(&(*child)->code, name);
+    c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(*child, name);
 }
 
-/* Box only bindings reached by generator-expression closures. Ordinary code
- * keeps fast locals, frame layouts and its existing return/call paths. Cells
- * live in ordinary GC slots, including after the defining frame has returned. */
-static void finish_generator_captures(Compiler* self) {
-    Ctx* context = ctx();
-    if(!context->genexpr_lexical && !context->capture_requests.length) return;
-    CodeObject* co = context->co;
-    PyHirSourceOp* ops = context->hir.ops.data;
-    if(context->genexpr_lexical) {
-        for(int i = 0; i < context->hir.ops.length; i++) {
-            if(ops[i].opcode != OP_LOAD_NONLOCAL) continue;
-            py_Name name = c11__getitem(py_Name, &co->names, ops[i].immediate);
-            int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
-            if(local >= 0) {
-                ops[i].opcode = OP_LOAD_FAST;
-                ops[i].immediate = local;
-            } else request_capture(context, name);
+/* Does the code, or a function defined in it, read (or delete) the global `name`? */
+static bool underscore_read(const CodeObject* co, py_Name name) {
+    int index = c11_smallmap_n2d__get(&co->names_inv, name, -1);
+    for(int i = 0; index >= 0 && i < co->source_words.length; i++) {
+        PyHirSourceHeader h = PyHirSource__header(co, i);
+        if(h.immediate != index) continue;
+        switch(h.opcode) {
+            case OP_LOAD_GLOBAL: case OP_LOAD_NONLOCAL: case OP_LOAD_NAME: case OP_LOAD_CLASS_GLOBAL:
+            case OP_DELETE_GLOBAL: case OP_DELETE_NAME: return true;
+            default: break;
         }
     }
-    uint8_t* cells = FrontendArena__calloc(self->arena, co->nlocals, 1);
-    if(!cells) c11__abort("generator capture: out of memory");
-    int count = 0;
+    c11__foreach(FuncDecl_, &co->func_decls, child)
+        if(underscore_read(&(*child)->code, name)) return true;
+    return false;
+}
+
+static void underscore_discard(CodeObject* co, py_Name name) {
+    int index = c11_smallmap_n2d__get(&co->names_inv, name, -1);
+    for(int i = 0; index >= 0 && co->source_packed && i < co->source_words.length; i++) {
+        PyHirSourceHeader h = PyHirSource__header(co, i);
+        if(h.immediate == index && (h.opcode == OP_STORE_GLOBAL || h.opcode == OP_STORE_NAME))
+            *c11__at(uint32_t, &co->source_words, i) = (uint32_t)OP_POP_TOP;
+    }
+    c11__foreach(FuncDecl_, &co->func_decls, child) underscore_discard(&(*child)->code, name);
+}
+
+/* The start of the outermost loop around the operation at `at`, or `at`:
+ * nothing before that point runs again once the operation has. */
+static int outermost_loop_start(const CodeObject* co, const PyHirSourceOp* ops, int at) {
+    int start = at;
+    for(int b = ops[at].region; b >= 0;) {
+        const CodeBlock* block = c11__at(CodeBlock, &co->blocks, b);
+        if(block->type == CodeBlockType_FOR_LOOP || block->type == CodeBlockType_WHILE_LOOP)
+            start = block->start;
+        b = block->parent;
+    }
+    return start;
+}
+
+/*
+ * Lexical scoping, decided when a scope ends (every binding of it is known
+ * only then, and so is every name the functions nested in it left free).
+ *
+ * A name bound anywhere in a function is local in all of it: a read compiled
+ * before the first binding came out as LOAD_NONLOCAL and becomes the local,
+ * so it sees the value a loop assigned, or raises UnboundLocalError.
+ *
+ * The other LOAD_NONLOCALs of a nested function are its free names. Each is
+ * requested from the enclosing scope, which answers when it ends: a local of
+ * it (FuncCapture::slot), a name it must itself receive from further out
+ * (FUNC_CAPTURE_OUTER), or, when no function scope binds it, a global: the
+ * nested code is patched to LOAD_GLOBAL and keeps its inline cache.
+ *
+ * A captured local needs a shared cell when a nested function assigns it
+ * (`nonlocal`) or when it can be rebound after some function captured it;
+ * every access here then goes through the cell (the *_DEREF operations) and
+ * this function is opaque to the optimizer. The common captures are of names
+ * whose bindings all come before the first capture and outside any loop
+ * around it (parameters, values computed once): the value itself is copied
+ * into the new function and this one keeps plain fast locals. A plain `def`
+ * that calls itself captures the function being created.
+ */
+static Error* finish_captures(Compiler* self) {
+    Ctx* context = ctx();
+    CodeObject* co = context->co;
+    FuncDecl* func = context->func;
+    /* Fast locals belong to functions: module code, class bodies and outlined
+     * module loops bind globals. */
+    const bool real = func != NULL && !context->is_outline;
+    const bool nested = real && func->nested;
+    PyHirSourceOp* ops = context->hir.ops.data;
+    int count = context->hir.ops.length;
+    bool changed = false;
+    if(real) {
+        for(int i = 0; i < count; i++) {
+            if(ops[i].opcode == OP_LOAD_NONLOCAL) {
+                py_Name name = c11__getitem(py_Name, &co->names, ops[i].immediate);
+                if(c11_smallmap_n2d__contains(&context->global_names, name)) {
+                    if(nested) { ops[i].opcode = OP_LOAD_GLOBAL; changed = true; }
+                    continue;
+                }
+                int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+                if(local >= 0) {
+                    ops[i].opcode = OP_LOAD_FAST;
+                    ops[i].immediate = (uint16_t)local;
+                    changed = true;
+                } else if(nested) request_capture(context, name, CAPTURE_READ);
+            } else if(ops[i].opcode == OP_STORE_CLOSURE && nested) {
+                request_capture(context, c11__getitem(py_Name, &co->names, ops[i].immediate), CAPTURE_WRITE);
+            }
+        }
+    }
+    uint8_t* captured = NULL;
     c11__foreach(c11_smallmap_n2d_KV, &context->capture_requests, entry) {
         py_Name name = entry->key;
-        if(c11_smallmap_n2d__contains(&context->global_names, name)) {
-            c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(&(*child)->code, name);
-            continue;
-        }
-        int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
-        if(local >= 0 && context->func && !context->is_outline && !context->is_compiling_class) {
-            if(!cells[local]) { cells[local] = 1; count++; }
-        } else if(self->contexts.length > 1) {
+        const bool global = c11_smallmap_n2d__contains(&context->global_names, name);
+        int local = global || !real ? -1 : c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+        if(local >= 0) {
+            if(!captured) captured = FrontendArena__calloc(self->arena, (size_t)co->nlocals, 1);
+            if(!captured) c11__abort("captures: out of memory");
+            captured[local] |= (uint8_t)entry->value;
+        } else if(nested && !global) {
             Ctx* parent = c11__at(Ctx, &self->contexts, self->contexts.length - 2);
-            if(!parent->is_compiling_class) request_capture(parent, name);
+            request_capture(parent, name, entry->value);
+            FuncCapture capture = {name, FUNC_CAPTURE_OUTER};
+            c11_vector__push(FuncCapture, &func->captures, capture);
+        } else {
+            if(!global && (entry->value & CAPTURE_WRITE))
+                return SyntaxError(self, "no binding for nonlocal '%s' found", py_name2str(name));
+            c11__foreach(FuncDecl_, &co->func_decls, child) child_uses_global(*child, name);
         }
     }
-    c11__foreach(c11_smallmap_n2d_KV, &context->capture_requests, entry) {
-        if(!c11_smallmap_n2d__contains(&co->varnames_inv, entry->key) &&
-           !c11_smallmap_n2d__contains(&context->global_names, entry->key))
-            Ctx__emit_(context, OP_CAPTURE_NAME, Ctx__add_name(context, entry->key), BC_KEEPLINE);
+    if(context->genexpr_lexical) {
+        Ctx__emit_(context, OP_CAPTURE_SCOPE, 0, BC_KEEPLINE);
+        ops = context->hir.ops.data;
+        count = context->hir.ops.length;
     }
-    if(context->genexpr_lexical) Ctx__emit_(context, OP_CAPTURE_SCOPE, 0, BC_KEEPLINE);
-    ops = context->hir.ops.data;
-    if(!count) return;
-    for(int i = 0; i < context->hir.ops.length; i++) {
+    /* `_` (and a comprehension target `_`) that nothing reads: its stores
+     * only discard the value. */
+    for(int local = 0; real && local < co->nlocals; local++) {
+        const char* name = py_name2str(c11__getitem(py_Name, &co->varnames, local));
+        while(*name == '.') name++;
+        if(name[0] != '_' || name[1] != '\0' || (captured && captured[local])) continue;
+        if(func->starred_arg == local || func->starred_kwarg == local) continue;
+        bool read = false, stored = false;
+        c11__foreach(int32_t, &func->args, arg) read |= *arg == local;
+        c11__foreach(FuncDeclKwArg, &func->kwargs, kw) read |= kw->index == local;
+        for(int i = 0; !read && i < count; i++) {
+            if(ops[i].immediate != local) continue;
+            read = ops[i].opcode == OP_LOAD_FAST || ops[i].opcode == OP_DELETE_FAST;
+            stored |= ops[i].opcode == OP_STORE_FAST;
+        }
+        if(read || !stored) continue;
+        for(int i = 0; i < count; i++) {
+            if(ops[i].opcode != OP_STORE_FAST || ops[i].immediate != local) continue;
+            ops[i].opcode = OP_POP_TOP;
+            ops[i].immediate = BC_NOARG;
+        }
+        changed = true;
+    }
+    if(changed) context->hir.linear.active = false;
+    if(!captured) return NULL;
+
+    /* The first function created with each local among its captures. */
+    int32_t* first = FrontendArena__alloc_or_abort(self->arena, (size_t)co->nlocals * sizeof(int32_t));
+    for(int i = 0; i < co->nlocals; i++) first[i] = INT32_MAX;
+    for(int i = 0; i < count; i++) {
+        if(ops[i].opcode != OP_LOAD_FUNCTION) continue;
+        FuncDecl* child = c11__getitem(FuncDecl_, &co->func_decls, ops[i].immediate);
+        c11__foreach(FuncCapture, &child->captures, capture) {
+            if(capture->slot != FUNC_CAPTURE_OUTER) continue;
+            int local = c11_smallmap_n2d__get(&co->varnames_inv, capture->name, -1);
+            if(local < 0 || !captured[local]) continue; /* from further out */
+            capture->slot = local;
+            if(first[local] > i) first[local] = i;
+        }
+    }
+    uint8_t* cells = FrontendArena__calloc(self->arena, (size_t)co->nlocals, 1);
+    if(!cells) c11__abort("captures: out of memory");
+    int ncells = 0;
+    for(int local = 0; local < co->nlocals; local++) {
+        if(!captured[local] || first[local] == INT32_MAX) continue;
+        const int site = first[local], loop = outermost_loop_start(co, ops, site);
+        bool cell = (captured[local] & CAPTURE_WRITE) != 0, recursive = false;
+        for(int i = loop; !cell && i < count; i++) {
+            if((ops[i].opcode != OP_STORE_FAST && ops[i].opcode != OP_DELETE_FAST) || ops[i].immediate != local)
+                continue;
+            if(i == site + 1 && loop == site && ops[i].opcode == OP_STORE_FAST) recursive = true;
+            else cell = true;
+        }
+        if(cell) {
+            cells[local] = 1;
+            ncells++;
+        } else if(recursive) {
+            FuncDecl* child = c11__getitem(FuncDecl_, &co->func_decls, ops[site].immediate);
+            c11__foreach(FuncCapture, &child->captures, capture)
+                if(capture->slot == local) capture->slot = FUNC_CAPTURE_SELF;
+        }
+    }
+    if(!ncells) return NULL;
+
+    for(int i = 0; i < count; i++) {
         PyHirSourceOp* op = &ops[i];
-        if(op->opcode == OP_LOAD_NONLOCAL) {
-            py_Name name = c11__getitem(py_Name, &co->names, op->immediate);
-            int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
-            if(local >= 0 && cells[local]) { op->opcode = OP_LOAD_DEREF; op->immediate = local; }
-        } else if((op->opcode == OP_LOAD_FAST || op->opcode == OP_STORE_FAST || op->opcode == OP_DELETE_FAST) &&
-                  cells[op->immediate]) {
+        if((op->opcode == OP_LOAD_FAST || op->opcode == OP_STORE_FAST || op->opcode == OP_DELETE_FAST) &&
+           cells[op->immediate]) {
             op->opcode = op->opcode == OP_LOAD_FAST ? OP_LOAD_DEREF :
                          op->opcode == OP_STORE_FAST ? OP_STORE_DEREF : OP_DELETE_DEREF;
         }
     }
-    int old_count = context->hir.ops.length;
     int32_t* positions = FrontendArena__alloc_or_abort(&context->hir.arena,
-                                                       ((size_t)old_count + 1) * sizeof(int32_t));
-    int length = count;
-    for(int i = 0; i < old_count; i++) {
+                                                       ((size_t)count + 1) * sizeof(int32_t));
+    int length = ncells;
+    for(int i = 0; i < count; i++) {
         positions[i] = length++;
         if(cells[0] && (ops[i].opcode == OP_LOAD_SELF_ATTR || ops[i].opcode == OP_STORE_SELF_ATTR)) length++;
     }
-    positions[old_count] = length;
+    positions[count] = length;
     c11_vector prefixed;
     c11_vector__ctor(&prefixed, sizeof(PyHirSourceOp));
     FrontendArena__reserve(&context->hir.arena, &prefixed, length);
@@ -1807,7 +2146,7 @@ static void finish_generator_captures(Compiler* self) {
         PyHirSourceOp op = {OP_MAKE_CELL, (uint16_t)i, -1, co->start_line, 0};
         c11_vector__push(PyHirSourceOp, &prefixed, op);
     }
-    for(int i = 0; i < old_count; i++) {
+    for(int i = 0; i < count; i++) {
         PyHirSourceOp op = ops[i];
         if(op.target >= 0) op.target = positions[op.target];
         if(cells[0] && (op.opcode == OP_LOAD_SELF_ATTR || op.opcode == OP_STORE_SELF_ATTR)) {
@@ -1825,30 +2164,7 @@ static void finish_generator_captures(Compiler* self) {
     c11__at(CodeBlock, &co->blocks, 0)->start = 0;
     context->hir.ops = prefixed;
     context->hir.linear.active = false;
-}
-
-/*
- * A name bound anywhere in a function is local in all of it. A read compiled
- * before the first binding (earlier in a loop body than the assignment, or a
- * plain mistake) came out as a lookup outside the function; make it the local
- * it is, so it sees the value the loop assigned, or raises UnboundLocalError.
- */
-static void bind_early_reads(Ctx* context) {
-    if(!context->func || context->is_outline || context->is_compiling_class || context->is_genexpr) return;
-    CodeObject* co = context->co;
-    PyHirSourceOp* ops = context->hir.ops.data;
-    bool changed = false;
-    for(int i = 0; i < context->hir.ops.length; i++) {
-        if(ops[i].opcode != OP_LOAD_NONLOCAL) continue;
-        py_Name name = c11__getitem(py_Name, &co->names, ops[i].immediate);
-        int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
-        if(local < 0 || c11_smallmap_n2d__contains(&context->global_names, name)) continue;
-        if(c11_smallmap_n2d__get(&context->comp_locals, name, 0)) continue;
-        ops[i].opcode = OP_LOAD_FAST;
-        ops[i].immediate = (uint16_t)local;
-        changed = true;
-    }
-    if(changed) context->hir.linear.active = false;
+    return NULL;
 }
 
 static Error* pop_context(Compiler* self, bool extract_docstring) {
@@ -1921,8 +2237,8 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
 #undef SOURCE_OPCODE
 #undef SOURCE_ARG
 
-    bind_early_reads(ctx());
-    finish_generator_captures(self);
+    Error* capture_error = finish_captures(self);
+    if(capture_error) return capture_error;
     source_ops = ctx()->hir.ops.data;
     codes_length = Ctx__count(ctx());
     if(!PyHirParser__project(&ctx()->hir, co))
@@ -1940,7 +2256,26 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
 
 /* Expression Callbacks */
 static Error* exprLiteral(Compiler* self) {
-    LiteralExpr* e = LiteralExpr__new(self->arena, prev()->line, &prev()->value);
+    const TokenValue* value = &prev()->value;
+    int line = prev()->line;
+    if(value->index == TokenValue_STR && curr()->type == TK_STR) {
+        /* Adjacent string literals are one literal. */
+        int size = value->_str->size;
+        for(int i = self->i; tk(i)->type == TK_STR; i++) size += tk(i)->value._str->size;
+        c11_string* joined = FrontendArena__alloc_or_abort(self->arena, sizeof(c11_string) + (size_t)size + 1);
+        joined->size = 0;
+        for(const Token* part = prev(); part == prev() || part->type == TK_STR; part++) {
+            memcpy(joined->data + joined->size, part->value._str->data, (size_t)part->value._str->size);
+            joined->size += part->value._str->size;
+        }
+        joined->data[joined->size] = '\0';
+        while(curr()->type == TK_STR) advance();
+        TokenValue* whole = FrontendArena__alloc_or_abort(self->arena, sizeof(TokenValue));
+        *whole = *value;
+        whole->_str = joined;
+        value = whole;
+    }
+    LiteralExpr* e = LiteralExpr__new(self->arena, line, value);
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
 }
@@ -1974,13 +2309,43 @@ static Error* exprFString(Compiler* self) {
             if(err) return err;
             count++;
 
-            if(match(TK_FSTR_SPEC)) {
+            if(curr()->type == TK_FSTR_SPEC && curr()->value.index != TokenValue_I64) {
+                advance();
                 c11_sv spec = Token__sv(prev());
                 // ':.2f}' -> ':.2f'
                 spec.size--;
                 Expr* child = Ctx__s_popx(ctx());
                 FStringSpecExpr* e = FStringSpecExpr__new(self->arena, prev()->line, child, spec);
                 Ctx__s_push(ctx(), (Expr*)e);
+            } else if(curr()->type == TK_FSTR_SPEC) {
+                /* A specification with fields of its own, `{x:{width}.{digits}f}`:
+                 * its pieces and expressions make a string, formatted at run time. */
+                int spec_line = curr()->line, parts = 0;
+                while(true) {
+                    if(curr()->type != TK_FSTR_SPEC) return SyntaxError(self, "f-string: invalid format specification");
+                    advance();
+                    const bool partial = prev()->value.index == TokenValue_I64;
+                    c11_sv text = Token__sv(prev());
+                    text.size--;
+                    if(text.size > 0) {
+                        c11_string* piece = FrontendArena__alloc_or_abort(self->arena, sizeof(c11_string) + (size_t)text.size + 1);
+                        piece->size = text.size;
+                        memcpy(piece->data, text.data, (size_t)text.size);
+                        piece->data[text.size] = '\0';
+                        TokenValue* value = FrontendArena__alloc_or_abort(self->arena, sizeof(TokenValue));
+                        *value = (TokenValue){TokenValue_STR, ._str = piece};
+                        Ctx__s_push(ctx(), (Expr*)LiteralExpr__new(self->arena, spec_line, value));
+                        parts++;
+                    }
+                    if(!partial) break;
+                    err = EXPR(self);
+                    if(err) return err;
+                    parts++;
+                }
+                SequenceExpr* spec = FStringExpr__new(self->arena, spec_line, parts);
+                for(int i = parts - 1; i >= 0; i--) spec->items[i] = Ctx__s_popx(ctx());
+                Expr* child = Ctx__s_popx(ctx());
+                Ctx__s_push(ctx(), (Expr*)FStringFieldExpr__new(self->arena, spec_line, child, (Expr*)spec));
             }
         }
     }
@@ -2072,7 +2437,7 @@ static Error* exprWalrus(Compiler* self) {
         name->scope = global ? NAME_GLOBAL : NAME_CLOSURE;
         if(!global) {
             Ctx__add_varname(parent, name->name);
-            request_capture(parent, name->name);
+            request_capture(parent, name->name, CAPTURE_WRITE);
         }
         for(int i = parent_index + 1; i < self->contexts.length; i++) {
             Ctx* context = c11__at(Ctx, &self->contexts, i);
@@ -2081,7 +2446,7 @@ static Error* exprWalrus(Compiler* self) {
             if(global) {
                 FrontendArena__ensure_spare(self->arena, &context->global_names);
                 c11_smallmap_n2d__set(&context->global_names, name->name, 1);
-            } else request_capture(context, name->name);
+            } else request_capture(context, name->name, CAPTURE_WRITE);
         }
     }
     NamedExpr* e = NamedExpr__new(self->arena, line, name, rhs);
@@ -2095,16 +2460,13 @@ static Error* exprTernary(Compiler* self) {
     int line = prev()->line;
     check(parse_expression(self, PREC_TERNARY + 1, false));  // [true_expr, cond]
     consume(TK_ELSE);
-    check(parse_expression(self, PREC_TERNARY + 1, false));  // [true_expr, cond, false_expr]
+    /* `a if x else b if y else c` chains to the right. */
+    check(parse_expression(self, PREC_TERNARY, false));  // [true_expr, cond, false_expr]
     TernaryExpr* e = TernaryExpr__new(self->arena, line);
     e->false_expr = Ctx__s_popx(ctx());
     e->cond = Ctx__s_popx(ctx());
     e->true_expr = Ctx__s_popx(ctx());
     Ctx__s_push(ctx(), (Expr*)e);
-
-    if(e->cond->vt->is_ternary || e->false_expr->vt->is_ternary || e->true_expr->vt->is_ternary) {
-        return SyntaxError(self, "nested ternary expressions without `()` are ambiguous");
-    }
     return NULL;
 }
 
@@ -2209,12 +2571,6 @@ static Error* exprUnaryOp(Compiler* self) {
     return NULL;
 }
 
-typedef struct GeneratorClause {
-    Expr *target, *iter;
-    c11_vector /*T=Expr*, arena-owned*/ filters;
-    bool asynchronous;
-} GeneratorClause;
-
 /* Parentheses/call arguments only: a for at this bracket depth introduces a
  * generator expression. Commas before it belong to ordinary tuples/arguments. */
 static bool generator_ahead(Compiler* self, bool* asynchronous) {
@@ -2250,57 +2606,85 @@ static void generator_target_names(Ctx* context, Expr* target) {
     }
 }
 
-static void emit_generator_clause(Ctx* context, const c11_vector* clauses, int index, Expr* element) {
-    const GeneratorClause* clause = c11__at(GeneratorClause, clauses, index);
-    if(index == 0) Ctx__emit_(context, OP_LOAD_FAST, 0, clause->target->line);
-    else {
-        vtemit_(clause->iter, context);
-        Ctx__emit_(context, clause->asynchronous ? OP_GET_AITER : OP_GET_ITER, 0, BC_KEEPLINE);
+typedef struct CompAhead {
+    bool found;        /* a `for` at this bracket depth: a comprehension */
+    bool asynchronous; /* `async for` */
+    bool closure;      /* creates functions: a lambda, a generator expression in parentheses */
+    bool dict;         /* `key: value for ...` */
+} CompAhead;
+
+/* Just after an opening `[` or `{`: is this a comprehension, and of which
+ * kind? A comma before the first `for` makes it a display (a lambda's
+ * parameter list has commas of its own). */
+static CompAhead comprehension_ahead(Compiler* self) {
+    CompAhead r = {false, false, false, false};
+    TokenIndex open[32];
+    int depth = 0, lambdas = 0;
+    for(int i = self->i; i < self->tokens_length; i++) {
+        TokenIndex type = tk(i)->type;
+        if(type == TK_EOF) break;
+        if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) {
+            if(depth < 32) open[depth] = type;
+            else r.closure = true;
+            depth++;
+        } else if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) {
+            if(depth == 0) break;
+            depth--;
+        } else if(type == TK_LAMBDA) {
+            r.closure = true;
+            if(depth == 0) lambdas++;
+        } else if(depth > 0) {
+            if(type == TK_FOR && depth <= 32 && open[depth - 1] == TK_LPAREN) r.closure = true;
+        } else if(type == TK_COLON) {
+            if(lambdas) lambdas--;
+            else if(!r.found) r.dict = true;
+        } else if(type == TK_COMMA) {
+            if(!lambdas && !r.found) break;
+        } else if(type == TK_FOR) {
+            r.found = true;
+        } else if(type == TK_ASYNC && i + 1 < self->tokens_length && tk(i + 1)->type == TK_FOR) {
+            r.asynchronous = true;
+        }
     }
-    int loop = Ctx__enter_block(context, CodeBlockType_FOR_LOOP);
-    int start = Ctx__count(context);
-    if(clause->asynchronous) {
-        Ctx__enter_block(context, CodeBlockType_TRY);
-        Ctx__emit_(context, OP_BEGIN_TRY, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_GET_ANEXT, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_GET_AWAITABLE, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_AWAIT, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_END_TRY, 0, BC_KEEPLINE);
-        int body = Ctx__emit_(context, OP_JUMP_FORWARD, 0, BC_KEEPLINE);
-        Ctx__exit_block(context);
-        Ctx__emit_(context, OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_END_ASYNC_FOR, loop, BC_KEEPLINE);
-        Ctx__patch_jump(context, body);
-    } else Ctx__emit_(context, OP_FOR_ITER, loop, BC_KEEPLINE);
-    bool stored = vtemit_store(clause->target, context);
-    assert(stored);
-    (void)stored;
-    c11_vector skip = Ctx__patches();
-    c11__foreach(Expr*, &clause->filters, filter) Ctx__emit_cond(context, *filter, false, &skip);
-    if(index + 1 < clauses->length) emit_generator_clause(context, clauses, index + 1, element);
-    else {
-        vtemit_(element, context);
-        Ctx__emit_(context, OP_YIELD_VALUE, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_YIELD_RESUME, 0, BC_KEEPLINE);
-        Ctx__emit_(context, OP_POP_TOP, 0, BC_KEEPLINE);
-    }
-    Ctx__patch_jumps(context, &skip);
-    Ctx__emit_jump(context, start, BC_KEEPLINE);
-    Ctx__exit_block(context);
+    return r;
 }
 
-static Error* compile_generator_expr(Compiler* self, int line, bool asynchronous) {
+/*
+ * A comprehension compiled as a function of its own, called with the first
+ * iterator: a generator expression (`build` OP_NO_OP), or a list/set/dict
+ * comprehension that cannot run inline: at module or class level (there are
+ * no fast locals for its targets, and they must not leak into the namespace)
+ * or one that creates functions (they capture its targets through cells of
+ * this scope, and the enclosing function keeps its plain locals).
+ */
+static Error* compile_scoped_comp(Compiler* self, int line, Opcode build, bool asynchronous) {
     Error* err;
     int decl_index;
-    FuncDecl_ decl = push_f_context(self, (c11_sv){"<genexpr>", 9}, &decl_index);
+    const bool generator = build == OP_NO_OP;
+    const char* name = generator ? "<genexpr>" : build == OP_BUILD_LIST ? "<listcomp>" :
+                       build == OP_BUILD_SET ? "<setcomp>" : "<dictcomp>";
+    /* In an async function a comprehension may await: its function is then a
+     * coroutine, awaited where the comprehension stands. */
+    const bool awaitable = generator || in_async_function(self);
+    FuncDecl_ decl = push_f_context(self, (c11_sv){name, (int)strlen(name)}, &decl_index);
     decl->code.start_line = line;
     ctx()->is_genexpr = ctx()->genexpr_lexical = true;
-    ctx()->genexpr_await = true;
+    ctx()->genexpr_await = awaitable;
     if(asynchronous) decl->type = FuncType_COROUTINE;
     FuncDecl__add_arg(decl, py_name(".0"));
     check(EXPR(self));
     Expr* element = Ctx__s_popx(ctx());
-    if(element->vt->is_starred) return SyntaxError(self, "iterable unpacking in generator expression");
+    if(element->vt->is_starred)
+        return SyntaxError(self, generator ? "iterable unpacking in generator expression"
+                                           : "iterable unpacking cannot be used in comprehension");
+    if(build == OP_BUILD_DICT) {
+        consume(TK_COLON);
+        check(EXPR(self));
+        DictItemExpr* item = DictItemExpr__new(self->arena, prev()->line);
+        item->value = Ctx__s_popx(ctx());
+        item->key = element;
+        element = (Expr*)item;
+    }
     c11_vector clauses;
     c11_vector__ctor(&clauses, sizeof(GeneratorClause));
     Expr* outer_iter = NULL;
@@ -2317,19 +2701,19 @@ static Error* compile_generator_expr(Compiler* self, int line, bool asynchronous
         if(clauses.length == 0) {
             /* Parse the outer iterable in the enclosing lexical scope. Moving
              * the context transfers ownership of its HIR/string-map storage. */
-            Ctx generator = *ctx();
+            Ctx generator_context = *ctx();
             c11_vector__pop(&self->contexts);
             self->comprehension_iter++;
             err = parse_expression(self, PREC_TERNARY + 1, false);
             self->comprehension_iter--;
             if(err) {
-                PyHirParser__destroy(&generator.hir);
-                ConstStringMap_destroy(&generator.co_consts_string_dedup_map);
+                PyHirParser__destroy(&generator_context.hir);
+                ConstStringMap_destroy(&generator_context.co_consts_string_dedup_map);
                 return err;
             }
             outer_iter = Ctx__s_popx(ctx());
             outer_async = clause.asynchronous;
-            FrontendArena__push(Ctx, self->arena, &self->contexts, generator);
+            FrontendArena__push(Ctx, self->arena, &self->contexts, generator_context);
         } else {
             self->comprehension_iter++;
             err = parse_expression(self, PREC_TERNARY + 1, false);
@@ -2349,14 +2733,89 @@ static Error* compile_generator_expr(Compiler* self, int line, bool asynchronous
         if(c11_smallmap_n2d__contains(&ctx()->co->varnames_inv, target->key))
             return SyntaxError(self, "assignment expression rebinds comprehension iteration variable");
     }
-    emit_generator_clause(ctx(), &clauses, 0, element);
+    CompEmit e = {&clauses, element, OP_YIELD_VALUE, -1, true};
+    if(!generator) {
+        e.add = build == OP_BUILD_LIST ? OP_LIST_APPEND : build == OP_BUILD_SET ? OP_SET_ADD : OP_DICT_ADD;
+        Ctx__emit_(ctx(), build, 0, line);
+        if(clauses.length > 1) {
+            e.acc = comp_acc_slot(ctx());
+            Ctx__emit_(ctx(), OP_STORE_FAST, e.acc, line);
+        }
+    }
+    emit_comp_clause(ctx(), &e, 0);
+    if(!generator) {
+        if(e.acc >= 0) Ctx__emit_(ctx(), OP_LOAD_FAST, e.acc, BC_KEEPLINE);
+        Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
+    }
     check(pop_context(self, false));
     static const ExprVt vt = {.emit_ = GeneratorExpr__emit_};
     GeneratorExpr* result = FrontendArena__alloc_or_abort(self->arena, sizeof(*result));
     *result = (GeneratorExpr){.vt=&vt,.line=line,.index=decl_index,
                              .outer_iter=outer_iter,.asynchronous=outer_async};
-    Ctx__s_push(ctx(), (Expr*)result);
+    Expr* value = (Expr*)result;
+    if(!generator && decl->type == FuncType_COROUTINE) {
+        value = (Expr*)UnaryExpr__new(self->arena, line, value, OP_GET_AWAITABLE);
+        value = (Expr*)UnaryExpr__new(self->arena, line, value, OP_AWAIT);
+    }
+    Ctx__s_push(ctx(), value);
     return NULL;
+}
+
+static Error* compile_generator_expr(Compiler* self, int line, bool asynchronous) {
+    return compile_scoped_comp(self, line, OP_NO_OP, asynchronous);
+}
+
+/* A comprehension inside a function that creates no functions: its loops run
+ * inline (CompExpr), on hidden locals of the enclosing function. */
+static Error* compile_inline_comp(Compiler* self, int line, Opcode build) {
+    Error* err;
+    check(EXPR(self));
+    Expr* element = Ctx__s_popx(ctx());
+    if(element->vt->is_starred) return SyntaxError(self, "iterable unpacking cannot be used in comprehension");
+    if(build == OP_BUILD_DICT) {
+        consume(TK_COLON);
+        check(EXPR(self));
+        DictItemExpr* item = DictItemExpr__new(self->arena, prev()->line);
+        item->value = Ctx__s_popx(ctx());
+        item->key = element;
+        element = (Expr*)item;
+    }
+    CompExpr* ce = CompExpr__new(self->arena, line, build,
+                                 build == OP_BUILD_LIST ? OP_LIST_APPEND :
+                                 build == OP_BUILD_SET ? OP_SET_ADD : OP_DICT_ADD);
+    ce->expr = element;
+    do {
+        GeneratorClause clause = {0};
+        c11_vector__ctor(&clause.filters, sizeof(Expr*));
+        consume(TK_FOR);
+        check(EXPR_VARS(self));
+        clause.target = Ctx__s_popx(ctx());
+        consume(TK_IN);
+        self->comprehension_iter++;
+        err = parse_expression(self, PREC_TERNARY + 1, false);
+        self->comprehension_iter--;
+        if(err) return err;
+        clause.iter = Ctx__s_popx(ctx());
+        while(match(TK_IF)) {
+            check(parse_expression(self, PREC_TERNARY + 1, false));
+            Expr* filter = Ctx__s_popx(ctx());
+            FrontendArena__push(Expr*, self->arena, &clause.filters, filter);
+        }
+        FrontendArena__push(GeneratorClause, self->arena, &ce->clauses, clause);
+    } while(curr()->type == TK_FOR);
+    Ctx__s_push(ctx(), (Expr*)ce);
+    return NULL;
+}
+
+static Error* compile_comprehension(Compiler* self, int line, Opcode build, const CompAhead* ahead) {
+    if(ahead->asynchronous) {
+        if(!in_async_function(self))
+            return SyntaxError(self, "asynchronous comprehension outside of an asynchronous function");
+        return compile_scoped_comp(self, line, build, true);
+    }
+    if(ahead->closure || ctx()->func == NULL || ctx()->is_compiling_class)
+        return compile_scoped_comp(self, line, build, false);
+    return compile_inline_comp(self, line, build);
 }
 
 static Error* exprGroup(Compiler* self) {
@@ -2388,6 +2847,8 @@ static Error* exprName(Compiler* self) {
     if(c11_smallmap_n2d__contains(&ctx()->global_names, name)) {
         if(self->src->is_dynamic) return SyntaxError(self, "cannot use global keyword here");
         scope = NAME_GLOBAL;
+    } else if(ctx()->nonlocal_names.length && c11_smallmap_n2d__contains(&ctx()->nonlocal_names, name)) {
+        scope = NAME_CLOSURE;
     }
     NameExpr* e = NameExpr__new(self->arena, prev()->line, name, scope);
     Ctx__s_push(ctx(), (Expr*)e);
@@ -2408,41 +2869,21 @@ static Error* exprLiteral0(Compiler* self) {
     return NULL;
 }
 
-static Error* consume_comp(Compiler* self, Opcode op0, Opcode op1) {
-    // [expr]
-    Error* err;
-    int line = prev()->line;
-    bool has_cond = false;
-    check(EXPR_VARS(self));  // [expr, vars]
-    consume(TK_IN);
-    check(parse_expression(self, PREC_TERNARY + 1, false));  // [expr, vars, iter]
-    if(match(TK_IF)) {
-        check(parse_expression(self, PREC_TERNARY + 1, false));  // [expr, vars, iter, cond]
-        has_cond = true;
-    }
-    CompExpr* ce = CompExpr__new(self->arena, line, op0, op1);
-    if(has_cond) ce->cond = Ctx__s_popx(ctx());
-    ce->iter = Ctx__s_popx(ctx());
-    ce->vars = Ctx__s_popx(ctx());
-    ce->expr = Ctx__s_popx(ctx());
-    Ctx__s_push(ctx(), (Expr*)ce);
-    return NULL;
-}
-
 static Error* exprList(Compiler* self) {
     Error* err;
     int line = prev()->line;
     int count = 0;
+    CompAhead ahead = comprehension_ahead(self);
+    if(ahead.found) {
+        check(compile_comprehension(self, line, OP_BUILD_LIST, &ahead));
+        consume(TK_RBRACKET);
+        return NULL;
+    }
     do {
         if(curr()->type == TK_RBRACKET) break;
         check(EXPR(self));
         if(is_double_starred(Ctx__s_top(ctx()))) return SyntaxError(self, "cannot use ** in a list");
         count += 1;
-        if(count == 1 && match(TK_FOR)) {
-            check(consume_comp(self, OP_BUILD_LIST, OP_LIST_APPEND));
-            consume(TK_RBRACKET);
-            return NULL;
-        }
     } while(match(TK_COMMA));
     consume(TK_RBRACKET);
     SequenceExpr* e = ListExpr__new(self->arena, line, count);
@@ -2458,6 +2899,12 @@ static Error* exprMap(Compiler* self) {
     int line = prev()->line;
     bool parsing_dict = false;  // {...} may be dict or set
     int count = 0;
+    CompAhead ahead = comprehension_ahead(self);
+    if(ahead.found) {
+        check(compile_comprehension(self, line, ahead.dict ? OP_BUILD_DICT : OP_BUILD_SET, &ahead));
+        consume(TK_RBRACE);
+        return NULL;
+    }
     do {
         if(curr()->type == TK_RBRACE) break;
         check(EXPR(self));  // [key]
@@ -2479,15 +2926,6 @@ static Error* exprMap(Compiler* self) {
             Ctx__s_push(ctx(), (Expr*)item);
         }
         count += 1;  // key-value pair count
-        if(count == 1 && match(TK_FOR)) {
-            if(parsing_dict) {
-                check(consume_comp(self, OP_BUILD_DICT, OP_DICT_ADD));
-            } else {
-                check(consume_comp(self, OP_BUILD_SET, OP_SET_ADD));
-            }
-            consume(TK_RBRACE);
-            return NULL;
-        }
     } while(match(TK_COMMA));
     consume(TK_RBRACE);
 
@@ -2696,15 +3134,23 @@ static MatchPattern* pattern_new(Compiler* self, PkPatternKind kind) {
 
 static Error* pattern_capture(Compiler* self, c11_vector* captures, NameExpr* name, int* index) {
     if(c11__streq(py_name2str(name->name), "_")) return SyntaxError(self, "cannot capture '_' here");
-    for(int i = 0; i < captures->length; i++)
-        if(c11__getitem(NameExpr*, captures, i)->name == name->name)
+    for(int i = 0; i < captures->length; i++) {
+        if(c11__getitem(NameExpr*, captures, i)->name != name->name) continue;
+        if(self->pattern_reuse < 0 || i < self->pattern_reuse)
             return SyntaxError(self, "multiple captures of the same name in a pattern");
+        *index = i; /* the same name in another alternative */
+        return NULL;
+    }
     *index = captures->length;
     FrontendArena__push(NameExpr*, self->arena, captures, name);
     return NULL;
 }
 
-static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out) {
+static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out);
+
+/* One alternative: a literal or dotted name (compared by value), a name
+ * (captures the subject), `_`, `Class(...)`, a sequence or a mapping. */
+static Error* parse_closed_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out) {
     Error* err;
     if(depth > 64) return SyntaxError(self, "pattern nesting is too deep");
     MatchPattern* p;
@@ -2767,14 +3213,87 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
     } else if(match_id_by_str(self, "_")) {
         p = pattern_new(self, TINYPY_PATTERN_WILDCARD);
     } else {
-        check(parse_expression(self, PREC_TERNARY + 1, false));
-        Expr* value = Ctx__s_popx(ctx());
-        p = pattern_new(self, nested && value->vt->is_name ? TINYPY_PATTERN_CAPTURE : TINYPY_PATTERN_VALUE);
-        p->value = value;
-        if(nested && value->vt->emit_ == Literal0Expr__emit_ &&
-           ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
-        if(p->kind == TINYPY_PATTERN_CAPTURE)
-            check(pattern_capture(self, captures, (NameExpr*)value, &p->index));
+        const int start = self->i, exprs = Ctx__s_size(ctx());
+        TokenIndex after = TK_EOF;
+        bool dotted = false;
+        if(curr()->type == TK_ID) {
+            advance();
+            check(exprName(self));
+            while(match(TK_DOT)) {
+                check(exprAttrib(self));
+                dotted = true;
+            }
+            after = curr()->type;
+        }
+        if(after == TK_LPAREN) {
+            /* Class(positional..., name=pattern...) */
+            advance();
+            p = pattern_new(self, TINYPY_PATTERN_CLASS);
+            p->value = Ctx__s_popx(ctx());
+            p->index = 0;
+            while(curr()->type != TK_RPAREN) {
+                MatchPattern* child;
+                if(curr()->type == TK_ID && next()->type == TK_ASSIGN) {
+                    advance();
+                    check(exprName(self));
+                    Expr* key = Ctx__s_popx(ctx());
+                    for(int i = 0; i < p->keys.length; i++)
+                        if(((NameExpr*)c11__getitem(Expr*, &p->keys, i))->name == ((NameExpr*)key)->name)
+                            return SyntaxError(self, "attribute name repeated in class pattern");
+                    advance();
+                    check(parse_pattern(self, captures, true, depth + 1, &child));
+                    FrontendArena__push(Expr*, self->arena, &p->keys, key);
+                } else {
+                    if(p->keys.length) return SyntaxError(self, "positional patterns follow keyword patterns");
+                    check(parse_pattern(self, captures, true, depth + 1, &child));
+                    p->index++;
+                }
+                FrontendArena__push(MatchPattern*, self->arena, &p->children, child);
+                if(!match(TK_COMMA)) break;
+            }
+            consume(TK_RPAREN);
+        } else if(after == TK_COLON || after == TK_COMMA || after == TK_RPAREN || after == TK_RBRACKET ||
+                  after == TK_RBRACE || after == TK_OR || after == TK_AS || after == TK_IF) {
+            Expr* value = Ctx__s_popx(ctx());
+            p = pattern_new(self, dotted ? TINYPY_PATTERN_VALUE : TINYPY_PATTERN_CAPTURE);
+            p->value = value;
+            if(!dotted) check(pattern_capture(self, captures, (NameExpr*)value, &p->index));
+        } else {
+            /* A literal; or, beyond Python's patterns, any expression that is
+             * not one of the forms above: compared by value. */
+            while(Ctx__s_size(ctx()) > exprs) Ctx__s_pop(ctx());
+            self->i = start;
+            check(parse_expression(self, PREC_BITWISE_OR + 1, false));
+            Expr* value = Ctx__s_popx(ctx());
+            p = pattern_new(self, TINYPY_PATTERN_VALUE);
+            p->value = value;
+            if(nested && value->vt->emit_ == Literal0Expr__emit_ &&
+               ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
+        }
+    }
+    *out = p;
+    return NULL;
+}
+
+/* alternative | alternative ... [as name] */
+static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out) {
+    Error* err;
+    MatchPattern* p;
+    const int first = captures->length;
+    check(parse_closed_pattern(self, captures, nested || curr()->type == TK_OR, depth, &p));
+    if(curr()->type == TK_OR) {
+        MatchPattern* alternatives = pattern_new(self, TINYPY_PATTERN_OR);
+        if(p->kind == TINYPY_PATTERN_VALUE && p->value->vt->emit_ == Literal0Expr__emit_ &&
+           ((Literal0Expr*)p->value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
+        FrontendArena__push(MatchPattern*, self->arena, &alternatives->children, p);
+        const int reuse = self->pattern_reuse;
+        self->pattern_reuse = first;
+        while(match(TK_OR)) {
+            check(parse_closed_pattern(self, captures, true, depth + 1, &p));
+            FrontendArena__push(MatchPattern*, self->arena, &alternatives->children, p);
+        }
+        self->pattern_reuse = reuse;
+        p = alternatives;
     }
     if(match(TK_AS)) {
         MatchPattern* alias = pattern_new(self, TINYPY_PATTERN_AS);
@@ -2820,6 +3339,7 @@ static bool pattern_literal(const Expr* expr, py_OutRef out) {
 
 static bool constant_pattern(const MatchPattern* p, py_OutRef out) {
     if(out == NULL) {
+        if(p->kind == TINYPY_PATTERN_CLASS) return false; /* the class is looked up at run time */
         if((p->kind == TINYPY_PATTERN_VALUE || p->kind == TINYPY_PATTERN_SINGLETON) && !pattern_literal(p->value, NULL)) return false;
         for(int i = 0; i < p->children.length; i++) {
             if(p->kind == TINYPY_PATTERN_MAPPING && !pattern_literal(c11__getitem(Expr*, &p->keys, i), NULL)) return false;
@@ -2859,6 +3379,20 @@ static void emit_pattern(Ctx* context, const MatchPattern* p) {
     if(p->kind == TINYPY_PATTERN_VALUE || p->kind == TINYPY_PATTERN_SINGLETON) {
         vtemit_(p->value, context);
         count++;
+    } else if(p->kind == TINYPY_PATTERN_CLASS) {
+        /* (kind, positional count, class, positional patterns..., then name, pattern...) */
+        Ctx__emit_int(context, p->index, p->line);
+        vtemit_(p->value, context);
+        count += 2;
+        for(int i = 0; i < p->children.length; i++) {
+            if(i >= p->index) {
+                NameExpr* key = (NameExpr*)c11__getitem(Expr*, &p->keys, i - p->index);
+                Ctx__emit_(context, OP_LOAD_CONST, Ctx__add_const_string(context, py_name2sv(key->name)), p->line);
+                count++;
+            }
+            emit_pattern(context, c11__getitem(MatchPattern*, &p->children, i));
+            count++;
+        }
     } else if(p->kind != TINYPY_PATTERN_WILDCARD) {
         Ctx__emit_int(context, p->index, p->line);
         count++;
@@ -2891,16 +3425,21 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
         match_newlines();
 
         if(match_id_by_str(self, "case")) {
-            if(is_case_default) return SyntaxError(self, "case _: must be the last one");
+            if(is_case_default) return SyntaxError(self, "a case that matches anything must be the last one");
             c11_vector captures;
             c11_vector__ctor(&captures, sizeof(NameExpr*));
             MatchPattern* pattern;
             check(parse_pattern(self, &captures, false, 0, &pattern));
             bool guard = match(TK_IF);
-            is_case_default = pattern->kind == TINYPY_PATTERN_WILDCARD && !guard;
+            /* `_` and a bare name match anything. */
+            is_case_default = (pattern->kind == TINYPY_PATTERN_WILDCARD ||
+                               pattern->kind == TINYPY_PATTERN_CAPTURE) && !guard;
             int failed = -1, guard_failed = -1;
-            if(pattern->kind == TINYPY_PATTERN_VALUE) {
-                /* Preserve TinyPy's existing expression-valued cases. */
+            if(pattern->kind == TINYPY_PATTERN_CAPTURE) {
+                Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
+                vtemit_store(pattern->value, ctx());
+            } else if(pattern->kind == TINYPY_PATTERN_VALUE) {
+                /* A value compared with ==, without a recipe. */
                 Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);
                 vtemit_(pattern->value, ctx());
                 failed = Ctx__emit_(ctx(), OP_POP_JUMP_IF_NOT_MATCH, BC_NOARG, prev()->line);
@@ -3204,8 +3743,6 @@ Error* try_compile_assignment(Compiler* self, bool* is_assign) {
         case TK_IXOR: {
             if(Ctx__s_top(ctx())->vt->is_starred)
                 return SyntaxError(self, "can't use inplace operator with starred expression");
-            if(ctx()->is_compiling_class)
-                return SyntaxError(self, "can't use inplace operator in class definition");
             advance();
             // a[x] += 1;   a and x should be evaluated only once
             // a.x += 1;    a should be evaluated only once
@@ -3544,9 +4081,9 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
             }
         }
 
-        Ctx__emit_(ctx(), OP_STORE_CLASS_ATTR, Ctx__add_name(ctx(), decl_name), def_line);
+        Ctx__emit_class_attr(ctx(), decl_name, def_line);
     } else {
-        NameExpr* e = NameExpr__new(self->arena, def_line, decl_name, name_scope(self));
+        NameExpr* e = NameExpr__new(self->arena, def_line, decl_name, binding_scope(self, decl_name));
         vtemit_store((Expr*)e, ctx());
 
     }
@@ -3555,9 +4092,9 @@ static Error* compile_function(Compiler* self, int decorators, bool is_async) {
 
 static Error* compile_class(Compiler* self, int decorators) {
     Error* err;
-    if(ctx()->level > 1) return SyntaxError(self, "class definition not allowed here");
     consume(TK_ID);
     py_Name name = py_namev(Token__sv(prev()));
+    const int class_line = prev()->line;
     int base_count = 0;
     consume_pep695_py312(self);
     if(match(TK_LPAREN)) {
@@ -3586,15 +4123,45 @@ static Error* compile_class(Compiler* self, int decorators) {
     }
     Ctx__emit_(ctx(), OP_BEGIN_CLASS, Ctx__add_name(ctx(), name), BC_KEEPLINE);
 
-    c11__foreach(Ctx, &self->contexts, it) {
-        if(it->is_compiling_class) return SyntaxError(self, "nested class is not allowed");
-    }
+    /* The body runs inline in the enclosing code, its bindings going to the
+     * class (STORE_CLASS_ATTR). A class inside a class or inside a function
+     * works the same; only where the finished class is bound differs. */
+    const bool in_class = ctx()->is_compiling_class;
+    const c11_smallmap_n2d outer_names = ctx()->class_names;
+    c11_vector__ctor(&ctx()->class_names, sizeof(c11_smallmap_n2d_KV));
     ctx()->is_compiling_class = true;
+    const int body = Ctx__count(ctx());
     check(compile_block_body(self));
-    ctx()->is_compiling_class = false;
+    ctx()->is_compiling_class = in_class;
+    /* A name the body binds anywhere is the class's in all of the body: a read
+     * placed before the binding does not see the enclosing function's. */
+    if(ctx()->class_names.length) {
+        PyHirSourceOp* ops = ctx()->hir.ops.data;
+        CodeObject* co = ctx()->co;
+        for(int i = body; i < Ctx__count(ctx()); i++) {
+            py_Name read;
+            if(ops[i].opcode == OP_LOAD_FAST) read = c11__getitem(py_Name, &co->varnames, ops[i].immediate);
+            else if(ops[i].opcode == OP_LOAD_NONLOCAL) read = c11__getitem(py_Name, &co->names, ops[i].immediate);
+            else continue;
+            if(!c11_smallmap_n2d__contains(&ctx()->class_names, read)) continue;
+            ops[i].opcode = OP_LOAD_CLASS_GLOBAL;
+            ops[i].immediate = (uint16_t)Ctx__add_name(ctx(), read);
+            ctx()->hir.linear.active = false;
+        }
+    }
+    ctx()->class_names = outer_names;
 
     Ctx__s_emit_decorators(ctx(), decorators);
-    Ctx__emit_(ctx(), OP_END_CLASS, Ctx__add_name(ctx(), name), BC_KEEPLINE);
+    const NameScope scope = binding_scope(self, name);
+    if(!in_class && scope == NAME_GLOBAL) {
+        Ctx__emit_(ctx(), OP_END_CLASS, Ctx__add_name(ctx(), name), BC_KEEPLINE);
+        return NULL;
+    }
+    /* END_CLASS with the name `@`: finish the class, bind nothing. */
+    Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, BC_KEEPLINE);
+    Ctx__emit_(ctx(), OP_END_CLASS, Ctx__add_name(ctx(), py_name("@")), BC_KEEPLINE);
+    if(in_class) Ctx__emit_class_attr(ctx(), name, class_line);
+    else Ctx__emit_store_name(ctx(), scope, name, class_line);
     return NULL;
 }
 
@@ -3638,8 +4205,6 @@ static Error* compile_normal_import(Compiler* self, FrontendBuffer* buf) {
 
         int path_index = Ctx__add_const_string(ctx(), c11_string__sv(path));
 
-        NameScope scope = name_scope(self);
-
         Ctx__emit_(ctx(), OP_IMPORT_PATH, path_index, prev()->line);
         // [module <path>]
 
@@ -3663,7 +4228,7 @@ static Error* compile_normal_import(Compiler* self, FrontendBuffer* buf) {
                 Ctx__emit_(ctx(), OP_IMPORT_PATH, index, BC_KEEPLINE);
             }
         }
-        Ctx__emit_store_name(ctx(), scope, py_namev(name), BC_KEEPLINE);
+        Ctx__emit_store_name(ctx(), binding_scope(self, py_namev(name)), py_namev(name), BC_KEEPLINE);
     } while(match(TK_COMMA));
     consume_end_stmt();
     return NULL;
@@ -3740,7 +4305,7 @@ __EAT_DOTS_END:
             consume(TK_ID);
             name = Token__sv(prev());
         }
-        Ctx__emit_store_name(ctx(), name_scope(self), py_namev(name), prev()->line);
+        Ctx__emit_store_name(ctx(), binding_scope(self, py_namev(name)), py_namev(name), prev()->line);
     } while(match(TK_COMMA));
     if(has_bracket) { consume(TK_RPAREN); }
     Ctx__emit_(ctx(), OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
@@ -3822,12 +4387,19 @@ static Error* compile_try_except(Compiler* self) {
             int next_handler = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, 0, BC_KEEPLINE);
             if(as_name) {
                 Ctx__emit_(ctx(), OP_PUSH_EXCEPTION, 0, BC_KEEPLINE);
-                Ctx__emit_store_name(ctx(), name_scope(self), as_name, BC_KEEPLINE);
+                Ctx__emit_store_name(ctx(), binding_scope(self, as_name), as_name, BC_KEEPLINE);
             }
             Ctx__enter_block(ctx(), CodeBlockType_EXCEPT);
             check(compile_block_body(self));
             Ctx__exit_block(ctx());
             Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+            if(as_name && !ctx()->is_compiling_class) {
+                /* The name does not outlive its handler (`e = None; del e`). */
+                NameExpr* bound = NameExpr__new(self->arena, prev()->line, as_name, binding_scope(self, as_name));
+                Ctx__emit_(ctx(), OP_LOAD_NONE, BC_NOARG, BC_KEEPLINE);
+                vtemit_store((Expr*)bound, ctx());
+                vtemit_del((Expr*)bound, ctx());
+            }
             int done = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
             FrontendArena__push(int, self->arena, &handled, done);
             Ctx__patch_jump(ctx(), next_handler);
@@ -3904,7 +4476,8 @@ static Error* compile_stmt(Compiler* self) {
             consume_end_stmt();
             break;
         case TK_RETURN:
-            if(!in_function(self)) return SyntaxError(self, "'return' outside function");
+            if(!in_function(self) || ctx()->is_compiling_class)
+                return SyntaxError(self, "'return' outside function");
             if(match_end_stmt(self)) {
                 bool cleanup = needs_return_cleanup(ctx());
                 if(cleanup) {
@@ -4010,6 +4583,24 @@ static Error* compile_stmt(Compiler* self) {
             } while(match(TK_COMMA));
             consume_end_stmt();
             break;
+        case TK_NONLOCAL:
+            if(!in_function(self) || ctx()->is_compiling_class)
+                return SyntaxError(self, "nonlocal declaration not allowed at module level");
+            do {
+                consume(TK_ID);
+                py_Name name = py_namev(Token__sv(prev()));
+                if(c11_smallmap_n2d__contains(&ctx()->co->varnames_inv, name))
+                    return SyntaxError(self, "name '%s' is assigned to before nonlocal declaration",
+                                       py_name2str(name));
+                if(c11_smallmap_n2d__contains(&ctx()->global_names, name))
+                    return SyntaxError(self, "name '%s' is nonlocal and global", py_name2str(name));
+                if(!ctx()->func->nested)
+                    return SyntaxError(self, "no binding for nonlocal '%s' found", py_name2str(name));
+                FrontendArena__ensure_spare(self->arena, &ctx()->nonlocal_names);
+                c11_smallmap_n2d__set(&ctx()->nonlocal_names, name, 1);
+            } while(match(TK_COMMA));
+            consume_end_stmt();
+            break;
         case TK_RAISE: {
             if(is_expression(self, false)) {
                 /* `raise X from Y` raises `@raise_from(X, Y)`: the builtin
@@ -4058,7 +4649,7 @@ static Error* compile_stmt(Compiler* self) {
             if(match(TK_AS)) {
                 consume(TK_ID);
                 py_Name name = py_namev(Token__sv(prev()));
-                as_name = NameExpr__new(self->arena, prev()->line, name, name_scope(self));
+                as_name = NameExpr__new(self->arena, prev()->line, name, binding_scope(self, name));
             }
             Ctx__emit_(ctx(), OP_WITH_ENTER, BC_NOARG, prev()->line);
             // [ <expr> <expr>.__enter__() ]
@@ -4154,7 +4745,33 @@ Error* Compiler__compile(Compiler* self, CodeObject* out) {
         match_newlines();
     }
     check(pop_context(self, false));
+    /* A module that never reads its global `_` only discards what it stores
+     * there (`for _ in range(n)` at module level). */
+    if(mode() == EXEC_MODE && !self->src->is_dynamic && !underscore_read(out, py_name("_")))
+        underscore_discard(out, py_name("_"));
     return NULL;
+}
+
+/* `match` is a keyword only where it starts a match statement: first in a
+ * logical line that ends with `:` and is followed by an indented `case`.
+ * Anywhere else it is an ordinary name. */
+static void soften_match(Token* tokens, int length) {
+    for(int i = 1; i < length; i++) {
+        if(tokens[i].type != TK_MATCH) continue;
+        const TokenIndex before = tokens[i - 1].type;
+        bool statement = before == TK_SOF || before == TK_EOL || before == TK_INDENT || before == TK_DEDENT ||
+                         before == TK_SEMICOLON;
+        if(statement) {
+            int j = i + 1;
+            while(j < length && tokens[j].type != TK_EOL && tokens[j].type != TK_EOF) j++;
+            statement = j > i + 2 && tokens[j - 1].type == TK_COLON;
+            while(j < length && tokens[j].type == TK_EOL) j++;
+            statement = statement && j + 1 < length && tokens[j].type == TK_INDENT &&
+                        tokens[j + 1].type == TK_ID && tokens[j + 1].length == 4 &&
+                        memcmp(tokens[j + 1].start, "case", 4) == 0;
+        }
+        if(!statement) tokens[i].type = TK_ID;
+    }
 }
 
 Error* tinypy_compile(SourceData_ src, CodeObject* out) {
@@ -4187,6 +4804,7 @@ Error* tinypy_compile(SourceData_ src, CodeObject* out) {
     }
 #endif
 
+    soften_match(tokens, tokens_length);
     Compiler compiler;
     Compiler__ctor(&compiler, src, &arena, tokens, tokens_length);
     CodeObject__ctor(out, src, c11_string__sv(src->filename));

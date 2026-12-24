@@ -312,13 +312,25 @@ bool ShapeStorage__apply(ShapeStorage* self,
 
     /*
      * A name occurs only once on a shape path, because setting an existing name
-     * reuses its slot instead of creating a transition. Iteration order is not
-     * part of NameDict's public contract, so walking newest-to-oldest is valid.
+     * reuses its slot instead of creating a transition. The path is walked
+     * oldest first: the order the attributes were first set in, which is what
+     * `obj.__dict__` shows.
      */
-    for(Shape* shape = self->shape; shape != NULL && shape->parent != NULL; shape = shape->parent) {
-        py_Ref value = &self->values[shape->added_slot];
+    Shape* small[32];
+    Shape** path = small;
+    int count = 0;
+    for(Shape* shape = self->shape; shape != NULL && shape->parent != NULL; shape = shape->parent) count++;
+    if(count > 32) path = py_malloc((size_t)count * sizeof(Shape*));
+    int at = count;
+    for(Shape* shape = self->shape; shape != NULL && shape->parent != NULL; shape = shape->parent) path[--at] = shape;
+    bool ok = true;
+    for(int i = 0; ok && i < count; i++) {
+        /* `f` may run code: the object can change shape, the path cannot. */
+        if(path[i]->added_slot >= self->shape->slot_count) continue;
+        py_Ref value = &self->values[path[i]->added_slot];
         if(py_isnil(value)) continue;
-        if(!f(shape->added_name, value, ctx)) return false;
+        ok = f(path[i]->added_name, value, ctx);
     }
-    return true;
+    if(path != small) py_free(path);
+    return ok;
 }

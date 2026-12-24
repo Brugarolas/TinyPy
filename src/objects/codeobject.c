@@ -18,6 +18,7 @@ void FuncDecl__dtor(void* p) {
     CodeObject__dtor(&self->code);
     c11_vector__dtor(&self->args);
     c11_vector__dtor(&self->kwargs);
+    c11_vector__dtor(&self->captures);
     c11_smallmap_n2d__dtor(&self->kw_to_index);
     if(self->docstring) py_free(self->docstring);
 }
@@ -36,6 +37,7 @@ FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     self->starred_arg = -1;
     self->starred_kwarg = -1;
     self->nested = false;
+    c11_vector__ctor(&self->captures, sizeof(FuncCapture));
 
     self->docstring = NULL;
     self->type = FuncType_UNSET;

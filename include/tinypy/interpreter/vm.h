@@ -97,7 +97,12 @@ typedef struct VM {
 
     CachedNames cached_names;
 
+    /* The class whose body is running (a register of that frame), and the
+     * classes whose bodies it interrupted: a class inside a class, or one
+     * defined by code a class body calls. */
     py_StackRef curr_class;
+    py_StackRef outer_classes[15];
+    int outer_class_count;
     py_StackRef curr_function;
     
     TraceInfo trace_info;
@@ -239,6 +244,8 @@ bool tinypy_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals
 bool tinypy_stack_binaryop(VM* self, py_Name op, py_Name rop);
 
 bool tinypy_format_object(VM* self, py_Ref val, c11_sv spec);
+/* format(val, spec): the result goes to py_retval(). */
+bool tinypy_format_spec(py_Ref val, c11_sv spec);
 
 // type registration
 void tinypy_object__register();

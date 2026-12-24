@@ -2891,7 +2891,11 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
             case RBC_LOAD_I16: case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_NIL: case RBC_LOAD_ELLIPSIS:
             case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_GLOBAL_CALL_IC:
             case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_NONLOCAL_CALL_IC:
+                WRITE(a);
+                break;
             case RBC_LOAD_FUNCTION:
+                /* A nested function captures locals of this frame (FuncCapture). */
+                *reads_all = true;
                 WRITE(a);
                 break;
             case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:

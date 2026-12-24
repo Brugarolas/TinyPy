@@ -106,6 +106,7 @@ typedef enum TokenIndex {
     TK_IS,
     TK_LAMBDA,
     TK_MATCH,
+    TK_NONLOCAL,
     TK_NOT_KW,
     TK_OR_KW,
     TK_PASS,

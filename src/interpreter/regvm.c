@@ -1915,6 +1915,18 @@ static TINYPY_REGVM_COLD bool reg_star_iterable(VM* self, py_TValue* frame_limit
     return ok;
 }
 
+/* UNARY_STAR of `**x` where x is not a plain dict: any mapping (an object with
+ * keys(), a dict subclass) is copied into the dict CALL_VARGS expects. */
+static TINYPY_REGVM_COLD bool reg_star_mapping(VM* self, py_TValue* frame_limit, py_Ref value) {
+    self->stack.sp = frame_limit;
+    py_StackRef dict = py_pushtmp();
+    py_newdict(dict);
+    bool ok = tinypy_dict_merge(dict, value, true);
+    if(ok) self->last_retval = *dict;
+    self->stack.sp = frame_limit;
+    return ok;
+}
+
 /* `**kwargs` expansion: one (name, value) pair per string key. */
 static bool reg_unpack_kwargs(py_Ref key, py_Ref val, void* ctx) {
     py_TValue** p = ctx;
@@ -2107,7 +2119,15 @@ static TINYPY_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name n
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
             py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
-            if(slot == NULL) break;
+            if(slot == NULL) {
+                py_Ref created = frame->locals->extra == TINYPY_LOCALS_OVERFLOW ? frame->locals - 2 : NULL;
+                if(created == NULL || py_isnil(created)) break;
+                int res = py_dict_getitem(created, py_name2ref(name));
+                if(res == -1) return false;
+                if(res == 0) break;
+                *out = self->last_retval;
+                return true;
+            }
             if(py_isnil(slot)) return UnboundLocalError(name);
             *out = *slot;
             return true;
@@ -2143,7 +2163,13 @@ static TINYPY_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_R
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
             py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
-            if(slot == NULL) return UnboundLocalError(name);
+            if(slot == NULL) {
+                /* Not a variable of the function: a name of the exec'd code only. */
+                if(frame->locals->extra != TINYPY_LOCALS_OVERFLOW) return UnboundLocalError(name);
+                py_Ref created = frame->locals - 2;
+                if(py_isnil(created)) py_newdict(created);
+                return py_dict_setitem(created, py_name2ref(name), value);
+            }
             *slot = *value;
             return true;
         }
@@ -2158,6 +2184,11 @@ static TINYPY_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
         case tp_locals: {
             py_Frame* noproxy = frame->locals->_ptr;
             py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
+            if(slot == NULL && frame->locals->extra == TINYPY_LOCALS_OVERFLOW && !py_isnil(frame->locals - 2)) {
+                int res = py_dict_delitem(frame->locals - 2, py_name2ref(name));
+                if(res == 1) return true;
+                if(res == -1) return false;
+            }
             if(slot == NULL || py_isnil(slot)) return UnboundLocalError(name);
             py_newnil(slot);
             return true;
@@ -2289,6 +2320,11 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
     if(layout < 0) layout = 0;
     if(!tinypy_mro_check(bases, count))
         return TypeError("Cannot create a consistent method resolution order (MRO) for bases");
+    /* Types are numbered with 16 bits and never freed: a class statement that
+     * runs without end (in a function, in a loop) must stop here. */
+    if(self->types.length >= INT16_MAX - 1) return RuntimeError("too many classes created");
+    if(self->curr_class != NULL && self->outer_class_count == 15)
+        return RuntimeError("class definitions nested too deeply");
     py_Type type = tinypy_newtypewithmode(name,
                                       bases[layout],
                                       frame->module,
@@ -2303,25 +2339,41 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
     }
     tinypy_typeinfo(type)->class_statement = true;
     *slot = *py_tpobject(type);
+    if(self->curr_class != NULL) self->outer_classes[self->outer_class_count++] = self->curr_class;
     self->curr_class = slot;
     return true;
 }
 
 /* END_CLASS: bind the (possibly decorated) class and finish it. */
+/* `!=` of a class that defines only `__eq__`: its negation. */
+static bool reg_ne_from_eq(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref eq = py_tpfindmagic(argv->type, __eq__);
+    if(eq == NULL || !py_call(eq, 2, argv)) return false;
+    if(py_retval()->type == tp_NotImplementedType) return true;
+    int truth = py_bool(py_retval());
+    if(truth < 0) return false;
+    py_newbool(py_retval(), !truth);
+    return true;
+}
+
 static TINYPY_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
-    if(!Frame__setglobal(frame, name, value)) return false;
+    /* The name `@`: a class inside a function or a class, bound by the code that follows. */
+    if(py_name2str(name)[0] != '@' && !Frame__setglobal(frame, name, value)) return false;
+    /* The body is over, whatever the decorators made of the class. */
+    self->curr_class = self->outer_class_count ? self->outer_classes[--self->outer_class_count] : NULL;
     if(py_istype(value, tp_type)) {
         py_TypeInfo* ti = py_touserdata(value);
         if(ti->base != tp_object) {
             py_TypeInfo* base_ti = ti->base_ti;
             if(base_ti->on_end_subclass) base_ti->on_end_subclass(ti);
         }
-        py_TValue* slot_eq = py_getdict(&ti->self, __eq__);
-        py_TValue* slot_ne = py_getdict(&ti->self, __ne__);
-        if(slot_eq && !slot_ne)
-            return TypeError("'%n' implements '__eq__' but not '__ne__'", ti->name);
+        if(py_getdict(&ti->self, __eq__) != NULL && py_getdict(&ti->self, __ne__) == NULL) {
+            py_TValue ne;
+            py_newnativefunc(&ne, reg_ne_from_eq);
+            py_setdict(value, __ne__, &ne);
+        }
     }
-    self->curr_class = NULL;
     return true;
 }
 
@@ -2607,6 +2659,47 @@ static TINYPY_INLINE bool reg_exec_store_global(VM* self, py_Frame* frame, RegCo
 }
 
 /*
+ * The closure of the nested function `out`, just created in `frame`: one
+ * binding per free name (FuncCapture). A slot of the frame gives its value,
+ * or the cell it holds; an unbound one never gets a value later (the compiler
+ * would have made it a cell), so an empty cell stands for it and reading the
+ * name raises. A local the optimizer still keeps out of its slot is stored
+ * back first.
+ */
+static void reg_capture(VM* self, py_Frame* frame, py_TValue* out, const FuncDecl* decl) {
+    const Function* parent = py_touserdata(frame->p0);
+    if(parent->decl != NULL && &parent->decl->code == frame->co && parent->decl->regcode != NULL &&
+       parent->decl->regcode_state == REGCODE_READY) {
+        const RegFrameState* state = parent->decl->regcode->frame_state;
+        bool virtual_binding = false;
+        for(unsigned j = 0; state != NULL && !virtual_binding && j < state->count; ++j) {
+            const uint8_t flag = state->banks[j].flag;
+            if(!flag || frame->locals[flag].type != tp_bool || py_tobool(&frame->locals[flag])) continue;
+            c11__foreach(FuncCapture, &decl->captures, capture)
+                if(capture->slot == (int32_t)state->banks[j].slot) virtual_binding = true;
+        }
+        if(virtual_binding) RegVM__force_frame(self, frame);
+    }
+    /* Both tables are malloc'd: they stay put while a cell is allocated below. */
+    NameDict* outer = parent->closure;
+    NameDict* closure = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
+    ((Function*)py_touserdata(out))->closure = closure;
+    c11__foreach(FuncCapture, &decl->captures, capture) {
+        py_Ref value = capture->slot >= 0 ? &frame->locals[capture->slot] :
+                       capture->slot == FUNC_CAPTURE_SELF ? out :
+                       outer != NULL ? NameDict__try_get(outer, capture->name) : NULL;
+        if(value != NULL && !py_isnil(value)) {
+            NameDict__set(closure, capture->name, value);
+            continue;
+        }
+        py_TValue* cell = py_pushtmp();
+        py_newobject(cell, tp_cell, 1, 0);
+        NameDict__set(closure, capture->name, cell);
+        py_pop();
+    }
+}
+
+/*
  * LOAD_NONLOCAL / LOAD_NONLOCAL_IC A, Bx. Without a closure, a nonlocal lookup
  * is exactly the global IC's lookup.
  */
@@ -2628,7 +2721,10 @@ static TINYPY_INLINE bool reg_exec_load_nonlocal(VM* self, py_Frame* frame, RegC
     }
     py_Ref tmp = Frame__getclosure(frame, name);
     if(tmp != NULL) {
-        if(py_isnil(tmp)) return py_exception(tp_NameError, "cannot access free variable '%n'", name);
+        if(py_isnil(tmp))
+            return py_exception(tp_NameError,
+                                "cannot access free variable '%n' where it is not associated with a value in enclosing scope",
+                                name);
         R[A] = *tmp;
         return true;
     }

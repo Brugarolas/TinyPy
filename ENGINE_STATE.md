@@ -1,40 +1,273 @@
 # TinyPy lightweight tracing-region JIT
 
-## A name bound in a function is local in all of it (2026-12-24)
+## Classes anywhere, format specifications, mappings (2026-12-24)
 
-The compiler decided what a name was where it met it: a read placed before
-the first assignment in the text compiled as a lookup outside the function.
-That is not only the wrong exception for a mistake. This valid loop raised
-NameError, and `x = x + 1` with a global `x` silently read the global:
+A second pass over what the probes against CPython turned up.
 
-    for item in items:
-        if seen: total += previous      # NameError: 'previous'
-        previous = item
+**Classes inside functions and inside classes** were syntax errors. A class
+body still runs inline in the code that contains it, storing through
+`VM::curr_class`; what changed is where that can be.
 
-`bind_early_reads` (`pop_context`) now rewrites, once the whole body is
-compiled, every `LOAD_NONLOCAL` of a name the function binds into
-`LOAD_FAST`. The existing bound analysis does the rest: the read sees the
-value of the previous pass, or raises `UnboundLocalError` (a NameError, with
-CPython's message) where CPython does. Binding means what it means there:
-assignment, `for`, `with ... as`, `except ... as`, `import`, `def`, `:=`,
-`del`. Names declared `global` stay out, and so do outlined module loops and
-class bodies.
+- In a function the finished class is bound like any name (`END_CLASS` with
+  the name `@` binds nothing; a `STORE_FAST` or `STORE_CLASS_ATTR` follows).
+  Its methods are nested functions, so they capture the function's locals
+  through the capture tables, and a method naming its own class gets the
+  cell that the late binding needs.
+- A class body inside a function reads a name from the class if the body
+  binds it anywhere (`Ctx::class_names`; the loads are rewritten to
+  `LOAD_CLASS_GLOBAL` when the body ends), from the function otherwise.
+  That is Python's rule: `y = x; x = 10` in a class body does not see the
+  function's `x`.
+- `VM::curr_class` became a stack (`outer_classes`, 15 deep): a class inside
+  a class, and a class statement run by code that a class body calls (an
+  import, a function with a local class). Before, the second case left the
+  outer body with no class to store into and stopped on an assertion.
+- A function gets `clazz` (what `super()` reads) when the class body running
+  *in its own frame* defines it, not whenever some class is being defined.
+- Types are numbered with 16 bits and never freed: the class statement
+  raises `RuntimeError("too many classes created")` at the limit. A local
+  class in a function called tens of thousands of times reaches it.
+- `x += 1` in a class body is allowed; `return` there is a syntax error.
 
-One exception, to keep working code working: a name bound *only* as the
-target of a list/dict/set comprehension (`Ctx::comp_locals`). Those are still
-compiled inline and their target is a local of the function, where CPython
-gives the comprehension its own scope; a read before the comprehension keeps
-resolving outside, as there.
+**`__eq__` without `__ne__`** was a TypeError at the end of the class
+statement. `END_CLASS` now gives such a class a `__ne__` that negates
+whatever `__eq__` the instance's type has (`reg_ne_from_eq`).
 
-Test: `tests/165_local_scope.py`, also run under CPython. Found on the way
-and left as they were:
+**Format specifications** (`format_with_spec`, operators.c). f-strings took
+`[fill]align width .precision` with the types `f d s`, and `!r`;
+`str.format` took positional fields only.
 
-- a comprehension's target leaks into the function after it
-  (`[q for q in r]; q` is the last value, not a NameError);
-- a nested function sees the enclosing locals as they were when it was
-  defined: `def g(): return v` followed by `v = 5` raises NameError in `g`;
-- `case name:` in a function compares with the value of `name` instead of
-  capturing; `open(path)` needs the mode.
+- The whole mini-language: fill/align (`< > = ^`), sign, `#`, `0`, width,
+  grouping (`,` `_`), precision; integers `b c d o x X n`, floats
+  `e E f F g G n %`, strings `s`. Numbers are rendered in buffers on the C
+  stack, fixed-point through `c11__f64_to_fixed`: a field such as `{x:.2f}`
+  costs 23% less than before.
+- A class's `__format__` is honoured (`tinypy_format_spec`), also for a
+  plain `{obj}`. Types without one still accept a specification and format
+  their `str()`; CPython raises for those.
+- f-strings: `!s` and `!a`; `:`, `}` and `!` end a field only at its own
+  bracket depth (`Lexer::fstring_level`), so `{items[1:]}` and
+  `{d["k"]}` work; a specification may hold fields (`{x:{width}.{digits}f}`:
+  the lexer splits it into partial `TK_FSTR_SPEC` tokens around the nested
+  expressions and the field compiles to `@format(value, spec)`).
+- `str.format`: keywords, `{0.attr}`, `{a[key]}`, conversions, nested
+  fields, `format_map`; `format()` builtin.
+
+**Mappings and sequences.**
+
+- Slice assignment `a[i:j] = iterable` and extended slices, `del a[::k]`
+  (`list_assign_slice`).
+- `obj.__dict__` is a mapping: `keys values items len iter in == repr copy
+  update pop setdefault`, and lists the attributes in the order they were
+  set (`ShapeStorage__apply` walks the shape path oldest first). `vars()`.
+- Any object with `keys()` is a mapping for `dict(x)`, `d.update(x)`,
+  `{**x}` and `f(**x)` (`tinypy_dict_merge`; `**x` is turned into a dict at
+  UNARY_STAR, where the argument is evaluated). Dict subclasses compare
+  equal to each other.
+- `sort(reverse=True)` is stable (it reversed the result of an ascending
+  sort, and with it the order of equal items).
+- `tuple.index`, `tuple.count`; `int.real/imag/numerator/denominator`,
+  `conjugate()`, `float.is_integer()`; `dict.setdefault`; `dict.pop(key)`
+  of a missing key raises KeyError (it returned None);
+  `functools.lru_cache(maxsize=None)` and `functools.cache`.
+- `collections.Counter` is a dict subclass with `most_common`, `elements`,
+  `update`, `subtract`, `total` and `+ - & |` (it was a function returning a
+  dict); `OrderedDict`; `namedtuple` (a class with the tuple protocol:
+  tuples cannot be subclassed here, so `isinstance(p, tuple)` is False).
+  A class's `__name__` can be assigned.
+- `exec` on a function's locals may create names: they live in a dict of
+  that call (a slot under the `tp_locals` value, `TINYPY_LOCALS_OVERFLOW`),
+  visible to the exec'd code and to an exec inside it, and gone afterwards.
+  Assigning an existing local still writes through to the function, which
+  CPython does not do (`tests/660_eval.py` asserts it).
+- `async for` and `await` in list/set/dict comprehensions: the comprehension
+  is a coroutine of its own, awaited where it stands.
+
+The Python library sources in `src/common/_generated.c` are regenerated per
+module with the same escaping the missing `prebuild.py` used.
+
+Against the previous binary: benchmark suite geomean 0.998, competitive
+scripts unchanged; an f-string with three specifications 23% faster,
+`str.format` 3 to 7% slower (it now takes keywords: a tuple and a dict per
+call), an f-string field holding an instance of a Python class 6% slower
+(the `__format__` lookup).
+
+Tests, run under CPython too: `tests/401_local_classes.py`,
+`tests/047_format_spec.py`, `tests/763_slices_dicts_exec.py`,
+`tests/534_async_comprehensions.py`.
+
+Left: `list` and `tuple` cannot be subclassed; `type(name, bases, dict)`;
+zero padding does not interleave with grouping (`{:010,}`); the `=`
+f-string specifier (`f'{x=}'`); `sum(iterable, start)`, `map` over several
+iterables, `max/min(default=)`; `sys.stdout` and `print(file=)`;
+`dataclasses.field`; `itertools`; IndexError's wording.
+
+## Lexical scopes: closures, comprehensions, `nonlocal` (2026-12-24)
+
+A nested function used to get, when it was created, a copy of every local of
+the enclosing frame (`FastLocals__to_namedict`) plus its own name. So it saw
+the values of that moment and nothing else:
+
+    def outer():
+        def get(): return v       # NameError: v did not exist yet
+        v = 5
+        return get()
+
+    def odd(n): ...               # two nested functions could not call
+    def even(n): ... odd(n - 1)   # each other; a third level saw nothing
+                                  # of the first; a decorated function
+                                  # called its undecorated self
+
+and there was no `nonlocal`. Generator expressions already had real cells
+(`MAKE_CELL`, `*_DEREF`, `STORE_CLOSURE`); that machinery now serves every
+function.
+
+**Resolution** (`finish_captures`, when a scope ends: only then are all its
+bindings known, and all the names its nested functions left free).
+
+- A name bound anywhere in a function is local in all of it: a read compiled
+  before the first binding (`LOAD_NONLOCAL`) becomes `LOAD_FAST`, so it sees
+  the value a previous loop pass assigned, or raises `UnboundLocalError`.
+- The other `LOAD_NONLOCAL`s of a nested function are its free names. Each
+  is requested from the enclosing scope (`Ctx::capture_requests`, with a
+  read/write flag), which answers when it ends. The answer is one
+  `FuncCapture {name, slot}` in the nested `FuncDecl`: a local slot of the
+  defining frame, `FUNC_CAPTURE_OUTER` (the defining function receives the
+  name itself, from further out), or nothing at all when no function scope
+  binds the name: it is a global, and the nested code, already projected, is
+  patched to `LOAD_GLOBAL` (`child_uses_global`).
+- `LOAD_FUNCTION` (`reg_capture`) builds the closure from that table: no
+  parsing of trailing operations, no name lookups in the frame, and no
+  closure at all for a nested function without free names. Such a function,
+  and every global read of the others, now uses the global inline cache;
+  before, any nested function looked its globals up by name on every read.
+
+**Cell or value.** CPython turns every captured local into a cell. Here a
+function with cells is opaque to the optimizer and the JIT (`MAKE_CELL` and
+the `*_DEREF` operations are opaque control), so a cell is made only where
+the difference can be observed: a nested function assigns the name
+(`nonlocal`, or `:=` in a generator expression), or the name can be rebound
+after some function captured it. The test is syntactic: every `STORE_FAST` /
+`DELETE_FAST` of the slot comes before the first `LOAD_FUNCTION` that
+captures it, and before the start of the outermost loop around that
+`LOAD_FUNCTION` (only loops jump backwards). Parameters that are never
+reassigned and values computed once, which are most captures, are copied
+into the new function, and the enclosing function keeps its fast locals. A
+slot that is unbound at that point never gets a value later, so an empty
+cell stands for it and reading the name raises. A plain `def f` whose body
+calls `f` captures the function being created (`FUNC_CAPTURE_SELF`); a
+decorated one, or two functions calling each other, need the cell and get it.
+
+`nonlocal x` marks the name `NAME_CLOSURE`: `LOAD_NONLOCAL` /
+`STORE_CLOSURE`, `del` stores an empty value. `binding_scope` applies
+`global` and `nonlocal` to `def`, `import`, `with ... as` and
+`except ... as`, which used to bind a local whatever was declared.
+
+The optimizer may keep a local out of its slot (scalar banks) across a
+`LOAD_FUNCTION`; `reg_capture` stores it back first
+(`RegVM__force_frame`) when a captured slot is one of those. The JIT's loop
+liveness counts `LOAD_FUNCTION` as reading every register.
+
+**Comprehensions.** List, set and dict comprehensions took one `for` and one
+`if`, and their target was an ordinary variable of the enclosing scope: it
+overwrote a variable of the same name and stayed behind, at module level as
+a global.
+
+- Any number of `for` / `if` clauses (`GeneratorClause`, shared with
+  generator expressions; one emitter, `emit_comp_clause`). With one clause
+  the result stays on the stack under the iterator, exactly the operations
+  emitted before. With several it lives in a hidden local (`.1`) and is
+  pushed for each element, so `LIST_APPEND` / `SET_ADD` / `DICT_ADD` keep
+  their fixed layout.
+- Inside a function the loops stay inline, and the targets get hidden locals
+  of their own (`comp_scope_push`: `.x`, or `..x` under a comprehension that
+  already has a target `x`). While the comprehension is emitted the name
+  means that slot (`Ctx::comp_vars`, consulted by `NameExpr`); the first
+  iterable is emitted before. `locals()` skips the dotted names.
+- A comprehension becomes a function of its own, called with the first
+  iterator like a generator expression (`compile_scoped_comp`), in two
+  cases, both decided by looking ahead (`comprehension_ahead`): at module or
+  class level, where there are no fast locals for the targets; and when it
+  creates functions (a lambda, a generator expression in parentheses), which
+  capture its targets through cells of that small function instead of
+  turning the enclosing function opaque. A module-level comprehension runs
+  on fast locals instead of globals (2 million elements: 11.6 to 6.3 ms).
+
+**`_` is a name.** Every store to `_` was compiled as a discard, so reading
+it was a NameError (`_ = f()`, `[_ for _ in xs]`, `a, _ = pair; use(_)`).
+It is stored like any name; where nothing reads it, the stores become the
+`POP_TOP` they were: a local `_` (or a comprehension target `_`) with no
+`LOAD_FAST` and no capture, when its function ends; the global `_` of a
+module in which no code reads it (`underscore_read`), when the module ends.
+The latter cannot see readers outside the file (`from m import _`); a
+module that only stores `_` does not publish it.
+
+**`except ... as e`** unbinds `e` when the handler completes normally
+(`e = None; del e`), as in Python.
+
+Compiled files carry the captures: `CODEOBJECT_VER_MAJOR` is 3, older files
+are rejected (they have no capture tables).
+
+Measured against the previous binary: creating a closure 2.2 times faster
+(4.8 times in a function with a dozen locals: only the captured names are
+copied), a global call from a nested function 27% faster, reading a free
+variable and calling a nested recursive function the same; comprehensions
+in functions the same, one that sorts with a lambda key 10% faster, one
+with a generator expression inside 3% slower (its own call). Benchmark
+suite geomean 0.995, competitive scripts unchanged.
+
+Tests, all run under CPython too: `tests/431_closure_cells.py`,
+`tests/432_nonlocal.py`, `tests/071_comprehension_scopes.py`,
+`tests/166_expression_forms.py`, `tests/jit/closure_captures.py`,
+`tests/165_local_scope.py`.
+
+Not done: free variables are still read by name from the closure table (an
+indexed load would be faster); `del` of a nonlocal that is already unbound
+does not raise. (Classes inside functions and `async` comprehensions came
+with the next section.)
+
+## match: Python's patterns (2026-12-24)
+
+`match` was a hard keyword (`match = pattern.search(s)` was a syntax error),
+a bare name in a `case` was compared by value, `case 1 | 2` compared with 3
+and `case int():` compared with 0.
+
+- `match` is a keyword only where it starts a match statement
+  (`soften_match`, over the token list: first in a logical line that ends in
+  `:` and is followed by an indented `case`).
+- A bare name captures and matches anything; a dotted name is a value
+  (`case Color.RED`). At the top of a case a capture is a plain store.
+- Or-patterns (`TINYPY_PATTERN_OR`); the alternatives bind the same names
+  and share their capture slots (`Compiler::pattern_reuse`).
+- Class patterns (`TINYPY_PATTERN_CLASS`, `match_class_pattern`):
+  `Point(x=0, y=yy)`, positional sub-patterns through `__match_args__`, and
+  the builtin types that match their one positional sub-pattern against the
+  subject itself (`int(n)`, `str() as s`).
+- What is left of the old dialect: an expression that is none of Python's
+  pattern forms (`case x + 1:`) is still compared by value.
+  `tests/153_match_case.py` documented names and calls as values; it now
+  tests the same equality rules through dotted names.
+
+Tests: `tests/156_match_classes.py`, `tests/153_match_case.py`,
+`tests/155_match_patterns.py`.
+
+## Smaller differences removed (2026-12-24)
+
+- `open(file, mode='r', buffering=-1, encoding=None, errors=None,
+  newline=None)`: the mode has a default and the keywords are accepted
+  (text is UTF-8 whatever `encoding` says). File objects gained `readline`,
+  `readlines`, iteration by lines, `writelines`, `closed`, `name`, `mode`,
+  `seek(pos)` with one argument (returning the position) and a destructor
+  that closes the file; they kept pointers into the path and mode strings,
+  now copied. A missing file raises `FileNotFoundError`.
+- `%` formatting (`str__mod__`): flags `-`, `0`, `+`, space, `#`; width and
+  precision, also as `*`; conversions `d i u o x X e E f F g G c s r a`;
+  `%(key)s` with a dict. Before: `%s %d %i %f %r` without any modifier.
+- `__file__` in the main script and in imported modules.
+- `a if x else b if y else c` (was "nested ternary expressions without `()`
+  are ambiguous"); adjacent string literals are one literal; `pow()`.
+
+Test: `tests/794_file_objects.py`, `tests/166_expression_forms.py`.
 
 ## Exception classes (2026-12-24)
 

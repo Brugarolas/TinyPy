@@ -104,24 +104,81 @@ void tinypy__add_module_os() {
     py_newdict(py_emplacedict(mod, py_name("environ")));
 }
 
-static bool io_FileIO__new__(int argc, py_Ref argv) {
-    // __new__(cls, file, mode)
-    PY_CHECK_ARGC(3);
-    PY_CHECK_ARG_TYPE(1, tp_str);
-    PY_CHECK_ARG_TYPE(2, tp_str);
-    py_Type cls = py_totype(argv);
+static void io_FileIO__dtor(void* ud_) {
+    io_FileIO* ud = ud_;
+    if(ud->file != NULL) fclose(ud->file);
+    if(ud->path != NULL) py_free(ud->path);
+}
+
+/* The file object for `path` opened with a Python mode string (text unless it
+ * has a `b`; text is UTF-8, whatever `encoding` says). */
+static bool io_file_open(py_Type cls, py_Ref path, py_Ref mode) {
+    if(!py_checkstr(path)) return false;
+    const char* given = "r";
+    if(mode != NULL && !py_isnone(mode)) {
+        if(!py_checkstr(mode)) return false;
+        given = py_tostr(mode);
+    }
+    /* r/w/a/x, then `+`, `b`, `t` in any order: C wants the kind first and no `t`. */
+    char native[8];
+    int n = 0, kinds = 0;
+    bool binary = false, update = false, text = false;
+    char kind = 0;
+    const size_t length = strlen(given);
+    for(size_t i = 0; i < length; i++) {
+        const char c = given[i];
+        if(c == 'r' || c == 'w' || c == 'a' || c == 'x') { kind = c; kinds++; }
+        else if(c == 'b' && !binary) binary = true;
+        else if(c == 't' && !text) text = true;
+        else if(c == '+' && !update) update = true;
+        else return ValueError("invalid mode: '%s'", given);
+    }
+    if(kinds > 1 || (binary && text) || length >= sizeof(native))
+        return ValueError(kinds > 1 ? "must have exactly one of create/read/write/append mode"
+                                    : "can't have text and binary mode at once");
+    if(kinds == 0) {
+        if(length != 0 && !binary && !text && !update) return ValueError("invalid mode: '%s'", given);
+        kind = 'r';
+    }
+    native[n++] = kind == 'x' ? 'w' : kind;
+    if(update) native[n++] = '+';
+    if(binary) native[n++] = 'b';
+    if(kind == 'x') native[n++] = 'x';
+    native[n] = '\0';
+    c11_sv path_sv = py_tosv(path);
     io_FileIO* ud = py_newobject(py_retval(), cls, 0, sizeof(io_FileIO));
-    ud->path = py_tostr(py_arg(1));
-    ud->mode = py_tostr(py_arg(2));
-    ud->file = fopen(ud->path, ud->mode);
+    ud->file = NULL;
+    ud->binary = binary;
+    ud->path = py_malloc((size_t)path_sv.size + 1);
+    memcpy(ud->path, path_sv.data, (size_t)path_sv.size);
+    ud->path[path_sv.size] = '\0';
+    memcpy(ud->mode, given, length + 1);
+    ud->file = fopen(ud->path, native);
     if(ud->file == NULL) {
-        const char* msg = strerror(errno);
-        return OSError("[Errno %d] %s: '%s'", errno, msg, ud->path);
+        const int code = errno;
+        const char* msg = strerror(code);
+        py_Ref missing = code == ENOENT ? py_getbuiltin(py_name("FileNotFoundError")) : NULL;
+        return py_exception(missing != NULL && missing->type == tp_type ? py_totype(missing) : tp_OSError,
+                            "[Errno %d] %s: '%s'", code, msg, ud->path);
     }
     return true;
 }
 
+static bool io_FileIO__new__(int argc, py_Ref argv) {
+    // __new__(cls, file, mode='r')
+    if(argc != 2 && argc != 3) return TypeError("FileIO() takes 1 or 2 arguments (%d given)", argc - 1);
+    return io_file_open(py_totype(argv), py_arg(1), argc == 3 ? py_arg(2) : NULL);
+}
+
+static bool io_open(int argc, py_Ref argv) {
+    // open(file, mode='r', buffering=-1, encoding=None, errors=None, newline=None)
+    py_Ref type = py_getdict(py_getmodule("io"), py_name("FileIO"));
+    return io_file_open(py_totype(type), py_arg(0), py_arg(1));
+}
+
 static bool io_FileIO__enter__(int argc, py_Ref argv) {
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
     py_assign(py_retval(), py_arg(0));
     return true;
 }
@@ -136,63 +193,123 @@ static bool io_FileIO__exit__(int argc, py_Ref argv) {
     return true;
 }
 
+static void io_file_result(py_OutRef out, const io_FileIO* ud, const char* data, int size) {
+    if(ud->binary) {
+        unsigned char* dst = py_newbytes(out, size);
+        if(size > 0) memcpy(dst, data, (size_t)size);
+    } else py_newstrv(out, (c11_sv){data, size});
+}
+
 static bool io_FileIO_read(int argc, py_Ref argv) {
     io_FileIO* ud = py_touserdata(py_arg(0));
-    if(ud->file == NULL) return ValueError("I/O operation on closed file");
-    bool is_binary = ud->mode[strlen(ud->mode) - 1] == 'b';
-    int size;
-    if(argc == 1) {
-        long current = ftell(ud->file);
-        fseek(ud->file, 0, SEEK_END);
-        size = ftell(ud->file);
-        fseek(ud->file, current, SEEK_SET);
-    } else if(argc == 2) {
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    long size = -1;
+    if(argc == 2 && !py_isnone(py_arg(1))) {
         PY_CHECK_ARG_TYPE(1, tp_int);
-        size = py_toint(py_arg(1));
-        if (size < 0) {
-            long current = ftell(ud->file);
-            fseek(ud->file, 0, SEEK_END);
-            size = ftell(ud->file);
-            fseek(ud->file, current, SEEK_SET);
-        }
-    } else {
+        size = (long)py_toint(py_arg(1));
+    } else if(argc > 2) {
         return TypeError("read() takes at most 2 arguments (%d given)", argc);
     }
-    if(is_binary) {
-        void* dst = py_newbytes(py_retval(), size);
-        if(size > 0) {
-            int actual_size = fread(dst, 1, size, ud->file);
-            py_bytes_resize(py_retval(), actual_size);
-        }
-    } else {
-        if(size > 0) {
-            void* dst = py_malloc(size);
-            int actual_size = fread(dst, 1, size, ud->file);
-            py_newstrv(py_retval(), (c11_sv){dst, actual_size});
-            py_free(dst);
-        } else {
-            py_newstr(py_retval(), "");
-        }
+    if(size < 0) {
+        long current = ftell(ud->file);
+        fseek(ud->file, 0, SEEK_END);
+        size = ftell(ud->file) - current;
+        fseek(ud->file, current, SEEK_SET);
+        if(size < 0) size = 0;
     }
+    char* dst = py_malloc((size_t)size + 1);
+    int actual_size = size > 0 ? (int)fread(dst, 1, (size_t)size, ud->file) : 0;
+    io_file_result(py_retval(), ud, dst, actual_size);
+    py_free(dst);
+    return true;
+}
+
+/* The next line, with its newline; empty at the end of the file. */
+static void io_file_readline(io_FileIO* ud, py_OutRef out) {
+    char small[256];
+    char* line = small;
+    size_t length = 0, capacity = sizeof(small);
+    for(int c; (c = fgetc(ud->file)) != EOF;) {
+        if(length == capacity) {
+            char* grown = py_malloc(capacity * 2);
+            memcpy(grown, line, length);
+            if(line != small) py_free(line);
+            line = grown;
+            capacity *= 2;
+        }
+        line[length++] = (char)c;
+        if(c == '\n') break;
+    }
+    io_file_result(out, ud, line, (int)length);
+    if(line != small) py_free(line);
+}
+
+static bool io_FileIO_readline(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    io_file_readline(ud, py_retval());
+    return true;
+}
+
+static bool io_FileIO_readlines(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    py_StackRef lines = py_pushtmp();
+    py_newlist(lines);
+    py_StackRef line = py_pushtmp();
+    while(true) {
+        ud = py_touserdata(py_arg(0));
+        io_file_readline(ud, line);
+        if(ud->binary ? py_tobytes(line, &argc) == NULL || argc == 0 : py_tosv(line).size == 0) break;
+        py_list_append(lines, line);
+    }
+    py_assign(py_retval(), lines);
+    py_shrink(2);
+    return true;
+}
+
+static bool io_FileIO__iter__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_assign(py_retval(), py_arg(0));
+    return true;
+}
+
+static bool io_FileIO__next__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    io_file_readline(ud, py_retval());
+    int size = 0;
+    if(ud->binary) py_tobytes(py_retval(), &size);
+    else size = py_tosv(py_retval()).size;
+    if(size == 0) return StopIteration();
     return true;
 }
 
 static bool io_FileIO_tell(int argc, py_Ref argv) {
     io_FileIO* ud = py_touserdata(py_arg(0));
-    if(ud->file == NULL) return ValueError("I/O operation on closed file");
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
     py_newint(py_retval(), ftell(ud->file));
     return true;
 }
 
 static bool io_FileIO_seek(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(3);
+    if(argc != 2 && argc != 3) return TypeError("seek() takes 1 or 2 arguments (%d given)", argc - 1);
     PY_CHECK_ARG_TYPE(1, tp_int);
-    PY_CHECK_ARG_TYPE(2, tp_int);
+    int whence = SEEK_SET;
+    if(argc == 3) {
+        PY_CHECK_ARG_TYPE(2, tp_int);
+        whence = (int)py_toint(py_arg(2));
+    }
     io_FileIO* ud = py_touserdata(py_arg(0));
-    if(ud->file == NULL) return ValueError("I/O operation on closed file");
-    long cookie = py_toint(py_arg(1));
-    int whence = py_toint(py_arg(2));
-    py_newint(py_retval(), fseek(ud->file, cookie, whence));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    if(fseek(ud->file, (long)py_toint(py_arg(1)), whence) != 0) {
+        const char* msg = strerror(errno);
+        return OSError("[Errno %d] %s", errno, msg);
+    }
+    py_newint(py_retval(), ftell(ud->file));
     return true;
 }
 
@@ -207,54 +324,107 @@ static bool io_FileIO_close(int argc, py_Ref argv) {
     return true;
 }
 
+static bool io_file_write(io_FileIO* ud, py_Ref data, size_t* written) {
+    if(ud->binary) {
+        if(!py_checktype(data, tp_bytes)) return false;
+        int size;
+        unsigned char* bytes = py_tobytes(data, &size);
+        *written = fwrite(bytes, 1, (size_t)size, ud->file);
+    } else {
+        if(!py_checkstr(data)) return false;
+        c11_sv sv = py_tosv(data);
+        *written = fwrite(sv.data, 1, (size_t)sv.size, ud->file);
+    }
+    return true;
+}
+
 static bool io_FileIO_write(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     io_FileIO* ud = py_touserdata(py_arg(0));
-    if(ud->file == NULL) return ValueError("I/O operation on closed file");
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
     size_t written_size;
-    if(ud->mode[strlen(ud->mode) - 1] == 'b') {
-        PY_CHECK_ARG_TYPE(1, tp_bytes);
-        int filesize;
-        unsigned char* data = py_tobytes(py_arg(1), &filesize);
-        written_size = fwrite(data, 1, filesize, ud->file);
-    } else {
-        PY_CHECK_ARG_TYPE(1, tp_str);
-        c11_sv sv = py_tosv(py_arg(1));
-        written_size = fwrite(sv.data, 1, sv.size, ud->file);
+    if(!io_file_write(ud, py_arg(1), &written_size)) return false;
+    py_newint(py_retval(), (py_i64)written_size);
+    return true;
+}
+
+static bool io_FileIO_writelines(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+    if(!py_iter(py_arg(1))) return false;
+    py_StackRef iterator = py_pushtmp();
+    *iterator = *py_retval();
+    while(true) {
+        int status = py_next(iterator);
+        if(status < 0) return false;
+        if(status == 0) break;
+        ud = py_touserdata(py_arg(0));
+        if(ud->file == NULL) return ValueError("I/O operation on closed file.");
+        size_t written_size;
+        if(!io_file_write(ud, py_retval(), &written_size)) return false;
     }
-    py_newint(py_retval(), written_size);
+    py_pop();
+    py_newnone(py_retval());
     return true;
 }
 
 static bool io_FileIO_flush(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     io_FileIO* ud = py_touserdata(py_arg(0));
-    if(ud->file == NULL) return ValueError("I/O operation on closed file");
+    if(ud->file == NULL) return ValueError("I/O operation on closed file.");
     fflush(ud->file);
     py_newnone(py_retval());
     return true;
 }
 
+static bool io_FileIO_closed(int argc, py_Ref argv) {
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    py_newbool(py_retval(), ud->file == NULL);
+    return true;
+}
+
+static bool io_FileIO_name(int argc, py_Ref argv) {
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    py_newstr(py_retval(), ud->path);
+    return true;
+}
+
+static bool io_FileIO_mode(int argc, py_Ref argv) {
+    io_FileIO* ud = py_touserdata(py_arg(0));
+    py_newstr(py_retval(), ud->mode);
+    return true;
+}
+
 void tinypy__add_module_io() {
     py_Ref mod = py_newmodule("io");
-    py_Type FileIO = py_newtype("FileIO", tp_object, mod, NULL);
+    py_Type FileIO = py_newtype("FileIO", tp_object, mod, io_FileIO__dtor);
     py_tpsetfinal(FileIO);
 
     py_bindmagic(FileIO, __new__, io_FileIO__new__);
     py_bindmagic(FileIO, __enter__, io_FileIO__enter__);
     py_bindmagic(FileIO, __exit__, io_FileIO__exit__);
+    py_bindmagic(FileIO, __iter__, io_FileIO__iter__);
+    py_bindmagic(FileIO, __next__, io_FileIO__next__);
     py_bindmethod(FileIO, "read", io_FileIO_read);
+    py_bindmethod(FileIO, "readline", io_FileIO_readline);
+    py_bindmethod(FileIO, "readlines", io_FileIO_readlines);
     py_bindmethod(FileIO, "write", io_FileIO_write);
+    py_bindmethod(FileIO, "writelines", io_FileIO_writelines);
     py_bindmethod(FileIO, "close", io_FileIO_close);
     py_bindmethod(FileIO, "tell", io_FileIO_tell);
     py_bindmethod(FileIO, "seek", io_FileIO_seek);
     py_bindmethod(FileIO, "flush", io_FileIO_flush);
+    py_bindproperty(FileIO, "closed", io_FileIO_closed, NULL);
+    py_bindproperty(FileIO, "name", io_FileIO_name, NULL);
+    py_bindproperty(FileIO, "mode", io_FileIO_mode, NULL);
 
     py_newint(py_emplacedict(mod, py_name("SEEK_SET")), SEEK_SET);
     py_newint(py_emplacedict(mod, py_name("SEEK_CUR")), SEEK_CUR);
     py_newint(py_emplacedict(mod, py_name("SEEK_END")), SEEK_END);
 
-    py_setdict(tinypy_current_vm->builtins, py_name("open"), py_tpobject(FileIO));
+    py_bind(tinypy_current_vm->builtins,
+            "open(file, mode='r', buffering=-1, encoding=None, errors=None, newline=None)", io_open);
 }
 
 #else

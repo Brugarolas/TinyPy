@@ -216,6 +216,7 @@ __SUCCESS:
     } while(0);
     
     py_GlobalRef mod = tinypy_newmodule(path_cstr, is_init);
+    py_newstr(py_emplacedict(mod, py_name("__file__")), filename->data);
 
     bool ok;
     if(is_pyc) {

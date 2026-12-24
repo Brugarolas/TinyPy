@@ -1,15 +1,22 @@
-"""TinyPy case expressions compare values using ==; _ is the fallback."""
+"""Value patterns compare with ==: literals and dotted names. A bare name
+captures instead (it matches anything), and `_` is the fallback."""
+
+
+class Box:
+    def __init__(self, value):
+        self.value = value
 
 
 def matches(subject, candidate):
+    box = Box(candidate)
     match subject:
-        case candidate:
+        case box.value:
             return True
         case _:
             return False
 
 
-# Names and container expressions are values, not capture/structural patterns.
+# A dotted name is a value, whatever it holds: no capture, no structural match.
 for _ in range(80):
     assert matches(42, 42)
     assert not matches(42, 43)
@@ -32,21 +39,36 @@ def subject():
     return [1, 2]
 
 
-def candidate(label, value):
-    events.append(label)
-    return value
+class Candidates:
+    def __getattr__(self, label):
+        events.append(label)
+        return [0] if label == "first" else [1, 2]
 
 
+candidates = Candidates()
 match subject():
-    case candidate("first", [0]):
+    case candidates.first:
         assert False
-    case candidate("second", [1, 2]):
+    case candidates.second:
         events.append("matched")
-    case candidate("unreached", [1, 2]):
+    case candidates.unreached:
         assert False
     case _:
         assert False
 assert events == ["subject", "first", "second", "matched"]
+
+# A bare name captures the subject and always matches.
+def capture(subject):
+    match subject:
+        case 0:
+            return "zero"
+        case other:
+            return ("other", other)
+
+
+assert capture(0) == "zero"
+assert capture(5) == ("other", 5)
+assert capture([1]) == ("other", [1])
 
 fallback = "unchanged"
 match 5:

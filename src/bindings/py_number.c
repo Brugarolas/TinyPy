@@ -432,6 +432,39 @@ static bool int_bit_length(int argc, py_Ref argv) {
     return true;
 }
 
+/* The number itself: `real`, `numerator`, `conjugate()`. */
+static bool number_self(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_assign(py_retval(), py_arg(0));
+    return true;
+}
+
+static bool int_imag(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newint(py_retval(), 0);
+    return true;
+}
+
+static bool int_denominator(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newint(py_retval(), 1);
+    return true;
+}
+
+static bool float_imag(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newfloat(py_retval(), 0.0);
+    return true;
+}
+
+static bool float_is_integer(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_f64 value = py_tofloat(py_arg(0));
+    py_newbool(py_retval(), value - value == 0 && value == (py_f64)(py_i64)value ? true :
+                            value - value == 0 && (value >= 9.3e18 || value <= -9.3e18));
+    return true;
+}
+
 static bool int_bitwise(enum tinypy_IntOp op, int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_Ref lhs = &argv[0], rhs = &argv[1];
@@ -845,6 +878,17 @@ void tinypy_number__register() {
 
     // int.bit_length
     py_bindmethod(tp_int, "bit_length", int_bit_length);
+
+    // the numeric tower's attributes
+    py_bindproperty(tp_int, "real", number_self, NULL);
+    py_bindproperty(tp_int, "imag", int_imag, NULL);
+    py_bindproperty(tp_int, "numerator", number_self, NULL);
+    py_bindproperty(tp_int, "denominator", int_denominator, NULL);
+    py_bindmethod(tp_int, "conjugate", number_self);
+    py_bindproperty(tp_float, "real", number_self, NULL);
+    py_bindproperty(tp_float, "imag", float_imag, NULL);
+    py_bindmethod(tp_float, "conjugate", number_self);
+    py_bindmethod(tp_float, "is_integer", float_is_integer);
 
     /* tp_bool */
     py_bindmagic(tp_bool, __new__, bool__new__);

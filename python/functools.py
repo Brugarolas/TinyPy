@@ -21,12 +21,15 @@ class lru_cache:
                 return res
             
             res = f(*args)
-            if len(self.cache) >= self.maxsize:
+            if self.maxsize is not None and len(self.cache) >= self.maxsize:
                 first_key = next(iter(self.cache))
                 self.cache.pop(first_key)
             self.cache[args] = res
             return res
         return wrapped
+
+def cache(f):
+    return lru_cache(None)(f)
     
 def reduce(function, sequence, initial=...):
     it = iter(sequence)

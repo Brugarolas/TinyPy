@@ -16,6 +16,9 @@ typedef struct Lexer {
     const char* curr_char;
     int current_line;
     int brackets_level;
+    /* brackets_level of the f-string replacement field being lexed: only at
+     * that level do `}`, `:` and `!` belong to the f-string. */
+    int fstring_level;
 
     c11_vector /*T=Token*/ nexts;
     c11_vector /*T=int*/ indents;
@@ -32,6 +35,7 @@ static void Lexer__ctor(Lexer* self, SourceData_ src, FrontendArena* arena) {
     self->curr_char = self->token_start = src->source->data;
     self->current_line = 1;
     self->brackets_level = 0;
+    self->fstring_level = -1;
     c11_vector__ctor(&self->nexts, sizeof(Token));
     c11_vector__ctor(&self->indents, sizeof(int));
 }
@@ -219,7 +223,7 @@ static const uint64_t lexer_keyword_keys[64] = {
     UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000726f66),
     UINT64_C(0x000000000000726f), UINT64_C(0x0000000000646e61), UINT64_C(0x000000636e797361), UINT64_C(0x0000000000000000),
     UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000065757254),
-    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x000000656c696877),
+    UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x6c61636f6c6e6f6e), UINT64_C(0x000000656c696877),
     UINT64_C(0x000000006d6f7266), UINT64_C(0x00006c61626f6c67), UINT64_C(0x000000646c656979), UINT64_C(0x00006164626d616c),
     UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000007469617761),
     UINT64_C(0x000074726f706d69), UINT64_C(0x0000000000000000), UINT64_C(0x0000000066696c65), UINT64_C(0x0000000000000000),
@@ -231,10 +235,10 @@ static const uint64_t lexer_keyword_keys[64] = {
 };
 /* Keyword index + 1 (TokenIndex TK_FALSE + index), 0 for an empty slot. */
 static const uint8_t lexer_keyword_slots[64] = {
-    26, 0, 13, 0, 0, 0, 0, 16, 0, 17, 6, 1, 12, 27, 10, 29,
-    0, 0, 0, 18, 28, 4, 7, 0, 0, 0, 0, 3, 0, 0, 0, 33,
-    19, 20, 35, 25, 0, 0, 0, 8, 22, 0, 14, 0, 15, 0, 23, 2,
-    0, 0, 9, 11, 24, 34, 0, 5, 0, 0, 0, 32, 30, 31, 0, 21,
+    26, 0, 13, 0, 0, 0, 0, 16, 0, 17, 6, 1, 12, 28, 10, 30,
+    0, 0, 0, 18, 29, 4, 7, 0, 0, 0, 0, 3, 0, 0, 27, 34,
+    19, 20, 36, 25, 0, 0, 0, 8, 22, 0, 14, 0, 15, 0, 23, 2,
+    0, 0, 9, 11, 24, 35, 0, 5, 0, 0, 0, 33, 31, 32, 0, 21,
 };
 
 static TokenIndex lexer_keyword(const char* name, int length) {
@@ -404,10 +408,14 @@ static Error* _eat_string(Lexer* self, FrontendBuffer* buff, char quote, enum St
                         // submit {expr} tokens
                         bool eof = false;
                         int token_count = self->nexts.length;
+                        const int outer_level = self->fstring_level;
+                        self->fstring_level = self->brackets_level;
                         while(!eof) {
                             Error* err = lex_one_token(self, &eof, true);
                             if(err) return err;
+                            if(!eof && !*self->curr_char) return LexerError(self, "f-string: expecting '}'");
                         }
+                        self->fstring_level = outer_level;
                         if(self->nexts.length == token_count) {
                             // f'{}' is not allowed
                             return LexerError(self, "f-string: empty expression not allowed");
@@ -509,6 +517,10 @@ static Error* eat_number(Lexer* self) {
     return LexerError(self, "invalid number literal");
 }
 
+/* The conversion and format specification of an f-string field, up to its
+ * `}`. A field inside the specification (`{x:{width}}`) splits it: the text
+ * so far is a TK_FSTR_SPEC whose value marks it as partial, the tokens of the
+ * nested expression follow, then the rest of the specification. */
 static Error* eat_fstring_spec(Lexer* self, bool* eof) {
     while(true) {
         char c = eatchar_include_newline(self);
@@ -519,6 +531,21 @@ static Error* eat_fstring_spec(Lexer* self, bool* eof) {
             add_token(self, TK_FSTR_SPEC);
             *eof = true;
             break;
+        }
+        if(c == '{') {
+            TokenValue partial = {TokenValue_I64, ._i64 = 1};
+            add_token_with_value(self, TK_FSTR_SPEC, partial);
+            int token_count = self->nexts.length;
+            const int outer_level = self->fstring_level;
+            self->fstring_level = self->brackets_level;
+            for(bool end = false; !end;) {
+                Error* err = lex_one_token(self, &end, true);
+                if(err) return err;
+                if(!end && !*self->curr_char) return LexerError(self, "f-string: expecting '}'");
+            }
+            self->fstring_level = outer_level;
+            if(self->nexts.length == token_count) return LexerError(self, "f-string: empty expression not allowed");
+            self->token_start = self->curr_char;
         }
     }
     return NULL;
@@ -540,7 +567,7 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
             case '~': add_token(self, TK_INVERT); return NULL;
             case '{': add_token(self, TK_LBRACE); return NULL;
             case '}': {
-                if(is_fstring) {
+                if(is_fstring && self->brackets_level == self->fstring_level) {
                     *eof = true;
                     return NULL;
                 }
@@ -549,8 +576,7 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
             }
             case ',': add_token(self, TK_COMMA); return NULL;
             case ':': {
-                if(is_fstring) {
-                    // BUG: f"{stack[2:]}"
+                if(is_fstring && self->brackets_level == self->fstring_level) {
                     return eat_fstring_spec(self, eof);
                 }
                 if(matchchar(self, '=')) {
@@ -627,8 +653,10 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
                 return NULL;
             }
             case '!':
-                if(is_fstring) {
-                    if(matchchar(self, 'r')) { return eat_fstring_spec(self, eof); }
+                if(is_fstring && self->brackets_level == self->fstring_level && *self->curr_char != '=') {
+                    /* a conversion: !r, !s, !a */
+                    self->curr_char++;
+                    return eat_fstring_spec(self, eof);
                 }
                 if(matchchar(self, '=')) {
                     add_token(self, TK_NE);
@@ -814,6 +842,7 @@ const char* TokenSymbols[] = {
     "is",
     "lambda",
     "match",
+    "nonlocal",
     "not",
     "or",
     "pass",

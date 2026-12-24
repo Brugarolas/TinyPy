@@ -125,6 +125,17 @@ static bool type__name__(int argc, py_Ref argv) {
     return true;
 }
 
+/* `cls.__name__ = name`, for classes made by a class statement. */
+static bool type__set_name__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    py_TypeInfo* ti = tinypy_typeinfo(py_totype(argv));
+    if(!ti->class_statement) return TypeError("cannot set '__name__' attribute of immutable type '%n'", ti->name);
+    ti->name = py_namev(py_tosv(py_arg(1)));
+    py_newnone(py_retval());
+    return true;
+}
+
 static bool type__getitem__(int argc, py_Ref argv) {
     py_assign(py_retval(), argv);
     return true;
@@ -212,7 +223,7 @@ void tinypy_object__register() {
     py_bindproperty(tp_type, "__base__", type__base__, NULL);
     py_bindproperty(tp_type, "__bases__", type__bases__, NULL);
     py_bindproperty(tp_type, "__mro__", type__mro__, NULL);
-    py_bindproperty(tp_type, "__name__", type__name__, NULL);
+    py_bindproperty(tp_type, "__name__", type__name__, type__set_name__);
     py_bindproperty(tp_object, "__dict__", object__dict__, NULL);
     py_bindproperty(tp_type, "__annotations__", type__annotations__, NULL);
     py_bindmethod(tp_type, "__subclasses__", type__subclasses__);

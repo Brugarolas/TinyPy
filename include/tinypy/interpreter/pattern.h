@@ -9,4 +9,6 @@ typedef enum PkPatternKind {
     TINYPY_PATTERN_MAPPING,
     TINYPY_PATTERN_AS,
     TINYPY_PATTERN_SINGLETON,
+    TINYPY_PATTERN_OR,    /* (kind, -1, alternatives...) */
+    TINYPY_PATTERN_CLASS, /* (kind, positional count, class, patterns..., then name, pattern...) */
 } PkPatternKind;

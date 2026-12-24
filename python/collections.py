@@ -1,13 +1,213 @@
 from typing import TypeVar, Iterable
 
-def Counter[T](iterable: Iterable[T]):
-    a: dict[T, int] = {}
-    for x in iterable:
-        if x in a:
-            a[x] += 1
+class Counter(dict):
+    def __init__(self, iterable=None, **kwargs):
+        super().__init__()
+        self.update(iterable, **kwargs)
+
+    def __missing__(self, key):
+        return 0
+
+    def update(self, iterable=None, **kwargs):
+        if iterable is not None:
+            if isinstance(iterable, dict):
+                for key, count in iterable.items():
+                    self[key] = self.get(key, 0) + count
+            else:
+                for key in iterable:
+                    self[key] = self.get(key, 0) + 1
+        for key, count in kwargs.items():
+            self[key] = self.get(key, 0) + count
+
+    def subtract(self, iterable=None, **kwargs):
+        if iterable is not None:
+            if isinstance(iterable, dict):
+                for key, count in iterable.items():
+                    self[key] = self.get(key, 0) - count
+            else:
+                for key in iterable:
+                    self[key] = self.get(key, 0) - 1
+        for key, count in kwargs.items():
+            self[key] = self.get(key, 0) - count
+
+    def most_common(self, n=None):
+        items = sorted(self.items(), key=lambda item: item[1], reverse=True)
+        return items if n is None else items[:n]
+
+    def elements(self):
+        for key, count in self.items():
+            for _ in range(count):
+                yield key
+
+    def total(self):
+        return sum(self.values())
+
+    def copy(self):
+        return Counter(self)
+
+    def __add__(self, other):
+        result = Counter()
+        for key, count in self.items():
+            total = count + other[key]
+            if total > 0:
+                result[key] = total
+        for key, count in other.items():
+            if key not in self and count > 0:
+                result[key] = count
+        return result
+
+    def __sub__(self, other):
+        result = Counter()
+        for key, count in self.items():
+            left = count - other[key]
+            if left > 0:
+                result[key] = left
+        for key, count in other.items():
+            if key not in self and count < 0:
+                result[key] = -count
+        return result
+
+    def __or__(self, other):
+        result = Counter()
+        for key, count in self.items():
+            best = max(count, other[key])
+            if best > 0:
+                result[key] = best
+        for key, count in other.items():
+            if key not in self and count > 0:
+                result[key] = count
+        return result
+
+    def __and__(self, other):
+        result = Counter()
+        for key, count in self.items():
+            least = min(count, other[key])
+            if least > 0:
+                result[key] = least
+        return result
+
+    def __repr__(self) -> str:
+        if not self:
+            return 'Counter()'
+        return 'Counter({' + ', '.join([repr(key) + ': ' + repr(count) for key, count in self.most_common()]) + '})'
+
+
+class OrderedDict(dict):
+    def move_to_end(self, key, last=True):
+        value = self.pop(key)
+        if last:
+            self[key] = value
         else:
-            a[x] = 1
-    return a
+            rest = list(self.items())
+            self.clear()
+            self[key] = value
+            for other, other_value in rest:
+                self[other] = other_value
+
+    def popitem(self, last=True):
+        if not self:
+            raise KeyError('dictionary is empty')
+        key = list(self.keys())[-1 if last else 0]
+        return key, self.pop(key)
+
+    def copy(self):
+        return OrderedDict(self)
+
+    def __repr__(self) -> str:
+        return 'OrderedDict(' + (super().__repr__() if self else '') + ')'
+
+
+def namedtuple(typename, field_names, defaults=None):
+    if isinstance(field_names, str):
+        field_names = field_names.replace(',', ' ').split()
+    fields = tuple(field_names)
+    for name in fields:
+        if name.startswith('_'):
+            raise ValueError('Field names cannot start with an underscore: ' + repr(name))
+    if len(set(fields)) != len(fields):
+        raise ValueError('Encountered duplicate field name')
+    default_values = () if defaults is None else tuple(defaults)
+    if len(default_values) > len(fields):
+        raise TypeError('Got more default values than field names')
+    required = len(fields) - len(default_values)
+
+    class Record:
+        _fields = fields
+        _field_defaults = dict(zip(fields[required:], default_values))
+
+        def __init__(self, *args, **kwargs):
+            if len(args) > len(fields):
+                raise TypeError(typename + '() takes ' + str(len(fields)) + ' positional arguments but ' + str(len(args)) + ' were given')
+            values = list(args)
+            for index in range(len(args), len(fields)):
+                name = fields[index]
+                if name in kwargs:
+                    values.append(kwargs.pop(name))
+                elif index >= required:
+                    values.append(default_values[index - required])
+                else:
+                    raise TypeError(typename + '() missing required argument: ' + repr(name))
+            if kwargs:
+                raise TypeError(typename + '() got an unexpected keyword argument ' + repr(list(kwargs)[0]))
+            self._values = tuple(values)
+
+        def __getattr__(self, name):
+            if name in fields:
+                return self._values[fields.index(name)]
+            raise AttributeError(repr(typename) + ' object has no attribute ' + repr(name))
+
+        def __iter__(self):
+            return iter(self._values)
+
+        def __len__(self):
+            return len(self._values)
+
+        def __getitem__(self, index):
+            return self._values[index]
+
+        def __contains__(self, value):
+            return value in self._values
+
+        def __eq__(self, other):
+            if isinstance(other, tuple):
+                return self._values == other
+            if hasattr(other, '_values'):
+                return self._values == other._values
+            return NotImplemented
+
+        def __lt__(self, other):
+            return self._values < (other if isinstance(other, tuple) else other._values)
+
+        def __hash__(self):
+            return hash(self._values)
+
+        def __repr__(self):
+            return typename + '(' + ', '.join([name + '=' + repr(value) for name, value in zip(fields, self._values)]) + ')'
+
+        def __add__(self, other):
+            return self._values + (other if isinstance(other, tuple) else other._values)
+
+        def count(self, value):
+            return self._values.count(value)
+
+        def index(self, value):
+            return self._values.index(value)
+
+        def _asdict(self):
+            return dict(zip(fields, self._values))
+
+        def _replace(self, **kwargs):
+            values = [kwargs.pop(name, value) for name, value in zip(fields, self._values)]
+            if kwargs:
+                raise ValueError('Got unexpected field names: ' + repr(list(kwargs)))
+            return Record(*values)
+
+        @classmethod
+        def _make(cls, iterable):
+            return cls(*iterable)
+
+    Record.__name__ = typename
+    return Record
 
 
 class defaultdict(dict):

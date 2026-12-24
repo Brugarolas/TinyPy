@@ -5,7 +5,6 @@
 #include "tinypy/tinypy.h"
 
 void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) PY_RETURN;
-NameDict* FastLocals__to_namedict(py_TValue* locals, const CodeObject* co);
 
 typedef struct ValueStack {
     py_TValue* sp;
@@ -89,6 +88,11 @@ bool Frame__setglobal(py_Frame* self, py_Name name, py_TValue* val) PY_RAISE;
 int Frame__delglobal(py_Frame* self, py_Name name) PY_RAISE;
 
 py_Ref Frame__getclosure(py_Frame* self, py_Name name);
+
+/* `extra` of a tp_locals value (exec/eval on a function's locals) whose stack
+ * slot has, two slots below, the dict of the names the code itself creates:
+ * they are not variables of the function and do not outlive the call. */
+#define TINYPY_LOCALS_OVERFLOW 1
 py_StackRef Frame__getlocal_noproxy(py_Frame* self, py_Name name);
 
 /* Handler pc for the in-flight exception `exc`, or -1 (entries already handling are dropped). */

@@ -133,6 +133,23 @@ typedef struct FuncDeclKwArg {
 
 typedef struct RegCode RegCode;
 
+/*
+ * A free name of a nested function and where its binding comes from when the
+ * function object is created (LOAD_FUNCTION): a local slot of the defining
+ * frame (the value, or the cell the slot holds when the name is rebound
+ * after a capture), the defining function's own closure, or the new function
+ * itself (a plain `def` that calls itself). The compiler resolves every
+ * entry when the defining function ends; names that reach no function scope
+ * are globals and have no entry.
+ */
+typedef struct FuncCapture {
+    py_Name name;
+    int32_t slot;
+} FuncCapture;
+
+#define FUNC_CAPTURE_OUTER (-1)
+#define FUNC_CAPTURE_SELF (-2)
+
 /* Methods a memoized function may call on its receiver, and `Global.m(...)`
  * calls, each (interpreter/memo.h). */
 #define FUNCDECL_MEMO_METHODS 4
@@ -159,6 +176,7 @@ typedef struct FuncDecl {
     int starred_arg;
     int starred_kwarg;
     bool nested;
+    c11_vector /*T=FuncCapture*/ captures;
 
     char* docstring;
 

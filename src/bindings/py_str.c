@@ -132,14 +132,25 @@ static bool str__len__(int argc, py_Ref argv) {
     return true;
 }
 
+/* The first `chars` characters of UTF-8 text. */
+static c11_sv str_prefix(c11_sv sv, int chars) {
+    int i = 0;
+    for(; i < sv.size && chars > 0; chars--) {
+        i++;
+        while(i < sv.size && ((unsigned char)sv.data[i] & 0xC0) == 0x80) i++;
+    }
+    return (c11_sv){sv.data, i};
+}
+
+/*
+ * printf-style formatting: %[(key)][flags][width][.precision]type with the
+ * flags `-`, `0`, `+`, space and `#`, `*` for a width or precision taken from
+ * the arguments, and the conversions d i u o x X e E f F g G c s r a.
+ * `(key)` takes the value from a dict on the right-hand side.
+ */
 static bool str__mod__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     c11_string* self = tinypy_tostr(&argv[0]);
-    // %s
-    // %d %i
-    // %f
-    // %r
-    // %%
     py_TValue* args;
     int args_count;
     if(py_istype(&argv[1], tp_tuple)) {
@@ -149,100 +160,218 @@ static bool str__mod__(int argc, py_Ref argv) {
         args_count = 1;
         args = &argv[1];
     }
+    const bool mapping = py_isinstance(&argv[1], tp_dict);
 
     int arg_index = 0;
     const char* p = self->data;
     const char* p_end = self->data + self->size;
 
-    c11_sbuf buf;
+    c11_sbuf buf, text;
     c11_sbuf__ctor(&buf);
+    c11_sbuf__ctor(&text);
+    py_StackRef value = py_pushtmp(); /* the argument of the conversion at hand */
+    py_newnone(value);
+    bool ok = false;
+#define FORMAT_FAIL(...) do { __VA_ARGS__; goto done; } while(0)
+#define FORMAT_NEXT(out)                                                                           \
+    do {                                                                                           \
+        if(arg_index >= args_count)                                                                \
+            FORMAT_FAIL(TypeError("not enough arguments for format string (got %d)", args_count)); \
+        *(out) = args[arg_index++];                                                                \
+    } while(0)
 
     while(p < p_end) {
-        if(*p == '%') {
-            p++;
-            if(p >= p_end) {
-                c11_sbuf__dtor(&buf);
-                return ValueError("incomplete format");
-            }
-            char spec = *p;
-            p++;
-            if(spec == '%') {
-                // %% -> %
-                c11_sbuf__write_char(&buf, '%');
-            } else if(spec == 's') {
-                // %s -> string
-                if(arg_index >= args_count) {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("not enough arguments for format string");
-                }
-                if(!py_str(&args[arg_index])) {
-                    c11_sbuf__dtor(&buf);
-                    return false;
-                }
-                c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
-                arg_index++;
-            } else if(spec == 'd' || spec == 'i') {
-                // %d or %i -> integer
-                if(arg_index >= args_count) {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("not enough arguments for format string");
-                }
-                if(!tinypy_isinteger(&args[arg_index])) {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("expected 'int', got '%t'", args[arg_index].type);
-                }
-                if(!tinypy_int_write(&buf, &args[arg_index], 10, false)) {
-                    c11_sbuf__dtor(&buf);
-                    return false;
-                }
-                arg_index++;
-            } else if(spec == 'f') {
-                // %f -> float
-                if(arg_index >= args_count) {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("not enough arguments for format string");
-                }
-                py_f64 val;
-                if(py_istype(&args[arg_index], tp_float)) {
-                    val = py_tofloat(&args[arg_index]);
-                } else if(tinypy_isinteger(&args[arg_index])) {
-                    if(!tinypy_int_to_double(&args[arg_index], &val)) {
-                        c11_sbuf__dtor(&buf);
-                        return false;
-                    }
-                } else {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("a float is required");
-                }
-                c11_sbuf__write_f64(&buf, val, 6);
-                arg_index++;
-            } else if(spec == 'r') {
-                // %r -> repr
-                if(arg_index >= args_count) {
-                    c11_sbuf__dtor(&buf);
-                    return TypeError("not enough arguments for format string");
-                }
-                if(!py_repr(&args[arg_index])) {
-                    c11_sbuf__dtor(&buf);
-                    return false;
-                }
-                c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
-                arg_index++;
-            } else {
-                c11_sbuf__dtor(&buf);
-                return ValueError("unsupported format character '%c'", spec);
-            }
-        } else {
-            c11_sbuf__write_char(&buf, *p);
-            p++;
+        if(*p != '%') {
+            const char* start = p;
+            while(p < p_end && *p != '%') p++;
+            c11_sbuf__write_cstrn(&buf, start, (int)(p - start));
+            continue;
         }
+        const char* start = p++;
+        if(p >= p_end) FORMAT_FAIL(ValueError("incomplete format"));
+        if(*p == '%') {
+            c11_sbuf__write_char(&buf, '%');
+            p++;
+            continue;
+        }
+        bool keyed = false;
+        if(*p == '(') {
+            const char* key = ++p;
+            int depth = 1;
+            while(p < p_end && depth) {
+                if(*p == '(') depth++;
+                else if(*p == ')') depth--;
+                p++;
+            }
+            if(depth) FORMAT_FAIL(ValueError("incomplete format key"));
+            if(!mapping) FORMAT_FAIL(TypeError("format requires a mapping"));
+            py_newstrv(value, (c11_sv){key, (int)(p - 1 - key)});
+            int found = py_dict_getitem(&argv[1], value);
+            if(found < 0) goto done;
+            if(found == 0) FORMAT_FAIL(KeyError(value));
+            *value = *py_retval();
+            keyed = true;
+        }
+        bool left = false, zero = false, plus = false, space = false, alternate = false;
+        for(; p < p_end; p++) {
+            if(*p == '-') left = true;
+            else if(*p == '0') zero = true;
+            else if(*p == '+') plus = true;
+            else if(*p == ' ') space = true;
+            else if(*p == '#') alternate = true;
+            else break;
+        }
+        int width = 0, precision = -1;
+        if(p < p_end && *p == '*') {
+            py_TValue star;
+            FORMAT_NEXT(&star);
+            if(star.type != tp_int) FORMAT_FAIL(TypeError("* wants int"));
+            width = (int)py_toint(&star);
+            if(width < 0) { left = true; width = -width; }
+            p++;
+        } else {
+            while(p < p_end && *p >= '0' && *p <= '9') {
+                if(width > 100000000) FORMAT_FAIL(ValueError("width too big"));
+                width = width * 10 + (*p++ - '0');
+            }
+        }
+        if(p < p_end && *p == '.') {
+            p++;
+            precision = 0;
+            if(p < p_end && *p == '*') {
+                py_TValue star;
+                FORMAT_NEXT(&star);
+                if(star.type != tp_int) FORMAT_FAIL(TypeError("* wants int"));
+                precision = (int)py_toint(&star);
+                if(precision < 0) precision = 0;
+                p++;
+            } else {
+                while(p < p_end && *p >= '0' && *p <= '9') {
+                    if(precision > 100000000) FORMAT_FAIL(ValueError("precision too big"));
+                    precision = precision * 10 + (*p++ - '0');
+                }
+            }
+        }
+        while(p < p_end && (*p == 'h' || *p == 'l' || *p == 'L')) p++;
+        if(p >= p_end) FORMAT_FAIL(ValueError("incomplete format"));
+        const char spec = *p++;
+        if(!keyed) FORMAT_NEXT(value);
+
+        /* The conversion as text: `sign` and `body`; zeros go between them.
+         * (`text` is scratch space, never submitted: no string header.) */
+        text.data.length = 0;
+        char sign = 0;
+        bool numeric = true;
+        switch(spec) {
+            case 's': case 'r': case 'a': {
+                if(!(spec == 's' ? py_str(value) : py_repr(value))) goto done;
+                c11_sv sv = py_tosv(py_retval());
+                if(precision >= 0) sv = str_prefix(sv, precision);
+                c11_sbuf__write_sv(&text, sv);
+                numeric = false;
+                break;
+            }
+            case 'c': {
+                if(py_isstr(value)) {
+                    c11_sv sv = py_tosv(value);
+                    if(c11_sv__u8_length(sv) != 1) FORMAT_FAIL(TypeError("%%c requires an int or a unicode character, not a string of length %d", c11_sv__u8_length(sv)));
+                    c11_sbuf__write_sv(&text, sv);
+                } else if(value->type == tp_int) {
+                    py_i64 code = py_toint(value);
+                    if(code < 0 || code > 0x10FFFF) FORMAT_FAIL(OverflowError("%%c arg not in range(0x110000)"));
+                    char utf8[4];
+                    int n = c11__u32_to_u8((uint32_t)code, utf8);
+                    c11_sbuf__write_cstrn(&text, utf8, n);
+                } else FORMAT_FAIL(TypeError("%%c requires an int or a unicode character, not %t", value->type));
+                numeric = false;
+                break;
+            }
+            case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
+                if(value->type == tp_bool) py_newint(value, py_tobool(value));
+                else if(value->type == tp_float && (spec == 'd' || spec == 'i' || spec == 'u')) {
+                    py_TValue truncated;
+                    if(!tinypy_int_from_double(&truncated, py_tofloat(value))) goto done;
+                    *value = truncated;
+                }
+                if(!tinypy_isinteger(value)) {
+                    if(spec == 'd' || spec == 'i' || spec == 'u')
+                        FORMAT_FAIL(TypeError("format argument: %%%c requires a real number, not %t", spec, value->type));
+                    FORMAT_FAIL(TypeError("format argument: %%%c requires an integer, not %t", spec, value->type));
+                }
+                c11_sbuf digits;
+                c11_sbuf__ctor(&digits);
+                const int base = spec == 'o' ? 8 : spec == 'x' || spec == 'X' ? 16 : 10;
+                if(!tinypy_int_write(&digits, value, base, spec == 'X')) {
+                    c11_sbuf__dtor(&digits);
+                    goto done;
+                }
+                const char* d = (const char*)digits.data.data + sizeof(c11_string);
+                int n = digits.data.length - (int)sizeof(c11_string);
+                if(n > 0 && d[0] == '-') { sign = '-'; d++; n--; }
+                if(alternate && base != 10) {
+                    c11_sbuf__write_char(&text, '0');
+                    c11_sbuf__write_char(&text, spec == 'o' ? 'o' : spec);
+                }
+                if(precision > n) c11_sbuf__write_pad(&text, precision - n, '0');
+                c11_sbuf__write_cstrn(&text, d, n);
+                c11_sbuf__dtor(&digits);
+                if(precision >= 0) zero = false;
+                break;
+            }
+            case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': {
+                py_f64 number;
+                if(value->type == tp_float) number = py_tofloat(value);
+                else if(value->type == tp_bool) number = py_tobool(value);
+                else if(tinypy_isinteger(value)) {
+                    if(!tinypy_int_to_double(value, &number)) goto done;
+                } else FORMAT_FAIL(TypeError("format argument: %%%c requires a real number, not %t", spec, value->type));
+                char format[8], small[64];
+                snprintf(format, sizeof(format), alternate ? "%%#.*%c" : "%%.*%c", spec);
+                const int digits = precision < 0 ? 6 : precision;
+                int n = snprintf(small, sizeof(small), format, digits, number);
+                char* out = small;
+                if(n >= (int)sizeof(small)) {
+                    out = py_malloc((size_t)n + 1);
+                    snprintf(out, (size_t)n + 1, format, digits, number);
+                }
+                const char* d = out;
+                if(n > 0 && d[0] == '-') { sign = '-'; d++; n--; }
+                c11_sbuf__write_cstrn(&text, d, n);
+                if(out != small) py_free(out);
+                break;
+            }
+            default:
+                FORMAT_FAIL(ValueError("unsupported format %%%c at position %d", spec, (int)(start - self->data)));
+        }
+        if(numeric && !sign) sign = plus ? '+' : space ? ' ' : 0;
+        const c11_sv body = {text.data.data, text.data.length};
+        const int length = c11_sv__u8_length(body) + (sign ? 1 : 0);
+        const int pad = width > length ? width - length : 0;
+        if(pad && !left && !(zero && numeric)) c11_sbuf__write_pad(&buf, pad, ' ');
+        if(sign) c11_sbuf__write_char(&buf, sign);
+        if(pad && !left && zero && numeric) {
+            /* A base prefix stays in front of the zeros. */
+            int prefix = alternate && (spec == 'o' || spec == 'x' || spec == 'X') ? 2 : 0;
+            c11_sbuf__write_cstrn(&buf, body.data, prefix);
+            c11_sbuf__write_pad(&buf, pad, '0');
+            c11_sbuf__write_cstrn(&buf, body.data + prefix, body.size - prefix);
+        } else c11_sbuf__write_sv(&buf, body);
+        if(pad && left) c11_sbuf__write_pad(&buf, pad, ' ');
     }
 
-    if(arg_index != args_count) {
+    if(arg_index != args_count && !mapping)
+        FORMAT_FAIL(TypeError("not all arguments converted during string formatting (required %d, got %d)",
+                              arg_index, args_count));
+    ok = true;
+done:
+#undef FORMAT_FAIL
+#undef FORMAT_NEXT
+    c11_sbuf__dtor(&text);
+    py_pop();
+    if(!ok) {
         c11_sbuf__dtor(&buf);
-        return TypeError("not all arguments converted during string formatting");
+        return false;
     }
-
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
@@ -1279,104 +1408,196 @@ static bool str_encode(int argc, py_Ref argv) {
     return true;
 }
 
-static bool str_format(int argc, py_Ref argv) {
-    c11_sv self = py_tosv(argv);
-    py_Ref args = argv + 1;
-    int64_t auto_field_index = -1;
-    bool manual_field_used = false;
-    const char* p_begin = self.data;
-    const char* p_end = self.data + self.size;
-    const char* p = p_begin;
+/* The arguments of one str.format() call and its field numbering. */
+typedef struct FormatArgs {
+    py_Ref args;
+    int count;
+    py_Ref keywords; /* a dict, or any mapping when `mapping` (format_map) */
+    bool mapping;
+    int automatic; /* last automatic index, -1 before the first */
+    bool manual;
+} FormatArgs;
+
+static bool sv_is_digits(c11_sv sv) {
+    if(sv.size == 0) return false;
+    for(int i = 0; i < sv.size; i++)
+        if(sv.data[i] < '0' || sv.data[i] > '9') return false;
+    return true;
+}
+
+/*
+ * One replacement field, `name.attr[key]!conversion:specification`, appended
+ * to `out`. The name is empty (the next positional argument), a number, or a
+ * keyword; a specification may itself contain fields (one level).
+ */
+static bool str_format_field(FormatArgs* fa, c11_sv field, c11_sbuf* out, int depth) {
+    const char* const end = field.data + field.size;
+    const char* p = field.data;
+    for(int brackets = 0; p < end && (brackets || (*p != '!' && *p != ':')); p++) {
+        if(*p == '[') brackets++;
+        else if(*p == ']') brackets--;
+    }
+    c11_sv name = {field.data, (int)(p - field.data)};
+    char conversion = 0;
+    if(p < end && *p == '!') {
+        if(p + 1 >= end) return ValueError("end of string while looking for conversion specifier");
+        conversion = p[1];
+        p += 2;
+        if(p < end && *p != ':') return ValueError("expected ':' after conversion specifier");
+    }
+    c11_sv spec = {"", 0};
+    if(p < end && *p == ':') spec = (c11_sv){p + 1, (int)(end - p - 1)};
+
+    const char* const name_end = name.data + name.size;
+    const char* q = name.data;
+    while(q < name_end && *q != '.' && *q != '[') q++;
+    c11_sv first = {name.data, (int)(q - name.data)};
+    py_StackRef value = py_pushtmp();
+    py_newnone(value);
+    bool ok = false, nested = false;
+    c11_sbuf expanded; /* the specification with its own fields replaced: only when it has any */
+#define FIELD_FAIL(...) do { __VA_ARGS__; goto done; } while(0)
+    if(first.size == 0 || sv_is_digits(first)) {
+        py_i64 index;
+        if(first.size == 0) {
+            if(fa->manual)
+                FIELD_FAIL(ValueError("cannot switch from manual field specification to automatic field numbering"));
+            index = ++fa->automatic;
+        } else {
+            if(fa->automatic >= 0)
+                FIELD_FAIL(ValueError("cannot switch from automatic field numbering to manual field specification"));
+            fa->manual = true;
+            if(c11__parse_uint(first, &index, 10) != IntParsing_SUCCESS)
+                FIELD_FAIL(ValueError("Too many decimal digits in format string"));
+        }
+        if(index >= fa->count)
+            FIELD_FAIL(IndexError("Replacement index %i out of range for positional args tuple", index));
+        *value = fa->args[index];
+    } else {
+        py_newstrv(value, first);
+        if(fa->mapping) {
+            if(!py_getitem(fa->keywords, value)) goto done;
+        } else {
+            int found = fa->keywords != NULL ? py_dict_getitem(fa->keywords, value) : 0;
+            if(found < 0) goto done;
+            if(found == 0) FIELD_FAIL(KeyError(value));
+        }
+        *value = *py_retval();
+    }
+    while(q < name_end) {
+        if(*q == '.') {
+            const char* start = ++q;
+            while(q < name_end && *q != '.' && *q != '[') q++;
+            if(q == start) FIELD_FAIL(ValueError("Empty attribute in format string"));
+            if(!py_getattr(value, py_namev((c11_sv){start, (int)(q - start)}))) goto done;
+        } else if(*q == '[') {
+            const char* start = ++q;
+            while(q < name_end && *q != ']') q++;
+            if(q >= name_end) FIELD_FAIL(ValueError("Missing ']' in format string"));
+            c11_sv key_sv = {start, (int)(q - start)};
+            q++;
+            py_StackRef key = py_pushtmp();
+            py_i64 number;
+            if(sv_is_digits(key_sv) && c11__parse_uint(key_sv, &number, 10) == IntParsing_SUCCESS) py_newint(key, number);
+            else py_newstrv(key, key_sv);
+            bool found = py_getitem(value, key);
+            py_pop();
+            if(!found) goto done;
+        } else {
+            FIELD_FAIL(ValueError("Only '.' or '[' may follow ']' in format field specifier"));
+        }
+        *value = *py_retval();
+    }
+    if(conversion) {
+        if(conversion != 'r' && conversion != 's' && conversion != 'a')
+            FIELD_FAIL(ValueError("Unknown conversion specifier %c", conversion));
+        if(!(conversion == 's' ? py_str(value) : py_repr(value))) goto done;
+        *value = *py_retval();
+    }
+    if(memchr(spec.data, '{', (size_t)spec.size) != NULL) {
+        if(depth > 0) FIELD_FAIL(ValueError("Max string recursion exceeded"));
+        c11_sbuf__ctor(&expanded);
+        nested = true;
+        for(const char* c = spec.data; c < end;) {
+            if(*c != '{') {
+                c11_sbuf__write_char(&expanded, *c++);
+                continue;
+            }
+            const char* start = ++c;
+            while(c < end && *c != '}') c++;
+            if(c >= end) FIELD_FAIL(ValueError("expected '}' before end of string"));
+            if(!str_format_field(fa, (c11_sv){start, (int)(c - start)}, &expanded, depth + 1)) goto done;
+            c++;
+        }
+        spec = (c11_sv){(const char*)expanded.data.data + sizeof(c11_string),
+                        expanded.data.length - (int)sizeof(c11_string)};
+    }
+    if(!tinypy_format_spec(value, spec)) goto done;
+    c11_sbuf__write_sv(out, py_tosv(py_retval()));
+    ok = true;
+done:
+#undef FIELD_FAIL
+    if(nested) c11_sbuf__dtor(&expanded);
+    py_pop();
+    return ok;
+}
+
+static bool str_format_with(c11_sv self, FormatArgs* fa) {
+    const char* p = self.data;
+    const char* const p_end = self.data + self.size;
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
     while(p < p_end) {
         if(*p == '{') {
-            if((p + 1) < p_end && p[1] == '{') {
-                // '{{' -> '{'
+            if(p + 1 < p_end && p[1] == '{') {
                 c11_sbuf__write_char(&buf, '{');
                 p += 2;
-            } else {
-                if((p + 1) >= p_end) {
-                    c11_sbuf__dtor(&buf);
-                    return ValueError("single '{' encountered in format string");
-                }
-                p++;
-                // parse field
-                c11_sv field = {p, 0};
-                while(p < p_end && *p != '}' && *p != ':') {
-                    p++;
-                }
-                if(p < p_end) field.size = p - field.data;
-                // parse spec
-                c11_sv spec = {p, 0};
-                if(*p == ':') {
-                    while(p < p_end && *p != '}') {
-                        p++;
-                    }
-                    if(p < p_end) spec.size = p - spec.data;
-                }
-                if(p < p_end) {
-                    c11__rtassert(*p == '}');
-                } else {
-                    c11_sbuf__dtor(&buf);
-                    return ValueError("expected '}' before end of string");
-                }
-                // parse auto field
-                int64_t arg_index;
-                if(field.size > 0) {  // {0}
-                    if(auto_field_index >= 0) {
-                        c11_sbuf__dtor(&buf);
-                        return ValueError(
-                            "cannot switch from automatic field numbering to manual field specification");
-                    }
-                    IntParsingResult res = c11__parse_uint(field, &arg_index, 10);
-                    if(res != IntParsing_SUCCESS) {
-                        c11_sbuf__dtor(&buf);
-                        return ValueError("only integer field name is supported");
-                    }
-                    manual_field_used = true;
-                } else {  // {}
-                    if(manual_field_used) {
-                        c11_sbuf__dtor(&buf);
-                        return ValueError(
-                            "cannot switch from manual field specification to automatic field numbering");
-                    }
-                    auto_field_index++;
-                    arg_index = auto_field_index;
-                }
-                // do format
-                if(arg_index < 0 || arg_index >= (argc - 1)) {
-                    c11_sbuf__dtor(&buf);
-                    return IndexError("replacement index %i out of range for positional args tuple",
-                                      arg_index);
-                }
-                bool ok = tinypy_format_object(tinypy_current_vm, &args[arg_index], spec);
-                if(!ok) {
-                    c11_sbuf__dtor(&buf);
-                    return false;
-                }
-                // append to buf
-                c11__rtassert(py_isstr(py_retval()));
-                c11_sv formatted = py_tosv(py_retval());
-                c11_sbuf__write_sv(&buf, formatted);
-                p++;  // skip '}'
+                continue;
             }
+            const char* start = ++p;
+            /* A field ends at its own `}`: a specification may hold nested fields. */
+            for(int depth = 0; p < p_end && (depth || *p != '}'); p++) {
+                if(*p == '{') depth++;
+                else if(*p == '}') depth--;
+            }
+            if(p >= p_end) {
+                c11_sbuf__dtor(&buf);
+                return ValueError(start >= p_end ? "Single '{' encountered in format string"
+                                                 : "expected '}' before end of string");
+            }
+            if(!str_format_field(fa, (c11_sv){start, (int)(p - start)}, &buf, 0)) {
+                c11_sbuf__dtor(&buf);
+                return false;
+            }
+            p++;
         } else if(*p == '}') {
-            if((p + 1) < p_end && p[1] == '}') {
-                // '}}' -> '}'
+            if(p + 1 < p_end && p[1] == '}') {
                 c11_sbuf__write_char(&buf, '}');
                 p += 2;
             } else {
                 c11_sbuf__dtor(&buf);
-                return ValueError("single '}' encountered in format string");
+                return ValueError("Single '}' encountered in format string");
             }
         } else {
-            c11_sbuf__write_char(&buf, *p);
-            p++;
+            const char* start = p;
+            while(p < p_end && *p != '{' && *p != '}') p++;
+            c11_sbuf__write_cstrn(&buf, start, (int)(p - start));
         }
     }
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
+}
+
+static bool str_format(int argc, py_Ref argv) {
+    // format(self, *args, **kwargs)
+    FormatArgs fa = {py_tuple_data(&argv[1]), py_tuple_len(&argv[1]), &argv[2], false, -1, false};
+    return str_format_with(py_tosv(argv), &fa);
+}
+
+static bool str_format_map(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    FormatArgs fa = {NULL, 0, &argv[1], true, -1, false};
+    return str_format_with(py_tosv(argv), &fa);
 }
 
 py_Type tinypy_str__register() {
@@ -1447,7 +1668,8 @@ py_Type tinypy_str__register() {
     py_bindmethod(tp_str, "isprintable", str_isprintable);
     py_bindmethod(tp_str, "isidentifier", str_isidentifier);
     py_bindmethod(tp_str, "encode", str_encode);
-    py_bindmethod(tp_str, "format", str_format);
+    py_bind(py_tpobject(tp_str), "format(self, *args, **kwargs)", str_format);
+    py_bindmethod(tp_str, "format_map", str_format_map);
 
     /* JavaScript */
     py_bind(t, "includes(self, sub, start=None)", str_includes);

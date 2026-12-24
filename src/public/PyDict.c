@@ -479,6 +479,33 @@ bool tinypy_dict_merge(py_Ref self, py_Ref source, bool mapping_only) {
         }
         return true;
     }
+    /* Any other mapping: an object with keys(); its items are source[key]. */
+    if(py_tpfindname(source->type, py_name("keys")) != NULL) {
+        if(!py_getattr(source, py_name("keys"))) return false;
+        py_StackRef keys = py_pushtmp();
+        *keys = *py_retval();
+        if(!py_call(keys, 0, NULL) || (*keys = *py_retval(), !py_iter(keys))) {
+            py_pop();
+            return false;
+        }
+        *keys = *py_retval();
+        py_StackRef key = py_pushtmp();
+        py_newnone(key);
+        while(true) {
+            int res = py_next(keys);
+            if(res == 0) break;
+            if(res > 0) {
+                *key = *py_retval();
+                res = py_getitem(source, key) && py_dict_setitem(self, key, py_retval()) ? 1 : -1;
+            }
+            if(res < 0) {
+                py_shrink(2);
+                return false;
+            }
+        }
+        py_shrink(2);
+        return true;
+    }
     if(mapping_only) return TypeError("'%t' object is not a mapping", source->type);
     if(!py_iter(source)) return false;
     py_StackRef iter = py_pushtmp();
@@ -586,7 +613,7 @@ static bool dict__repr__(int argc, py_Ref argv) {
 static bool dict__eq__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     Dict* self = py_touserdata(py_arg(0));
-    if(!py_isdict(py_arg(1))) {
+    if(!py_isinstance(py_arg(1), tp_dict)) {
         py_newnotimplemented(py_retval());
         return true;
     }
@@ -686,7 +713,26 @@ static bool dict_pop(int argc, py_Ref argv) {
     py_Ref default_val = argc == 3 ? py_arg(2) : py_None();
     int res = Dict__pop(self, py_arg(1));
     if(res == -1) return false;
-    if(res == 0) py_assign(py_retval(), default_val);
+    if(res == 0) {
+        if(argc == 2) return KeyError(py_arg(1));
+        py_assign(py_retval(), default_val);
+    }
+    return true;
+}
+
+static bool dict_setdefault(int argc, py_Ref argv) {
+    // setdefault(key, default=None)
+    if(argc < 2 || argc > 3) return TypeError("setdefault() takes 1 or 2 arguments (%d given)", argc - 1);
+    Dict* self = py_touserdata(argv);
+    DictEntry* entry;
+    if(!Dict__try_get(self, py_arg(1), &entry)) return false;
+    if(entry != NULL) {
+        *py_retval() = entry->val;
+        return true;
+    }
+    py_Ref value = argc == 3 ? py_arg(2) : py_None();
+    if(!py_dict_setitem(argv, py_arg(1), value)) return false;
+    py_assign(py_retval(), value);
     return true;
 }
 
@@ -755,6 +801,7 @@ py_Type tinypy_dict__register() {
     py_bindmethod(type, "update", tinypy_dict_update);
     py_bindmethod(type, "get", dict_get);
     py_bindmethod(type, "pop", dict_pop);
+    py_bindmethod(type, "setdefault", dict_setdefault);
     py_bindmethod(type, "popitem", dict_popitem);
     py_bindmethod(type, "keys", tinypy_dict_keys);
     py_bindmethod(type, "values", tinypy_dict_values);

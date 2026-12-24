@@ -14,6 +14,10 @@ void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) {
     py_StackRef dict = py_pushtmp();
     py_newdict(dict);
     c11__foreach(c11_smallmap_n2d_KV, &co->varnames_inv, entry) {
+        /* Hidden locals of inline comprehensions (`.x`, `.1`); `.0` is a
+         * generator expression's argument. */
+        const char* name = py_name2str(entry->key);
+        if(name[0] == '.' && !(name[1] == '0' && name[2] == '\0')) continue;
         py_TValue* value = &locals[entry->value];
         if(value->type == tp_cell) value = py_getslot(value, 0);
         if(!py_isnil(value)) {
@@ -24,15 +28,6 @@ void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) {
     }
     py_assign(py_retval(), dict);
     py_pop();
-}
-
-NameDict* FastLocals__to_namedict(py_TValue* locals, const CodeObject* co) {
-    NameDict* dict = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
-    c11__foreach(c11_smallmap_n2d_KV, &co->varnames_inv, entry) {
-        py_Ref val = &locals[entry->value];
-        if(!py_isnil(val)) NameDict__set(dict, entry->key, val);
-    }
-    return dict;
 }
 
 static void Frame__init(py_Frame* self,
