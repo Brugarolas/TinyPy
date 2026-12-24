@@ -31,6 +31,8 @@ FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     c11_vector__ctor(&self->args, sizeof(int32_t));
     c11_vector__ctor(&self->kwargs, sizeof(FuncDeclKwArg));
 
+    self->kw_positional = 0;
+    self->posonly = 0;
     self->starred_arg = -1;
     self->starred_kwarg = -1;
     self->nested = false;
@@ -84,7 +86,8 @@ void FuncDecl__add_arg(FuncDecl* self, py_Name name) {
     c11_vector__push(int32_t, &self->args, index);
 }
 
-void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic) {
+void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic,
+                         bool kwonly, bool required) {
     int index = CodeObject__add_varname(&self->code, name);
     c11_smallmap_n2d__set(&self->kw_to_index, name, index);
     FuncDeclKwArg* item = c11_vector__emplace(&self->kwargs);
@@ -92,6 +95,15 @@ void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, b
     item->key = name;
     item->value = *value;
     item->dynamic = dynamic;
+    item->required = required;
+    /* The positional ones all come first: `*` closes them. */
+    if(!kwonly) self->kw_positional++;
+}
+
+void FuncDecl__seal_positional_only(FuncDecl* self) {
+    self->posonly = self->args.length + self->kwargs.length;
+    /* Only parameters with a default are in the map so far, all before `/`. */
+    c11_smallmap_n2d__clear(&self->kw_to_index);
 }
 
 int FuncDecl__dynamic_defaults(const FuncDecl* self) {

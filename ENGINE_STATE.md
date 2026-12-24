@@ -1,5 +1,72 @@
 # TinyPy lightweight tracing-region JIT
 
+## Parameter kinds, star unpacking and keyword constructors (2026-12-24)
+
+Keywords for parameters without a default already bound (`def f(a, b)`,
+`f(b=1, a=2)`: functions, methods, constructors, lambdas). What was missing
+around it, each checked against CPython:
+
+- **Parameter kinds** (`_compile_f_args`, `prepare_py_call`). A default
+  before `*args` (`def f(a, b=1, *rest)`), keyword-only parameters after a
+  bare `*` or after `*args`, with or without a default (`def f(a, *, b,
+  c=7)`), and positional-only ones (`def f(a, b, /)`). `FuncDecl::kwargs`
+  still holds every parameter that is not a plain positional one; its first
+  `kw_positional` entries were declared before `*` and take positional
+  values, the rest are keyword-only, `FuncDeclKwArg::required` among them
+  when they have no default. `FuncDecl::posonly` counts the parameters before
+  `/`: no keyword binds them, so their names stay free for `**kwargs`. Only
+  functions without defaults and stars are `FuncType_SIMPLE`, so the fast
+  call paths do not see any of this. `inspect.signature` reports the five
+  kinds and prints `/` and `*`. Code files are 2.2 (two more fields per
+  function); 2.1 files still load.
+- **`*x` in a call takes any iterable** (`reg_star_iterable`). One that is
+  not a list or tuple is expanded into a list by UNARY_STAR, where the
+  argument is evaluated, so before the arguments after it, as in CPython;
+  CALL_VARGS still only meets lists and tuples.
+- **Displays with `*x` / `**x`** (`SequenceExpr__emit_unpacked`). `[*a, b]`
+  built a list holding a `star_wrapper` object, and `{**a, **b}` did not
+  compile. A display with starred items is now a call of a hidden builtin on
+  its pieces, each starred value and one tuple (dict) per run of plain items:
+  `[a, *b, c, d]` is `@list((a,), b, (c, d))`, `{**a, 'k': v}` is
+  `@dict(a, {'k': v})`; `@tuple` and `@set` likewise. Nothing new for the
+  HIR, the register code or the JIT: they see a global load and a call. A
+  call takes 32 pieces; a longer display feeds each result to the next call.
+  `**` outside dict displays and calls is a SyntaxError.
+- **Keywords past a native `__new__`** (`VM__vectorcall`). `class
+  Config(dict): def __init__(self, name, debug=False)` could not be built
+  with `Config('x', debug=True)`: the keywords went to dict's native
+  `__new__`, which takes none. When the type has an `__init__`, a native
+  `__new__` now only gets the positional arguments and `__init__` binds the
+  keywords (or rejects them, when it is native too).
+- **`dict(...)` and `dict.update(...)`** (`tinypy_dict_merge`). They took a
+  list of 2-tuples (or a dict, for update). Now a dict or any iterable of
+  pairs (`dict(zip(keys, values))`, a generator, `d.items()`), and keywords
+  as further items (`dict(a=1)`, `dict(d, a=1)`, `d.update(a=1)`): the two
+  natives get their keywords in `VM__vectorcall`, set after the positional
+  source.
+
+| Form | Before |
+|---|---|
+| `def f(a, b=1, *rest)` | SyntaxError "*args should be placed before **kwargs" |
+| `def f(a, *, b)`, `def f(a, *args, b)`, `def f(a, /)` | SyntaxError |
+| `f(*range(3))`, `print(*generator)` | TypeError "*args must be a list or tuple" |
+| `[*a, *b]`, `(*a, 1)`, `{*a}` | a `star_wrapper` object inside the result |
+| `{**a, **b}` | RuntimeError (operand count) |
+| `dict(a=1)`, `dict(other)`, `dict(zip(k, v))`, `d.update(a=1)` | TypeError |
+| `Config('x', debug=True)` on a class derived from dict | TypeError "nativefunc does not accept keyword arguments" |
+
+Left as found: a class derived from `Exception` cannot hold instance
+attributes ("cannot set attribute") and the other builtin exceptions are not
+acceptable bases; several builtins take fewer forms than CPython's
+(`int(s, base=2)`, `round(x, ndigits=2)`, `sum(it, start=0)`,
+`min/max(default=)`, `map` over several iterables, `dict.fromkeys`); `**x`
+in a call needs a dict, and a key repeated across two `**` dicts is not
+reported; a stray `*x` outside calls and displays still evaluates to a
+wrapper instead of being a SyntaxError.
+
+Tests: `tests/164_parameter_kinds.py`, `tests/443_star_unpacking.py`,
+`tests/085_dict_sources.py`, all three also run under CPython.
+
 ## Pure methods are memoized too (2026-12-23)
 
 Automatic memoization (below, 2026-12-09) left every method out, as Napalm's

@@ -1902,6 +1902,19 @@ static TINYPY_INLINE bool reg_exec_call(VM* self, RegCode* rc, py_TValue* R, py_
     return true;
 }
 
+/*
+ * UNARY_STAR of a call argument that is not a list or tuple: `*x` takes any
+ * iterable. It is expanded here, where the argument is evaluated (so before
+ * the arguments after it), into the list its wrapper holds; CALL_VARGS then
+ * only meets lists and tuples. The list is left in last_retval.
+ */
+static TINYPY_REGVM_COLD bool reg_star_iterable(VM* self, py_TValue* frame_limit, py_Ref value) {
+    self->stack.sp = frame_limit;
+    bool ok = py_tpcall(tp_list, 1, value);
+    self->stack.sp = frame_limit;
+    return ok;
+}
+
 /* `**kwargs` expansion: one (name, value) pair per string key. */
 static bool reg_unpack_kwargs(py_Ref key, py_Ref val, void* ctx) {
     py_TValue** p = ctx;

@@ -437,27 +437,74 @@ void py_newdict(py_OutRef out) {
     Dict__ctor(ud);
 }
 
-static bool dict__init__(int argc, py_Ref argv) {
-    if(argc > 2) return TypeError("dict.__init__() takes at most 2 arguments (%d given)", argc);
-    if(argc == 1) {
-        py_newnone(py_retval());
+/* One (key, value) element of an iterable passed to dict() / update(): any
+ * iterable of two values. `pair` is a stack slot. */
+static bool dict_set_pair(py_Ref self, py_StackRef pair, int index) {
+    if(!py_istuple(pair) && !py_islist(pair)) {
+        if(!py_tpcall(tp_list, 1, pair)) return false;
+        *pair = *py_retval();
+    }
+    const int length = py_istuple(pair) ? py_tuple_len(pair) : py_list_len(pair);
+    if(length != 2) {
+        return ValueError("dictionary update sequence element #%d has length %d; 2 is required",
+                          index,
+                          length);
+    }
+    py_TValue key, val;
+    if(py_istuple(pair)) {
+        key = *py_tuple_getitem(pair, 0);
+        val = *py_tuple_getitem(pair, 1);
+    } else {
+        tinypy_list_read(pair, 0, &key);
+        tinypy_list_read(pair, 1, &val);
+    }
+    return py_dict_setitem(self, &key, &val);
+}
+
+/*
+ * dict(source) / d.update(source) / `{**source}`: the items of a dict, or of
+ * an iterable of (key, value) pairs unless `mapping_only`. Both are rooted.
+ */
+bool tinypy_dict_merge(py_Ref self, py_Ref source, bool mapping_only) {
+    if(py_isinstance(source, tp_dict)) {
+        if(self->_obj == source->_obj) return true;
+        Dict* other = py_touserdata(source);
+        for(int i = 0; i < other->entries.length; i++) {
+            DictEntry* entry = c11__at(DictEntry, &other->entries, i);
+            if(py_isnil(&entry->key)) continue;
+            /* Copies: a key's __eq__ may run code that resizes `source`. */
+            py_TValue key = entry->key, val = entry->val;
+            if(!Dict__set(self->_obj, py_touserdata(self), &key, &val)) return false;
+            other = py_touserdata(source);
+        }
         return true;
     }
-    assert(argc == 2);
-    py_TValue* p;
-    int length = tinypy_arrayview(py_arg(1), &p);
-    if(length == -1) { return TypeError("dict.__init__() expects a list or tuple"); }
-
-    Dict* self = py_touserdata(argv);
-    for(int i = 0; i < length; i++) {
-        py_Ref tuple = &p[i];
-        if(!py_istuple(tuple) || py_tuple_len(tuple) != 2) {
-            return ValueError("dict.__init__() argument must be a list of tuple-2");
+    if(mapping_only) return TypeError("'%t' object is not a mapping", source->type);
+    if(!py_iter(source)) return false;
+    py_StackRef iter = py_pushtmp();
+    *iter = *py_retval();
+    py_StackRef pair = py_pushtmp();
+    py_newnone(pair);
+    for(int index = 0;; index++) {
+        int res = py_next(iter);
+        if(res == 0) break;
+        if(res == -1) {
+            py_shrink(2);
+            return false;
         }
-        py_Ref key = py_tuple_getitem(tuple, 0);
-        py_Ref val = py_tuple_getitem(tuple, 1);
-        if(!Dict__set(argv->_obj, self, key, val)) return false;
+        *pair = *py_retval();
+        if(!dict_set_pair(self, pair, index)) {
+            py_shrink(2);
+            return false;
+        }
     }
+    py_shrink(2);
+    return true;
+}
+
+bool tinypy_dict__init__(int argc, py_Ref argv) {
+    if(argc > 2) return TypeError("dict expected at most 1 argument, got %d", argc - 1);
+    if(argc == 2 && !tinypy_dict_merge(argv, py_arg(1), false)) return false;
     py_newnone(py_retval());
     return true;
 }
@@ -616,16 +663,9 @@ static bool dict_copy(int argc, py_Ref argv) {
     return true;
 }
 
-static bool dict_update(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(2);
-    PY_CHECK_ARG_TYPE(1, tp_dict);
-    Dict* self = py_touserdata(argv);
-    Dict* other = py_touserdata(py_arg(1));
-    for(int i = 0; i < other->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &other->entries, i);
-        if(py_isnil(&entry->key)) continue;
-        if(!Dict__set(argv->_obj, self, &entry->key, &entry->val)) return false;
-    }
+bool tinypy_dict_update(int argc, py_Ref argv) {
+    if(argc > 2) return TypeError("update expected at most 1 argument, got %d", argc - 1);
+    if(argc == 2 && !tinypy_dict_merge(argv, py_arg(1), false)) return false;
     py_newnone(py_retval());
     return true;
 }
@@ -699,7 +739,7 @@ py_Type tinypy_dict__register() {
     py_Type type = tinypy_newtype("dict", tp_object, NULL, (void (*)(void*))Dict__dtor, false, false);
 
     py_bindmagic(type, __new__, dict__new__);
-    py_bindmagic(type, __init__, dict__init__);
+    py_bindmagic(type, __init__, tinypy_dict__init__);
     py_bindmagic(type, __getitem__, tinypy_dict__getitem__);
     py_bindmagic(type, __setitem__, tinypy_dict__setitem__);
     py_bindmagic(type, __delitem__, tinypy_dict__delitem__);
@@ -712,7 +752,7 @@ py_Type tinypy_dict__register() {
 
     py_bindmethod(type, "clear", dict_clear);
     py_bindmethod(type, "copy", dict_copy);
-    py_bindmethod(type, "update", dict_update);
+    py_bindmethod(type, "update", tinypy_dict_update);
     py_bindmethod(type, "get", dict_get);
     py_bindmethod(type, "pop", dict_pop);
     py_bindmethod(type, "popitem", dict_popitem);

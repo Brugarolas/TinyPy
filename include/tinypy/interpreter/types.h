@@ -108,6 +108,8 @@ bool tinypy_float__neg__(int argc, py_Ref argv);
 bool tinypy_number_divmod_native(bool modulo);
 bool tinypy_number_pow_native(void);
 bool tinypy_list__getitem__(int argc, py_Ref argv);
+/* list.extend(self, iterable); the two arguments must be rooted. */
+bool tinypy_list_extend(int argc, py_Ref argv);
 bool tinypy_list__setitem__(int argc, py_Ref argv);
 bool tinypy_tuple__getitem__(int argc, py_Ref argv);
 bool tinypy_list__len__(int argc, py_Ref argv);
@@ -131,6 +133,13 @@ bool tinypy_dict_values(int argc, py_Ref argv);
 bool tinypy_dict_items(int argc, py_Ref argv);
 
 bool tinypy_dict__getitem__(int argc, py_Ref argv);
+/* dict.__init__ and dict.update: keywords given to them are items too
+ * (VM__vectorcall). */
+bool tinypy_dict__init__(int argc, py_Ref argv);
+bool tinypy_dict_update(int argc, py_Ref argv);
+/* The items of `source` into the dict `self`: a dict, or an iterable of
+ * (key, value) pairs unless `mapping_only`. Both must be rooted. */
+bool tinypy_dict_merge(py_Ref self, py_Ref source, bool mapping_only);
 bool tinypy_dict__setitem__(int argc, py_Ref argv);
 bool tinypy_dict__contains__(int argc, py_Ref argv);
 bool tinypy_dict__delitem__(int argc, py_Ref argv);

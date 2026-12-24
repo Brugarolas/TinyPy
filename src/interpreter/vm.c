@@ -471,6 +471,13 @@ static bool
         if(t >= p1) break;
         buffer[*index] = *t++;
     }
+    // Positional values also fill the parameters with defaults declared
+    // before `*`.
+    // def f(a, b, c=None)
+    // f(1, 2, 3) -> c=3
+    for(int j = 0; j < decl->kw_positional && t < p1; j++) {
+        buffer[c11__at(FuncDeclKwArg, &decl->kwargs, j)->index] = *t++;
+    }
 
     // handle *args
     if(decl->starred_arg != -1) {
@@ -480,16 +487,9 @@ static bool
         for(int j = 0; j < exceed_argc; j++) {
             data[j] = *t++;
         }
-    } else {
-        // Positional values may also fill parameters with defaults.
-        // def f(a, b, c=None)
-        // f(1, 2, 3) -> c=3
-        c11__foreach(FuncDeclKwArg, &decl->kwargs, kv) {
-            if(t >= p1) break;
-            buffer[kv->index] = *t++;
-        }
+    } else if(t < p1) {
         // not able to consume all args
-        if(t < p1) return TypeError("too many arguments (%s)", co->name->data);
+        return TypeError("too many arguments (%s)", co->name->data);
     }
 
     if(decl->starred_kwarg != -1) py_newdict(&buffer[decl->starred_kwarg]);
@@ -497,11 +497,13 @@ static bool
     for(int j = 0; j < kwargc; j++) {
         py_Name key = (py_Name)py_toint(&p1[2 * j]);
         int index = c11_smallmap_n2d__get(&decl->kw_to_index, key, -1);
-        // Required parameters are not stored in kw_to_index.
+        // Required parameters are not stored in kw_to_index. The ones before
+        // `/` take no keyword: their names are free for **kwargs.
         if(index < 0) {
-            c11__foreach(int, &decl->args, arg_index) {
-                if(c11__getitem(py_Name, &co->varnames, *arg_index) == key) {
-                    index = *arg_index;
+            for(int k = decl->posonly; k < decl->args.length; k++) {
+                const int arg_index = c11__getitem(int, &decl->args, k);
+                if(c11__getitem(py_Name, &co->varnames, arg_index) == key) {
+                    index = arg_index;
                     break;
                 }
             }
@@ -538,7 +540,13 @@ static bool
      * definition time; without it every default is the declared literal. */
     for(int j = 0; j < decl->kwargs.length; j++) {
         const FuncDeclKwArg* kv = c11__at(FuncDeclKwArg, &decl->kwargs, j);
-        if(py_isnil(&buffer[kv->index])) buffer[kv->index] = defaults ? defaults[j] : kv->value;
+        if(!py_isnil(&buffer[kv->index])) continue;
+        if(kv->required) {
+            return TypeError("%s() missing required keyword-only argument '%n'",
+                             co->name->data,
+                             kv->key);
+        }
+        buffer[kv->index] = defaults ? defaults[j] : kv->value;
     }
     return true;
 }
@@ -696,6 +704,19 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
 
     if(p0->type == tp_nativefunc) {
         if(kwargc && p0->_cfunc != tinypy__object_new) {
+            /* dict(m, a=1), d.update(a=1): each keyword is one more item,
+             * set after the positional source. */
+            if((p0->_cfunc == tinypy_dict__init__ || p0->_cfunc == tinypy_dict_update) && p1 > argv &&
+               py_isinstance(argv, tp_dict)) {
+                if(!py_callcfunc(p0->_cfunc, p1 - argv, argv)) return RES_ERROR;
+                for(int j = 0; j < kwargc; j++) {
+                    py_Name key = (py_Name)py_toint(&p1[2 * j]);
+                    if(!py_dict_setitem(argv, py_name2ref(key), &p1[2 * j + 1])) return RES_ERROR;
+                }
+                py_newnone(py_retval());
+                self->stack.sp = p0;
+                return RES_RETURN;
+            }
             TypeError("nativefunc does not accept keyword arguments");
             return RES_ERROR;
         }
@@ -719,21 +740,27 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
         }
 #endif
 
+        py_Ref init_f = py_isnil(&p0_ti->cached_init) ? NULL : &p0_ti->cached_init;
+        /* A native __new__ takes no keywords. With an __init__ to bind them
+         * (the Python __init__ of a class derived from a native type, dict's
+         * own) it only gets the positional arguments. */
+        const bool new_skips_kw =
+            kwargc != 0 && init_f != NULL && new_f->type == tp_nativefunc && !is_default_new;
+
         // prepare a copy of args and kwargs
-        int span = self->stack.sp - argv;
+        int span = new_skips_kw ? argc : self->stack.sp - argv;
         *self->stack.sp++ = *new_f;  // push __new__
         *self->stack.sp++ = *p0;     // push cls
         memcpy(self->stack.sp, argv, span * sizeof(py_TValue));
         self->stack.sp += span;
         // [new_f, cls, args..., kwargs...]
-        if(VM__vectorcall(self, argc, kwargc) == RES_ERROR) return RES_ERROR;
+        if(VM__vectorcall(self, argc, new_skips_kw ? 0 : kwargc) == RES_ERROR) return RES_ERROR;
         // by recursively using vectorcall, args and kwargs are consumed
 
         // try __init__
         // NOTE: previously we use `get_unbound_method` but here we just use `tpfindmagic`
         // >> [cls, NULL, args..., kwargs...]
         // >> py_retval() is the new instance
-        py_Ref init_f = py_isnil(&p0_ti->cached_init) ? NULL : &p0_ti->cached_init;
         if(init_f) {
             if(py_isinstance(py_retval(), p0_type)) {
                 // do an inplace patch

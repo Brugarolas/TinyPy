@@ -489,8 +489,72 @@ typedef struct SequenceExpr {
  */
 #define TINYPY_LITERAL_CHUNK 64
 
+/* Pieces one call of a display builtin takes (see below). */
+#define TINYPY_UNPACK_PIECES 32
+
+/*
+ * A display with `*x` / `**x` items is a call of a hidden builtin on its
+ * pieces, in order: each starred value, and one tuple (one dict, in a dict
+ * display) per run of plain items.
+ *     [a, *b, c, d, *e]   ->  @list((a,), b, (c, d), e)
+ *     {**a, 'k': v, **b}  ->  @dict(a, {'k': v}, b)
+ * A call takes TINYPY_UNPACK_PIECES pieces; with more, the result so far is
+ * the first piece of the next call.
+ */
+static void SequenceExpr__emit_unpacked(SequenceExpr* self, Ctx* ctx) {
+    const bool is_dict = self->opcode == OP_BUILD_DICT;
+    const int chunk = is_dict ? TINYPY_LITERAL_CHUNK / 2 : TINYPY_LITERAL_CHUNK;
+    const char* builtin = self->opcode == OP_BUILD_LIST    ? "@list"
+                          : self->opcode == OP_BUILD_TUPLE ? "@tuple"
+                          : self->opcode == OP_BUILD_SET   ? "@set"
+                                                           : "@dict";
+    const int name = Ctx__add_name(ctx, py_name(builtin));
+    int pieces = 0;
+    for(int i = 0; i < self->itemCount; pieces++) {
+        if(self->items[i]->vt->is_starred) {
+            i++;
+        } else {
+            const int start = i;
+            while(i < self->itemCount && !self->items[i]->vt->is_starred && i - start < chunk) i++;
+        }
+    }
+    int calls = 1;
+    for(int left = pieces - TINYPY_UNPACK_PIECES; left > 0; left -= TINYPY_UNPACK_PIECES - 1) calls++;
+    for(int k = 0; k < calls; k++) {
+        Ctx__emit_(ctx, OP_LOAD_GLOBAL, name, self->line);
+        Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+    }
+    int pending = 0; /* pieces pushed for the innermost open call */
+    for(int i = 0; i < self->itemCount;) {
+        if(pending == TINYPY_UNPACK_PIECES) {
+            Ctx__emit_(ctx, OP_CALL, pending, self->line);
+            pending = 1; /* its result */
+        }
+        if(self->items[i]->vt->is_starred) {
+            vtemit_(((StarredExpr*)self->items[i])->child, ctx);
+            i++;
+        } else {
+            const int start = i;
+            while(i < self->itemCount && !self->items[i]->vt->is_starred && i - start < chunk) {
+                vtemit_(self->items[i], ctx);
+                i++;
+            }
+            Ctx__emit_(ctx, is_dict ? OP_BUILD_DICT : OP_BUILD_TUPLE, i - start, self->line);
+        }
+        pending++;
+    }
+    Ctx__emit_(ctx, OP_CALL, pending, self->line);
+}
+
 static void SequenceExpr__emit_(Expr* self_, Ctx* ctx) {
     SequenceExpr* self = (SequenceExpr*)self_;
+    if(self->opcode != OP_BUILD_STRING) {
+        for(int i = 0; i < self->itemCount; i++) {
+            if(!self->items[i]->vt->is_starred) continue;
+            SequenceExpr__emit_unpacked(self, ctx);
+            return;
+        }
+    }
     /* A dict item pushes two values. */
     const int chunk = self->opcode == OP_BUILD_DICT ? TINYPY_LITERAL_CHUNK / 2 : TINYPY_LITERAL_CHUNK;
     if(self->itemCount <= chunk || self->opcode == OP_BUILD_STRING) {
@@ -1548,6 +1612,11 @@ static Error* parse_expression(Compiler* self, int precedence, bool allow_slice)
     return NULL;
 }
 
+/* `**x`: an item of dict displays and calls only. */
+static bool is_double_starred(const Expr* e) {
+    return e->vt->is_starred && ((const StarredExpr*)e)->level == 2;
+}
+
 static Error* EXPR_TUPLE_ALLOW_SLICE(Compiler* self, bool allow_slice) {
     Error* err;
     check(parse_expression(self, PREC_LOWEST + 1, allow_slice));
@@ -1563,6 +1632,7 @@ static Error* EXPR_TUPLE_ALLOW_SLICE(Compiler* self, bool allow_slice) {
     SequenceExpr* e = TupleExpr__new(self->arena, prev()->line, count);
     for(int i = count - 1; i >= 0; i--) {
         e->items[i] = Ctx__s_popx(ctx());
+        if(is_double_starred(e->items[i])) return SyntaxError(self, "cannot use ** in a tuple");
     }
     Ctx__s_push(ctx(), (Expr*)e);
     return NULL;
@@ -2322,6 +2392,7 @@ static Error* exprList(Compiler* self) {
     do {
         if(curr()->type == TK_RBRACKET) break;
         check(EXPR(self));
+        if(is_double_starred(Ctx__s_top(ctx()))) return SyntaxError(self, "cannot use ** in a list");
         count += 1;
         if(count == 1 && match(TK_FOR)) {
             check(consume_comp(self, OP_BUILD_LIST, OP_LIST_APPEND));
@@ -2346,8 +2417,16 @@ static Error* exprMap(Compiler* self) {
     do {
         if(curr()->type == TK_RBRACE) break;
         check(EXPR(self));  // [key]
+        if(is_double_starred(Ctx__s_top(ctx()))) {
+            /* `**mapping`: a dict display, also when it is the only item */
+            if(count > 0 && !parsing_dict) return SyntaxError(self, "cannot use ** in a set");
+            parsing_dict = true;
+            count += 1;
+            continue;
+        }
         if(curr()->type == TK_COLON) { parsing_dict = true; }
         if(parsing_dict) {
+            if(Ctx__s_top(ctx())->vt->is_starred) return SyntaxError(self, "cannot use * in a dict");
             consume(TK_COLON);
             check(EXPR(self));  // [key, value] -> [item]
             DictItemExpr* item = DictItemExpr__new(self->arena, prev()->line);
@@ -3285,20 +3364,41 @@ static bool default_is_literal(Compiler* self, bool is_lambda) {
 }
 
 static Error* _compile_f_args(Compiler* self, FuncDecl* decl, bool is_lambda) {
-    int state = 0;  // 0 for args, 1 for *args, 2 for k=v, 3 for **kwargs
+    /* In order: the positional parameters (those with a default last), `/`
+     * after any of them, `*name` or a bare `*`, the keyword-only parameters
+     * (a default is optional there) and `**name`. */
+    bool has_default = false; /* a positional parameter with a default */
+    bool has_slash = false;
+    bool has_star = false;
+    bool bare_star = false; /* a bare `*` still waits for its first parameter */
+    bool has_kwargs = false;
     Error* err;
     do {
         // allow trailing comma
         if(!is_lambda && curr()->type == TK_RPAREN) break;
 
-        if(state >= 3) return SyntaxError(self, "**kwargs should be the last argument");
+        if(has_kwargs) return SyntaxError(self, "**kwargs should be the last argument");
+        if(match(TK_DIV)) {
+            if(has_slash) return SyntaxError(self, "/ may appear only once");
+            if(has_star) return SyntaxError(self, "/ must be ahead of *");
+            if(decl->args.length + decl->kwargs.length == 0)
+                return SyntaxError(self, "at least one argument must precede /");
+            has_slash = true;
+            FuncDecl__seal_positional_only(decl);
+            continue;
+        }
+        bool starred = false;
         if(match(TK_MUL)) {
-            if(state < 1)
-                state = 1;
-            else
-                return SyntaxError(self, "*args should be placed before **kwargs");
+            if(has_star) return SyntaxError(self, "* argument may appear only once");
+            has_star = true;
+            if(curr()->type != TK_ID) {
+                bare_star = true;
+                continue;
+            }
+            starred = true;
         } else if(match(TK_POW)) {
-            state = 3;
+            if(bare_star) break; /* reported below */
+            has_kwargs = true;
         }
         consume(TK_ID);
         py_Name name = py_namev(Token__sv(prev()));
@@ -3310,35 +3410,39 @@ static Error* _compile_f_args(Compiler* self, FuncDecl* decl, bool is_lambda) {
 
         // eat type hints
         if(!is_lambda && match(TK_COLON)) check(consume_type_hints(self));
-        if(state == 0 && curr()->type == TK_ASSIGN) state = 2;
-        switch(state) {
-            case 0: FuncDecl__add_arg(decl, name); break;
-            case 1:
-                FuncDecl__add_starred_arg(decl, name);
-                state += 1;
-                break;
-            case 2: {
-                consume(TK_ASSIGN);
-                if(default_is_literal(self, is_lambda)) {
-                    py_TValue value;
-                    check(read_literal(self, &value));
-                    FuncDecl__add_kwarg(decl, name, &value, false);
-                } else {
-                    /* Any expression, evaluated where the def runs: parsed in
-                     * the enclosing context (the one active here) and left on
-                     * its stack for emit_function_value. */
-                    check(EXPR(self));
-                    py_TValue none;
-                    py_newnone(&none);
-                    FuncDecl__add_kwarg(decl, name, &none, true);
-                }
-            } break;
-            case 3:
-                FuncDecl__add_starred_kwarg(decl, name);
-                state += 1;
-                break;
+        if(starred) {
+            FuncDecl__add_starred_arg(decl, name);
+        } else if(has_kwargs) {
+            FuncDecl__add_starred_kwarg(decl, name);
+        } else if(match(TK_ASSIGN)) {
+            if(!has_star) has_default = true;
+            bare_star = false;
+            if(default_is_literal(self, is_lambda)) {
+                py_TValue value;
+                check(read_literal(self, &value));
+                FuncDecl__add_kwarg(decl, name, &value, false, has_star, false);
+            } else {
+                /* Any expression, evaluated where the def runs: parsed in
+                 * the enclosing context (the one active here) and left on
+                 * its stack for emit_function_value. */
+                check(EXPR(self));
+                py_TValue none;
+                py_newnone(&none);
+                FuncDecl__add_kwarg(decl, name, &none, true, has_star, false);
+            }
+        } else if(has_star) {
+            /* keyword-only, no default: every call names it */
+            bare_star = false;
+            py_TValue none;
+            py_newnone(&none);
+            FuncDecl__add_kwarg(decl, name, &none, false, true, true);
+        } else {
+            if(has_default)
+                return SyntaxError(self, "parameter without a default follows parameter with a default");
+            FuncDecl__add_arg(decl, name);
         }
     } while(match(TK_COMMA));
+    if(bare_star) return SyntaxError(self, "named arguments must follow bare *");
     return NULL;
 }
 

@@ -10,11 +10,16 @@
 #include "tinypy/objects/object.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/common/_generated.h"
 
 static bool builtins_set_defaults(int argc, py_Ref argv);
+static bool builtins_unpack_list(int argc, py_Ref argv);
+static bool builtins_unpack_tuple(int argc, py_Ref argv);
+static bool builtins_unpack_set(int argc, py_Ref argv);
+static bool builtins_unpack_dict(int argc, py_Ref argv);
 
 
 static bool builtins_exit(int argc, py_Ref argv) {
@@ -646,6 +651,10 @@ py_GlobalRef tinypy_builtins__register() {
     py_GlobalRef builtins = py_newmodule("builtins");
     py_bindfunc(builtins, "exit", builtins_exit);
     py_bindfunc(builtins, "@defaults", builtins_set_defaults);
+    py_bindfunc(builtins, "@list", builtins_unpack_list);
+    py_bindfunc(builtins, "@tuple", builtins_unpack_tuple);
+    py_bindfunc(builtins, "@set", builtins_unpack_set);
+    py_bindfunc(builtins, "@dict", builtins_unpack_dict);
     py_bindfunc(builtins, "input", builtins_input);
     py_bindfunc(builtins, "repr", builtins_repr);
     py_bindfunc(builtins, "len", tinypy_builtins_len);
@@ -724,6 +733,69 @@ static bool builtins_set_defaults(int argc, py_Ref argv) {
     PyObject__write_barrier(argv->_obj);
     py_pop();
     *py_retval() = argv[0];
+    return true;
+}
+
+/*
+ * `@list(...)`, `@tuple(...)`, `@set(...)`, `@dict(...)`: what a display with
+ * `*x` / `**x` items compiles to (SequenceExpr__emit_unpacked). Each argument
+ * is one piece of the display, in order: an iterable whose items are taken
+ * (a starred value, or the tuple holding a run of plain items); for `@dict`,
+ * a mapping to merge (a `**` value, or the dict of a run of plain items).
+ */
+static bool builtins_unpack_list(int argc, py_Ref argv) {
+    /* [result, piece]: the arguments of list.extend, rooted */
+    py_StackRef args = py_pushtmp();
+    py_newnone(args);
+    py_pushnone();
+    py_newlist(&args[0]);
+    for(int i = 0; i < argc; i++) {
+        args[1] = argv[i];
+        if(!tinypy_list_extend(2, args)) {
+            py_shrink(2);
+            return false;
+        }
+    }
+    *py_retval() = args[0];
+    py_shrink(2);
+    return true;
+}
+
+static bool builtins_unpack_tuple(int argc, py_Ref argv) {
+    if(!builtins_unpack_list(argc, argv)) return false;
+    py_StackRef list = py_pushtmp();
+    *list = *py_retval();
+    const int length = py_list_len(list);
+    py_TValue* items = py_newtuple(py_retval(), length);
+    for(int i = 0; i < length; i++)
+        tinypy_list_read(list, i, &items[i]);
+    py_pop();
+    return true;
+}
+
+static bool builtins_unpack_set(int argc, py_Ref argv) {
+    if(!builtins_unpack_list(argc, argv)) return false;
+    /* set(list): the set type lives in builtins (python/builtins.py) */
+    py_Ref set_type = py_getdict(tinypy_current_vm->builtins, py_name("set"));
+    assert(set_type != NULL);
+    py_push(set_type);
+    py_pushnil();
+    py_push(py_retval());
+    return py_vectorcall(1, 0);
+}
+
+static bool builtins_unpack_dict(int argc, py_Ref argv) {
+    py_StackRef dict = py_pushtmp();
+    py_newnone(dict);
+    py_newdict(dict);
+    for(int i = 0; i < argc; i++) {
+        if(!tinypy_dict_merge(dict, &argv[i], true)) {
+            py_pop();
+            return false;
+        }
+    }
+    *py_retval() = *dict;
+    py_pop();
     return true;
 }
 

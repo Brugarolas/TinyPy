@@ -8,7 +8,7 @@
 // Magic number for CodeObject serialization: "CO" = 0x434F
 #define CODEOBJECT_MAGIC 0x434F
 #define CODEOBJECT_VER_MAJOR 2 /* BINARY_* now distinguishes augmented assignment. */
-#define CODEOBJECT_VER_MINOR 1
+#define CODEOBJECT_VER_MINOR 2 /* Parameter kinds: kw_positional, posonly, required. */
 #define CODEOBJECT_VER_MINOR_MIN 1
 
 // Forward declarations
@@ -303,13 +303,17 @@ static void FuncDecl__serialize(c11_serializer* s,
         c11_serializer__write_i32(s, kw->index);
         c11_serializer__write_cstr(s, py_name2str(kw->key));
         TValue__serialize(s, &kw->value);
-        c11_serializer__write_i32(s, kw->dynamic ? 1 : 0);
+        // dynamic (bit 0), required (bit 1); files before 2.2 only use bit 0
+        c11_serializer__write_i32(s, (kw->dynamic ? 1 : 0) | (kw->required ? 2 : 0));
     }
     c11_serializer__write_mark(s, ']');
 
     // starred_arg, starred_kwarg
     c11_serializer__write_i32(s, decl->starred_arg);
     c11_serializer__write_i32(s, decl->starred_kwarg);
+    // kw_positional, posonly (since 2.2)
+    c11_serializer__write_i32(s, decl->kw_positional);
+    c11_serializer__write_i32(s, decl->posonly);
 
     // nested (bit 0) and outlined module loop (bit 1); older files only use bit 0
     c11_serializer__write_i8(s, (decl->nested ? 1 : 0) | (decl->code.is_outline ? 2 : 0));
@@ -363,8 +367,9 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
         const char* key_str = c11_deserializer__read_cstr(d);
         kw->key = py_name(key_str);
         TValue__deserialize(d, &kw->value);
-        kw->dynamic = c11_deserializer__read_i32(d) != 0;
-        c11_smallmap_n2d__set(&self->kw_to_index, kw->key, kw->index);
+        int kw_flags = c11_deserializer__read_i32(d);
+        kw->dynamic = (kw_flags & 1) != 0;
+        kw->required = (kw_flags & 2) != 0;
     }
     c11_deserializer__consume_mark(d, ']');
 
@@ -372,6 +377,21 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
     self->starred_arg = c11_deserializer__read_i32(d);
     // starred_kwarg
     self->starred_kwarg = c11_deserializer__read_i32(d);
+    // kw_positional, posonly
+    if(d->minor_ver >= 2) {
+        self->kw_positional = c11_deserializer__read_i32(d);
+        self->posonly = c11_deserializer__read_i32(d);
+    } else {
+        /* Older files: defaults came after `*args`, or there was no `*`. */
+        self->kw_positional = self->starred_arg == -1 ? kwargs_len : 0;
+        self->posonly = 0;
+    }
+    /* Keywords bind every kwargs entry except the ones before `/`. */
+    for(int i = 0; i < kwargs_len; i++) {
+        if(args_len + i < self->posonly) continue;
+        FuncDeclKwArg* kw = c11__at(FuncDeclKwArg, &self->kwargs, i);
+        c11_smallmap_n2d__set(&self->kw_to_index, kw->key, kw->index);
+    }
 
     // nested (bit 0) and outlined module loop (bit 1)
     int nested_flags = c11_deserializer__read_i8(d);

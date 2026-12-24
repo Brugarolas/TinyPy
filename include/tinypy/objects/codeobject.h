@@ -123,10 +123,12 @@ char* CodeObject__loads(const void* data, int size, const char* filename, CodeOb
 typedef struct FuncDeclKwArg {
     int index;
     py_Name key;
-    py_TValue value; /* the literal default; None when `dynamic` */
+    py_TValue value; /* the literal default; None when `dynamic` or `required` */
     /* The default is an expression evaluated when the `def` runs; the value
      * lives in the function object's `defaults` tuple (Function). */
     bool dynamic;
+    /* A keyword-only parameter without a default: every call must name it. */
+    bool required;
 } FuncDeclKwArg;
 
 typedef struct RegCode RegCode;
@@ -139,8 +141,20 @@ typedef struct FuncDecl {
     RefCounted rc;
     CodeObject code;
 
+    /*
+     * Parameters, as `def f(a, b=1, /, c=2, *rest, d, e=3, **kw)` declares
+     * them: `args` are the positional ones without a default (a); `kwargs`
+     * holds the ones with a default and the keyword-only ones, in order
+     * (b, c, d, e). Its first `kw_positional` entries (b, c) were declared
+     * before `*` / `*rest`: positional values fill them after `args`; the
+     * rest (d, e) are keyword-only. `posonly` counts the parameters before
+     * `/` (a, b: `args` first, then the positional `kwargs`); a keyword
+     * never binds those, so `kw_to_index` leaves them out.
+     */
     c11_vector /*T=int32_t*/ args;
     c11_vector /*T=FuncDeclKwArg*/ kwargs;
+    int kw_positional;
+    int posonly;
 
     int starred_arg;
     int starred_kwarg;
@@ -193,7 +207,12 @@ typedef FuncDecl* FuncDecl_;
 FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name);
 bool FuncDecl__is_duplicated_arg(const FuncDecl* self, py_Name name);
 void FuncDecl__add_arg(FuncDecl* self, py_Name name);
-void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic);
+/* A parameter with a default, or (`required`, keyword-only) one that every
+ * call must name. `kwonly`: declared after `*` / `*args`. */
+void FuncDecl__add_kwarg(FuncDecl* self, py_Name name, const py_TValue* value, bool dynamic,
+                         bool kwonly, bool required);
+/* `/`: every parameter declared so far is positional-only. */
+void FuncDecl__seal_positional_only(FuncDecl* self);
 /* Number of keyword parameters whose default is evaluated at definition time. */
 int FuncDecl__dynamic_defaults(const FuncDecl* self);
 void FuncDecl__add_starred_arg(FuncDecl* self, py_Name name);

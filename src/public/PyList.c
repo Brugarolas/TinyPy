@@ -516,7 +516,7 @@ static bool list__repr__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool list_extend(int argc, py_Ref argv) {
+bool tinypy_list_extend(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     List* self = py_touserdata(py_arg(0));
     if(py_arg(1)->type == tp_list) {
@@ -569,7 +569,7 @@ static bool list_extend(int argc, py_Ref argv) {
 }
 
 static bool list__iadd__(int argc, py_Ref argv) {
-    if(!list_extend(argc, argv)) return false;
+    if(!tinypy_list_extend(argc, argv)) return false;
     py_assign(py_retval(), argv);
     return true;
 }
@@ -829,7 +829,7 @@ py_Type tinypy_list__register() {
     py_bindmagic(type, __contains__, list__contains__);
 
     py_bindmethod(type, "append", list_append);
-    py_bindmethod(type, "extend", list_extend);
+    py_bindmethod(type, "extend", tinypy_list_extend);
     py_bindmethod(type, "count", list_count);
     py_bindmethod(type, "clear", list_clear);
     py_bindmethod(type, "copy", list_copy);

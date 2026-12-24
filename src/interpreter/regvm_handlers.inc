@@ -1500,6 +1500,11 @@ REG_HANDLES(RBC_UNARY_STAR)
 REG_HANDLER_BODY
     {
     py_TValue value = R[B];
+    if(TINYPY_REGVM_UNLIKELY(C == 1 && value.type != tp_list && value.type != tp_tuple)) {
+        REG_SYNC_IP();
+        if(!reg_star_iterable(self, frame_limit, &R[B])) REG_FAIL();
+        value = self->last_retval;
+    }
     int* level = py_newobject(&R[A], tp_star_wrapper, 1, sizeof(int));
     *level = C;
     py_setslot(&R[A], 0, &value);

@@ -38,7 +38,26 @@ class Signature:
         self.parameters = {p.name: p for p in parameters}
 
     def __str__(self):
-        return '(' + ', '.join([str(p) for p in self.parameters.values()]) + ')'
+        # `/` closes the positional-only parameters, a bare `*` opens the
+        # keyword-only ones when no *args does
+        parts = []
+        posonly = False
+        star = False
+        for p in self.parameters.values():
+            if p.kind == Parameter.POSITIONAL_ONLY:
+                posonly = True
+            elif posonly:
+                parts.append('/')
+                posonly = False
+            if p.kind == Parameter.VAR_POSITIONAL:
+                star = True
+            elif p.kind == Parameter.KEYWORD_ONLY and not star:
+                parts.append('*')
+                star = True
+            parts.append(str(p))
+        if posonly:
+            parts.append('/')
+        return '(' + ', '.join(parts) + ')'
 
     def __repr__(self):
         return '<Signature ' + str(self) + '>'
