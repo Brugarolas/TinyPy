@@ -2,7 +2,7 @@
 
 #include "cast.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 namespace impl {
 
@@ -103,7 +103,7 @@ object interface<Derived>::operator() (Args&&... args) const {
             });
         } else {
             argc += 1;
-            py_push(pkbind::cast(std::forward<decltype(argument)>(argument), policy).ptr());
+            py_push(tinypybind::cast(std::forward<decltype(argument)>(argument), policy).ptr());
         }
     };
 
@@ -226,7 +226,7 @@ public:
             args.push_back(py_tuple_getitem(tuple, i));
         }
 
-        auto dict = steal<pkbind::dict>(py_offset(stack.ptr(), 1 + has_self));
+        auto dict = steal<tinypybind::dict>(py_offset(stack.ptr(), 1 + has_self));
 
         std::vector<std::pair<handle, handle>> kwargs;
         dict.apply([&](handle key, handle value) {
@@ -293,7 +293,7 @@ void invoke(Fn&& fn,
 
         if constexpr(!is_void) {
             py_assign(py_retval(),
-                      pkbind::cast(unpack(std::get<Is>(casters).value()...), policy, parent).ptr());
+                      tinypybind::cast(unpack(std::get<Is>(casters).value()...), policy, parent).ptr());
         } else {
             unpack(std::get<Is>(casters).value()...);
             py_newnone(py_retval());
@@ -301,7 +301,7 @@ void invoke(Fn&& fn,
     } else {
         if constexpr(!is_void) {
             py_assign(py_retval(),
-                      pkbind::cast(fn(std::get<Is>(casters).value()...), policy, parent).ptr());
+                      tinypybind::cast(fn(std::get<Is>(casters).value()...), policy, parent).ptr());
         } else {
             fn(std::get<Is>(casters).value()...);
             py_newnone(py_retval());
@@ -320,14 +320,14 @@ struct template_parser<Callable,
     constexpr inline static auto argc = types::size;
 
     // count the number of py::args and py::kwargs
-    constexpr inline static auto args_count = types::template count<pkbind::args>;
-    constexpr inline static auto kwargs_count = types::template count<pkbind::kwargs>;
+    constexpr inline static auto args_count = types::template count<tinypybind::args>;
+    constexpr inline static auto kwargs_count = types::template count<tinypybind::kwargs>;
     static_assert(args_count <= 1, "py::args can occur at most once");
     static_assert(kwargs_count <= 1, "py::kwargs can occur at most once");
 
     /// find the position of py::args and py::kwargs
-    constexpr inline static auto args_pos = types::template find<pkbind::args>;
-    constexpr inline static auto kwargs_pos = types::template find<pkbind::kwargs>;
+    constexpr inline static auto args_pos = types::template find<tinypybind::args>;
+    constexpr inline static auto kwargs_pos = types::template find<tinypybind::kwargs>;
 
     // FIXME: temporarily, args and kwargs must be at the end of the arguments list
     /// if have py::kwargs, it must be at the end of the arguments list.
@@ -341,24 +341,24 @@ struct template_parser<Callable,
 
     // count the number of py::doc and py::return_value_policy
     constexpr inline static auto doc_count = extras::template count<const char*>;
-    constexpr inline static auto policy_count = extras::template count<pkbind::return_value_policy>;
+    constexpr inline static auto policy_count = extras::template count<tinypybind::return_value_policy>;
     static_assert(doc_count <= 1, "doc can occur at most once");
     static_assert(policy_count <= 1, "return_value_policy can occur at most once");
 
-    constexpr inline static auto policy_pos = extras::template find<pkbind::return_value_policy>;
+    constexpr inline static auto policy_pos = extras::template find<tinypybind::return_value_policy>;
 
     constexpr inline static auto last_arg_without_default_pos =
-        types::template find_last<pkbind::arg>;
+        types::template find_last<tinypybind::arg>;
     constexpr inline static auto first_arg_with_default_pos =
-        types::template find<pkbind::arg_with_default>;
+        types::template find<tinypybind::arg_with_default>;
     static_assert(last_arg_without_default_pos < first_arg_with_default_pos ||
                       first_arg_with_default_pos == -1,
                   "parameter with default value must be after parameter without default value");
 
     /// count of named parameters(explicit with name).
-    constexpr inline static auto named_only_argc = extras::template count<pkbind::arg>;
+    constexpr inline static auto named_only_argc = extras::template count<tinypybind::arg>;
     constexpr inline static auto named_default_argc =
-        extras::template count<pkbind::arg_with_default>;
+        extras::template count<tinypybind::arg_with_default>;
     constexpr inline static auto named_argc = named_only_argc + named_default_argc;
 
     /// count of normal parameters(which are not py::args or py::kwargs).
@@ -679,4 +679,4 @@ inline dict::dict(std::initializer_list<arg_with_default> args) : dict() {
     }
 }
 
-}  // namespace pkbind
+}  // namespace tinypybind

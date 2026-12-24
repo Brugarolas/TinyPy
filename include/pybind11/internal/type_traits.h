@@ -5,7 +5,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace pkbind {
+namespace tinypybind {
 
 template <typename T>
 struct type_identity {
@@ -235,4 +235,4 @@ constexpr inline overload_cast_t<Args...> overload_cast;
 ///  - sweet:   overload_cast<Arg>(&Class::func, const_)
 constexpr inline auto const_ = std::true_type{};
 
-}  // namespace pkbind
+}  // namespace tinypybind

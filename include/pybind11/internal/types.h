@@ -2,7 +2,7 @@
 
 #include "error.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 #define PKBIND_TYPE_IMPL(parent, child, expr)                                                      \
                                                                                                    \
@@ -288,7 +288,7 @@ class dict : public object {
     class iterator {
         friend dict;
 
-        iterator() : iter(pkbind::iterator::sentinel()) {}
+        iterator() : iter(tinypybind::iterator::sentinel()) {}
 
         iterator(handle ptr);
 
@@ -308,7 +308,7 @@ class dict : public object {
 
     private:
         object items;
-        pkbind::iterator iter;
+        tinypybind::iterator iter;
     };
 
     iterator begin() const { return iterator(m_ptr); }
@@ -359,4 +359,4 @@ class capsule : public object {
     }
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

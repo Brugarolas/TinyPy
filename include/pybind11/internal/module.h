@@ -2,7 +2,7 @@
 
 #include "function.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 class module_ : public object {
     PKBIND_TYPE_IMPL(object, module_, tp_module)
@@ -43,26 +43,26 @@ class module_ : public object {
 using module = module_;
 
 #define PYBIND11_EMBEDDED_MODULE(name, variable)                                                   \
-    static void _pkbind_register_##name(::pkbind::module_& variable);                              \
-    namespace pkbind::impl {                                                                       \
+    static void _tinypybind_register_##name(::tinypybind::module_& variable);                              \
+    namespace tinypybind::impl {                                                                       \
     auto _module_##name = [] {                                                                     \
-        ::pkbind::action::register_start([] {                                                      \
-            auto m = ::pkbind::module_::create(#name);                                             \
-            _pkbind_register_##name(m);                                                            \
+        ::tinypybind::action::register_start([] {                                                      \
+            auto m = ::tinypybind::module_::create(#name);                                             \
+            _tinypybind_register_##name(m);                                                            \
         });                                                                                        \
         return 1;                                                                                  \
     }();                                                                                           \
     }                                                                                              \
-    static void _pkbind_register_##name(::pkbind::module_& variable)
+    static void _tinypybind_register_##name(::tinypybind::module_& variable)
 
 #define PYBIND11_MODULE(name, variable)                                                            \
-    static void _pkbind_register_##name(::pkbind::module_& variable);                              \
+    static void _tinypybind_register_##name(::tinypybind::module_& variable);                              \
     extern "C" TINYPY_EXPORT bool py_module_initialize() {                                             \
-        auto m = ::pkbind::module_::create(#name);                                                 \
-        _pkbind_register_##name(m);                                                                \
+        auto m = ::tinypybind::module_::create(#name);                                                 \
+        _tinypybind_register_##name(m);                                                                \
         py_assign(py_retval(), m.ptr());                                                           \
         return true;                                                                               \
     }                                                                                              \
-    static void _pkbind_register_##name(::pkbind::module_& variable)
+    static void _tinypybind_register_##name(::tinypybind::module_& variable)
 
-}  // namespace pkbind
+}  // namespace tinypybind

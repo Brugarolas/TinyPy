@@ -11,7 +11,7 @@
 #include <map>
 #include <unordered_map>
 
-namespace pkbind {
+namespace tinypybind {
 
 template <typename T, std::size_t N>
 struct type_caster<std::array<T, N>> {
@@ -19,16 +19,16 @@ struct type_caster<std::array<T, N>> {
 
     template <typename U>
     static handle cast(U&& src, return_value_policy policy, handle parent) {
-        auto list = pkbind::list();
+        auto list = tinypybind::list();
         for(auto&& item: src) {
-            list.append(pkbind::cast(std::move(item), policy, parent));
+            list.append(tinypybind::cast(std::move(item), policy, parent));
         }
         return list;
     }
 
     bool load(handle src, bool convert) {
         if(!isinstance<list>(src)) { return false; }
-        auto list = src.cast<pkbind::list>();
+        auto list = src.cast<tinypybind::list>();
 
         if(list.size() != N) { return false; }
 
@@ -64,12 +64,12 @@ struct type_caster<T, std::enable_if_t<is_py_list_like_v<T>>> {
 
     template <typename U>
     static object cast(U&& src, return_value_policy policy, handle parent) {
-        auto list = pkbind::list();
+        auto list = tinypybind::list();
         for(auto&& item: src) {
             if constexpr(std::is_same_v<T, std::vector<bool>>) {
-                list.append(pkbind::cast(bool(item), policy, parent));
+                list.append(tinypybind::cast(bool(item), policy, parent));
             } else {
-                list.append(pkbind::cast(std::move(item), policy, parent));
+                list.append(tinypybind::cast(std::move(item), policy, parent));
             }
         }
         return list;
@@ -78,7 +78,7 @@ struct type_caster<T, std::enable_if_t<is_py_list_like_v<T>>> {
     bool load(handle src, bool convert) {
         if(!isinstance<list>(src)) { return false; }
 
-        auto list = src.cast<pkbind::list>();
+        auto list = src.cast<tinypybind::list>();
 
         for(auto item: list) {
             type_caster<typename T::value_type> caster;
@@ -109,17 +109,17 @@ struct type_caster<T, std::enable_if_t<is_py_map_like_v<T>>> {
 
     template <typename U>
     static object cast(U&& src, return_value_policy policy, handle parent) {
-        auto dict = pkbind::dict();
+        auto dict = tinypybind::dict();
         for(auto&& [key, value]: src) {
-            dict[pkbind::cast(std::move(key), policy, parent)] =
-                pkbind::cast(std::move(value), policy, parent);
+            dict[tinypybind::cast(std::move(key), policy, parent)] =
+                tinypybind::cast(std::move(value), policy, parent);
         }
         return dict;
     }
 
     bool load(handle src, bool convert) {
         if(!isinstance<dict>(src)) { return false; }
-        auto dict = src.cast<pkbind::dict>();
+        auto dict = src.cast<tinypybind::dict>();
 
         for(auto item: dict) {
             type_caster<typename T::key_type> key_caster;
@@ -139,4 +139,4 @@ struct type_caster<T, std::enable_if_t<is_py_map_like_v<T>>> {
     constexpr inline static bool is_temporary_v = true;
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

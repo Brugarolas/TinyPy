@@ -3,7 +3,7 @@
 #include "module.h"
 #include "type_traits.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 struct dynamic_attr {};
 
@@ -210,7 +210,7 @@ public:
     }
 
     enum_& value(const char* name, T value) {
-        auto var = pkbind::cast(value, return_value_policy::copy);
+        auto var = tinypybind::cast(value, return_value_policy::copy);
         setattr(*this, name, var);
         m_values.emplace_back(name, std::move(var));
         return *this;
@@ -224,4 +224,4 @@ public:
     }
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

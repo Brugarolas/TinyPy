@@ -2,7 +2,7 @@
 
 #include "internal/class.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 namespace literals {
 inline arg operator""_a (const char* c, size_t) { return arg(c); }
@@ -39,6 +39,6 @@ public:
     ~scoped_interpreter() { finalize(); }
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind
 
-namespace pybind11 = pkbind;
+namespace pybind11 = tinypybind;

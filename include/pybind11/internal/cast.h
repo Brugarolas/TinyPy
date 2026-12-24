@@ -2,7 +2,7 @@
 
 #include "instance.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 template <typename T>
 constexpr inline bool is_string_v =
@@ -58,7 +58,7 @@ struct type_caster<bool> {
     static object cast(bool src, return_value_policy, handle) { return bool_(src); }
 
     bool load(handle src, bool) {
-        if(isinstance<pkbind::bool_>(src)) {
+        if(isinstance<tinypybind::bool_>(src)) {
             data = py_tobool(src.ptr());
             return true;
         }
@@ -98,12 +98,12 @@ struct type_caster<T, std::enable_if_t<is_floating_point_v<T>>> {
     static object cast(T src, return_value_policy, handle) { return float_(src); }
 
     bool load(handle src, bool convert) {
-        if(isinstance<pkbind::float_>(src)) {
+        if(isinstance<tinypybind::float_>(src)) {
             data = static_cast<T>(py_tofloat(src.ptr()));
             return true;
         }
 
-        if(convert && isinstance<pkbind::int_>(src)) {
+        if(convert && isinstance<tinypybind::int_>(src)) {
             data = static_cast<T>(py_toint(src.ptr()));
             return true;
         }
@@ -126,7 +126,7 @@ struct type_caster<T, std::enable_if_t<is_string_v<T>>> {
     }
 
     bool load(handle src, bool) {
-        if(isinstance<pkbind::str>(src)) {
+        if(isinstance<tinypybind::str>(src)) {
             data = py_tostr(src.ptr());
             return true;
         }
@@ -187,4 +187,4 @@ struct type_caster<T, std::enable_if_t<is_pointer_v<T> || std::is_reference_v<T>
     constexpr inline static bool is_temporary_v = type_caster<underlying>::is_temporary_v;
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

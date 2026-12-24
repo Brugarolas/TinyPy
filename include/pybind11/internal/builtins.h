@@ -2,7 +2,7 @@
 
 #include "types.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 template <typename... Args>
 inline void print(Args&&... args) {
@@ -115,10 +115,10 @@ inline bool type::isinstance(handle obj) {
         if constexpr(is_check_v<T>) {
             return type_or_check(obj);
         } else {
-            return pkbind::isinstance(obj, type(type_or_check));
+            return tinypybind::isinstance(obj, type(type_or_check));
         }
     } else {
-        return pkbind::isinstance(obj, of<T>());
+        return tinypybind::isinstance(obj, of<T>());
     }
 }
 
@@ -201,7 +201,7 @@ T cast(handle obj, bool convert = true) {
 template <typename Derived>
 template <typename T>
 T interface<Derived>::cast() const {
-    return pkbind::cast<T>(handle(this->ptr()), true);
+    return tinypybind::cast<T>(handle(this->ptr()), true);
 }
 
-}  // namespace pkbind
+}  // namespace tinypybind

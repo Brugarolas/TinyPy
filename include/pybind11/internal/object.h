@@ -2,7 +2,7 @@
 
 #include "kernel.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 class handle;
 class object;
@@ -284,4 +284,4 @@ T borrow(handle h) {
 static_assert(std::is_trivially_copyable_v<name>);
 static_assert(std::is_trivially_copyable_v<handle>);
 
-}  // namespace pkbind
+}  // namespace tinypybind

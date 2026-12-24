@@ -2,7 +2,7 @@
 
 #include "accessor.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 struct type_info {
     std::string_view name;
@@ -113,4 +113,4 @@ public:
     }
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

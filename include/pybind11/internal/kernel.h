@@ -14,7 +14,7 @@
 #include "tinypy.h"
 #include "type_traits.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 class handle;
 
@@ -128,4 +128,4 @@ private:
     void (*init)(T&) = nullptr;
 };
 
-}  // namespace pkbind
+}  // namespace tinypybind

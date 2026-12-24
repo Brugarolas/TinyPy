@@ -2,7 +2,7 @@
 
 #include "object.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 /// represent a all exception raised by python.
 class python_error : public std::exception {
@@ -123,4 +123,4 @@ PKBIND_BINARY_OPERATOR(>>, py_name("__rshift__"), nullptr)
 
 #undef PKBIND_BINARY_OPERATOR
 
-}  // namespace pkbind
+}  // namespace tinypybind

@@ -2,7 +2,7 @@
 
 #include "pybind11.h"
 
-namespace pkbind::impl {
+namespace tinypybind::impl {
 
 enum op_id : int {
     op_add,
@@ -195,10 +195,10 @@ PKBIND_UNARY_OPERATOR(pos, operator+, +l)
 #undef PKBIND_INPLACE_OPERATOR
 #undef PKBIND_UNARY_OPERATOR
 
-}  // namespace pkbind::impl
+}  // namespace tinypybind::impl
 
-namespace pkbind {
+namespace tinypybind {
 
 using impl::self;
 
-}  // namespace pkbind
+}  // namespace tinypybind

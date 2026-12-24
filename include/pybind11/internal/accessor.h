@@ -2,7 +2,7 @@
 
 #include "builtins.h"
 
-namespace pkbind {
+namespace tinypybind {
 
 template <typename policy>
 class accessor : public interface<accessor<policy>> {
@@ -26,7 +26,7 @@ public:
 
     template <typename Value>
     accessor& operator= (Value&& value) && {
-        policy::set(m_obj, m_key, pkbind::cast(std::forward<Value>(value)));
+        policy::set(m_obj, m_key, tinypybind::cast(std::forward<Value>(value)));
         return *this;
     }
 
@@ -161,4 +161,4 @@ inline std::pair<object, object> dict::iterator::operator* () const {
     return {borrow(pair[0]), borrow(pair[1])};
 }
 
-}  // namespace pkbind
+}  // namespace tinypybind

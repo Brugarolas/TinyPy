@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
-#include <pybind11/pkbind.h>
+#include <pybind11/tinypybind.h>
 
-namespace py = pkbind;
+namespace py = tinypybind;
 
 class PYBIND11_TEST : public ::testing::Test {
 protected:
