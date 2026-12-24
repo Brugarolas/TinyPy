@@ -95,6 +95,11 @@ typedef struct Ctx {
     c11_vector /*T=FinallyClause, arena-owned*/ finalizers;
     c11_smallmap_n2d capture_requests;  // arena-owned names requiring shared cells
     c11_smallmap_n2d walrus_targets;    // assignments to the enclosing scope
+    /* Nonzero while a comprehension's loop targets are being stored. */
+    int comp_targets;
+    /* Locals bound only as comprehension targets (value 1). CPython scopes
+     * those to the comprehension: a read placed before it resolves outside. */
+    c11_smallmap_n2d comp_locals;
 } Ctx;
 
 typedef struct Expr Expr;
@@ -692,7 +697,9 @@ void CompExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_GET_ITER, BC_NOARG, BC_KEEPLINE);
     int block = Ctx__enter_block(ctx, CodeBlockType_FOR_LOOP);
     int block_start = Ctx__emit_(ctx, OP_FOR_ITER, block, BC_KEEPLINE);
+    ctx->comp_targets++;
     bool ok = vtemit_store(self->vars, ctx);
+    ctx->comp_targets--;
     // this error occurs in `vars` instead of this line, but...nevermind
     assert(ok);  // this should raise a SyntaxError, but we just assert it
     if(self->cond) {
@@ -1289,6 +1296,8 @@ static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl*
     c11_vector__ctor(&self->finalizers, sizeof(FinallyClause));
     c11_vector__ctor(&self->capture_requests, sizeof(c11_smallmap_n2d_KV));
     c11_vector__ctor(&self->walrus_targets, sizeof(c11_smallmap_n2d_KV));
+    self->comp_targets = 0;
+    c11_vector__ctor(&self->comp_locals, sizeof(c11_smallmap_n2d_KV));
 }
 
 
@@ -1416,7 +1425,17 @@ static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int l
         return;
     }
     switch(scope) {
-        case NAME_LOCAL: Ctx__emit_(self, OP_STORE_FAST, Ctx__add_varname(self, name), line); break;
+        case NAME_LOCAL:
+            if(self->comp_targets) {
+                if(!c11_smallmap_n2d__contains(&self->co->varnames_inv, name)) {
+                    FrontendArena__ensure_spare(self->arena, &self->comp_locals);
+                    c11_smallmap_n2d__set(&self->comp_locals, name, 1);
+                }
+            } else if(self->comp_locals.length && c11_smallmap_n2d__contains(&self->comp_locals, name)) {
+                c11_smallmap_n2d__set(&self->comp_locals, name, 0);
+            }
+            Ctx__emit_(self, OP_STORE_FAST, Ctx__add_varname(self, name), line);
+            break;
         case NAME_CLOSURE: Ctx__emit_(self, OP_STORE_CLOSURE, Ctx__add_name(self, name), line); break;
         case NAME_GLOBAL: {
             Opcode op = self->co->src->is_dynamic && !self->is_genexpr ? OP_STORE_NAME : OP_STORE_GLOBAL;
@@ -1808,6 +1827,30 @@ static void finish_generator_captures(Compiler* self) {
     context->hir.linear.active = false;
 }
 
+/*
+ * A name bound anywhere in a function is local in all of it. A read compiled
+ * before the first binding (earlier in a loop body than the assignment, or a
+ * plain mistake) came out as a lookup outside the function; make it the local
+ * it is, so it sees the value the loop assigned, or raises UnboundLocalError.
+ */
+static void bind_early_reads(Ctx* context) {
+    if(!context->func || context->is_outline || context->is_compiling_class || context->is_genexpr) return;
+    CodeObject* co = context->co;
+    PyHirSourceOp* ops = context->hir.ops.data;
+    bool changed = false;
+    for(int i = 0; i < context->hir.ops.length; i++) {
+        if(ops[i].opcode != OP_LOAD_NONLOCAL) continue;
+        py_Name name = c11__getitem(py_Name, &co->names, ops[i].immediate);
+        int local = c11_smallmap_n2d__get(&co->varnames_inv, name, -1);
+        if(local < 0 || c11_smallmap_n2d__contains(&context->global_names, name)) continue;
+        if(c11_smallmap_n2d__get(&context->comp_locals, name, 0)) continue;
+        ops[i].opcode = OP_LOAD_FAST;
+        ops[i].immediate = (uint16_t)local;
+        changed = true;
+    }
+    if(changed) context->hir.linear.active = false;
+}
+
 static Error* pop_context(Compiler* self, bool extract_docstring) {
     // add a `return None` in the end as a guard
     // previously, we only do this if the last opcode is not a return
@@ -1878,6 +1921,7 @@ static Error* pop_context(Compiler* self, bool extract_docstring) {
 #undef SOURCE_OPCODE
 #undef SOURCE_ARG
 
+    bind_early_reads(ctx());
     finish_generator_captures(self);
     source_ops = ctx()->hir.ops.data;
     codes_length = Ctx__count(ctx());
@@ -3968,8 +4012,31 @@ static Error* compile_stmt(Compiler* self) {
             break;
         case TK_RAISE: {
             if(is_expression(self, false)) {
+                /* `raise X from Y` raises `@raise_from(X, Y)`: the builtin
+                 * returns the instance of X with Y as its cause. */
+                int from = -1;
+                int depth = 0;
+                for(int j = self->i; tk(j)->type != TK_EOL && tk(j)->type != TK_EOF && tk(j)->type != TK_SEMICOLON; j++) {
+                    const TokenIndex type = tk(j)->type;
+                    if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) depth++;
+                    else if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) depth--;
+                    else if(type == TK_FROM && depth == 0) {
+                        from = j;
+                        break;
+                    }
+                }
+                if(from >= 0) {
+                    Ctx__emit_(ctx(), OP_LOAD_GLOBAL, Ctx__add_name(ctx(), py_name("@raise_from")), kw_line);
+                    Ctx__emit_(ctx(), OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+                }
                 check(EXPR(self));
                 Ctx__s_emit_top(ctx());
+                if(from >= 0) {
+                    consume(TK_FROM);
+                    check(EXPR(self));
+                    Ctx__s_emit_top(ctx());
+                    Ctx__emit_(ctx(), OP_CALL, 2, kw_line);
+                }
                 Ctx__emit_(ctx(), OP_RAISE, BC_NOARG, kw_line);
             } else {
                 Ctx__emit_(ctx(), OP_RAISE_CURRENT, BC_NOARG, kw_line);

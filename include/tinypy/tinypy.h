@@ -894,15 +894,17 @@ enum py_PredefinedType {
     tp_SystemExit,
     tp_KeyboardInterrupt,
     tp_StopIteration,
+    tp_LookupError,      // IndexError, KeyError
+    tp_ArithmeticError,  // ZeroDivisionError, OverflowError
     tp_SyntaxError,
+    tp_RuntimeError,     // RecursionError, NotImplementedError
     tp_RecursionError,
-    tp_OSError,
+    tp_OSError,          // PermissionError, TimeoutError
     tp_PermissionError,
     tp_NotImplementedError,
     tp_TypeError,
     tp_IndexError,
     tp_ValueError,
-    tp_RuntimeError,
     tp_TimeoutError,
     tp_ZeroDivisionError,
     tp_NameError,
@@ -948,7 +950,10 @@ enum py_PredefinedType {
     tp_bigint,
     tp_OverflowError,
     tp_MemoryError,
-
+    /* `exc.__traceback__` and its `tb_frame`, `f_code` (objects/exception.h) */
+    tp_traceback,
+    tp_traceback_frame,
+    tp_traceback_code,
 };
 
 #ifndef TINYPY_IS_AMALGAMATED_C

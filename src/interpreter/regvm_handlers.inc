@@ -161,8 +161,7 @@ REG_HANDLER_BODY
     py_Ref value = py_getslot(&R[RBC_BX(inst)], 0);
     if(py_isnil(value)) {
         REG_SYNC_IP();
-        py_exception(tp_UnboundLocalError, "local variable '%n' referenced before assignment",
-                     REG_VARNAMES[RBC_BX(inst)]);
+        UnboundLocalError(REG_VARNAMES[RBC_BX(inst)]);
         REG_FAIL();
     }
     R[A] = *value;
@@ -195,7 +194,7 @@ REG_HANDLER_BODY
     py_Ref value = py_getslot(&R[A], 0);
     if(py_isnil(value)) {
         REG_SYNC_IP();
-        py_exception(tp_UnboundLocalError, "local variable '%n' referenced before assignment", REG_VARNAMES[A]);
+        UnboundLocalError(REG_VARNAMES[A]);
         REG_FAIL();
     }
     py_newnil(value);

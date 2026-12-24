@@ -774,7 +774,8 @@ bool py_pickle_loads_body(const unsigned char* p, int memo_length, PickleTypeMap
                 const char* path = pkl__read_cstr(&p);
                 int res = py_import(path);
                 if(res == -1) return false;
-                if(res == 0) return ImportError("No module named '%s'", path);
+                if(res == 0) return py_exception(py_totype(py_getbuiltin(py_name("ModuleNotFoundError"))),
+                                       "No module named '%s'", path);
                 py_push(py_retval());
                 break;
             }

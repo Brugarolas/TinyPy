@@ -460,6 +460,15 @@ bool tinypy_object_getattr(py_Ref self, py_Name name) {
         }
     }
 
+    /* A builtin exception instance: the attributes it was given (exception.h). */
+    if(ti->is_exception && self->_obj->slots == 0) {
+        py_Ref res = tinypy_exception_attr(self, name);
+        if(res) {
+            py_assign(py_retval(), res);
+            return true;
+        }
+    }
+
     return AttributeError(self, name);
 }
 
@@ -491,6 +500,10 @@ bool tinypy_object_setattr(py_Ref self, py_Name name, py_Ref val) {
         py_setdict(self, name, val);
         return true;
     }
+    if(ti->is_exception && self->_obj->slots == 0) {
+        tinypy_exception_setattr(self, name, val);
+        return true;
+    }
 
     return TypeError("cannot set attribute");
 }
@@ -507,6 +520,10 @@ bool tinypy_object_delattr(py_Ref self, py_Name name) {
 
     if(self->is_ptr && PyObject__has_namespace(self->_obj)) {
         if(py_deldict(self, name)) return true;
+        return AttributeError(self, name);
+    }
+    if(ti->is_exception && self->_obj->slots == 0) {
+        if(tinypy_exception_delattr(self, name)) return true;
         return AttributeError(self, name);
     }
     return TypeError("cannot delete attribute");

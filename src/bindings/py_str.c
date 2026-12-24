@@ -312,7 +312,11 @@ static bool str__repr__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
-    c11_sbuf__write_quoted(&buf, py_tosv(&argv[0]), '\'');
+    /* Single quotes, unless the text has them and no double quote. */
+    const c11_sv text = py_tosv(&argv[0]);
+    const bool single = memchr(text.data, '\'', (size_t)text.size) != NULL;
+    const bool dbl = single && memchr(text.data, '"', (size_t)text.size) != NULL;
+    c11_sbuf__write_quoted(&buf, text, single && !dbl ? '"' : '\'');
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }

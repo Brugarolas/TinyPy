@@ -35,6 +35,11 @@ typedef struct py_TypeInfo {
      * in the VM's registry; else 0. */
     uint8_t virtual_id;
     bool has_del;
+    /* Made by a `class` statement: instances whose layout is a native type's
+     * (exceptions) carry a namespace for their attributes. */
+    bool class_statement;
+    /* A BaseException subclass (its layout base is one). */
+    bool is_exception;
 
     bool (*getattribute)(py_Ref self, py_Name name) PY_RAISE PY_RETURN;
     bool (*setattribute)(py_Ref self, py_Name name, py_Ref val) PY_RAISE;

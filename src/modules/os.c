@@ -2,6 +2,7 @@
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/objects/exception.h"
 
 #if TINYPY_ENABLE_OS
 
@@ -280,6 +281,36 @@ static bool sys_getrecursionlimit(int argc, py_Ref argv) {
     return true;
 }
 
+/* exc_info(): (type, exception, traceback) of the exception being handled. */
+static bool sys_exc_info(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(0);
+    py_StackRef exc = py_pushtmp();
+    py_StackRef tb = py_pushtmp();
+    py_Ref handled = Frame__handled_exception(tinypy_current_vm->top_frame);
+    py_newnone(exc);
+    py_newnone(tb);
+    if(handled) {
+        *exc = *handled;
+        if(!tinypy_exception_traceback(1, exc)) return false;
+        *tb = *py_retval();
+    }
+    py_Ref items = py_newtuple(py_retval(), 3);
+    items[0] = handled ? *py_tpobject(exc->type) : *py_None();
+    items[1] = *exc;
+    items[2] = *tb;
+    py_shrink(2);
+    return true;
+}
+
+/* exception(): the exception being handled, or None. */
+static bool sys_exception(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(0);
+    py_Ref handled = Frame__handled_exception(tinypy_current_vm->top_frame);
+    if(handled) *py_retval() = *handled;
+    else py_newnone(py_retval());
+    return true;
+}
+
 void tinypy__add_module_sys() {
     py_Ref mod = py_newmodule("sys");
     py_newstr(py_emplacedict(mod, py_name("platform")), PY_SYS_PLATFORM_STRING);
@@ -290,4 +321,6 @@ void tinypy__add_module_sys() {
 
     py_bindfunc(mod, "setrecursionlimit", sys_setrecursionlimit);
     py_bindfunc(mod, "getrecursionlimit", sys_getrecursionlimit);
+    py_bindfunc(mod, "exc_info", sys_exc_info);
+    py_bindfunc(mod, "exception", sys_exception);
 }

@@ -11,6 +11,7 @@
 #include "tinypy/common/sstream.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/types.h"
+#include "tinypy/objects/exception.h"
 #include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/common/_generated.h"
@@ -651,6 +652,7 @@ py_GlobalRef tinypy_builtins__register() {
     py_GlobalRef builtins = py_newmodule("builtins");
     py_bindfunc(builtins, "exit", builtins_exit);
     py_bindfunc(builtins, "@defaults", builtins_set_defaults);
+    py_bindfunc(builtins, "@raise_from", tinypy_exception_raise_from);
     py_bindfunc(builtins, "@list", builtins_unpack_list);
     py_bindfunc(builtins, "@tuple", builtins_unpack_tuple);
     py_bindfunc(builtins, "@set", builtins_unpack_set);

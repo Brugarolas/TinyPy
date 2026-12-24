@@ -240,6 +240,8 @@ static void py_TypeInfo__common_init(py_Name name,
     self->is_final = is_final;
     self->virtual_id = 0;
     self->has_del = base_ti && base_ti->has_del;
+    self->class_statement = false;
+    self->is_exception = base_ti && base_ti->is_exception;
 
     self->getattribute = NULL;
     self->setattribute = NULL;

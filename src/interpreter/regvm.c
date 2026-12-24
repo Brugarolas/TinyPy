@@ -2206,7 +2206,8 @@ static TINYPY_REGVM_COLD bool reg_import_path(VM* self, py_Ref path_object, py_R
     const char* path = py_tostr(path_object);
     int res = py_import(path);
     if(res == -1) return false;
-    if(res == 0) return ImportError("No module named '%s'", path);
+    if(res == 0) return py_exception(py_totype(py_getbuiltin(py_name("ModuleNotFoundError"))),
+                                       "No module named '%s'", path);
     *out = self->last_retval;
     return true;
 }
@@ -2243,13 +2244,16 @@ static TINYPY_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
 
 /*
  * BEGIN_CLASS: R[A] is None, a type, or a tuple of types (several bases). The
- * first base gives the instance layout and destructor; the others must be
- * pure Python classes (or object), as native payloads cannot be combined.
- * The MRO is the C3 linearization (tinypy_type_set_bases).
+ * instance layout and destructor come from the one native base, wherever it
+ * stands in the list (`class E(Mixin, ValueError)`), or from the first base
+ * when all are Python classes; native payloads cannot be combined, except
+ * those of exceptions, which are all BaseException's. The MRO is the C3
+ * linearization of the bases as written (tinypy_type_set_bases).
  */
 static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
     py_Type bases[REG_MAX_BASES];
     int count = 0;
+    int layout = -1; /* the base that gives the instance layout */
     if(py_isnone(slot)) {
         bases[count++] = tp_object;
     } else if(slot->type == tp_tuple) {
@@ -2274,20 +2278,30 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
         for(int j = 0; j < i; j++) {
             if(bases[j] == bases[i]) return TypeError("duplicate base class %n", ti->name);
         }
-        if(i > 0 && !ti->is_python && bases[i] != tp_object)
+        if(ti->is_python || bases[i] == tp_object) continue;
+        if(layout < 0) {
+            layout = i;
+        } else if(!(py_issubclass(bases[i], tp_BaseException) &&
+                    py_issubclass(bases[layout], tp_BaseException))) {
             return TypeError("multiple bases have instance lay-out conflict");
+        }
     }
+    if(layout < 0) layout = 0;
     if(!tinypy_mro_check(bases, count))
         return TypeError("Cannot create a consistent method resolution order (MRO) for bases");
-    const py_TypeInfo* first = tinypy_typeinfo(bases[0]);
     py_Type type = tinypy_newtypewithmode(name,
-                                      bases[0],
+                                      bases[layout],
                                       frame->module,
                                       NULL,
-                                      first->is_python,
+                                      tinypy_typeinfo(bases[layout])->is_python,
                                       false,
                                       frame->co->src->mode);
-    if(count > 1 && !tinypy_type_set_bases(tinypy_typeinfo(type), bases, count)) return MemoryError("class bases");
+    if(count > 1) {
+        if(!tinypy_type_set_bases(tinypy_typeinfo(type), bases, count)) return MemoryError("class bases");
+        /* __getattribute__, __setattr__, __del__... may come from any base. */
+        tinypy_type_update_hooks(type);
+    }
+    tinypy_typeinfo(type)->class_statement = true;
     *slot = *py_tpobject(type);
     self->curr_class = slot;
     return true;

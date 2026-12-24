@@ -1,5 +1,113 @@
 # TinyPy lightweight tracing-region JIT
 
+## A name bound in a function is local in all of it (2026-12-24)
+
+The compiler decided what a name was where it met it: a read placed before
+the first assignment in the text compiled as a lookup outside the function.
+That is not only the wrong exception for a mistake. This valid loop raised
+NameError, and `x = x + 1` with a global `x` silently read the global:
+
+    for item in items:
+        if seen: total += previous      # NameError: 'previous'
+        previous = item
+
+`bind_early_reads` (`pop_context`) now rewrites, once the whole body is
+compiled, every `LOAD_NONLOCAL` of a name the function binds into
+`LOAD_FAST`. The existing bound analysis does the rest: the read sees the
+value of the previous pass, or raises `UnboundLocalError` (a NameError, with
+CPython's message) where CPython does. Binding means what it means there:
+assignment, `for`, `with ... as`, `except ... as`, `import`, `def`, `:=`,
+`del`. Names declared `global` stay out, and so do outlined module loops and
+class bodies.
+
+One exception, to keep working code working: a name bound *only* as the
+target of a list/dict/set comprehension (`Ctx::comp_locals`). Those are still
+compiled inline and their target is a local of the function, where CPython
+gives the comprehension its own scope; a read before the comprehension keeps
+resolving outside, as there.
+
+Test: `tests/165_local_scope.py`, also run under CPython. Found on the way
+and left as they were:
+
+- a comprehension's target leaks into the function after it
+  (`[q for q in r]; q` is the last value, not a NameError);
+- a nested function sees the enclosing locals as they were when it was
+  defined: `def g(): return v` followed by `v = 5` raises NameError in `g`;
+- `case name:` in a function compares with the value of `name` instead of
+  capturing; `open(path)` needs the mode.
+
+## Exception classes (2026-12-24)
+
+A class derived from `Exception` could not hold an attribute ("cannot set
+attribute"), and of the builtin exceptions only `Exception`, `BaseException`
+and `StopIteration` could be subclassed.
+
+- **Instance attributes** (`_py_BaseException__new__`). Exceptions are
+  native objects (a `BaseException` struct). Instances of a class made by a
+  `class` statement (`py_TypeInfo::class_statement`, set at BEGIN_CLASS) are
+  now allocated with a namespace next to it; the builtin types stay bare,
+  they are raised all the time.
+- **Attributes on a builtin exception instance** (`BaseException::attrs`):
+  `err = ValueError('x'); err.code = 3`. The first store creates a hidden
+  object that holds them; until then the instance pays one nil field.
+  Generic attribute access reaches them last (`py_TypeInfo::is_exception`
+  and no namespace, in `tinypy_object_getattr/setattr/delattr`), after the
+  type's own names, so unlike a real namespace they never shadow a method of
+  the type. `__dict__` shows them. No inline cache: about 55 ns per access.
+- **An empty NameDict allocates nothing** (`NameDict__no_items`). Every
+  namespace started with a 4-entry table; it now points at one shared empty
+  bucket until the first name is stored. An exception class that sets no
+  attribute pays no allocation for being able to (raising one: +6% over
+  before, it was +11% with the table), and so does every other object with a
+  namespace it never uses.
+- **The builtin exceptions are open and follow CPython's hierarchy**
+  (`vm.c`). New `LookupError` (IndexError, KeyError) and `ArithmeticError`
+  (ZeroDivisionError, OverflowError); RecursionError and NotImplementedError
+  under RuntimeError, PermissionError and TimeoutError under OSError,
+  UnboundLocalError under NameError. This reorders `py_PredefinedType`
+  (bases are created first). Twenty more names exist without a fixed index:
+  ModuleNotFoundError (now what a missing module raises), EOFError,
+  FileNotFoundError and the other OSError ones, UnicodeError and its two,
+  the Warning family, `IOError`/`EnvironmentError` as OSError. A class may
+  list several exception bases (`class E(AppError, ValueError)`): they share
+  BaseException's layout.
+- **The native base need not come first** (`reg_begin_class`):
+  `class E(Mixin, ValueError)`, and `class D(Mixin, dict)`. The one native
+  base gives the instance layout and destructor wherever it stands; it is
+  `py_TypeInfo::base` and `__base__`, as in CPython, while `__bases__` and
+  the MRO follow the order written. Two different native layouts are still a
+  TypeError. A class with several bases now also takes `__setattr__`,
+  `__getattribute__`, `__del__` hooks from any of them at creation.
+- **Arguments** (`exception_store_args`). Any number: `args` stays the
+  single value for one argument (what C raises with and what StopIteration
+  carries) and is a tuple when `args_many`. A Python class gets them stored
+  by `__new__`, so an `__init__` that never calls `super().__init__` still
+  leaves `args` and `str()` as CPython does. `args` can be assigned.
+- **Chaining.** `raise X from Y` compiles to `raise @raise_from(X, Y)`, a
+  hidden builtin that returns the instance with its cause; `__cause__`
+  (assignable), `__context__` (the `inner_exc` that already existed),
+  `__suppress_context__`, and the traceback's "direct cause" text.
+- **Traceback objects** (`tp_traceback`, `Traceback`). The frames still live
+  in the exception (`stacktrace`, at most 7); reading `__traceback__` copies
+  them into a chain of `traceback` objects, outermost first, with
+  `tb_lineno`, `tb_next` and `tb_frame` (`f_lineno`, `f_code.co_filename`,
+  `f_code.co_name`). None before the exception was raised. Each read makes a
+  new chain, so `e.__traceback__ is e.__traceback__` is False. Assigning it,
+  or `with_traceback(tb)`, replaces the recorded frames by the chain's (None
+  clears them). `sys.exc_info()`, `sys.exception()`, and in `traceback`:
+  `format_exception`, `print_exception` (one argument or the old three),
+  `format_tb`, `print_tb`, `extract_tb` (plain 4-tuples).
+- **`add_note`** appends to the `__notes__` list attribute, creating it; the
+  notes print after the message, one per line.
+- **`repr` of a string** picks double quotes when the text has a single
+  quote and no double one, as CPython: `repr(ValueError("can't"))`.
+
+Raising and catching a builtin exception costs 1-4% more (the new fields),
+startup the same within 6 us. Tests: `tests/284_exception_classes.py` and
+`tests/285_exception_extras.py`, also run under CPython; three probes of 129
+cases agree with CPython on 127, the rest being a nested class (not allowed
+anywhere) and the wording of one error.
+
 ## small_map against the sorted-vector map, at 16 inline entries (2026-12-24)
 
 The experiment: move the users of the old map (`c11_smallmap_*`, a sorted

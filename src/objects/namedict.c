@@ -41,6 +41,15 @@ static inline uintptr_t NameDict__hash_key(py_Name key) {
         i = (i + 1) & self->mask;                                                                  \
     }
 
+/*
+ * The table of every dict that never got a name: one empty bucket, so a probe
+ * ends at once. It is never written: with capacity 0 the first insertion
+ * allocates before it stores. Objects that carry a namespace they may never
+ * use (instances of classes derived from native types, exceptions above all)
+ * cost no allocation for it.
+ */
+static NameDict_KV NameDict__no_items[1];
+
 static void NameDict__set_capacity_and_alloc_items(NameDict* self, int val) {
     self->capacity = val;
     self->critical_size = val * self->load_factor;
@@ -53,7 +62,7 @@ static void NameDict__set_capacity_and_alloc_items(NameDict* self, int val) {
 static void NameDict__rehash_2x(NameDict* self) {
     NameDict_KV* old_items = self->items;
     int old_capacity = self->capacity;
-    NameDict__set_capacity_and_alloc_items(self, self->capacity * 2);
+    NameDict__set_capacity_and_alloc_items(self, old_capacity ? old_capacity * 2 : 4);
     for(int i = 0; i < old_capacity; i++) {
         if(old_items[i].key == NULL) continue;
         bool ok;
@@ -62,7 +71,7 @@ static void NameDict__rehash_2x(NameDict* self) {
         c11__rtassert(!ok);
         self->items[j] = old_items[i];
     }
-    py_free(old_items);
+    if(old_items != NameDict__no_items) py_free(old_items);
 }
 
 NameDict* NameDict__new(float load_factor) {
@@ -81,10 +90,15 @@ void NameDict__ctor(NameDict* self, float load_factor) {
     self->length = 0;
     self->load_factor = load_factor;
     self->version = 1;
-    NameDict__set_capacity_and_alloc_items(self, 4);
+    self->capacity = 0;
+    self->critical_size = 0;
+    self->mask = 0;
+    self->items = NameDict__no_items;
 }
 
-void NameDict__dtor(NameDict* self) { py_free(self->items); }
+void NameDict__dtor(NameDict* self) {
+    if(self->items != NameDict__no_items) py_free(self->items);
+}
 
 py_TValue* NameDict__try_get(NameDict* self, py_Name key) {
     bool ok;

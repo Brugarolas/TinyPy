@@ -12,6 +12,7 @@ assert 'abc' * 3 == 'abcabcabc'
 assert repr('\\\n\t\'\r\b\x48') in [
     r"'\\\n\t\'\r\bH'",
     '"\\\\\\n\\t\'\\r\\x08H"',
+    '"\\\\\\n\\t\'\\r\\bH"',
 ]
 
 a = ''

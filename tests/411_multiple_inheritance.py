@@ -142,10 +142,16 @@ try:
     assert False
 except TypeError:
     pass
-# TinyPy restriction (CPython accepts this): a native base must come first,
-# since only the first base can contribute an instance layout.
+# the native base gives the instance layout wherever it stands in the list
+class Lay(Mixin, dict): pass
+lay = Lay()
+lay["k"] = 1
+assert isinstance(lay, dict) and isinstance(lay, Mixin) and lay["k"] == 1 and len(lay) == 1
+assert Lay.__mro__ == (Lay, Mixin, dict, object) and Lay.__base__ is dict
+assert Lay.__bases__ == (Mixin, dict)
+# two different native layouts cannot be combined
 try:
-    class Lay(Mixin, dict): pass
+    class Lay2(dict, Exception): pass
     assert False
 except TypeError:
     pass

@@ -200,10 +200,10 @@ void VM__ctor(VM* self) {
 
     self->builtins = tinypy_builtins__register();
 
-    // inject some builtin exceptions
+    // inject some builtin exceptions: CPython's hierarchy, open to subclasses
 #define INJECT_BUILTIN_EXC(name, TBase)                                                            \
     do {                                                                                           \
-        py_Type type = tinypy_newtype(#name, TBase, self->builtins, NULL, false, true);                \
+        py_Type type = tinypy_newtype(#name, TBase, self->builtins, NULL, false, false);               \
         py_setdict(self->builtins, py_name(#name), py_tpobject(type));                             \
         validate(tp_##name, type);                                                                 \
     } while(0)
@@ -214,23 +214,25 @@ void VM__ctor(VM* self) {
     validate(tp_StopIteration, tinypy_StopIteration__register());
     py_setdict(self->builtins, py_name("StopIteration"), py_tpobject(tp_StopIteration));
 
+    INJECT_BUILTIN_EXC(LookupError, tp_Exception);
+    INJECT_BUILTIN_EXC(ArithmeticError, tp_Exception);
     INJECT_BUILTIN_EXC(SyntaxError, tp_Exception);
-    INJECT_BUILTIN_EXC(RecursionError, tp_Exception);
-    INJECT_BUILTIN_EXC(OSError, tp_Exception);
-    INJECT_BUILTIN_EXC(PermissionError, tp_Exception);
-    INJECT_BUILTIN_EXC(NotImplementedError, tp_Exception);
-    INJECT_BUILTIN_EXC(TypeError, tp_Exception);
-    INJECT_BUILTIN_EXC(IndexError, tp_Exception);
-    INJECT_BUILTIN_EXC(ValueError, tp_Exception);
     INJECT_BUILTIN_EXC(RuntimeError, tp_Exception);
-    INJECT_BUILTIN_EXC(TimeoutError, tp_Exception);
-    INJECT_BUILTIN_EXC(ZeroDivisionError, tp_Exception);
+    INJECT_BUILTIN_EXC(RecursionError, tp_RuntimeError);
+    INJECT_BUILTIN_EXC(OSError, tp_Exception);
+    INJECT_BUILTIN_EXC(PermissionError, tp_OSError);
+    INJECT_BUILTIN_EXC(NotImplementedError, tp_RuntimeError);
+    INJECT_BUILTIN_EXC(TypeError, tp_Exception);
+    INJECT_BUILTIN_EXC(IndexError, tp_LookupError);
+    INJECT_BUILTIN_EXC(ValueError, tp_Exception);
+    INJECT_BUILTIN_EXC(TimeoutError, tp_OSError);
+    INJECT_BUILTIN_EXC(ZeroDivisionError, tp_ArithmeticError);
     INJECT_BUILTIN_EXC(NameError, tp_Exception);
-    INJECT_BUILTIN_EXC(UnboundLocalError, tp_Exception);
+    INJECT_BUILTIN_EXC(UnboundLocalError, tp_NameError);
     INJECT_BUILTIN_EXC(AttributeError, tp_Exception);
     INJECT_BUILTIN_EXC(ImportError, tp_Exception);
     INJECT_BUILTIN_EXC(AssertionError, tp_Exception);
-    INJECT_BUILTIN_EXC(KeyError, tp_Exception);
+    INJECT_BUILTIN_EXC(KeyError, tp_LookupError);
 
 
     /* Setup Public Builtin Types */
@@ -276,11 +278,49 @@ void VM__ctor(VM* self) {
     validate(tp_cell, tinypy_newtype("cell", tp_object, NULL, NULL, false, false));
     /* Ints beyond int64 (intops.h): the same name, so `type(x)` prints int. */
     validate(tp_bigint, tinypy_newtype("int", tp_int, NULL, NULL, false, true));
-    INJECT_BUILTIN_EXC(OverflowError, tp_Exception);
+    INJECT_BUILTIN_EXC(OverflowError, tp_ArithmeticError);
     INJECT_BUILTIN_EXC(MemoryError, tp_Exception);
+    validate(tp_traceback, tinypy_traceback__register());
+    validate(tp_traceback_frame, tinypy_traceback_frame__register());
+    validate(tp_traceback_code, tinypy_traceback_code__register());
 
 #undef INJECT_BUILTIN_EXC
 #undef validate
+
+    /* The rest of CPython's exception names: nothing in C raises or tests
+     * these, so they need no fixed index. */
+    static const struct {
+        const char* name;
+        const char* base;
+    } more_exceptions[] = {
+        {"ModuleNotFoundError", "ImportError"},
+        {"EOFError", "Exception"},
+        {"FileNotFoundError", "OSError"},
+        {"FileExistsError", "OSError"},
+        {"IsADirectoryError", "OSError"},
+        {"NotADirectoryError", "OSError"},
+        {"ConnectionError", "OSError"},
+        {"BufferError", "Exception"},
+        {"FloatingPointError", "ArithmeticError"},
+        {"IndentationError", "SyntaxError"},
+        {"ReferenceError", "Exception"},
+        {"SystemError", "Exception"},
+        {"UnicodeError", "ValueError"},
+        {"UnicodeDecodeError", "UnicodeError"},
+        {"UnicodeEncodeError", "UnicodeError"},
+        {"Warning", "Exception"},
+        {"UserWarning", "Warning"},
+        {"DeprecationWarning", "Warning"},
+        {"RuntimeWarning", "Warning"},
+        {"FutureWarning", "Warning"},
+    };
+    for(int i = 0; i < c11__count_array(more_exceptions); i++) {
+        const py_Type base = py_totype(py_getdict(self->builtins, py_name(more_exceptions[i].base)));
+        const py_Type type = tinypy_newtype(more_exceptions[i].name, base, self->builtins, NULL, false, false);
+        py_setdict(self->builtins, py_name(more_exceptions[i].name), py_tpobject(type));
+    }
+    py_setdict(self->builtins, py_name("IOError"), py_tpobject(tp_OSError));
+    py_setdict(self->builtins, py_name("EnvironmentError"), py_tpobject(tp_OSError));
 
     // add modules
     tinypy__add_module_os();
@@ -1082,6 +1122,8 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                     BaseException* self = ud;
                     tinypy__mark_value(&self->args);
                     tinypy__mark_value(&self->inner_exc);
+                    tinypy__mark_value(&self->cause);
+                    tinypy__mark_value(&self->attrs);
                     c11__foreach(BaseExceptionFrame, &self->stacktrace, frame) {
                         tinypy__mark_value(&frame->locals);
                         tinypy__mark_value(&frame->globals);
