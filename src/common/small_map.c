@@ -248,9 +248,42 @@ static SM_AES_ATTR uint64_t sm_aes_hash(const uint8_t *p, size_t n,
 }
 #endif
 
+/* Keys of one machine word or less (names, pointers, ints, a pair of
+ * 32-bit coordinates) are most of the maps: one folded 64x64->128 multiply
+ * instead of the block hash, which spends four AES rounds on eight bytes.
+ */
+SMALL_MAP_INLINE uint64_t sm_word_hash(const uint8_t *p, size_t n, uint64_t seed)
+{
+    uint64_t word = 0;
+    if (n == 8) {
+        memcpy(&word, p, 8);
+    } else if (n == 4) {
+        uint32_t half;
+        memcpy(&half, p, 4);
+        word = half;
+    } else {
+        memcpy(&word, p, n);
+    }
+    const uint64_t a = word ^ UINT64_C(0x9e3779b97f4a7c15);
+    const uint64_t b = seed ^ UINT64_C(0xa0761d6478bd642f) ^ ((uint64_t)n << 56);
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 product = (unsigned __int128)a * b;
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    uint64_t high;
+    const uint64_t low = _umul128(a, b, &high);
+    return low ^ high;
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    return (a * b) ^ __umulh(a, b);
+#else
+    return sm_mix64(a ^ sm_mix64(b));
+#endif
+}
+
 uint64_t small_map_hash_bytes(const void *data, size_t size, uint64_t seed)
 {
     const uint8_t *p = data;
+    if (size <= 8) return sm_word_hash(p, size, seed);
 #if SM_X86_AES
     if (SM_ARCH_IS(x86_64))
         return sm_aes_hash(p, size, seed);
@@ -267,6 +300,22 @@ SMALL_MAP_INLINE uint64_t sm_hash(const small_map_core *map,
 {
     return layout->hash ? layout->hash(key, map->seed)
                         : small_map_hash_bytes(key, layout->key_size, map->seed);
+}
+
+/* Key equality inside this file, where the key size is not a compile-time
+ * constant as it is in the typed wrappers: word keys skip the memcmp call.
+ */
+SMALL_MAP_INLINE bool sm_equal(const small_map_layout *layout,
+                               const void *a, const void *b)
+{
+    if (layout->equal) return layout->equal(a, b);
+    if (layout->key_size == 8) {
+        uint64_t x, y;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        return x == y;
+    }
+    return memcmp(a, b, layout->key_size) == 0;
 }
 
 /* ---------------------- Fingerprint matching ---------------------- */
@@ -513,7 +562,7 @@ static sm_probe_result sm_probe(const struct small_map_heap *heap,
         uint32_t matches = sm_match(ctrl, width, tag);
         while (matches) {
             size_t i = base + sm_ctz(matches);
-            if (small_map__equal(layout, sm_entry(entries, layout, i), key))
+            if (sm_equal(layout, sm_entry(entries, layout, i), key))
                 return (sm_probe_result){ i, SM_NONE };
             matches &= matches - 1;
         }
@@ -596,7 +645,7 @@ static size_t sm_find_inline(const small_map_core *map,
 {
     if (map->len < layout->linear_threshold) {
         for (size_t i = 0; i < map->len; ++i)
-            if (small_map__equal(layout, sm_entry(entries, layout, i), key))
+            if (sm_equal(layout, sm_entry(entries, layout, i), key))
                 return i;
         return SM_NONE;
     }
@@ -610,7 +659,7 @@ static size_t sm_find_inline(const small_map_core *map,
         uint32_t matches = sm_match(ctrl + base, n, tag);
         while (matches) {
             size_t i = base + sm_ctz(matches);
-            if (small_map__equal(layout, sm_entry(entries, layout, i), key))
+            if (sm_equal(layout, sm_entry(entries, layout, i), key))
                 return i;
             matches &= matches - 1;
         }

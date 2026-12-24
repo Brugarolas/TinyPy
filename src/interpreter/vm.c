@@ -496,7 +496,22 @@ static bool
 
     for(int j = 0; j < kwargc; j++) {
         py_Name key = (py_Name)py_toint(&p1[2 * j]);
-        int index = c11_smallmap_n2d__get(&decl->kw_to_index, key, -1);
+        /* Few parameters have a default: scanning them beats the map's
+         * binary search (and its call) up to 16; the ones before `/` take
+         * no keyword. */
+        int index = -1;
+        if(decl->kwargs.length <= 16) {
+            const FuncDeclKwArg* kws = (const FuncDeclKwArg*)decl->kwargs.data;
+            const int first = decl->posonly - decl->args.length;
+            for(int k = first > 0 ? first : 0; k < decl->kwargs.length; k++) {
+                if(kws[k].key == key) {
+                    index = kws[k].index;
+                    break;
+                }
+            }
+        } else {
+            index = c11_smallmap_n2d__get(&decl->kw_to_index, key, -1);
+        }
         // Required parameters are not stored in kw_to_index. The ones before
         // `/` take no keyword: their names are free for **kwargs.
         if(index < 0) {

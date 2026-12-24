@@ -1,5 +1,81 @@
 # TinyPy lightweight tracing-region JIT
 
+## small_map against the sorted-vector map, at 16 inline entries (2026-12-24)
+
+The experiment: move the users of the old map (`c11_smallmap_*`, a sorted
+vector with binary search) to `small_map` with 16 inline entries, on the
+theory that smaller inline capacities lost because NEON never ran. Measured
+in tree copies; what stayed in the tree are the three bullets marked Kept.
+
+- **Where small_map's time goes** (name -> int, warm, ns per hit):
+
+  | Entries | old | small_map, inline scan | small_map, hashed |
+  |---|---|---|---|
+  | 1-4 | 2.3-2.9 | 0.8-2.0 | |
+  | 8-15 | 3.8-5.3 | 2.5-3.5 | 10-13 (when N < entries) |
+  | 16 | 4.8 | | 10.8 (inline tags, NEON) |
+  | 32-256 | 6.2-8.8 | | 11-12 (heap) |
+
+  Below `SMALL_MAP_LINEAR_THRESHOLD` (16) an inline map is scanned, with no
+  SIMD at any capacity, and that is its fast mode. The tagged modes (inline
+  at 16+ entries, heap beyond N) cost about 11 ns whatever the size, NEON
+  included: the time is the block hash, four AES rounds for an 8-byte key,
+  and the generic probe. Capacities of 2, 4 and 8 lost because every map
+  past N entries paid that, not for lack of NEON.
+- **As proposed, 16 inline** (`varnames_inv`, `names_inv`, `kw_to_index`,
+  the line profiler's table): keyword calls 3-22% faster for functions with
+  2 to 12 defaults, equal or slower from 16, compiling many small functions
+  5-9% slower, closure creation 4% slower (iteration goes through the
+  generic `small_map__next`), suite neutral, about 600 bytes more per
+  function (three maps of 296 bytes against 24 plus a 64-byte block each).
+  Not adopted.
+- **Shapes** have no map: `Shape__lookup` walks the transition chain. A
+  table in every shape (small_map, 16 inline) is neutral up to 8 attributes
+  on the paths that miss the inline caches (megamorphic reads,
+  `getattr`/`setattr`), 5-18% faster at 12-16, 25% at 32, 2x at 64; creating
+  shapes costs 4% more up to 16 attributes and 28-53% more at 32-64, and a
+  Shape grows from 48 to 344 bytes. Not adopted; what was is the next bullet.
+  Inline caches hold a guard and a slot per site, no map.
+- **Kept: wide shapes get a name table on demand** (`shape.c`, `WideShape`).
+  A shape with more than 16 slots is allocated with a tail (72 bytes instead
+  of 48); after 8 lookups that walked its chain it gets a name -> slot hash
+  table (open addressing over the interned name pointers, half full at most,
+  10 bytes per bucket, immutable). The table is built at the deepest shape
+  below the one that asked and shared with every wide shape above it: slots
+  are handed out in order, so a descendant's table holds an ancestor's names,
+  the ones with a slot below its `slot_count`. One table per chain, not one
+  per shape, and creating shapes costs what it did. Lookup itself: 3.7-6 ns
+  for a hit and 1.6 ns for a miss at any width, against 5 ns (17 slots) to
+  99 ns (256) for the walk. Narrow shapes pay one compare (0.25 ns).
+
+  | Attributes | megamorphic read, `getattr`, `setattr` | objects built with `setattr` |
+  |---|---|---|
+  | up to 16 | same (0.97-1.03) | same |
+  | 17 | 13-18% faster | same |
+  | 24 | 25-32% | 14% |
+  | 32 | 37-43% | 28% |
+  | 64 | 59-66% | 56% |
+  | 128 | 4.5-5x | 4x |
+
+  The newest attribute is checked before the table, as the walk found it at
+  once. Suite and competitive unchanged. Test: `tests/414_wide_shapes.py`
+  (objects stopping at different points of one chain, growing later,
+  branches, rebinding and deleting, megamorphic sites, a subclass's arena).
+- **Kept: word keys hash with one multiply** (`sm_word_hash`). Keys of 8
+  bytes or less skip the AES block hash, and the generic code compares
+  8-byte keys without calling memcmp. Hashed lookups 11 -> 7.4 ns. Existing
+  users: chunked_array2d reads 15-17% faster and builds 6-9% from 256
+  chunks, `pickle.dumps` of large structures 9-20%.
+- **Kept: keywords are matched by scanning the defaults** (`prepare_py_call`).
+  Up to 16 parameters with a default, the keyword is looked for in
+  `FuncDecl::kwargs` itself instead of `kw_to_index`: the same gain the
+  inline map gave, with no memory. Calls passing two keywords: 9% faster
+  with 2 defaults, 15-19% with 4 to 16.
+
+Found on the way: `pickle.loads` builds every container on the value stack
+without checking it, so a list of more than about 16,400 elements overruns
+the stack and crashes (old binaries too).
+
 ## Parameter kinds, star unpacking and keyword constructors (2026-12-24)
 
 Keywords for parameters without a default already bound (`def f(a, b)`,

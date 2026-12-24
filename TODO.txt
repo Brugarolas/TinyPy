@@ -1,13 +1,6 @@
 Lista de cosas por hacer las siguientes cosas:
-- Revisar el HIR y sus optimizaciones, el bytecode, estudiar analizar nuevas super instrucciones, estudiar implementar nuevas operaciones del bytecode en el JIT (y por tanto darles soporte en MIR y LIR y sus respectivas optimizaciones)
 - Añadir toda clase de métodos funcionales en listas que tiene JavaScript, y añadirles un buen Loop Fusion y un buen Deforestation para fusionar todos los bucles en uno y evitar estructuras intermedias innecesarias o redundantes
-- Revisar la implementación de String para que sea eficiente tanto en creación como en acceso aleatorio como en partición como en concatenación, y añadirle los mismos métodos que existen en JavaScript si es que no están ya
-- Permitir heredar más de una clase a la vez, implementando algún sistema parecido al de CPython o PyPy para no cargarnos el rendimiento
 - Implementar un módulo Regex, llamado "re" como en CPython, implementado como en PCRE2 y obviando las pocas diferencias semánticas que haya; PCRE2 utiliza SLJIT, el mismo compilador que nosotros, así que añadiremos la dependencia vectorizada y la modificaremos para que use nuestro SLJIT para no tener tontamente dos librerías duplicadas
-- Cambiar "true" y "false" por "True" y "False" más pythónicos, pero seguirán siendo valores aparte, nada de heredar de "int", nada de "True + True -> 2", además así las listas especializadas seguirán siendo de 1 bit por índice
-- Meter una librería para un módulo de JSON, a ser posible acelerada por SIMD y hecha en C
-- Introducir enteros de precisión arbitraria, con promoción automática al detectar desbordamiento, la mayoría de números seguirán siendo de 64 bits
-- Permitir añadir valores por defecto en los parámetros, y que los parámetros sin default no necesiten argumentos posicionales
 - Añadir mi NanoFiber, revisarlo y adaptarlo a C; y construir un task scheduler N:M con work stealing y con fibers y con Mutexes y otros primitivos de concurrencia en userland, para allanar el camino a la futura paralelización del engine
 - Añadir concurrencia al runtime, definiendo funciones como "concurrent" (igual que se pueden definir como "async") y lanzarlas con "launch funcion()". No habrá memoria compartida, los argumentos se "copiarán" con copy-on-write, no habrá GC en los fibers sino un allocator que se irá llenando y se vaciará cuando la función concurrente haya terminado; para sincronizar ejecuciones paralelas se utilizará "await" (eg: "results = await launch concurrent_function()")
 - Añadir "concurrency.all()" y "concurrency.any()" y alguna más para poder hacer como en JS, algo rollo "concurrency.all(await task1(), await task2())"
