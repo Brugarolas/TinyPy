@@ -88,6 +88,7 @@ static bool builtins_minmax(py_Ref argv, bool is_max) {
     PY_CHECK_ARG_TYPE(0, tp_tuple);
     py_Ref args = py_arg(0);
     py_Ref key = py_arg(1);
+    py_Ref fallback = py_arg(2); /* `default=`; Ellipsis when not given */
     const int n = py_tuple_len(args);
     py_TValue* items = py_tuple_data(args);
     const bool keyed = !py_isnone(key);
@@ -144,6 +145,10 @@ static bool builtins_minmax(py_Ref argv, bool is_max) {
     }
     if(py_isnil(best)) {
         py_shrink(4);
+        if(fallback->type != tp_ellipsis) {
+            py_assign(py_retval(), fallback);
+            return true;
+        }
         return ValueError("%s() iterable argument is empty", name);
     }
     py_assign(py_retval(), best);
@@ -343,15 +348,21 @@ static bool builtins_round(int argc, py_Ref argv) {
 }
 
 static bool builtins_print(int argc, py_Ref argv) {
-    // print(*args, sep=' ', end='\n', flush=False)
+    // print(*args, sep=' ', end='\n', file=None, flush=False)
     py_TValue* args = py_tuple_data(argv);
     int length = py_tuple_len(argv);
-    PY_CHECK_ARG_TYPE(1, tp_str);
-    PY_CHECK_ARG_TYPE(2, tp_str);
-    PY_CHECK_ARG_TYPE(3, tp_bool);
-    c11_sv sep = py_tosv(py_arg(1));
-    c11_sv end = py_tosv(py_arg(2));
-    bool flush = py_tobool(py_arg(3));
+    c11_sv sep = {" ", 1}, end = {"\n", 1};
+    if(!py_isnone(py_arg(1))) {
+        PY_CHECK_ARG_TYPE(1, tp_str);
+        sep = py_tosv(py_arg(1));
+    }
+    if(!py_isnone(py_arg(2))) {
+        PY_CHECK_ARG_TYPE(2, tp_str);
+        end = py_tosv(py_arg(2));
+    }
+    py_Ref file = py_arg(3);
+    PY_CHECK_ARG_TYPE(4, tp_bool);
+    bool flush = py_tobool(py_arg(4));
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
     for(int i = 0; i < length; i++) {
@@ -363,6 +374,30 @@ static bool builtins_print(int argc, py_Ref argv) {
         c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
     }
     c11_sbuf__write_sv(&buf, end);
+    if(!py_isnone(file)) {
+        /* file.write(text), and file.flush() when asked */
+        py_StackRef text = py_pushtmp();
+        c11_sbuf__py_submit(&buf, text);
+        bool ok = py_getattr(file, py_name("write"));
+        if(ok) {
+            py_StackRef method = py_pushtmp();
+            *method = *py_retval();
+            ok = py_call(method, 1, text);
+            py_pop();
+        }
+        if(ok && flush) {
+            ok = py_getattr(file, py_name("flush"));
+            if(ok) {
+                py_StackRef method = py_pushtmp();
+                *method = *py_retval();
+                ok = py_call(method, 0, NULL);
+                py_pop();
+            }
+        }
+        py_pop();
+        py_newnone(py_retval());
+        return ok;
+    }
     c11_string* res = c11_sbuf__submit(&buf);
     py_callbacks()->print(res->data);
     if(flush) py_callbacks()->flush();
@@ -737,13 +772,13 @@ py_GlobalRef tinypy_builtins__register() {
     py_bindfunc(builtins, "next", builtins_next);
     py_bindfunc(builtins, "hash", builtins_hash);
     py_bindfunc(builtins, "abs", tinypy_builtins_abs);
-    py_bind(builtins, "min(*args, key=None)", tinypy_builtins_min);
-    py_bind(builtins, "max(*args, key=None)", tinypy_builtins_max);
+    py_bind(builtins, "min(*args, key=None, default=...)", tinypy_builtins_min);
+    py_bind(builtins, "max(*args, key=None, default=...)", tinypy_builtins_max);
     py_bindfunc(builtins, "divmod", builtins_divmod);
     py_bindfunc(builtins, "pow", builtins_pow);
     py_bindfunc(builtins, "round", builtins_round);
 
-    py_bind(builtins, "print(*args, sep=' ', end='\\n', flush=False)", builtins_print);
+    py_bind(builtins, "print(*args, sep=' ', end='\\n', file=None, flush=False)", builtins_print);
 
     py_bindfunc(builtins, "isinstance", builtins_isinstance);
     py_bindfunc(builtins, "issubclass", builtins_issubclass);

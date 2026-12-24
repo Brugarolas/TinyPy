@@ -131,11 +131,11 @@ def namedtuple(typename, field_names, defaults=None):
         raise TypeError('Got more default values than field names')
     required = len(fields) - len(default_values)
 
-    class Record:
+    class Record(tuple):
         _fields = fields
         _field_defaults = dict(zip(fields[required:], default_values))
 
-        def __init__(self, *args, **kwargs):
+        def __new__(cls, *args, **kwargs):
             if len(args) > len(fields):
                 raise TypeError(typename + '() takes ' + str(len(fields)) + ' positional arguments but ' + str(len(args)) + ' were given')
             values = list(args)
@@ -149,55 +149,16 @@ def namedtuple(typename, field_names, defaults=None):
                     raise TypeError(typename + '() missing required argument: ' + repr(name))
             if kwargs:
                 raise TypeError(typename + '() got an unexpected keyword argument ' + repr(list(kwargs)[0]))
-            self._values = tuple(values)
-
-        def __getattr__(self, name):
-            if name in fields:
-                return self._values[fields.index(name)]
-            raise AttributeError(repr(typename) + ' object has no attribute ' + repr(name))
-
-        def __iter__(self):
-            return iter(self._values)
-
-        def __len__(self):
-            return len(self._values)
-
-        def __getitem__(self, index):
-            return self._values[index]
-
-        def __contains__(self, value):
-            return value in self._values
-
-        def __eq__(self, other):
-            if isinstance(other, tuple):
-                return self._values == other
-            if hasattr(other, '_values'):
-                return self._values == other._values
-            return NotImplemented
-
-        def __lt__(self, other):
-            return self._values < (other if isinstance(other, tuple) else other._values)
-
-        def __hash__(self):
-            return hash(self._values)
+            return tuple.__new__(cls, values)
 
         def __repr__(self):
-            return typename + '(' + ', '.join([name + '=' + repr(value) for name, value in zip(fields, self._values)]) + ')'
-
-        def __add__(self, other):
-            return self._values + (other if isinstance(other, tuple) else other._values)
-
-        def count(self, value):
-            return self._values.count(value)
-
-        def index(self, value):
-            return self._values.index(value)
+            return typename + '(' + ', '.join([name + '=' + repr(value) for name, value in zip(fields, self)]) + ')'
 
         def _asdict(self):
-            return dict(zip(fields, self._values))
+            return dict(zip(fields, self))
 
         def _replace(self, **kwargs):
-            values = [kwargs.pop(name, value) for name, value in zip(fields, self._values)]
+            values = [kwargs.pop(name, value) for name, value in zip(fields, self)]
             if kwargs:
                 raise ValueError('Got unexpected field names: ' + repr(list(kwargs)))
             return Record(*values)
@@ -206,6 +167,11 @@ def namedtuple(typename, field_names, defaults=None):
         def _make(cls, iterable):
             return cls(*iterable)
 
+    def getter(index):
+        return property(lambda self: self[index])
+
+    for index, name in enumerate(fields):
+        setattr(Record, name, getter(index))
     Record.__name__ = typename
     return Record
 

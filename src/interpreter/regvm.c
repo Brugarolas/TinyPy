@@ -2117,18 +2117,19 @@ static TINYPY_REGVM_COLD int reg_slow_prelude(VM* self, py_Frame* frame, const R
 static TINYPY_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name name, py_Ref out) {
     switch(frame->locals->type) {
         case tp_locals: {
+            /* What the code itself has bound comes first, then the function's locals. */
+            py_Ref written = frame->locals->extra == TINYPY_LOCALS_OVERFLOW ? frame->locals - 2 : NULL;
+            if(written != NULL && !py_isnil(written)) {
+                int res = py_dict_getitem(written, py_name2ref(name));
+                if(res == -1) return false;
+                if(res == 1) {
+                    *out = self->last_retval;
+                    return true;
+                }
+            }
             py_Frame* noproxy = frame->locals->_ptr;
             py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
-            if(slot == NULL) {
-                py_Ref created = frame->locals->extra == TINYPY_LOCALS_OVERFLOW ? frame->locals - 2 : NULL;
-                if(created == NULL || py_isnil(created)) break;
-                int res = py_dict_getitem(created, py_name2ref(name));
-                if(res == -1) return false;
-                if(res == 0) break;
-                *out = self->last_retval;
-                return true;
-            }
-            if(py_isnil(slot)) return UnboundLocalError(name);
+            if(slot == NULL || py_isnil(slot)) break;
             *out = *slot;
             return true;
         }
@@ -2161,17 +2162,12 @@ static TINYPY_REGVM_COLD bool reg_load_name(VM* self, py_Frame* frame, py_Name n
 static TINYPY_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_Ref value) {
     switch(frame->locals->type) {
         case tp_locals: {
-            py_Frame* noproxy = frame->locals->_ptr;
-            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
-            if(slot == NULL) {
-                /* Not a variable of the function: a name of the exec'd code only. */
-                if(frame->locals->extra != TINYPY_LOCALS_OVERFLOW) return UnboundLocalError(name);
-                py_Ref created = frame->locals - 2;
-                if(py_isnil(created)) py_newdict(created);
-                return py_dict_setitem(created, py_name2ref(name), value);
-            }
-            *slot = *value;
-            return true;
+            /* exec'd code reads the function's locals but never rebinds them:
+             * what it binds lives in a dict of this exec call. */
+            if(frame->locals->extra != TINYPY_LOCALS_OVERFLOW) return UnboundLocalError(name);
+            py_Ref written = frame->locals - 2;
+            if(py_isnil(written)) py_newdict(written);
+            return py_dict_setitem(written, py_name2ref(name), value);
         }
         case tp_dict: return py_dict_setitem(frame->locals, py_name2ref(name), value);
         case tp_nil: return Frame__setglobal(frame, name, value);
@@ -2182,15 +2178,15 @@ static TINYPY_REGVM_COLD bool reg_store_name(py_Frame* frame, py_Name name, py_R
 static TINYPY_REGVM_COLD bool reg_delete_name(py_Frame* frame, py_Name name) {
     switch(frame->locals->type) {
         case tp_locals: {
-            py_Frame* noproxy = frame->locals->_ptr;
-            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
-            if(slot == NULL && frame->locals->extra == TINYPY_LOCALS_OVERFLOW && !py_isnil(frame->locals - 2)) {
+            if(frame->locals->extra == TINYPY_LOCALS_OVERFLOW && !py_isnil(frame->locals - 2)) {
                 int res = py_dict_delitem(frame->locals - 2, py_name2ref(name));
                 if(res == 1) return true;
                 if(res == -1) return false;
             }
+            /* A local of the function stays bound there (the code cannot unbind it). */
+            py_Frame* noproxy = frame->locals->_ptr;
+            py_Ref slot = Frame__getlocal_noproxy(noproxy, name);
             if(slot == NULL || py_isnil(slot)) return UnboundLocalError(name);
-            py_newnil(slot);
             return true;
         }
         case tp_dict: {
@@ -2281,7 +2277,10 @@ static TINYPY_REGVM_COLD bool reg_import_star(py_Frame* frame, py_Ref module) {
  * those of exceptions, which are all BaseException's. The MRO is the C3
  * linearization of the bases as written (tinypy_type_set_bases).
  */
-static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
+/* The class `name` whose bases are in `slot` (None, a type, or a tuple of
+ * types), left in `slot`. */
+static TINYPY_REGVM_COLD bool reg_create_class(VM* self, py_GlobalRef module, enum py_CompileMode mode,
+                                           py_Name name, py_Ref slot) {
     py_Type bases[REG_MAX_BASES];
     int count = 0;
     int layout = -1; /* the base that gives the instance layout */
@@ -2323,15 +2322,13 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
     /* Types are numbered with 16 bits and never freed: a class statement that
      * runs without end (in a function, in a loop) must stop here. */
     if(self->types.length >= INT16_MAX - 1) return RuntimeError("too many classes created");
-    if(self->curr_class != NULL && self->outer_class_count == 15)
-        return RuntimeError("class definitions nested too deeply");
     py_Type type = tinypy_newtypewithmode(name,
                                       bases[layout],
-                                      frame->module,
+                                      module,
                                       NULL,
                                       tinypy_typeinfo(bases[layout])->is_python,
                                       false,
-                                      frame->co->src->mode);
+                                      mode);
     if(count > 1) {
         if(!tinypy_type_set_bases(tinypy_typeinfo(type), bases, count)) return MemoryError("class bases");
         /* __getattribute__, __setattr__, __del__... may come from any base. */
@@ -2339,6 +2336,13 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
     }
     tinypy_typeinfo(type)->class_statement = true;
     *slot = *py_tpobject(type);
+    return true;
+}
+
+static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name name, py_Ref slot) {
+    if(self->curr_class != NULL && self->outer_class_count == 15)
+        return RuntimeError("class definitions nested too deeply");
+    if(!reg_create_class(self, frame->module, frame->co->src->mode, name, slot)) return false;
     if(self->curr_class != NULL) self->outer_classes[self->outer_class_count++] = self->curr_class;
     self->curr_class = slot;
     return true;
@@ -2357,24 +2361,50 @@ static bool reg_ne_from_eq(int argc, py_Ref argv) {
     return true;
 }
 
+/* What ends the making of a class, whatever a decorator returned for it. */
+static void reg_finish_class(py_Ref value) {
+    if(!py_istype(value, tp_type)) return;
+    py_TypeInfo* ti = py_touserdata(value);
+    if(ti->base != tp_object) {
+        py_TypeInfo* base_ti = ti->base_ti;
+        if(base_ti->on_end_subclass) base_ti->on_end_subclass(ti);
+    }
+    if(py_getdict(&ti->self, __eq__) != NULL && py_getdict(&ti->self, __ne__) == NULL) {
+        py_TValue ne;
+        py_newnativefunc(&ne, reg_ne_from_eq);
+        py_setdict(value, __ne__, &ne);
+    }
+}
+
 static TINYPY_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
     /* The name `@`: a class inside a function or a class, bound by the code that follows. */
     if(py_name2str(name)[0] != '@' && !Frame__setglobal(frame, name, value)) return false;
     /* The body is over, whatever the decorators made of the class. */
     self->curr_class = self->outer_class_count ? self->outer_classes[--self->outer_class_count] : NULL;
-    if(py_istype(value, tp_type)) {
-        py_TypeInfo* ti = py_touserdata(value);
-        if(ti->base != tp_object) {
-            py_TypeInfo* base_ti = ti->base_ti;
-            if(base_ti->on_end_subclass) base_ti->on_end_subclass(ti);
-        }
-        if(py_getdict(&ti->self, __eq__) != NULL && py_getdict(&ti->self, __ne__) == NULL) {
-            py_TValue ne;
-            py_newnativefunc(&ne, reg_ne_from_eq);
-            py_setdict(value, __ne__, &ne);
-        }
-    }
+    reg_finish_class(value);
     return true;
+}
+
+static bool reg_class_attribute(py_Ref key, py_Ref value, void* ctx) {
+    if(!py_checkstr(key)) return false;
+    py_setdict(ctx, py_namev(py_tosv(key)), value);
+    return true;
+}
+
+/* type(name, bases, namespace): a class made without a class statement. */
+bool RegVM__make_class(py_Name name, py_Ref bases, py_Ref namespace_, py_OutRef out) {
+    VM* self = tinypy_current_vm;
+    py_StackRef slot = py_pushtmp();
+    *slot = *bases;
+    py_GlobalRef module = self->top_frame != NULL ? self->top_frame->module : self->main;
+    bool ok = reg_create_class(self, module, EXEC_MODE, name, slot) &&
+              py_dict_apply(namespace_, reg_class_attribute, slot);
+    if(ok) {
+        reg_finish_class(slot);
+        *out = *slot;
+    }
+    py_pop();
+    return ok;
 }
 
 static TINYPY_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, py_Ref hint) {

@@ -162,7 +162,7 @@ except IndexError:
 assert read_after_loop(3) == ((2, 3), 5)
 assert carried(4) == 0 + 0 + 3 + 6
 assert seen_by_locals(4) == ((2, 3), 7)
-assert rebound_by_exec(3) == 600  # TinyPy's exec rebinds the caller's locals
+assert rebound_by_exec(3) == 6  # exec cannot rebind the caller's locals
 assert mixed_types(3) == ['', 0.0, 'x', 0.5, 'xx', 1.0]
 assert nested_loops(3) == 9
 
@@ -245,7 +245,7 @@ def recursive_loop(n, depth):
 
 assert survives_calls(5) == (40, 5)
 assert seen_by_locals_call(3) == [(0, 1), 1, (1, 2), 3, (2, 3), 5]
-assert rebound_by_exec_call(3) == 600  # TinyPy's exec rebinds the caller's locals
+assert rebound_by_exec_call(3) == 6  # exec cannot rebind the caller's locals
 assert read_by_eval(3) == [(0, 0), 0, (1, -1), 2, (2, -2), 4]
 assert list_seen_by_locals(4) == [0, 3, 99 + 4, 3 + 6]
 try:

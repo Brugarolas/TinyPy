@@ -16,15 +16,24 @@ def enumerate(iterable, start=0):
         yield n, elem
         n += 1
 
-def sum(iterable):
-    res = 0
+def sum(iterable, start=0):
+    res = start
     for i in iterable:
         res += i
     return res
 
-def map(f, iterable):
+def _map1(f, iterable):
     for i in iterable:
         yield f(i)
+
+def _mapn(f, iterables):
+    for args in zip(*iterables):
+        yield f(*args)
+
+def map(f, iterable, *iterables):
+    if iterables:
+        return _mapn(f, (iterable,) + iterables)
+    return _map1(f, iterable)
 
 def filter(f, iterable):
     for i in iterable:

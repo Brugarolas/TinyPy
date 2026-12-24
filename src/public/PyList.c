@@ -307,7 +307,27 @@ static bool list__ne__(int argc, py_Ref argv) {
     return true;
 }
 
+/* `list.__init__(self, iterable=())`, for classes derived from list: list
+ * itself is filled by `__new__`, and its `__init__` is never looked up
+ * (tinypy_tpresolvemagics), so `list(x)` stays one native call. */
+bool tinypy_list__init__(int argc, py_Ref argv) {
+    if(argc > 2) return TypeError("list expected at most 1 argument, got %d", argc - 1);
+    List* self = py_touserdata(argv);
+    self->length = 0;
+    if(argc == 2 && !tinypy_list_extend(2, argv)) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
 static bool list__new__(int argc, py_Ref argv) {
+    const py_Type cls = py_totype(argv);
+    if(cls != tp_list) {
+        /* A subclass instance: a namespace for its attributes, then the list.
+         * `__init__` (list's or its own) gives it its items. */
+        List* ud = py_newobject(py_retval(), cls, -1, (int)sizeof(List));
+        List__ctor(ud, 0);
+        return true;
+    }
     if(argc == 1) {
         py_newlist(py_retval());
         return true;
@@ -355,7 +375,7 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
-        if(!tinypy__normalize_index(&index, self->length)) return false;
+        if(!tinypy__normalize_index_of(&index, self->length, "list index")) return false;
         List__load(self, index, py_retval());
         return true;
     } else if(_1->type == tp_slice) {
@@ -450,7 +470,7 @@ bool tinypy_list__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARG_TYPE(1, tp_int);
     List* self = py_touserdata(py_arg(0));
     int index = py_toint(py_arg(1));
-    if(!tinypy__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index_of(&index, self->length, "list assignment index")) return false;
     py_list_setitem(py_arg(0), index, py_arg(2));
     py_newnone(py_retval());
     return true;
@@ -497,7 +517,7 @@ static bool list__delitem__(int argc, py_Ref argv) {
 
     PY_CHECK_ARG_TYPE(1, tp_int);
     int index = py_toint(py_arg(1));
-    if(!tinypy__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index_of(&index, self->length, "list assignment index")) return false;
     py_list_delitem(py_arg(0), index);
     py_newnone(py_retval());
     return true;
@@ -507,7 +527,7 @@ static bool list__add__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_Ref _0 = py_arg(0);
     py_Ref _1 = py_arg(1);
-    if(py_istype(_1, tp_list)) {
+    if(py_isinstance(_1, tp_list)) {
         List* list_0 = py_touserdata(_0);
         List* list_1 = py_touserdata(_1);
         List* list = list_alloc(py_retval(),
@@ -779,7 +799,7 @@ static bool list_pop(int argc, py_Ref argv) {
     }
     List* self = py_touserdata(py_arg(0));
     if(self->length == 0) return IndexError("pop from empty list");
-    if(!tinypy__normalize_index(&index, self->length)) return false;
+    if(!tinypy__normalize_index_of(&index, self->length, "pop index")) return false;
     List__load(self, index, py_retval());
     py_list_delitem(py_arg(0), index);
     return true;
@@ -904,12 +924,13 @@ static bool list__contains__(int argc, py_Ref argv) {
 
 py_Type tinypy_list__register() {
     py_Type type =
-        tinypy_newtype("list", tp_object, NULL, (void (*)(void*))List__dtor, false, true);
+        tinypy_newtype("list", tp_object, NULL, (void (*)(void*))List__dtor, false, false);
 
     py_bindmagic(type, __len__, tinypy_list__len__);
     py_bindmagic(type, __eq__, list__eq__);
     py_bindmagic(type, __ne__, list__ne__);
     py_bindmagic(type, __new__, list__new__);
+    py_bindmagic(type, __init__, tinypy_list__init__);
     py_bindmagic(type, __getitem__, tinypy_list__getitem__);
     py_bindmagic(type, __setitem__, tinypy_list__setitem__);
     py_bindmagic(type, __delitem__, list__delitem__);

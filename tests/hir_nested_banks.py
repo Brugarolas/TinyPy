@@ -174,7 +174,7 @@ except IndexError:
     pass
 assert carried_read(4) == (1 + 0 + 2 + 1 + 3 + 2 + 4 + 3, ((4, 3), 6))
 assert seen_by_locals(2) == [((0, 1), 0), 1, ((1, 2), 1), 3]
-assert rebound_by_exec(3) == 600  # TinyPy's exec rebinds the caller's locals
+assert rebound_by_exec(3) == 9  # exec cannot rebind the caller's locals
 assert wide(3) == sum([(i + 2) + (i + 3) - (i + 6) for i in range(3)])
 assert bodies(4) == sum([(i + i * 2) * 0.5 for i in range(4)])
 assert body_escapes(3) == (0 + 0 + -1 + 1 + -2 + 2, [(True, (1, -1), 1)])

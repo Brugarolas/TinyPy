@@ -29,7 +29,7 @@ int py_tuple_len(py_Ref self) { return self->_obj->slots; }
 //////////////
 static bool tuple__add__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    if(!py_istype(py_arg(0), tp_tuple) || !py_istype(py_arg(1), tp_tuple)) {
+    if(!py_isinstance(py_arg(0), tp_tuple) || !py_isinstance(py_arg(1), tp_tuple)) {
         py_newnotimplemented(py_retval());
         return true;
     }
@@ -47,7 +47,7 @@ static bool tuple__add__(int argc, py_Ref argv) {
 
 static bool tuple__mul__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    PY_CHECK_ARG_TYPE(0, tp_tuple);
+    if(!py_checkinstance(py_arg(0), tp_tuple)) return false;
     py_Ref count = py_arg(1);
     py_i64 n;
     if(py_isint(count)) {
@@ -113,9 +113,20 @@ static bool tuple__repr__(int argc, py_Ref argv) {
     return true;
 }
 
+/* A tuple of `n` items whose type is `cls`, tuple or a class derived from it:
+ * the same object, items in its slots (so it has no room for attributes). */
+static py_ObjectRef tuple_alloc(py_OutRef out, py_Type cls, int n) {
+    PyObject* obj = ManagedHeap__gcnew(&tinypy_current_vm->heap, cls, n, 0);
+    out->type = cls;
+    out->is_ptr = true;
+    out->_obj = obj;
+    return PyObject__slots(obj);
+}
+
 static bool tuple__new__(int argc, py_Ref argv) {
+    const py_Type cls = py_totype(argv);
     if(argc == 1 + 0) {
-        py_newtuple(py_retval(), 0);
+        tuple_alloc(py_retval(), cls, 0);
         return true;
     }
     if(argc == 1 + 1) {
@@ -124,8 +135,8 @@ static bool tuple__new__(int argc, py_Ref argv) {
         py_Ref tmp = py_pushtmp();
         *tmp = *py_retval();  // backup the list
         int length = py_list_len(tmp);
-        py_Ref p = py_newtuple(py_retval(), length);
-        for(int i = 0; i < py_tuple_len(py_retval()); i++) {
+        py_Ref p = tuple_alloc(py_retval(), cls, length);
+        for(int i = 0; i < length; i++) {
             tinypy_list_read(tmp, i, &p[i]);
         }
         py_pop();
@@ -140,7 +151,7 @@ bool tinypy_tuple__getitem__(int argc, py_Ref argv) {
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
         int index = py_toint(py_arg(1));
-        if(!tinypy__normalize_index(&index, length)) return false;
+        if(!tinypy__normalize_index_of(&index, length, "tuple index")) return false;
         *py_retval() = *py_getslot(argv, index);
         return true;
     } else if(_1->type == tp_slice) {
@@ -177,7 +188,7 @@ static bool tuple__ne__(int argc, py_Ref argv) {
 
 static bool tuple__lt__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    if(!py_istype(py_arg(1), tp_tuple)) {
+    if(!py_isinstance(py_arg(1), tp_tuple)) {
         py_newnotimplemented(py_retval());
         return true;
     }
@@ -277,7 +288,7 @@ static bool tuple__hash__(int argc, py_Ref argv) {
 }
 
 py_Type tinypy_tuple__register() {
-    py_Type type = tinypy_newtype("tuple", tp_object, NULL, NULL, false, true);
+    py_Type type = tinypy_newtype("tuple", tp_object, NULL, NULL, false, false);
 
     py_bindmagic(type, __add__, tuple__add__);
     py_bindmagic(type, __mul__, tuple__mul__);

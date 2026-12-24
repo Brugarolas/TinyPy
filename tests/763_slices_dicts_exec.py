@@ -290,3 +290,21 @@ def cached_square(n):
 
 
 assert cached_fib(30) == 832040 and cached_square(4) == 16 and cached_square(4) == 16
+
+
+# exec'd code reads the caller's locals and globals but binds only its own names
+shared = 1
+
+
+def exec_scopes():
+    local = 1
+    exec('local = 5\nextra = local\ncollected.append((local, extra))')
+    exec('global shared\nshared = 10')
+    exec('del local')
+    return local, eval('local + 1'), shared
+
+
+collected.clear()
+assert exec_scopes() == (1, 2, 10) and collected == [(5, 5)] and shared == 10
+exec('shared = 2')      # at module level the names are the module's
+assert shared == 2

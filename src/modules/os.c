@@ -481,8 +481,99 @@ static bool sys_exception(int argc, py_Ref argv) {
     return true;
 }
 
+/* sys.stdin, sys.stdout, sys.stderr: the userdata is the stream's number.
+ * stdout goes through the embedder's print callback, like print(). */
+static bool sys_stream_write(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    const int which = *(int*)py_touserdata(argv);
+    if(which == 0) return py_exception(tp_OSError, "not writable");
+    if(which == 1) py_callbacks()->print(py_tostr(py_arg(1)));
+    else fputs(py_tostr(py_arg(1)), stderr);
+    py_newint(py_retval(), c11_sv__u8_length(py_tosv(py_arg(1))));
+    return true;
+}
+
+static bool sys_stream_flush(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    const int which = *(int*)py_touserdata(argv);
+    if(which == 1) py_callbacks()->flush();
+    else if(which == 2) fflush(stderr);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool sys_stream_readline(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(*(int*)py_touserdata(argv) != 0) return py_exception(tp_OSError, "not readable");
+    c11_sbuf line;
+    c11_sbuf__ctor(&line);
+    for(int c; (c = fgetc(stdin)) != EOF;) {
+        c11_sbuf__write_char(&line, (char)c);
+        if(c == '\n') break;
+    }
+    c11_sbuf__py_submit(&line, py_retval());
+    return true;
+}
+
+static bool sys_stream_read(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(*(int*)py_touserdata(argv) != 0) return py_exception(tp_OSError, "not readable");
+    c11_sbuf text;
+    c11_sbuf__ctor(&text);
+    for(int c; (c = fgetc(stdin)) != EOF;) c11_sbuf__write_char(&text, (char)c);
+    c11_sbuf__py_submit(&text, py_retval());
+    return true;
+}
+
+static bool sys_stream_iter(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_assign(py_retval(), py_arg(0));
+    return true;
+}
+
+static bool sys_stream_next(int argc, py_Ref argv) {
+    if(!sys_stream_readline(argc, argv)) return false;
+    if(py_tosv(py_retval()).size == 0) return StopIteration();
+    return true;
+}
+
+static bool sys_stream_isatty(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newbool(py_retval(), false);
+    return true;
+}
+
+static bool sys_stream_name(int argc, py_Ref argv) {
+    static const char* const names[] = {"<stdin>", "<stdout>", "<stderr>"};
+    py_newstr(py_retval(), names[*(int*)py_touserdata(argv)]);
+    return true;
+}
+
+static bool sys_exit(int argc, py_Ref argv) {
+    // exit(code=None): raises SystemExit
+    if(argc > 1) return TypeError("exit() takes at most 1 argument (%d given)", argc);
+    return py_tpcall(tp_SystemExit, argc, argv) && py_raise(py_retval());
+}
+
 void tinypy__add_module_sys() {
     py_Ref mod = py_newmodule("sys");
+    py_Type stream = py_newtype("TextIOWrapper", tp_object, mod, NULL);
+    py_tpsetfinal(stream);
+    py_bindmethod(stream, "write", sys_stream_write);
+    py_bindmethod(stream, "flush", sys_stream_flush);
+    py_bindmethod(stream, "readline", sys_stream_readline);
+    py_bindmethod(stream, "read", sys_stream_read);
+    py_bindmethod(stream, "isatty", sys_stream_isatty);
+    py_bindmagic(stream, __iter__, sys_stream_iter);
+    py_bindmagic(stream, __next__, sys_stream_next);
+    py_bindproperty(stream, "name", sys_stream_name, NULL);
+    static const char* const stream_names[] = {"stdin", "stdout", "stderr"};
+    for(int i = 0; i < 3; i++) {
+        int* which = py_newobject(py_emplacedict(mod, py_name(stream_names[i])), stream, 0, sizeof(int));
+        *which = i;
+    }
+    if(py_getdict(mod, py_name("exit")) == NULL) py_bindfunc(mod, "exit", sys_exit);
     py_newstr(py_emplacedict(mod, py_name("platform")), PY_SYS_PLATFORM_STRING);
     py_newstr(py_emplacedict(mod, py_name("version")), TINYPY_VERSION);
     py_newlist(py_emplacedict(mod, py_name("argv")));

@@ -106,6 +106,13 @@ typedef struct Ctx {
     c11_smallmap_n2d class_names;
 } Ctx;
 
+/* A name at the top level of exec/eval code lives in the frame's namespace
+ * (LOAD_NAME: locals, then globals), unless the code declared it global. */
+static bool Ctx__dynamic_name(const Ctx* self, py_Name name) {
+    return self->co->src->is_dynamic && self->func == NULL &&
+           !c11_smallmap_n2d__contains(&self->global_names, name);
+}
+
 /* The class body binds `name` (STORE_CLASS_ATTR). */
 static void Ctx__emit_class_attr(Ctx* self, py_Name name, int line);
 
@@ -182,7 +189,7 @@ void NameExpr__emit_(Expr* self_, Ctx* ctx) {
         if(self->scope == NAME_GLOBAL) {
             if(ctx->is_genexpr) {
                 op = OP_LOAD_GLOBAL;
-            } else if(ctx->co->src->is_dynamic) {
+            } else if(Ctx__dynamic_name(ctx, self->name)) {
                 op = OP_LOAD_NAME;
             } else {
                 if(ctx->is_compiling_class) {
@@ -210,7 +217,7 @@ bool NameExpr__emit_del(Expr* self_, Ctx* ctx) {
             Ctx__emit_(ctx, OP_DELETE_FAST, Ctx__add_varname(ctx, self->name), self->line);
             break;
         case NAME_GLOBAL: {
-            Opcode op = ctx->co->src->is_dynamic ? OP_DELETE_NAME : OP_DELETE_GLOBAL;
+            Opcode op = Ctx__dynamic_name(ctx, self->name) ? OP_DELETE_NAME : OP_DELETE_GLOBAL;
             Ctx__emit_(ctx, op, Ctx__add_name(ctx, self->name), self->line);
             break;
         }
@@ -1617,7 +1624,7 @@ static void Ctx__emit_store_name(Ctx* self, NameScope scope, py_Name name, int l
             break;
         case NAME_CLOSURE: Ctx__emit_(self, OP_STORE_CLOSURE, Ctx__add_name(self, name), line); break;
         case NAME_GLOBAL: {
-            Opcode op = self->co->src->is_dynamic && !self->is_genexpr ? OP_STORE_NAME : OP_STORE_GLOBAL;
+            Opcode op = Ctx__dynamic_name(self, name) ? OP_STORE_NAME : OP_STORE_GLOBAL;
             Ctx__emit_(self, op, Ctx__add_name(self, name), line);
         } break;
         default: c11__unreachable();
@@ -2309,6 +2316,16 @@ static Error* exprFString(Compiler* self) {
             if(err) return err;
             count++;
 
+            if(match(TK_FSTR_DEBUG)) {
+                /* `{expr=}`: its text, then its repr() unless a conversion or
+                 * a format follows. */
+                Expr* value = Ctx__s_popx(ctx());
+                Ctx__s_push(ctx(), (Expr*)LiteralExpr__new(self->arena, prev()->line, &prev()->value));
+                count++;
+                if(curr()->type != TK_FSTR_SPEC)
+                    value = (Expr*)FStringSpecExpr__new(self->arena, prev()->line, value, (c11_sv){"!r", 2});
+                Ctx__s_push(ctx(), value);
+            }
             if(curr()->type == TK_FSTR_SPEC && curr()->value.index != TokenValue_I64) {
                 advance();
                 c11_sv spec = Token__sv(prev());
@@ -2845,7 +2862,6 @@ static Error* exprName(Compiler* self) {
     NameScope scope = name_scope(self);
     // promote this name to global scope if needed
     if(c11_smallmap_n2d__contains(&ctx()->global_names, name)) {
-        if(self->src->is_dynamic) return SyntaxError(self, "cannot use global keyword here");
         scope = NAME_GLOBAL;
     } else if(ctx()->nonlocal_names.length && c11_smallmap_n2d__contains(&ctx()->nonlocal_names, name)) {
         scope = NAME_CLOSURE;
@@ -3148,6 +3164,19 @@ static Error* pattern_capture(Compiler* self, c11_vector* captures, NameExpr* na
 
 static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out);
 
+/* What a value pattern may be besides a dotted name: a literal, signed or
+ * complex (`-1`, `1 + 2j`). */
+static bool pattern_value_literal(const Expr* e) {
+    if(e->vt->is_literal || e->vt->emit_ == RawStringExpr__emit_ || e->vt->emit_ == ImagExpr__emit_) return true;
+    if(e->vt->emit_ == Literal0Expr__emit_) return ((const Literal0Expr*)e)->token != TK_DOTDOTDOT;
+    if(e->vt->is_binary) {
+        const BinaryExpr* b = (const BinaryExpr*)e;
+        return (b->op == TK_ADD || b->op == TK_SUB) && b->lhs->vt->is_literal &&
+               b->rhs->vt->emit_ == ImagExpr__emit_;
+    }
+    return false;
+}
+
 /* One alternative: a literal or dotted name (compared by value), a name
  * (captures the subject), `_`, `Class(...)`, a sequence or a mapping. */
 static Error* parse_closed_pattern(Compiler* self, c11_vector* captures, bool nested, int depth, MatchPattern** out) {
@@ -3259,16 +3288,16 @@ static Error* parse_closed_pattern(Compiler* self, c11_vector* captures, bool ne
             p->value = value;
             if(!dotted) check(pattern_capture(self, captures, (NameExpr*)value, &p->index));
         } else {
-            /* A literal; or, beyond Python's patterns, any expression that is
-             * not one of the forms above: compared by value. */
+            /* A literal: a number, a string, bytes, None, True or False. */
             while(Ctx__s_size(ctx()) > exprs) Ctx__s_pop(ctx());
             self->i = start;
             check(parse_expression(self, PREC_BITWISE_OR + 1, false));
             Expr* value = Ctx__s_popx(ctx());
+            if(!pattern_value_literal(value)) return SyntaxError(self, "invalid pattern");
             p = pattern_new(self, TINYPY_PATTERN_VALUE);
             p->value = value;
-            if(nested && value->vt->emit_ == Literal0Expr__emit_ &&
-               ((Literal0Expr*)value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
+            /* None, True and False match by identity. */
+            if(value->vt->emit_ == Literal0Expr__emit_) p->kind = TINYPY_PATTERN_SINGLETON;
         }
     }
     *out = p;
@@ -3283,8 +3312,6 @@ static Error* parse_pattern(Compiler* self, c11_vector* captures, bool nested, i
     check(parse_closed_pattern(self, captures, nested || curr()->type == TK_OR, depth, &p));
     if(curr()->type == TK_OR) {
         MatchPattern* alternatives = pattern_new(self, TINYPY_PATTERN_OR);
-        if(p->kind == TINYPY_PATTERN_VALUE && p->value->vt->emit_ == Literal0Expr__emit_ &&
-           ((Literal0Expr*)p->value)->token != TK_DOTDOTDOT) p->kind = TINYPY_PATTERN_SINGLETON;
         FrontendArena__push(MatchPattern*, self->arena, &alternatives->children, p);
         const int reuse = self->pattern_reuse;
         self->pattern_reuse = first;
@@ -3411,6 +3438,7 @@ static void emit_pattern(Ctx* context, const MatchPattern* p) {
 static Error* compile_match_case(Compiler* self, c11_vector* patches) {
     Error* err;
     bool is_case_default = false;
+    py_Name irrefutable = 0; /* the bare name of the case that matches anything */
 
     check(EXPR(self));  // condition
     Ctx__s_emit_top(ctx());
@@ -3425,7 +3453,12 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
         match_newlines();
 
         if(match_id_by_str(self, "case")) {
-            if(is_case_default) return SyntaxError(self, "a case that matches anything must be the last one");
+            if(is_case_default) {
+                if(irrefutable)
+                    return SyntaxError(self, "name capture '%s' makes remaining patterns unreachable",
+                                       py_name2str(irrefutable));
+                return SyntaxError(self, "wildcard makes remaining patterns unreachable");
+            }
             c11_vector captures;
             c11_vector__ctor(&captures, sizeof(NameExpr*));
             MatchPattern* pattern;
@@ -3434,6 +3467,7 @@ static Error* compile_match_case(Compiler* self, c11_vector* patches) {
             /* `_` and a bare name match anything. */
             is_case_default = (pattern->kind == TINYPY_PATTERN_WILDCARD ||
                                pattern->kind == TINYPY_PATTERN_CAPTURE) && !guard;
+            irrefutable = pattern->kind == TINYPY_PATTERN_CAPTURE ? ((NameExpr*)pattern->value)->name : 0;
             int failed = -1, guard_failed = -1;
             if(pattern->kind == TINYPY_PATTERN_CAPTURE) {
                 Ctx__emit_(ctx(), OP_DUP_TOP, BC_NOARG, prev()->line);

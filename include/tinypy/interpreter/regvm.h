@@ -23,6 +23,8 @@ void RegVM__refresh_versioned(VM* self, py_Type type_namespace);
 /* Before anything outside a frame's code reads or writes its locals: the
  * bindings its scalar banks keep virtual become real (hir_opt.h PyHirBanks). */
 void RegVM__force_frame(VM* self, py_Frame* frame);
+/* type(name, bases, namespace): `bases` is a tuple of types, `namespace_` a dict. */
+bool RegVM__make_class(py_Name name, py_Ref bases, py_Ref namespace_, py_OutRef out);
 /* A global event invalidated fast copies (tracing, builtins, GC callback). */
 void RegVM__force_all_frames(VM* self);
 /* Virtual classes (hir_class.h, regclass.c): recheck those `type` is or

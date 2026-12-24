@@ -137,13 +137,23 @@ static bool format_spec_parse(c11_sv spec, FormatSpec* out) {
 
 /* `digits` with a separator every `group` of them, counted from the right,
  * written at `out`: the number of bytes. */
-static int format_grouped(char* out, const char* digits, int n, int group, char separator) {
+static int format_grouped(char* out, const char* digits, int n, int zeros, int group, char separator) {
     int length = 0;
-    for(int i = 0; i < n; i++) {
-        if(i > 0 && separator && (n - i) % group == 0) out[length++] = separator;
-        out[length++] = digits[i];
+    const int total = zeros + n;
+    for(int i = 0; i < total; i++) {
+        if(i > 0 && separator && (total - i) % group == 0) out[length++] = separator;
+        out[length++] = i < zeros ? '0' : digits[i - zeros];
     }
     return length;
+}
+
+/* Zero padding of a grouped number goes through the groups (`00,001,234`):
+ * the leading zeros that bring `n` digits plus `other` characters to `width`. */
+static int format_group_zeros(const FormatSpec* f, int n, int other, int group) {
+    if(!f->grouping || !f->zero || f->align) return 0;
+    int digits = n;
+    while(digits + (digits - 1) / group + other < f->width) digits++;
+    return digits - n;
 }
 
 /*
@@ -211,15 +221,17 @@ static bool format_with_spec(py_Ref val, c11_sv spec) {
                 d = at;
                 count = (int)(end - at);
             }
-            const size_t need = (size_t)count * 2 + 4;
+            const int group = base == 10 ? 3 : 4;
+            if(f.alternate && base != 10) prefix = 2;
+            const int zeros = format_group_zeros(&f, count, prefix + (sign || f.sign == '+' || f.sign == ' '), group);
+            const size_t need = (size_t)(count + zeros) * 2 + 4;
             char* out = stack;
             if(need > sizeof(stack)) out = heap = py_malloc(need);
-            if(f.alternate && base != 10) {
+            if(prefix) {
                 out[0] = '0';
                 out[1] = f.type;
-                prefix = 2;
             }
-            n = prefix + format_grouped(out + prefix, d, count, base == 10 ? 3 : 4, f.grouping);
+            n = prefix + format_grouped(out + prefix, d, count, zeros, group, f.grouping);
             text = out;
             if(big_used) c11_sbuf__dtor(&big);
         }
@@ -276,10 +288,12 @@ static bool format_with_spec(py_Ref val, c11_sv spec) {
         }
         int whole = 0;
         while(whole < count && d[whole] >= '0' && d[whole] <= '9') whole++;
-        const size_t need = (size_t)count * 2 + 4;
+        const int zeros = whole == 0 ? 0 : format_group_zeros(&f, whole, count - whole + (f.type == '%') +
+                                                              (sign || f.sign == '+' || f.sign == ' '), 3);
+        const size_t need = (size_t)(count + zeros) * 2 + 4;
         char* out = stack;
         if(need > sizeof(stack)) out = heap = py_malloc(need);
-        n = format_grouped(out, d, whole, 3, f.grouping);
+        n = format_grouped(out, d, whole, zeros, 3, f.grouping);
         memcpy(out + n, d + whole, (size_t)(count - whole));
         n += count - whole;
         if(f.type == '%') out[n++] = '%';

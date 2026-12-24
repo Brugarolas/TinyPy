@@ -13,11 +13,20 @@ assert eval('a') == 0
 exec('a = 1')
 assert a == 1
 
+# exec'd code reads the locals of the function that calls it, but what it
+# binds stays in the exec: the function's variables do not change
 def f(a):
     exec('a = 3')
     return a
 
-assert f(2) == 3
+assert f(2) == 2
+
+def reads_and_binds(a):
+    seen = []
+    exec('seen.append(a)\na = a + 1\nseen.append(a)\nnew = a * 2\nseen.append(new)')
+    return a, seen, 'new' in locals()
+
+assert reads_and_binds(2) == (2, [2, 3, 6], False)
 
 exec(
     "exec('a = eval(\"3 + 5\")')"
@@ -29,7 +38,9 @@ def f():
     exec(
         "exec('b = eval(\"3 + 5\")')"
     )
-    assert b == 8
+    assert b == 1
+
+f()
 
 def abc():
     g = {}

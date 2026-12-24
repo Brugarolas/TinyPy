@@ -206,6 +206,7 @@ bool tinypy__parse_int_slice(py_Ref slice,
                          int* restrict stop,
                          int* restrict step);
 bool tinypy__normalize_index(int* index, int length);
+bool tinypy__normalize_index_of(int* index, int length, const char* what);
 
 bool tinypy__object_new(int argc, py_Ref argv);
 bool tinypy__object_str(int argc, py_Ref argv);

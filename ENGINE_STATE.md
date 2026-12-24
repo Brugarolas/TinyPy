@@ -1,5 +1,66 @@
 # TinyPy lightweight tracing-region JIT
 
+## exec scopes, subclasses of list and tuple, library forms (2026-12-24)
+
+**`exec` cannot rebind the caller's locals** (user decision, CPython's
+behaviour). Code run by `exec`/`eval` on a function's locals reads them, and
+everything it binds goes to the dict of that call (`reg_store_name` never
+writes a frame slot; `reg_load_name` looks in that dict first; `locals()`
+inside the code shows both). `del` of a function's local is accepted and
+changes nothing. `global x` is allowed in exec'd code (`Ctx__dynamic_name`:
+only undeclared names at the top level of dynamic code are LOAD_NAME /
+STORE_NAME). At module level `exec('x = 2')` still binds the module's `x`,
+as in CPython: there the locals are the globals. Tests that asserted the
+write-through were changed: `tests/660_eval.py`, `tests/672_exec_frames.py`
+and four `tests/hir_*.py` (the optimizer cases about a local "rebound by
+exec" now check that it is not).
+
+**Classes derived from `list` and `tuple`.**
+
+- `list`: the instance is a list with a namespace next to it
+  (`list__new__` for a subclass). `list.__init__` exists for subclasses
+  (`super().__init__(items)`) but list's own construction never looks it up
+  (`tinypy_tpresolvemagics`), so `list(x)` stays one native call with its
+  call cache.
+- `tuple`: the instance is a tuple object of the derived type
+  (`tuple_alloc`); its slots are the items, so it has no room for instance
+  attributes (properties and methods work).
+- The natives that compared types exactly accept the subclasses
+  (`tinypy_arrayview`, `tinypy_arraycontains`, equality, `+`, `*`, `<`);
+  code that tests for the exact type takes its generic path for them. The
+  collector already finds the layout through the base chain; the instances
+  are neither moved nor barriered (not Python-layout types).
+- `namedtuple` is now a tuple subclass with a property per field.
+- `type(name, bases, namespace)` (`RegVM__make_class`, sharing
+  `reg_create_class` / `reg_finish_class` with the class statement).
+
+**Forms that were missing.**
+
+- `f'{x=}'`, with spaces, conversions and specifications
+  (`TK_FSTR_DEBUG` carries the text of the field).
+- Zero padding goes through the digit groups: `{:010,}` is `00,001,234`.
+- `sum(iterable, start)`, `map(f, a, b, ...)` (the one-iterable generator is
+  unchanged: `map` dispatches to it), `min/max(..., default=)`.
+- `sys.stdin/stdout/stderr` (stdout through the embedder's print callback),
+  `sys.exit`, `print(..., file=, sep=None, end=None)`.
+- `dataclasses`: `field(default=, default_factory=, init=, repr=,
+  compare=)`, `@dataclass(frozen=, order=, eq=, ...)`, `fields`, `asdict`
+  (recursive), `astuple`, `replace`, `is_dataclass`, `__post_init__`,
+  `__match_args__`, mutable defaults rejected. The fields are fixed when the
+  class is decorated (they were recomputed from the annotations on every
+  call).
+- `itertools` (Python source, `python/itertools.py`): `count cycle repeat
+  accumulate chain compress dropwhile takewhile filterfalse groupby islice
+  pairwise batched starmap tee zip_longest product permutations combinations
+  combinations_with_replacement`. `groupby` delivers each group whole.
+- IndexError says what CPython says (`list index out of range`...).
+
+Tests, run under CPython too: `tests/764_builtins_forms.py`,
+`tests/402_builtin_subclasses.py`, `tests/156_match_classes.py`.
+
+Left: instances of a tuple subclass cannot hold attributes; `print(file=)`
+writes the whole line with one `write`; `zip(strict=)`; `re`.
+
 ## Classes anywhere, format specifications, mappings (2026-12-24)
 
 A second pass over what the probes against CPython turned up.
@@ -72,14 +133,12 @@ whatever `__eq__` the instance's type has (`reg_ne_from_eq`).
   `functools.lru_cache(maxsize=None)` and `functools.cache`.
 - `collections.Counter` is a dict subclass with `most_common`, `elements`,
   `update`, `subtract`, `total` and `+ - & |` (it was a function returning a
-  dict); `OrderedDict`; `namedtuple` (a class with the tuple protocol:
-  tuples cannot be subclassed here, so `isinstance(p, tuple)` is False).
-  A class's `__name__` can be assigned.
+  dict); `OrderedDict`; `namedtuple`. A class's `__name__` can be assigned.
 - `exec` on a function's locals may create names: they live in a dict of
   that call (a slot under the `tp_locals` value, `TINYPY_LOCALS_OVERFLOW`),
   visible to the exec'd code and to an exec inside it, and gone afterwards.
-  Assigning an existing local still writes through to the function, which
-  CPython does not do (`tests/660_eval.py` asserts it).
+  (Assigning an existing local still wrote through to the function then;
+  the section above ends that.)
 - `async for` and `await` in list/set/dict comprehensions: the comprehension
   is a coroutine of its own, awaited where it stands.
 
@@ -96,11 +155,9 @@ Tests, run under CPython too: `tests/401_local_classes.py`,
 `tests/047_format_spec.py`, `tests/763_slices_dicts_exec.py`,
 `tests/534_async_comprehensions.py`.
 
-Left: `list` and `tuple` cannot be subclassed; `type(name, bases, dict)`;
-zero padding does not interleave with grouping (`{:010,}`); the `=`
-f-string specifier (`f'{x=}'`); `sum(iterable, start)`, `map` over several
-iterables, `max/min(default=)`; `sys.stdout` and `print(file=)`;
-`dataclasses.field`; `itertools`; IndexError's wording.
+What was left here (subclasses of `list` and `tuple`, `type()` with three
+arguments, `f'{x=}'`, the builtins' missing forms, `sys.stdout`,
+`dataclasses.field`, `itertools`) came with the section above.
 
 ## Lexical scopes: closures, comprehensions, `nonlocal` (2026-12-24)
 
@@ -243,10 +300,12 @@ and `case int():` compared with 0.
   `Point(x=0, y=yy)`, positional sub-patterns through `__match_args__`, and
   the builtin types that match their one positional sub-pattern against the
   subject itself (`int(n)`, `str() as s`).
-- What is left of the old dialect: an expression that is none of Python's
-  pattern forms (`case x + 1:`) is still compared by value.
-  `tests/153_match_case.py` documented names and calls as values; it now
-  tests the same equality rules through dotted names.
+- Nothing is left of the old dialect: a pattern that is not one of
+  Python's forms (`case x + 1:`) is a syntax error, `None`/`True`/`False`
+  match by identity, and a case after one that matches anything is rejected
+  with CPython's message. `tests/153_match_case.py` documented names and
+  calls as values; it now tests the same equality rules through dotted
+  names.
 
 Tests: `tests/156_match_classes.py`, `tests/153_match_case.py`,
 `tests/155_match_patterns.py`.

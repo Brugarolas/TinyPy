@@ -150,7 +150,7 @@ def global_rebound(n):
 
 def exec_rebinds():
     x = 0
-    exec('x = 1')  # TinyPy's exec rebinds the caller's locals, CPython's does not
+    exec('x = 1')  # exec cannot rebind the caller's locals (an older TinyPy did)
     return x == 1
 
 

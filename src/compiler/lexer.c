@@ -19,6 +19,9 @@ typedef struct Lexer {
     /* brackets_level of the f-string replacement field being lexed: only at
      * that level do `}`, `:` and `!` belong to the f-string. */
     int fstring_level;
+    /* Where the replacement field being lexed starts, for `{expr=}`; NULL in
+     * a field of a format specification. */
+    const char* fstring_field;
 
     c11_vector /*T=Token*/ nexts;
     c11_vector /*T=int*/ indents;
@@ -36,6 +39,7 @@ static void Lexer__ctor(Lexer* self, SourceData_ src, FrontendArena* arena) {
     self->current_line = 1;
     self->brackets_level = 0;
     self->fstring_level = -1;
+    self->fstring_field = NULL;
     c11_vector__ctor(&self->nexts, sizeof(Token));
     c11_vector__ctor(&self->indents, sizeof(int));
 }
@@ -409,13 +413,16 @@ static Error* _eat_string(Lexer* self, FrontendBuffer* buff, char quote, enum St
                         bool eof = false;
                         int token_count = self->nexts.length;
                         const int outer_level = self->fstring_level;
+                        const char* outer_field = self->fstring_field;
                         self->fstring_level = self->brackets_level;
+                        self->fstring_field = self->curr_char;
                         while(!eof) {
                             Error* err = lex_one_token(self, &eof, true);
                             if(err) return err;
                             if(!eof && !*self->curr_char) return LexerError(self, "f-string: expecting '}'");
                         }
                         self->fstring_level = outer_level;
+                        self->fstring_field = outer_field;
                         if(self->nexts.length == token_count) {
                             // f'{}' is not allowed
                             return LexerError(self, "f-string: empty expression not allowed");
@@ -537,13 +544,16 @@ static Error* eat_fstring_spec(Lexer* self, bool* eof) {
             add_token_with_value(self, TK_FSTR_SPEC, partial);
             int token_count = self->nexts.length;
             const int outer_level = self->fstring_level;
+            const char* outer_field = self->fstring_field;
             self->fstring_level = self->brackets_level;
+            self->fstring_field = NULL;
             for(bool end = false; !end;) {
                 Error* err = lex_one_token(self, &end, true);
                 if(err) return err;
                 if(!end && !*self->curr_char) return LexerError(self, "f-string: expecting '}'");
             }
             self->fstring_level = outer_level;
+            self->fstring_field = outer_field;
             if(self->nexts.length == token_count) return LexerError(self, "f-string: empty expression not allowed");
             self->token_start = self->curr_char;
         }
@@ -623,7 +633,26 @@ static Error* lex_one_token(Lexer* self, bool* eof, bool is_fstring) {
                 }
                 return NULL;
             }
-            case '=': add_token_2(self, '=', TK_ASSIGN, TK_EQ); return NULL;
+            case '=':
+                if(is_fstring && self->fstring_field != NULL && self->brackets_level == self->fstring_level &&
+                   *self->curr_char != '=') {
+                    const char* p = self->curr_char;
+                    while(*p == ' ') p++;
+                    if(*p == '}' || *p == ':' || (*p == '!' && p[1] != '=')) {
+                        /* `{expr=}`: the text of the field up to here, then its value. */
+                        const int size = (int)(p - self->fstring_field);
+                        c11_string* text = FrontendArena__alloc_or_abort(self->arena, sizeof(c11_string) + (size_t)size + 1);
+                        text->size = size;
+                        memcpy(text->data, self->fstring_field, (size_t)size);
+                        text->data[size] = '\0';
+                        self->curr_char = p;
+                        TokenValue value = {TokenValue_STR, ._str = text};
+                        add_token_with_value(self, TK_FSTR_DEBUG, value);
+                        return NULL;
+                    }
+                }
+                add_token_2(self, '=', TK_ASSIGN, TK_EQ);
+                return NULL;
             case '+': add_token_2(self, '=', TK_ADD, TK_IADD); return NULL;
             case '>': {
                 if(matchchar(self, '='))
@@ -754,6 +783,7 @@ const char* TokenSymbols[] = {
     "@fstr-begin",  // TK_FSTR_BEGIN
     "@fstr-cpnt",   // TK_FSTR_CPNT
     "@fstr-spec",   // TK_FSTR_SPEC
+    "@fstr-debug",  // TK_FSTR_DEBUG
     "@fstr-end",    // TK_FSTR_END
     "@bytes",
     "@imag",

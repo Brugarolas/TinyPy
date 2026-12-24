@@ -14,12 +14,23 @@ int tinypy_arrayview(py_Ref self, py_TValue** p) {
         *p = PyObject__slots(self->_obj);
         return py_tuple_len(self);
     }
+    /* Classes derived from list or tuple keep their layout. */
+    if(self->is_ptr && tinypy_typeinfo(self->type)->class_statement) {
+        if(py_isinstance(self, tp_list)) {
+            *p = py_list_data(self);
+            return py_list_len(self);
+        }
+        if(py_isinstance(self, tp_tuple)) {
+            *p = PyObject__slots(self->_obj);
+            return py_tuple_len(self);
+        }
+    }
     return -1;
 }
 
 bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    if(!py_istype(py_arg(1), type)) {
+    if(!py_isinstance(py_arg(1), type)) {
         py_newnotimplemented(py_retval());
         return true;
     }
@@ -51,8 +62,8 @@ bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv) {
 }
 
 bool tinypy_arraycontains(py_Ref self, py_Ref val) {
-    bool list = self->type == tp_list;
-    if(!list && self->type != tp_tuple)
+    bool list = self->type == tp_list || (self->type != tp_tuple && py_isinstance(self, tp_list));
+    if(!list && self->type != tp_tuple && !py_isinstance(self, tp_tuple))
         return TypeError("expected list or tuple, got %t", self->type);
     int length = list ? py_list_len(self) : py_tuple_len(self);
     for(int i = 0; i < length; i++) {

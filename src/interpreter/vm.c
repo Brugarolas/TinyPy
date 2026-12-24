@@ -495,8 +495,13 @@ bool tinypy__parse_int_slice(py_Ref slice,
 }
 
 bool tinypy__normalize_index(int* index, int length) {
+    return tinypy__normalize_index_of(index, length, "index");
+}
+
+/* `what`: "list index", "tuple index", "list assignment index"... */
+bool tinypy__normalize_index_of(int* index, int length, const char* what) {
     if(*index < 0) *index += length;
-    if(*index < 0 || *index >= length) return IndexError("%d not in [0, %d)", *index, length);
+    if(*index < 0 || *index >= length) return IndexError("%s out of range", what);
     return true;
 }
 

@@ -16,6 +16,8 @@ EXPECTED = {
     'no_partial': 'keep',
     'module_capture': '3',
     'strs': "(('a', 'ab'), 'str', 'bytes', 'no')",
+    'syntax_forms': "['SyntaxError', 'SyntaxError', 'SyntaxError', 'SyntaxError', 'ok', 'ok', 'ok', 'SyntaxError', 'SyntaxError']",
+    'singletons': "['none', 'true', 'false', 'one', 'zero', 'one', 'zero', 'other']",
 }
 
 def case_(name, fn):
@@ -144,3 +146,19 @@ def strs(v):
         case bytes(): return 'bytes'
         case _: return 'no'
 case_('strs', lambda: (strs('ab'), strs('b'), strs(b'x'), strs(1)))
+def syn(src):
+    try:
+        compile(src, '<s>', 'exec')
+        return 'ok'
+    except SyntaxError as e:
+        return 'SyntaxError'
+case_('syntax_forms', lambda: [syn('match v:\n    case x + 1:\n        pass\n'), syn('match v:\n    case f(1) + 2:\n        pass\n'), syn('match v:\n    case x:\n        pass\n    case 1:\n        pass\n'), syn('match v:\n    case _:\n        pass\n    case 1:\n        pass\n'), syn('match v:\n    case -1 | 2.5 | "s" | None | 1 + 2j:\n        pass\n'), syn('match v:\n    case a.b.c | [1, *_] | {"k": 1}:\n        pass\n'), syn('match v:\n    case x if x > 1:\n        pass\n    case y:\n        pass\n'), syn('match v:\n    case ...:\n        pass\n'), syn('match v:\n    case a < b:\n        pass\n')])
+def single(v):
+    match v:
+        case None: return 'none'
+        case True: return 'true'
+        case False: return 'false'
+        case 1: return 'one'
+        case 0: return 'zero'
+        case _: return 'other'
+case_('singletons', lambda: [single(q) for q in (None, True, False, 1, 0, 1.0, 0.0, 2)])

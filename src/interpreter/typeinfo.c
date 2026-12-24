@@ -21,6 +21,8 @@ void tinypy_tpresolvemagics(py_TypeInfo* ti) {
     assert(f != NULL);  // `object.__new__` is always reachable
     ti->cached_new = *f;
     py_Ref g = tinypy_tpfindname(ti, __init__);
+    /* list is filled by its __new__; its __init__ exists for subclasses. */
+    if(g != NULL && ti->index == tp_list) g = NULL;
     ti->cached_init = g ? *g : *py_NIL();
     ti->magics_version = tinypy_current_vm->type_version;
 }

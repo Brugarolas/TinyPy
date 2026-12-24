@@ -217,7 +217,7 @@ assert deleted(3) == (2, POINT_NO_Y)
 assert method(4) == 6 + 6
 assert passed(4) == 4 + 6
 assert seen_by_locals(2) == [(True, 0, 1, POINT), 1, (True, 1, 2, POINT), 3]
-assert rebound_by_exec(3) == 600  # TinyPy's exec rebinds the caller's locals
+assert rebound_by_exec(3) == 6  # exec cannot rebind the caller's locals
 try:
     raises_in_arguments(4)
     raise AssertionError('ZeroDivisionError expected')

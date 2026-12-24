@@ -82,7 +82,7 @@ def rebound_self(acc, n):
     total = 0
     for i in range(n):
         if i == 30:
-            exec('acc = Other()')   # TinyPy's exec rebinds the caller's locals
+            exec('acc = Other()')   # no effect: exec cannot rebind the caller's locals
         total += acc.step
     return total
 

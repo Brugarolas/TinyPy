@@ -19,6 +19,7 @@ typedef enum TokenIndex {
     TK_FSTR_BEGIN,
     TK_FSTR_CPNT,
     TK_FSTR_SPEC,
+    TK_FSTR_DEBUG, /* `{expr=}`: the text up to and including the `=` */
     TK_FSTR_END,
     TK_BYTES,
     TK_IMAG,

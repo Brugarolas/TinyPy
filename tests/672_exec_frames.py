@@ -55,13 +55,13 @@ assert ns['p'].norm1() == 7
 assert ns['Point'].tag == 'decorated'
 assert ns['Point'].dims == 2
 
-# exec with locals() of a running function writes through to its registers
+# exec with locals() of a running function binds in that snapshot, not in the function
 def through_locals():
     a = 1
     exec('a = 42', globals(), locals())
     return a
 
-assert through_locals() in (1, 42)  # CPython keeps 1; TinyPy writes through
+assert through_locals() == 1
 
 # star imports and imports inside exec
 ns = {}

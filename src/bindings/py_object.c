@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/regvm.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/common/hash.h"
@@ -100,7 +101,14 @@ static bool type__repr__(int argc, py_Ref argv) {
 }
 
 static bool type__new__(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(2);
+    if(argc == 4) {
+        // type(name, bases, namespace)
+        PY_CHECK_ARG_TYPE(1, tp_str);
+        PY_CHECK_ARG_TYPE(2, tp_tuple);
+        if(!py_checkinstance(py_arg(3), tp_dict)) return false;
+        return RegVM__make_class(py_namev(py_tosv(py_arg(1))), py_arg(2), py_arg(3), py_retval());
+    }
+    if(argc != 2) return TypeError("type() takes 1 or 3 arguments");
     py_Type type = py_typeof(py_arg(1));
     if(type == tp_bigint) type = tp_int; /* one Python type for every int size */
     py_assign(py_retval(), py_tpobject(type));

@@ -93,8 +93,8 @@ def changed_by_call(n):
 
 
 def exec_same_line(n):
-    # exec rebinds k between its constant assignment and its use, with no
-    # line boundary in between: only the call's clobber protects the fact.
+    # exec runs between the constant assignment of k and its use, with no
+    # line boundary in between; it cannot rebind the function's k.
     t = 0
     for i in range(n):
         j = i + 1; k = 5; t = t + j * 0 + len(str(exec('k = 100'))) * 0 + k * 2
@@ -167,8 +167,8 @@ except TypeError:
 assert nested(4) == 12
 assert unbound_before_loop(4) == [0, 1, 5, 9]
 assert changes_type(5) == '3'
-assert changed_by_call(3) == 1.5
-assert exec_same_line(3) == 600
+assert changed_by_call(3) == 3  # exec cannot rebind the caller's locals
+assert exec_same_line(3) == 30  # k stays 5: exec binds its own k
 assert deleted(3) == 8
 assert shifts(6) == 91
 assert abs(division(6) - 42.75) < 1e-12

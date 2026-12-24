@@ -110,6 +110,7 @@ bool tinypy_number_pow_native(void);
 bool tinypy_list__getitem__(int argc, py_Ref argv);
 /* list.extend(self, iterable); the two arguments must be rooted. */
 bool tinypy_list_extend(int argc, py_Ref argv);
+bool tinypy_list__init__(int argc, py_Ref argv);
 bool tinypy_list__setitem__(int argc, py_Ref argv);
 bool tinypy_tuple__getitem__(int argc, py_Ref argv);
 bool tinypy_list__len__(int argc, py_Ref argv);
