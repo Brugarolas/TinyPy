@@ -1,5 +1,176 @@
 # TinyPy lightweight tracing-region JIT
 
+## Calls between compiled functions; allocation in machine code (2026-12-25)
+
+**A call that was not inlined left machine code**: `tinyjit_call` ->
+`native_call` -> `native_enter_at`, which pushed the callee's registers,
+zeroed them, built a `py_Frame` and a `TinyJitRun` in C and entered the
+callee, then undid it all. Now the caller does that itself and jumps
+(`emit_direct_call`, jit/native.c):
+
+- The site's call cache names the callee's declaration at compile time. The
+  code checks the callee is that function (no closure, module globals), that
+  the receiver slot is what the call shape expects, that the callee is not
+  being memoized (exactly `Memo__guards_calls`: off, or on with no probe yet),
+  that it has native code with a direct entry right now, and what
+  `native_call` declines on (recursion depth, room on the value stack, a
+  collection due, tracing, the watchdog). Any miss takes the old helper call.
+- Then, in line: the callee's registers on the value stack (function, nil or
+  receiver, arguments, nils), its `py_Frame` and `TinyJitRun` in the caller's
+  own native frame (`TINYJIT_DIRECT_AREA`, reserved when the function has a
+  call site), `active++`, and an indirect call to `TinyJitCode::direct_entry`.
+  The result code is handled in line when it is a register or None; a resume
+  or an error goes to `tinyjit_direct_finish`, which runs the interpreter on
+  the frame or unwinds it, as `native_enter_at` would.
+- The frame is real (tracebacks, `sys._getframe`, the collector's roots and
+  exceptions see what they saw); it is just not built by C. A frame made only
+  on deoptimization (arguments in machine registers) is not done: a callee's
+  registers must be in memory for its guards' exits, the collector and
+  `locals()`, and that needs resume maps the baseline compiler does not have.
+- `direct_entry` exists for a plain function compiled whole from pc 0, without
+  virtual objects carried in registers, saved registers, the scalar tier or a
+  factory plan. It is cleared when the code is stale, about to be reprofiled,
+  or left a call unfinished.
+- A function holds the declarations it calls directly (`TinyJitCode::direct`),
+  apart from itself. Two functions that call each other hold each other until
+  the JIT detaches: nothing for a program's own code, a leak for mutually
+  recursive functions made over and over by `exec`.
+
+**Relinking.** A site is compiled direct only if its cache was filled and the
+callee compiled when the caller was compiled; in a recursive function the
+second recursive call never is (the first compile happens inside the first).
+`tinyjit_call` counts the calls a helper-compiled site completes natively; at
+512 the function is compiled once more (`relink_due`, through the reprofile
+path), now with everything it calls known. The same count covers classes
+constructed from a plan. A recursion started by one call never leaves its
+function, so a relink (and only a relink) may replace code that is running:
+the old code is retired (`TinyJitContext::retired`), its activations finish in
+it, every new entry takes the new code, and it is freed once none is left
+(`sweep_retired`). `native_call` used to decline every call of a function
+with a recompilation pending, which sent a whole recursion through the
+interpreter when the recompilation could not happen yet; it declines now only
+when the next entry can recompile.
+
+**Equality with None and truth of instances.** `x == None`, `x != None` and
+`if x:` on an instance called `__eq__`/`__ne__` (object's, natively) or looked
+`__bool__`/`__len__` up at every test. `py_TypeInfo` now caches two facts per
+type version: `equality` (identity: both methods are object's; builtin; other)
+and `always_true` (no `__bool__` or `__len__` in the MRO). `RegVM__quick_equal`
+answers CMP_EQ/CMP_NE from the first before any dispatch; compiled code reads
+both through `emit_type_fact` (comparison with None in `emit_cmp_branch`, truth
+in `emit_truthy_input`) and falls back to the helper when the fact is not
+resolved for the current version.
+
+**Allocation in machine code** (`emit_bump_alloc`): the fast case of
+`ManagedHeap__gcnew` for an Immix object, as code: add the size to the bump
+pointer, compare with the block's limit, add to the three counters that pace
+the collector, write the header word. The block being full, or a census of
+allocations being kept, takes the helper. Used by:
+
+- `BUILD_TUPLE` of 1 to 8 items (`emit_inline_tuple`; marked untracked when no
+  item is a reference, as the C path does).
+- `Class(args)` when the class is built from the plan of its `__init__`
+  (`native_construct`: the fields `__init__` stores, each an argument or a
+  constant): header, pointer to the inline storage, shape, capacity, fields,
+  nils (`emit_inline_construct_body`). At a CALL site of a function compiled
+  whole, and in a region's CONSTRUCT. The plan is validated at compile time
+  (`construct_plan`, shared with the C path) and checked at run time: the code
+  of `__init__` is the same (`TinyJitCode::serial`, never reused), validated
+  at the current type version for this class and shape, and the class still
+  sizes its instances the same (`ShapeArena` counters). Not for classes with a
+  destructor, `__del__`, a non-barriered layout or more than 16 inline slots.
+
+Measured (M-series, release, against the build before these changes):
+competitive/merkletrees.py 2.85 s -> 1.25 s; competitive/binarytrees.py with
+the memoizer off 0.95 s -> 0.50 s (with it on the program is memoized: 44 ms);
+a recursive tree build of instances 30 -> 16.5 ms, of tuples 23.6 -> 11.9 ms;
+recursive counting through a function or a method 14.5 -> 8.7 ms; one million
+calls of a small function in a loop 29.4 -> 17.4 ms; `[Box(i) for i in
+range(n)]` 51 -> 31 ms per 2 M; benchmarks/sort.py (one recursive quicksort)
+17.4 -> 15.6 ms. What is left in merkletrees: 46% compiled
+code, 40% marking (every collection marks the long-lived tree again), 14%
+finding free lines.
+
+Two parity fixes found by the new tests: `len(x)` of an object without
+`__len__` raised AttributeError (TypeError now, CPython's message; the result
+goes through `__index__`, a negative one is a ValueError); and `!=` after
+`Class.__eq__ = f` kept object's identity test, because a `__ne__` was only
+synthesized by the class statement. `object.__ne__` now negates the class's
+`__eq__` whenever that is not object's (NotImplemented passes through), so the
+synthesized method is gone, `'__ne__' in vars(C)` is false as in CPython, and a
+`__ne__` inherited from a base wins over the default.
+
+Tests: `tests/jit/direct_calls.py`, `tests/jit/inline_allocation.py`,
+`tests/jit/none_compare_truth.py`, `tests/767_len_ne_defaults.py`.
+
+## Start-up, native builtins, classes made late (2026-12-25)
+
+**Nothing is compiled to start.** `python/builtins.py` is gone: a VM compiled
+its 517 lines at every start (more than half of its creation). All of it is
+native now:
+
+- `set` and `frozenset` (public/PyDict.c, ids `tp_set`, `tp_frozenset`): the
+  keys of a `Dict` payload, so hashing, probing, order and iteration are the
+  dictionary's, and the collector traces them as it traces a dict (they are
+  barriered: every store goes through `Dict__store` or `set_take`; they do not
+  move). Results of operators take the kind of the left operand; methods take
+  any iterable; the in-place forms swap payloads. Instances of a class derived
+  from them have a namespace (`slots == -1`), as list's. BUILD_SET and SET_ADD
+  call `tinypy_set_new` / `tinypy_set_add`; `set(...)` skips `__init__` like
+  `list(...)` does. Pickle rebuilds them through `__reduce__`.
+- `bytearray` (bindings/py_bytearray.c): a vector of bytes, no references.
+  Slice assignment and deletion go through a list of its ints, so they take
+  what a list takes.
+- `BaseExceptionGroup`, `ExceptionGroup` and `_eg_split` (public/PyException.c).
+- `all any sum enumerate zip map filter reversed sorted ascii dir help complex`
+  and the iterator of `iter(callable, sentinel)` (modules/builtins_native.c).
+  `enumerate`, `zip`, `map` and `filter` are iterator types with fixed ids, so
+  `py_next` and FOR_ITER step them without a method lookup; FOR_UNPACK over an
+  `enumerate` or a `zip` of two writes both values straight into the targets
+  (`tinypy_pair_iternext2`, as `dict.items()` does). They read list items by
+  index: `py_list_data` would turn a compact list into a general one for good.
+  `reversed` still returns a list (the dialect; CPython returns an iterator).
+- The memoizer allowed `sum`, `all` and `any` because they were pure Python
+  functions; they are in its table of builtins now, marked as loops so that a
+  function whose only work is one of them stays worth memoizing.
+
+Also at start: a native bound by a signature (`py_bind`, 43 of them) ran the
+whole compiler on `def <sig>: pass`; `signature_decl` (public/ValueCreation.c)
+reads the plain form they all have and builds the declaration (annotations
+skipped; anything else still goes to the compiler). `inspect` is
+python/inspect.py over the natives of `_inspect`, compiled when imported;
+array2d's `get_connected_components` is compiled when first called.
+
+Measured (M-series, release): creating and destroying a VM 395 us -> 96 us; an
+empty script 2.4 ms -> 2.1 ms of process time and 5.3 -> 4.5 MiB. Sets against
+the Python class: operators 4x, literals and comprehensions 5x, membership 2x;
+`for i, x in enumerate(l)` 5x, `zip` of two 8x, `map` and `filter` 5x.
+
+Tests: `tests/471_set_native.py`, `tests/461_bytearray.py`,
+`tests/766_native_builtins.py` (expected values from CPython).
+
+**A class made after code was compiled** slowed that code for good: every
+write to a type's namespace moved `VM::type_version`, and compiled guards
+compare it with the value they were compiled at, as an immediate. Two changes:
+
+- A class statement no longer moves it. Between BEGIN_CLASS and the end of the
+  body nothing can hold the class (`py_TypeInfo::building`; `__subclasses__`
+  skips it), so no lookup has gone through its namespace. `tinypy_type_built`
+  ends that: at END_CLASS, in `type(name, bases, ns)`, and before the first
+  decorator of a decorated class (the hidden builtin `@built`, which the
+  compiler calls: a decorator is the first program to hold the class).
+- Code whose guards carry a stale version is compiled again. Whatever bakes
+  the type version (or the version of the builtins namespace) into a guard
+  says so (`jit_bake_type_version`); `TinyJitCode::baked_version` records it,
+  and `native_enter_at` declines the next entries of stale code (the
+  interpreter runs them and refills the caches), then recompiles it
+  (`reprofile_code`), at most four times per function.
+
+Measured: a method-call loop at 36 ms stays at 36 ms after a local class
+statement or a late `import functools` (it went to 74 ms), and returns to 37 ms
+after a late `@dataclass`, a `namedtuple`, an attribute assigned to a class or
+a name added to builtins. Test: `tests/jit/late_class_changes.py`.
+
 ## Top-level await; `with`; exits; text files and newlines (2026-12-25)
 
 **The `with` statement** was the old dialect: `__exit__()` was called without
@@ -265,8 +436,9 @@ body still runs inline in the code that contains it, storing through
 - `x += 1` in a class body is allowed; `return` there is a syntax error.
 
 **`__eq__` without `__ne__`** was a TypeError at the end of the class
-statement. `END_CLASS` now gives such a class a `__ne__` that negates
-whatever `__eq__` the instance's type has (`reg_ne_from_eq`).
+statement. `END_CLASS` gave such a class a `__ne__` that negated whatever
+`__eq__` the instance's type had (`reg_ne_from_eq`); since 2026-12-25 that is
+what `object.__ne__` itself does, and nothing is added to the class.
 
 **Format specifications** (`format_with_spec`, operators.c). f-strings took
 `[fill]align width .precision` with the types `f d s`, and `!r`;

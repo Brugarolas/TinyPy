@@ -107,6 +107,7 @@ void VM__ctor(VM* self) {
 
     self->last_retval = *py_NIL();
     self->unhandled_exc = *py_NIL();
+    self->bind_source = NULL;
     self->handled_exceptions = 0;
     self->type_version = 1;  // 0 means "never resolved" in py_TypeInfo
     self->reg_builtin_version = 0;  // never equal: computed on first use
@@ -287,6 +288,16 @@ void VM__ctor(VM* self) {
     validate(tp_traceback, tinypy_traceback__register());
     validate(tp_traceback_frame, tinypy_traceback_frame__register());
     validate(tp_traceback_code, tinypy_traceback_code__register());
+    validate(tp_set, tinypy_set__register());
+    validate(tp_frozenset, tinypy_frozenset__register());
+    py_setdict(self->builtins, py_name("set"), py_tpobject(tp_set));
+    py_setdict(self->builtins, py_name("frozenset"), py_tpobject(tp_frozenset));
+    tinypy_builtins_native__register_types(tp_enumerate);
+    tinypy_ExceptionGroup__register(self->builtins);
+    /* The types without a fixed id come last (bytearray's iterator, iter(f, sentinel)'s). */
+    validate(tp_bytearray, tinypy_bytearray__register());
+    py_setdict(self->builtins, py_name("bytearray"), py_tpobject(tp_bytearray));
+    tinypy_builtins_native__register(self->builtins);
 
 #undef INJECT_BUILTIN_EXC
 #undef validate
@@ -348,16 +359,8 @@ void VM__ctor(VM* self) {
     py__add_module_periphery();  // optional
     tinypy__add_module_tinypy();
 
-    // add python builtins
-    do {
-        bool ok;
-        ok = py_exec(kPythonLibs_builtins, "<builtins>", EXEC_MODE, self->builtins);
-        if(!ok) goto __ABORT;
-        break;
-    __ABORT:
-        py_printexc();
-        c11__abort("failed to load python builtins!");
-    } while(0);
+    /* Every builtin is native: no Python source is compiled to start (the
+     * modules of python/ are compiled when a program imports them). */
 
     self->main = py_newmodule("__main__");
     Memo__init_vm(self);
@@ -412,6 +415,11 @@ void VM__dtor(VM* self) {
     RegVM__classes_destroy(self);
     // destroy all objects
     ManagedHeap__dtor(&self->heap);
+    if(self->bind_source != NULL) {
+        SourceData_ bind_source = self->bind_source;
+        self->bind_source = NULL;
+        TINYPY_DECREF(bind_source);
+    }
     // clear frames
     while(self->top_frame) {
         VM__pop_frame(self);
@@ -1088,6 +1096,8 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                     work += scan_list_items(vm, marker, self->data, 0, m);
                     break;
                 }
+                case tp_set:
+                case tp_frozenset: /* the keys of the same payload */
                 case tp_dict: {
                     Dict* self = ud;
                     const int n = self->entries.length;

@@ -129,6 +129,11 @@ bool tinypy_tuple__iter__(int argc, py_Ref argv);
 bool tinypy_range__new__(int argc, py_Ref argv);
 bool tinypy_range__iter__(int argc, py_Ref argv);
 /* dict.keys/values/items (and dict.__iter__ == keys): a dict_iterator over the dict. */
+/* set: a new empty one; an element added (the set in a stack slot, the key
+ * rooted); a new one with the elements of an iterable (out: a stack slot). */
+void tinypy_set_new(py_OutRef out);
+bool tinypy_set_add(py_Ref set, py_Ref key);
+bool tinypy_set_from(py_Ref out, py_Ref iterable);
 bool tinypy_dict_keys(int argc, py_Ref argv);
 bool tinypy_dict_values(int argc, py_Ref argv);
 bool tinypy_dict_items(int argc, py_Ref argv);

@@ -892,22 +892,23 @@ bool dict_items__len__(int argc, py_Ref argv) {
  * as the view it stands for: membership, and the set operations, computed on
  * a set of the dict's current keys or items (the object itself is not
  * consumed by them). */
+static bool set_build(py_Ref out, py_Type cls, py_Ref iterable);
+
 static bool dict_view_as_set(py_Ref view, py_OutRef out) {
     if(view->type != tp_dict_iterator) {
         py_assign(out, view);
         return true;
     }
     DictIterator* iter = py_touserdata(view);
-    py_Ref set_type = py_getbuiltin(py_name("set"));
-    if(set_type == NULL || set_type->type != tp_type) return RuntimeError("set is not available");
     py_StackRef fresh = py_pushtmp();
     DictIterator* ud = py_newobject(fresh, tp_dict_iterator, 1, sizeof(DictIterator));
     iter = py_touserdata(view);
     DictIterator__ctor(ud, iter->dict, iter->mode);
     py_setslot(fresh, 0, py_getslot(view, 0));
-    bool ok = py_tpcall(py_totype(set_type), 1, fresh);
-    if(ok) py_assign(out, py_retval());
-    py_pop();
+    py_StackRef made = py_pushtmp();
+    bool ok = set_build(made, tp_set, fresh);
+    if(ok) py_assign(out, made);
+    py_shrink(2);
     return ok;
 }
 
@@ -1082,3 +1083,622 @@ bool py_dict_apply(py_Ref self, bool (*f)(py_Ref, py_Ref, void*), void* ctx) {
 }
 
 #undef Dict__step
+
+/* ------------------------------------------------------------------------- */
+/* set and frozenset                                                          */
+/*
+ * A set is the keys of a Dict payload (the values stay None): the hashing,
+ * probing, ordering and iteration are the dictionary's. Elements keep their
+ * insertion order. Instances of the two types have no namespace; those of a
+ * class derived from them do (as list's).
+ */
+
+static bool set_is(py_Ref v) {
+    if(v->type == tp_set || v->type == tp_frozenset) return true;
+    return v->is_ptr && (py_isinstance(v, tp_set) || py_isinstance(v, tp_frozenset));
+}
+
+/* The builtin type a result takes after `v`: set, or frozenset. */
+static py_Type set_kind(py_Ref v) {
+    return v->type == tp_set ? tp_set : py_isinstance(v, tp_frozenset) ? tp_frozenset : tp_set;
+}
+
+static Dict* set_alloc(py_OutRef out, py_Type cls) {
+    const int slots = cls == tp_set || cls == tp_frozenset ? 0 : -1;
+    Dict* ud = py_newobject(out, cls, slots, sizeof(Dict));
+    Dict__ctor(ud);
+    return ud;
+}
+
+void tinypy_set_new(py_OutRef out) { set_alloc(out, tp_set); }
+
+/* Adds `key` (rooted by the caller) to the set in `set`, a stack slot. */
+bool tinypy_set_add(py_Ref set, py_Ref key) {
+    return Dict__set(set->_obj, py_touserdata(set), key, py_None());
+}
+
+/* 1 / 0 / -1 (error): is `key` in the set? */
+static int set_has(py_Ref set, py_Ref key) {
+    DictEntry* entry;
+    if(!Dict__try_get(py_touserdata(set), key, &entry)) return -1;
+    return entry != NULL;
+}
+
+/* The elements of `source` (any set or dict: its keys) are added to `set`.
+ * Both are stack slots; the keys' __hash__ / __eq__ may run meanwhile. */
+static bool set_add_keys(py_Ref set, py_Ref source) {
+    py_StackRef key = py_pushtmp();
+    for(int i = 0;; i++) {
+        Dict* from = py_touserdata(source);
+        if(i >= from->entries.length) break;
+        const DictEntry* entry = c11__at(DictEntry, &from->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        *key = entry->key;
+        if(!tinypy_set_add(set, key)) {
+            py_pop();
+            return false;
+        }
+    }
+    py_pop();
+    return true;
+}
+
+/* The elements of any iterable are added to `set` (a stack slot). */
+static bool set_extend(py_Ref set, py_Ref iterable) {
+    if(set_is(iterable) || iterable->type == tp_dict) {
+        py_StackRef source = py_pushtmp();
+        *source = *iterable;
+        const bool ok = set_add_keys(set, source);
+        py_pop();
+        return ok;
+    }
+    if(iterable->type == tp_list || iterable->type == tp_tuple) {
+        /* by index (a list keeps its representation: no py_list_data) */
+        py_StackRef source = py_pushtmp();
+        *source = *iterable;
+        py_StackRef key = py_pushtmp();
+        const bool is_list = source->type == tp_list;
+        for(int i = 0; i < (is_list ? py_list_len(source) : py_tuple_len(source)); i++) {
+            if(is_list) tinypy_list_read(source, i, key);
+            else *key = *py_tuple_getitem(source, i);
+            if(!tinypy_set_add(set, key)) {
+                py_shrink(2);
+                return false;
+            }
+        }
+        py_shrink(2);
+        return true;
+    }
+    if(!py_iter(iterable)) return false;
+    py_StackRef iterator = py_pushtmp();
+    *iterator = *py_retval();
+    py_StackRef key = py_pushtmp();
+    while(true) {
+        const int res = py_next(iterator);
+        if(res <= 0) {
+            py_shrink(2);
+            return res == 0;
+        }
+        *key = *py_retval();
+        if(!tinypy_set_add(set, key)) {
+            py_shrink(2);
+            return false;
+        }
+    }
+}
+
+/* A new set of class `cls` with the elements of `iterable` (NULL: none), in `out` (a stack slot). */
+static bool set_build(py_Ref out, py_Type cls, py_Ref iterable) {
+    if(iterable != NULL && set_is(iterable)) {
+        /* a copy of the whole table: no hashing, no comparisons */
+        Dict* self = py_touserdata(iterable);
+        if(self->length == self->entries.length) {
+            const int slots = cls == tp_set || cls == tp_frozenset ? 0 : -1;
+            Dict* copy = py_newobject(out, cls, slots, sizeof(Dict));
+            self = py_touserdata(iterable);
+            if(self->length == 0) {
+                Dict__ctor(copy);
+                return true;
+            }
+            const size_t indices_size = (size_t)self->capacity * (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t));
+            copy->length = self->length;
+            copy->capacity = self->capacity;
+            copy->null_index_value = self->null_index_value;
+            copy->index_is_short = self->index_is_short;
+            copy->entries = c11_vector__copy(&self->entries);
+            copy->indices = py_malloc(indices_size);
+            if(copy->indices == NULL) c11__abort("set index allocation failed");
+            if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
+            memcpy(copy->indices, self->indices, indices_size);
+            return true;
+        }
+    }
+    set_alloc(out, cls);
+    return iterable == NULL || set_extend(out, iterable);
+}
+
+bool tinypy_set_from(py_Ref out, py_Ref iterable) { return set_build(out, tp_set, iterable); }
+
+/* `other` as a set in the stack slot `slot`: itself, or a set of its elements. */
+static bool set_operand(py_StackRef slot, py_Ref other) {
+    if(set_is(other)) {
+        *slot = *other;
+        return true;
+    }
+    return set_build(slot, tp_set, other);
+}
+
+static bool set__new__(int argc, py_Ref argv) {
+    const py_Type cls = py_totype(argv);
+    if(py_issubclass(cls, tp_frozenset)) {
+        /* immutable: built here, whatever the class */
+        if(argc > 2) return TypeError("frozenset expected at most 1 argument, got %d", argc - 1);
+        if(argc == 2 && cls == tp_frozenset && py_arg(1)->type == tp_frozenset) {
+            py_assign(py_retval(), py_arg(1));
+            return true;
+        }
+        py_StackRef out = py_pushtmp();
+        const bool ok = set_build(out, cls, argc == 2 ? py_arg(1) : NULL);
+        if(ok) py_assign(py_retval(), out);
+        py_pop();
+        return ok;
+    }
+    if(cls != tp_set) {
+        /* a subclass: empty; __init__ (set's or its own) gives it its elements */
+        set_alloc(py_retval(), cls);
+        return true;
+    }
+    if(argc > 2) return TypeError("set expected at most 1 argument, got %d", argc - 1);
+    py_StackRef out = py_pushtmp();
+    const bool ok = set_build(out, tp_set, argc == 2 ? py_arg(1) : NULL);
+    if(ok) py_assign(py_retval(), out);
+    py_pop();
+    return ok;
+}
+
+/* set.__init__(self, iterable=()): for classes derived from set (set() itself is filled by __new__). */
+static bool set__init__(int argc, py_Ref argv) {
+    if(argc > 2) return TypeError("set expected at most 1 argument, got %d", argc - 1);
+    Dict__clear(py_touserdata(argv));
+    if(argc == 2 && !set_extend(argv, py_arg(1))) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool set__len__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newint(py_retval(), ((Dict*)py_touserdata(argv))->length);
+    return true;
+}
+
+static bool set__contains__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    const int found = set_has(argv, py_arg(1));
+    if(found < 0) return false;
+    py_newbool(py_retval(), found);
+    return true;
+}
+
+static bool set__repr__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    const bool plain = argv->type == tp_set;
+    c11_sbuf buf;
+    c11_sbuf__ctor(&buf);
+    if(((Dict*)py_touserdata(argv))->length == 0) {
+        c11_sbuf__write_cstr(&buf, py_tpname(argv->type));
+        c11_sbuf__write_cstr(&buf, "()");
+        c11_sbuf__py_submit(&buf, py_retval());
+        return true;
+    }
+    if(!plain) {
+        c11_sbuf__write_cstr(&buf, py_tpname(argv->type));
+        c11_sbuf__write_char(&buf, '(');
+    }
+    c11_sbuf__write_char(&buf, '{');
+    bool first = true;
+    for(int i = 0;; i++) {
+        Dict* self = py_touserdata(argv);
+        if(i >= self->entries.length) break;
+        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        if(!first) c11_sbuf__write_cstr(&buf, ", ");
+        first = false;
+        if(!py_repr(&entry->key)) {
+            c11_sbuf__dtor(&buf);
+            return false;
+        }
+        c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
+    }
+    c11_sbuf__write_char(&buf, '}');
+    if(!plain) c11_sbuf__write_char(&buf, ')');
+    c11_sbuf__py_submit(&buf, py_retval());
+    return true;
+}
+
+/* Is every element of the set in `a` in the set in `b`? 1 / 0 / -1. Stack slots. */
+static int set_subset(py_Ref a, py_Ref b) {
+    py_StackRef key = py_pushtmp();
+    for(int i = 0;; i++) {
+        Dict* self = py_touserdata(a);
+        if(i >= self->entries.length) break;
+        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        *key = entry->key;
+        const int found = set_has(b, key);
+        if(found <= 0) {
+            py_pop();
+            return found;
+        }
+    }
+    py_pop();
+    return 1;
+}
+
+typedef enum { SET_EQ, SET_NE, SET_LE, SET_LT, SET_GE, SET_GT } SetCompare;
+
+static bool set_compare(py_Ref argv, SetCompare op) {
+    if(!set_is(py_arg(1))) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    const int a = ((Dict*)py_touserdata(py_arg(0)))->length;
+    const int b = ((Dict*)py_touserdata(py_arg(1)))->length;
+    int result;
+    switch(op) {
+        case SET_EQ: case SET_NE:
+            result = a != b ? 0 : set_subset(py_arg(0), py_arg(1));
+            if(result >= 0 && op == SET_NE) result = !result;
+            break;
+        case SET_LE: result = a > b ? 0 : set_subset(py_arg(0), py_arg(1)); break;
+        case SET_LT: result = a >= b ? 0 : set_subset(py_arg(0), py_arg(1)); break;
+        case SET_GE: result = a < b ? 0 : set_subset(py_arg(1), py_arg(0)); break;
+        default: result = a <= b ? 0 : set_subset(py_arg(1), py_arg(0)); break;
+    }
+    if(result < 0) return false;
+    py_newbool(py_retval(), result);
+    return true;
+}
+
+static bool set__eq__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_EQ); }
+static bool set__ne__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_NE); }
+static bool set__le__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_LE); }
+static bool set__lt__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_LT); }
+static bool set__ge__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_GE); }
+static bool set__gt__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_compare(argv, SET_GT); }
+
+/* out (an empty set in a stack slot) += the elements of `a` that are (`keep`) or are not in `b`. */
+static bool set_select(py_Ref out, py_Ref a, py_Ref b, bool keep) {
+    py_StackRef key = py_pushtmp();
+    for(int i = 0;; i++) {
+        Dict* self = py_touserdata(a);
+        if(i >= self->entries.length) break;
+        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        *key = entry->key;
+        const int found = set_has(b, key);
+        if(found < 0 || (found == (int)keep && !tinypy_set_add(out, key))) {
+            py_pop();
+            return false;
+        }
+    }
+    py_pop();
+    return true;
+}
+
+typedef enum { SET_AND, SET_OR, SET_SUB, SET_XOR } SetOp;
+
+/* a OP b for two sets (stack slots), as a new set of a's kind in `out` (a stack slot). */
+static bool set_combine(py_Ref out, py_Ref a, py_Ref b, SetOp op) {
+    const py_Type kind = set_kind(a);
+    switch(op) {
+        case SET_OR: return set_build(out, kind, a) && set_add_keys(out, b);
+        case SET_AND: set_alloc(out, kind); return set_select(out, a, b, true);
+        case SET_SUB: set_alloc(out, kind); return set_select(out, a, b, false);
+        default: set_alloc(out, kind); return set_select(out, a, b, false) && set_select(out, b, a, false);
+    }
+}
+
+static bool set_binary(py_Ref argv, SetOp op) {
+    if(!set_is(py_arg(1))) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    py_StackRef out = py_pushtmp();
+    const bool ok = set_combine(out, py_arg(0), py_arg(1), op);
+    if(ok) py_assign(py_retval(), out);
+    py_pop();
+    return ok;
+}
+
+static bool set__and__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_binary(argv, SET_AND); }
+static bool set__or__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_binary(argv, SET_OR); }
+static bool set__sub__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_binary(argv, SET_SUB); }
+static bool set__xor__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return set_binary(argv, SET_XOR); }
+
+/* The set in `self` takes the elements of the set in `result` (both stack
+ * slots), which keeps the old ones until it is collected. */
+static void set_take(py_Ref self, py_Ref result) {
+    Dict* a = py_touserdata(self);
+    Dict* b = py_touserdata(result);
+    const Dict saved = *a;
+    *a = *b;
+    *b = saved;
+    PyObject__write_barrier(self->_obj);
+    PyObject__write_barrier(result->_obj);
+}
+
+/* self OP= each of the others (any iterables), in place; `argv[0]` is self. */
+static bool set_update_with(int argc, py_Ref argv, SetOp op) {
+    for(int i = 1; i < argc; i++) {
+        if(op == SET_OR) {
+            if(!set_extend(argv, py_arg(i))) return false;
+            continue;
+        }
+        py_StackRef other = py_pushtmp();
+        py_StackRef out = py_pushtmp();
+        const bool ok = set_operand(other, py_arg(i)) && set_combine(out, argv, other, op);
+        if(ok) set_take(argv, out);
+        py_shrink(2);
+        if(!ok) return false;
+    }
+    return true;
+}
+
+static bool set_inplace(int argc, py_Ref argv, SetOp op) {
+    PY_CHECK_ARGC(2);
+    if(!set_is(py_arg(1))) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    if(!set_update_with(argc, argv, op)) return false;
+    py_assign(py_retval(), argv);
+    return true;
+}
+
+static bool set__iand__(int argc, py_Ref argv) { return set_inplace(argc, argv, SET_AND); }
+static bool set__ior__(int argc, py_Ref argv) { return set_inplace(argc, argv, SET_OR); }
+static bool set__isub__(int argc, py_Ref argv) { return set_inplace(argc, argv, SET_SUB); }
+static bool set__ixor__(int argc, py_Ref argv) { return set_inplace(argc, argv, SET_XOR); }
+
+static bool set_update_method(int argc, py_Ref argv, SetOp op) {
+    if(!set_update_with(argc, argv, op)) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool set_update(int argc, py_Ref argv) { return set_update_method(argc, argv, SET_OR); }
+static bool set_intersection_update(int argc, py_Ref argv) { return set_update_method(argc, argv, SET_AND); }
+static bool set_difference_update(int argc, py_Ref argv) { return set_update_method(argc, argv, SET_SUB); }
+static bool set_symmetric_difference_update(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    return set_update_method(argc, argv, SET_XOR);
+}
+
+/* A new set of self's kind: self OP each of the others (any iterables). */
+static bool set_method(int argc, py_Ref argv, SetOp op) {
+    py_StackRef out = py_pushtmp();
+    bool ok = set_build(out, set_kind(argv), argv);
+    for(int i = 1; ok && i < argc; i++) {
+        if(op == SET_OR) {
+            ok = set_extend(out, py_arg(i));
+            continue;
+        }
+        py_StackRef other = py_pushtmp();
+        py_StackRef next = py_pushtmp();
+        ok = set_operand(other, py_arg(i)) && set_combine(next, out, other, op);
+        if(ok) *out = *next;
+        py_shrink(2);
+    }
+    if(ok) py_assign(py_retval(), out);
+    py_pop();
+    return ok;
+}
+
+static bool set_union(int argc, py_Ref argv) { return set_method(argc, argv, SET_OR); }
+static bool set_intersection(int argc, py_Ref argv) { return set_method(argc, argv, SET_AND); }
+static bool set_difference(int argc, py_Ref argv) { return set_method(argc, argv, SET_SUB); }
+static bool set_symmetric_difference(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    return set_method(argc, argv, SET_XOR);
+}
+
+static bool set_copy(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(argv->type == tp_frozenset) {
+        py_assign(py_retval(), argv);
+        return true;
+    }
+    py_StackRef out = py_pushtmp();
+    const bool ok = set_build(out, set_kind(argv), argv);
+    if(ok) py_assign(py_retval(), out);
+    py_pop();
+    return ok;
+}
+
+static bool set_isdisjoint(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef other = py_pushtmp();
+    py_StackRef key = py_pushtmp();
+    int found = set_operand(other, py_arg(1)) ? 0 : -1;
+    /* stop at the first common element */
+    for(int i = 0; found == 0; i++) {
+        Dict* self = py_touserdata(other);
+        if(i >= self->entries.length) break;
+        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        *key = entry->key;
+        found = set_has(argv, key);
+    }
+    py_shrink(2);
+    if(found < 0) return false;
+    py_newbool(py_retval(), found == 0);
+    return true;
+}
+
+static bool set_issubset(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef other = py_pushtmp();
+    int result = set_operand(other, py_arg(1)) ? set_subset(argv, other) : -1;
+    py_pop();
+    if(result < 0) return false;
+    py_newbool(py_retval(), result);
+    return true;
+}
+
+static bool set_issuperset(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef other = py_pushtmp();
+    int result = set_operand(other, py_arg(1)) ? set_subset(other, argv) : -1;
+    py_pop();
+    if(result < 0) return false;
+    py_newbool(py_retval(), result);
+    return true;
+}
+
+static bool set_add(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!tinypy_set_add(argv, py_arg(1))) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool set_discard(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(Dict__pop(py_touserdata(argv), py_arg(1)) < 0) return false;
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool set_remove(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    const int found = Dict__pop(py_touserdata(argv), py_arg(1));
+    if(found < 0) return false;
+    if(found == 0) return KeyError(py_arg(1));
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool set_pop(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    Dict* self = py_touserdata(argv);
+    for(int i = 0; i < self->entries.length; i++) {
+        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        py_StackRef key = py_pushtmp();
+        *key = entry->key;
+        const int found = Dict__pop(self, key);
+        if(found > 0) py_assign(py_retval(), key);
+        py_pop();
+        return found > 0;
+    }
+    return py_exception(tp_KeyError, "pop from an empty set");
+}
+
+static bool set_clear(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    Dict__clear(py_touserdata(argv));
+    py_newnone(py_retval());
+    return true;
+}
+
+/* The elements as a list: what rebuilds the set (pickle). */
+static bool set__reduce__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_StackRef list = py_pushtmp();
+    py_newlist(list);
+    Dict* self = py_touserdata(argv);
+    for(int i = 0; i < self->entries.length; i++) {
+        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(!py_isnil(&entry->key)) py_list_append(list, &entry->key);
+        self = py_touserdata(argv);
+    }
+    py_StackRef args = py_pushtmp();
+    py_newtuple(args, 1)[0] = *list;
+    py_Ref pair = py_newtuple(py_retval(), 2);
+    pair[0] = *py_tpobject(argv->type);
+    pair[1] = *args;
+    py_shrink(2);
+    return true;
+}
+
+/* Order-independent, as CPython's: the same elements hash alike whatever their order. */
+static bool frozenset__hash__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    const uint64_t mask = UINT64_C(0xFFFFFFFFFFFF);
+    uint64_t h = UINT64_C(1927868237) * (uint64_t)(((Dict*)py_touserdata(argv))->length + 1);
+    py_StackRef key = py_pushtmp();
+    for(int i = 0;; i++) {
+        Dict* self = py_touserdata(argv);
+        if(i >= self->entries.length) break;
+        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        *key = entry->key;
+        py_i64 item;
+        if(!py_hash(key, &item)) {
+            py_pop();
+            return false;
+        }
+        const uint64_t x = (uint64_t)item;
+        h ^= ((x ^ (x << 16) ^ UINT64_C(89869747)) * UINT64_C(3644798167)) & mask;
+    }
+    py_pop();
+    py_newint(py_retval(), (py_i64)(h & mask));
+    return true;
+}
+
+static void set_bind_shared(py_Type type) {
+    py_bindmagic(type, __new__, set__new__);
+    py_bindmagic(type, __len__, set__len__);
+    py_bindmagic(type, __contains__, set__contains__);
+    py_bindmagic(type, __iter__, tinypy_dict_keys);
+    py_bindmagic(type, __repr__, set__repr__);
+    py_bindmagic(type, __eq__, set__eq__);
+    py_bindmagic(type, __ne__, set__ne__);
+    py_bindmagic(type, __le__, set__le__);
+    py_bindmagic(type, __lt__, set__lt__);
+    py_bindmagic(type, __ge__, set__ge__);
+    py_bindmagic(type, __gt__, set__gt__);
+    py_bindmagic(type, __and__, set__and__);
+    py_bindmagic(type, __or__, set__or__);
+    py_bindmagic(type, __sub__, set__sub__);
+    py_bindmagic(type, __xor__, set__xor__);
+    py_bindmagic(type, __reduce__, set__reduce__);
+    py_bindmethod(type, "copy", set_copy);
+    py_bindmethod(type, "union", set_union);
+    py_bindmethod(type, "intersection", set_intersection);
+    py_bindmethod(type, "difference", set_difference);
+    py_bindmethod(type, "symmetric_difference", set_symmetric_difference);
+    py_bindmethod(type, "isdisjoint", set_isdisjoint);
+    py_bindmethod(type, "issubset", set_issubset);
+    py_bindmethod(type, "issuperset", set_issuperset);
+    /* Every store into the payload goes through Dict__store or set_take. */
+    c11__at(TypePointer, &tinypy_current_vm->types, type)->gc_barriered = true;
+}
+
+py_Type tinypy_set__register() {
+    py_Type type = tinypy_newtype("set", tp_object, NULL, (void (*)(void*))Dict__dtor, false, false);
+    set_bind_shared(type);
+    py_bindmagic(type, __init__, set__init__);
+    py_bindmagic(type, __iand__, set__iand__);
+    py_bindmagic(type, __ior__, set__ior__);
+    py_bindmagic(type, __isub__, set__isub__);
+    py_bindmagic(type, __ixor__, set__ixor__);
+    py_bindmethod(type, "add", set_add);
+    py_bindmethod(type, "discard", set_discard);
+    py_bindmethod(type, "remove", set_remove);
+    py_bindmethod(type, "pop", set_pop);
+    py_bindmethod(type, "clear", set_clear);
+    py_bindmethod(type, "update", set_update);
+    py_bindmethod(type, "intersection_update", set_intersection_update);
+    py_bindmethod(type, "difference_update", set_difference_update);
+    py_bindmethod(type, "symmetric_difference_update", set_symmetric_difference_update);
+    py_setdict(py_tpobject(type), __hash__, py_None());
+    return type;
+}
+
+py_Type tinypy_frozenset__register() {
+    py_Type type = tinypy_newtype("frozenset", tp_object, NULL, (void (*)(void*))Dict__dtor, false, false);
+    set_bind_shared(type);
+    py_bindmagic(type, __hash__, frozenset__hash__);
+    return type;
+}

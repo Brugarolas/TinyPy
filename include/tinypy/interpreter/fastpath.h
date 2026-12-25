@@ -73,6 +73,10 @@ static TINYPY_INLINE int tinypy_ceval_next(py_Ref val) {
         case tp_dict_iterator: return dict_items__iternext(val);
         case tp_range_iterator: return range_iterator__iternext(val);
         case tp_str_iterator: return str_iterator__iternext(val);
+        case tp_enumerate: return enumerate__iternext(val);
+        case tp_zip: return zip__iternext(val);
+        case tp_map: return map__iternext(val);
+        case tp_filter: return filter__iternext(val);
         default: return py_next(val);
     }
 }

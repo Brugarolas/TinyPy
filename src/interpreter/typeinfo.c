@@ -17,12 +17,13 @@ static inline size_t tinypy_magic_cache_index(py_Name name) {
 }
 
 void tinypy_tpresolvemagics(py_TypeInfo* ti) {
+    assert(!ti->building);
     py_Ref f = tinypy_tpfindname(ti, __new__);
     assert(f != NULL);  // `object.__new__` is always reachable
     ti->cached_new = *f;
     py_Ref g = tinypy_tpfindname(ti, __init__);
-    /* list is filled by its __new__; its __init__ exists for subclasses. */
-    if(g != NULL && ti->index == tp_list) g = NULL;
+    /* list and set are filled by their __new__; their __init__ exists for subclasses. */
+    if(g != NULL && (ti->index == tp_list || ti->index == tp_set)) g = NULL;
     ti->cached_init = g ? *g : *py_NIL();
     ti->magics_version = tinypy_current_vm->type_version;
 }
@@ -166,11 +167,23 @@ bool tinypy_type_set_bases(py_TypeInfo* ti, const py_Type* bases, int count) {
     return true;
 }
 
+void tinypy_type_built(py_TypeInfo* ti) {
+    if(!ti->building) return;
+    ti->building = false;
+    /* Whatever was resolved for it meanwhile predates part of its namespace. */
+    ti->magics_version = 0;
+    ti->descriptor_version = 0;
+    ti->equality_version = 0;
+    ti->truth_version = 0;
+    memset(ti->magic_cache, 0, sizeof(ti->magic_cache));
+}
+
 py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
     assert(ti != NULL);
     assert(name != NULL);
 
     VM* vm = tinypy_current_vm;
+    assert(!ti->building); /* nothing holds a class that is still being made */
     py_MagicCacheEntry* entry = &ti->magic_cache[tinypy_magic_cache_index(name)];
     uint64_t version = vm->type_version;
 
@@ -183,6 +196,34 @@ py_ItemRef tinypy_tpfindmagic_cached(py_TypeInfo* ti, py_Name name) {
     entry->value = value;
     entry->version = version;
     return value;
+}
+
+int tinypy_type_equality_resolve(py_TypeInfo* ti) {
+    py_ItemRef eq = tinypy_tpfindname(ti, __eq__);
+    py_ItemRef ne = tinypy_tpfindname(ti, __ne__);
+    int kind = TINYPY_EQUALITY_OTHER;
+    if(eq != NULL && ne != NULL && eq->type == tp_nativefunc && ne->type == tp_nativefunc) {
+        if(eq->_cfunc == tinypy_object__eq__ && ne->_cfunc == tinypy_object__ne__) {
+            kind = TINYPY_EQUALITY_IDENTITY;
+        } else {
+            switch(ti->index) {
+                case tp_int: case tp_float: case tp_bool: case tp_str: case tp_bytes: case tp_list:
+                case tp_tuple: case tp_dict: case tp_set: case tp_frozenset: case tp_range:
+                    kind = TINYPY_EQUALITY_BUILTIN;
+                    break;
+                default: break;
+            }
+        }
+    }
+    ti->equality = (uint8_t)kind;
+    ti->equality_version = tinypy_current_vm->type_version;
+    return kind;
+}
+
+bool tinypy_type_truth_resolve(py_TypeInfo* ti) {
+    ti->always_true = tinypy_tpfindname(ti, __bool__) == NULL && tinypy_tpfindname(ti, __len__) == NULL;
+    ti->truth_version = tinypy_current_vm->type_version;
+    return ti->always_true;
 }
 
 py_TypeInfo* tinypy_descrtype(py_Ref descriptor) {
@@ -252,6 +293,11 @@ static void py_TypeInfo__common_init(py_Name name,
 
     self->cached_new = *py_NIL();
     self->cached_init = *py_NIL();
+    self->building = false;
+    self->equality_version = 0;
+    self->equality = 0;
+    self->truth_version = 0;
+    self->always_true = 0;
     self->magics_version = 0;  // never resolved
     memset(self->magic_cache, 0, sizeof(self->magic_cache));
     self->descriptor_version = 0;

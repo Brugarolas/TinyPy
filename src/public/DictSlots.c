@@ -29,7 +29,9 @@ __attribute__((noinline, cold))
 #endif
 static void tinypy_type_namespace_changed(py_Ref type, py_Name name) {
     VM* vm = tinypy_current_vm;
-    vm->type_version++;
+    /* A class still being made is in nobody's hands (py_TypeInfo::building):
+     * no lookup went through it, so no cache or compiled guard can be stale. */
+    if(!((const py_TypeInfo*)py_touserdata(type))->building) vm->type_version++;
     if(name == NULL || name == __getattribute__ || name == __setattr__ || name == __delattr__ || name == __del__) {
         py_Type changed = py_totype(type);
         for(py_Type i = 1; i < vm->types.length; i++)

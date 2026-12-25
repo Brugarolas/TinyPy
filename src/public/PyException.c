@@ -5,6 +5,8 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/common/sstream.h"
 #include "tinypy/objects/exception.h"
+#include "tinypy/interpreter/types.h"
+#include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/bindings.h"
 
 void py_BaseException__stpush(py_Frame* frame,
@@ -511,6 +513,298 @@ py_Type tinypy_StopIteration__register() {
     return type;
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Exception groups (PEP 654)                                                 */
+/*
+ * BaseExceptionGroup(message, exceptions) and ExceptionGroup, which is also
+ * an Exception. Their arguments are kept as (message, tuple of exceptions).
+ * `except*` calls the builtin `_eg_split` once per clause.
+ */
+
+static py_Ref group_message(py_Ref group) {
+    return py_tuple_getitem(&((BaseException*)py_touserdata(group))->args, 0);
+}
+
+static py_Ref group_exceptions(py_Ref group) {
+    return py_tuple_getitem(&((BaseException*)py_touserdata(group))->args, 1);
+}
+
+/* A group built by anything but __init__ (a subclass that skips it) has no such pair. */
+static bool group_check(py_Ref group) {
+    BaseException* ud = py_touserdata(group);
+    if(ud->args_many && py_tuple_len(&ud->args) == 2 && py_tuple_getitem(&ud->args, 1)->type == tp_tuple) return true;
+    return TypeError("exception group was not initialized");
+}
+
+static bool ExceptionGroup__init__(int argc, py_Ref argv) {
+    if(argc != 3) return TypeError("BaseExceptionGroup.__new__() takes exactly 2 arguments (%d given)", argc - 1);
+    py_StackRef pair = py_pushtmp();
+    *pair = *py_arg(1);
+    py_newnone(py_pushtmp());
+    if(!py_tpcall(tp_tuple, 1, py_arg(2))) {
+        py_shrink(2);
+        return false;
+    }
+    pair[1] = *py_retval();
+    exception_store_args(argv, 2, pair);
+    const bool empty = py_tuple_len(&pair[1]) == 0;
+    py_shrink(2);
+    if(empty) return ValueError("second argument (exceptions) must be a non-empty sequence");
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool ExceptionGroup_message(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(!group_check(argv)) return false;
+    py_assign(py_retval(), group_message(argv));
+    return true;
+}
+
+static bool ExceptionGroup_exceptions(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(!group_check(argv)) return false;
+    py_assign(py_retval(), group_exceptions(argv));
+    return true;
+}
+
+static bool ExceptionGroup__str__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(!group_check(argv)) return false;
+    const int count = py_tuple_len(group_exceptions(argv));
+    if(!py_str(group_message(argv))) return false;
+    c11_sbuf ss;
+    c11_sbuf__ctor(&ss);
+    c11_sbuf__write_sv(&ss, py_tosv(py_retval()));
+    tinypy_sprintf(&ss, " (%d sub-exception%s)", count, count == 1 ? "" : "s");
+    c11_sbuf__py_submit(&ss, py_retval());
+    return true;
+}
+
+static bool ExceptionGroup__repr__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(!group_check(argv)) return false;
+    c11_sbuf ss;
+    c11_sbuf__ctor(&ss);
+    tinypy_sprintf(&ss, "%t(", argv->type);
+    bool ok = py_repr(group_message(argv));
+    if(ok) {
+        c11_sbuf__write_sv(&ss, py_tosv(py_retval()));
+        c11_sbuf__write_cstr(&ss, ", ");
+        py_StackRef list = py_pushtmp();
+        ok = py_tpcall(tp_list, 1, group_exceptions(argv));
+        if(ok) {
+            *list = *py_retval();
+            ok = py_repr(list);
+        }
+        py_pop();
+    }
+    if(!ok) {
+        c11_sbuf__dtor(&ss);
+        return false;
+    }
+    c11_sbuf__write_sv(&ss, py_tosv(py_retval()));
+    c11_sbuf__write_char(&ss, ')');
+    c11_sbuf__py_submit(&ss, py_retval());
+    return true;
+}
+
+/* A group of class `type` with `message` and the exceptions in `list` (stack slots). */
+static bool group_make(py_Type type, py_Ref message, py_Ref list) {
+    py_StackRef args = py_pushtmp();
+    *args = *message;
+    py_push(list);
+    const bool ok = py_tpcall(type, 2, args);
+    py_shrink(2);
+    return ok;
+}
+
+/* derive(exceptions): an ExceptionGroup when all of them are Exceptions, else a BaseExceptionGroup. */
+static bool ExceptionGroup_derive(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!group_check(argv)) return false;
+    py_StackRef list = py_pushtmp();
+    if(!py_tpcall(tp_list, 1, py_arg(1))) {
+        py_pop();
+        return false;
+    }
+    *list = *py_retval();
+    py_Type type = tp_ExceptionGroup;
+    const int count = py_list_len(list);
+    for(int i = 0; i < count; i++) {
+        py_TValue item;
+        tinypy_list_read(list, i, &item);
+        if(!py_isinstance(&item, tp_Exception)) type = tp_BaseExceptionGroup;
+    }
+    py_StackRef message = py_pushtmp();
+    *message = *group_message(argv);
+    const bool ok = group_make(type, message, list);
+    py_shrink(2);
+    return ok;
+}
+
+/* Does `condition` (a type, a tuple of types, or a callable) take `exc`? 1 / 0 / -1. */
+static int group_matches(py_Ref condition, py_Ref exc) {
+    if(condition->type == tp_type) return py_isinstance(exc, py_totype(condition));
+    if(condition->type == tp_tuple) {
+        for(int i = 0; i < py_tuple_len(condition); i++) {
+            py_Ref item = py_tuple_getitem(condition, i);
+            if(item->type != tp_type) {
+                TypeError("expected an exception type, a tuple of exception types, or a callable (other than a class)");
+                return -1;
+            }
+            if(py_isinstance(exc, py_totype(item))) return 1;
+        }
+        return 0;
+    }
+    if(!py_call(condition, 1, exc)) return -1;
+    py_StackRef verdict = py_pushtmp();
+    *verdict = *py_retval();
+    const int truth = py_bool(verdict);
+    py_pop();
+    return truth;
+}
+
+/* self.derive(list), or None for an empty list; into `out`. */
+static bool group_derive_into(py_Ref group, py_Ref list, py_OutRef out) {
+    if(py_list_len(list) == 0) {
+        py_newnone(out);
+        return true;
+    }
+    py_push(group);
+    if(!py_pushmethod(py_name("derive"))) {
+        py_pop();
+        return AttributeError(group, py_name("derive"));
+    }
+    py_push(list);
+    if(!py_vectorcall(1, 0)) return false;
+    *out = *py_retval();
+    return true;
+}
+
+/* split(condition) -> (the part the condition takes or None, the rest or None), into out[0], out[1]. */
+static bool group_split(py_Ref group, py_Ref condition, py_Ref out) {
+    if(!group_check(group)) return false;
+    const int whole = group_matches(condition, group);
+    if(whole < 0) return false;
+    if(whole) {
+        out[0] = *group;
+        py_newnone(&out[1]);
+        return true;
+    }
+    py_StackRef matched = py_pushtmp();
+    py_newlist(matched);
+    py_StackRef rest = py_pushtmp();
+    py_newlist(rest);
+    py_StackRef item = py_pushtmp();
+    py_StackRef inner = py_pushtmp();
+    py_newnone(inner);
+    py_newnone(py_pushtmp());
+    bool ok = true;
+    const int count = py_tuple_len(group_exceptions(group));
+    for(int i = 0; ok && i < count; i++) {
+        *item = *py_tuple_getitem(group_exceptions(group), i);
+        if(py_isinstance(item, tp_BaseExceptionGroup)) {
+            ok = group_split(item, condition, inner);
+            if(ok && !py_isnone(&inner[0])) py_list_append(matched, &inner[0]);
+            if(ok && !py_isnone(&inner[1])) py_list_append(rest, &inner[1]);
+            continue;
+        }
+        const int takes = group_matches(condition, item);
+        ok = takes >= 0;
+        if(ok) py_list_append(takes ? matched : rest, item);
+    }
+    ok = ok && group_derive_into(group, matched, &out[0]) && group_derive_into(group, rest, &out[1]);
+    py_shrink(5);
+    return ok;
+}
+
+static bool ExceptionGroup_split(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef parts = py_pushtmp();
+    py_newnone(parts);
+    py_newnone(py_pushtmp());
+    const bool ok = group_split(argv, py_arg(1), parts);
+    if(ok) {
+        py_Ref pair = py_newtuple(py_retval(), 2);
+        pair[0] = parts[0];
+        pair[1] = parts[1];
+    }
+    py_shrink(2);
+    return ok;
+}
+
+static bool ExceptionGroup_subgroup(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef parts = py_pushtmp();
+    py_newnone(parts);
+    py_newnone(py_pushtmp());
+    const bool ok = group_split(argv, py_arg(1), parts);
+    if(ok) py_assign(py_retval(), &parts[0]);
+    py_shrink(2);
+    return ok;
+}
+
+/* _eg_split(exc, types) -> (match, rest): one `except*` clause. What it takes
+ * of the raised exception (a group, or a lone exception it wraps), and what is left. */
+static bool builtins_eg_split(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_StackRef parts = py_pushtmp();
+    py_newnone(parts);
+    py_newnone(py_pushtmp());
+    bool ok = true;
+    if(py_isnone(argv)) {
+        /* nothing left to take */
+    } else if(py_isinstance(argv, tp_BaseExceptionGroup)) {
+        ok = group_split(argv, py_arg(1), parts);
+    } else {
+        const int takes = group_matches(py_arg(1), argv);
+        ok = takes >= 0;
+        if(ok && takes) {
+            py_StackRef list = py_pushtmp();
+            py_newlistn(list, 1);
+            py_list_data(list)[0] = *argv;
+            py_StackRef message = py_pushtmp();
+            py_newstr(message, "");
+            ok = group_make(py_isinstance(argv, tp_Exception) ? tp_ExceptionGroup : tp_BaseExceptionGroup, message, list);
+            if(ok) parts[0] = *py_retval();
+            py_shrink(2);
+        } else if(ok) {
+            parts[1] = *argv;
+        }
+    }
+    if(ok) {
+        py_Ref pair = py_newtuple(py_retval(), 2);
+        pair[0] = parts[0];
+        pair[1] = parts[1];
+    }
+    py_shrink(2);
+    return ok;
+}
+
+/* The two classes (ids tp_BaseExceptionGroup, tp_ExceptionGroup), their names and `_eg_split` into `builtins`. */
+void tinypy_ExceptionGroup__register(py_Ref builtins) {
+    py_Type base = tinypy_newtype("BaseExceptionGroup", tp_BaseException, builtins, NULL, false, false);
+    if(base != tp_BaseExceptionGroup) c11__abort("BaseExceptionGroup: unexpected type id");
+    py_bindmagic(base, __init__, ExceptionGroup__init__);
+    py_bindmagic(base, __str__, ExceptionGroup__str__);
+    py_bindmagic(base, __repr__, ExceptionGroup__repr__);
+    py_bindproperty(base, "message", ExceptionGroup_message, NULL);
+    py_bindproperty(base, "exceptions", ExceptionGroup_exceptions, NULL);
+    py_bindmethod(base, "derive", ExceptionGroup_derive);
+    py_bindmethod(base, "split", ExceptionGroup_split);
+    py_bindmethod(base, "subgroup", ExceptionGroup_subgroup);
+    py_setdict(builtins, py_name("BaseExceptionGroup"), py_tpobject(base));
+
+    py_Type group = tinypy_newtype("ExceptionGroup", tp_BaseExceptionGroup, builtins, NULL, false, false);
+    if(group != tp_ExceptionGroup) c11__abort("ExceptionGroup: unexpected type id");
+    const py_Type bases[2] = {tp_BaseExceptionGroup, tp_Exception};
+    if(!tinypy_type_set_bases(tinypy_typeinfo(group), bases, 2)) c11__abort("ExceptionGroup: no MRO");
+    tinypy_type_update_hooks(group);
+    py_setdict(builtins, py_name("ExceptionGroup"), py_tpobject(group));
+    py_bindfunc(builtins, "_eg_split", builtins_eg_split);
+}
 
 static void c11_sbuf__write_exc(c11_sbuf* self, py_Ref exc) {
     c11_sbuf__write_cstr(self, "Traceback (most recent call last):\n");

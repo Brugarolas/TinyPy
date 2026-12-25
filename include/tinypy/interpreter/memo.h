@@ -120,6 +120,7 @@ void Memo__store(const MemoCall* call, const py_TValue* result);
  * bypasses the table anyway, and bypassing it is always correct.
  */
 bool Memo__guards_calls(const FuncDecl* decl);
+size_t Memo__probes_offset(void);
 
 /*
  * Should a compile request for `code` wait? True while one of its cached call

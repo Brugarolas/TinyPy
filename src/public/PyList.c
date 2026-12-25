@@ -864,7 +864,7 @@ static int lt_compact(const void* a, const void* b, void* extra) {
 }
 
 // sort(self, key=None, reverse=False)
-static bool list_sort(int argc, py_Ref argv) {
+bool tinypy_list_sort(int argc, py_Ref argv) {
     PY_CHECK_ARG_TYPE(2, tp_bool);
     List* self = py_touserdata(py_arg(0));
     py_Ref key = py_arg(1);
@@ -962,9 +962,7 @@ py_Type tinypy_list__register() {
     py_bindmethod(type, "remove", list_remove);
     py_bindmethod(type, "pop", list_pop);
     py_bindmethod(type, "insert", list_insert);
-    py_bindmethod(type, "sort", list_sort);
-
-    py_bind(py_tpobject(type), "sort(self, key=None, reverse=False)", list_sort);
+    py_bind(py_tpobject(type), "sort(self, key=None, reverse=False)", tinypy_list_sort);
 
     py_setdict(py_tpobject(type), __hash__, py_None());
     return type;

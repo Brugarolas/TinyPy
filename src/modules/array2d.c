@@ -824,6 +824,25 @@ static bool array2d_like_convolve(int argc, py_Ref argv) {
 
 #undef HANDLE_SLICE
 
+/* get_connected_components(value, neighborhood) is Python code: compiled the
+ * first time it is called, not when the VM starts. It lives in the module as
+ * `_get_connected_components`. */
+static const char array2d_components_source[] =
+    "\ndef _get_connected_components(self, value: T, neighborhood: Neighborhood) -> tuple[array2d[int], int]:\n    from collections import deque\n    from vmath import vec2i\n\n    DIRS = [vec2i.LEFT, vec2i.RIGHT, vec2i.UP, vec2i.DOWN]\n    assert neighborhood in ['Moore', 'von Neumann']\n\n    if neighborhood == 'Moore':\n        DIRS.extend([\n            vec2i.LEFT+vec2i.UP,\n            vec2i.RIGHT+vec2i.UP,\n            vec2i.LEFT+vec2i.DOWN,\n            vec2i.RIGHT+vec2i.DOWN\n            ])\n\n    visited = array2d[int](self.width, self.height, default=0)\n    queue = deque()\n    count = 0\n    for y in range(self.height):\n        for x in range(self.width):\n            if visited[x, y] or self[x, y] != value:\n                continue\n            count += 1\n            queue.append((x, y))\n            visited[x, y] = count\n            while queue:\n                cx, cy = queue.popleft()\n                for dx, dy in DIRS:\n                    nx, ny = cx+dx, cy+dy\n                    if self.is_valid(nx, ny) and not visited[nx, ny] and self[nx, ny] == value:\n                        queue.append((nx, ny))\n                        visited[nx, ny] = count\n    return visited, count\n";
+
+static bool array2d_like_get_connected_components(int argc, py_Ref argv) {
+    py_Ref mod = py_getmodule("array2d");
+    py_Name name = py_name("_get_connected_components");
+    py_Ref function = py_getdict(mod, name);
+    if(function == NULL) {
+        if(!py_exec(array2d_components_source, "array2d.py", EXEC_MODE, mod)) return false;
+        function = py_getdict(mod, name);
+        if(function == NULL) return RuntimeError("array2d.py did not define get_connected_components");
+    }
+    py_TValue callee = *function;
+    return py_call(&callee, argc, argv);
+}
+
 static void register_array2d_like(py_Ref mod) {
     py_Type type = py_newtype("array2d_like", tp_object, mod, NULL);
     assert(type == tp_array2d_like);
@@ -882,12 +901,7 @@ static void register_array2d_like(py_Ref mod) {
     py_bindmethod(type, "count_neighbors", array2d_like_count_neighbors);
     py_bindmethod(type, "convolve", array2d_like_convolve);
 
-    const char* scc =
-        "\ndef get_connected_components(self, value: T, neighborhood: Neighborhood) -> tuple[array2d[int], int]:\n    from collections import deque\n    from vmath import vec2i\n\n    DIRS = [vec2i.LEFT, vec2i.RIGHT, vec2i.UP, vec2i.DOWN]\n    assert neighborhood in ['Moore', 'von Neumann']\n\n    if neighborhood == 'Moore':\n        DIRS.extend([\n            vec2i.LEFT+vec2i.UP,\n            vec2i.RIGHT+vec2i.UP,\n            vec2i.LEFT+vec2i.DOWN,\n            vec2i.RIGHT+vec2i.DOWN\n            ])\n\n    visited = array2d[int](self.width, self.height, default=0)\n    queue = deque()\n    count = 0\n    for y in range(self.height):\n        for x in range(self.width):\n            if visited[x, y] or self[x, y] != value:\n                continue\n            count += 1\n            queue.append((x, y))\n            visited[x, y] = count\n            while queue:\n                cx, cy = queue.popleft()\n                for dx, dy in DIRS:\n                    nx, ny = cx+dx, cy+dy\n                    if self.is_valid(nx, ny) and not visited[nx, ny] and self[nx, ny] == value:\n                        queue.append((nx, ny))\n                        visited[nx, ny] = count\n    return visited, count\n\narray2d_like.get_connected_components = get_connected_components\ndel get_connected_components\n";
-    if(!py_exec(scc, "array2d.py", EXEC_MODE, mod)) {
-        py_printexc();
-        c11__abort("failed to execute array2d.py");
-    }
+    py_bindmethod(type, "get_connected_components", array2d_like_get_connected_components);
 }
 
 TINYPY_DEFINE_NEXT_WRAPPER(array2d_like_iterator)

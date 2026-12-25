@@ -404,6 +404,7 @@ typedef struct MemoResolve {
     py_Name self_names[MEMO_MAX_SELF_NAMES];
     int self_name_count;
     bool recursive, types;
+    bool loops; /* one of the builtins it calls walks an iterable */
 } MemoResolve;
 
 static bool memo_add_dep(MemoResolve* r, PyObject* owner, NameDict* dict, py_Name name, int index) {
@@ -446,8 +447,11 @@ static bool memo_allowed_value(VM* vm, MemoResolve* r, const FuncDecl* root, con
         case tp_str: return true;
         default: break;
     }
-    for(int i = 0; i < vm->memo_builtin_count; i++)
-        if(memo_same(v, &vm->memo_builtins[i])) return true;
+    for(int i = 0; i < vm->memo_builtin_count; i++) {
+        if(!memo_same(v, &vm->memo_builtins[i])) continue;
+        if((vm->memo_builtin_loops >> i) & 1u) r->loops = true;
+        return true;
+    }
     if(v->type != tp_function) return false;
     return memo_add_func(r, root, py_touserdata((py_Ref)v), false);
 }
@@ -630,7 +634,7 @@ static TINYPY_REGVM_NOINLINE MemoTable* memo_activate(VM* vm, const Function* fn
      * Python function (itself included), not when all are builtins (abs, min,
      * a constructor), cheaper than the lookup. */
     if(fn->globals.type != tp_module || !memo_resolve(vm, fn, t->owner, &r) ||
-       (!decl->memo_loops && !r.recursive && r.nfuncs <= 1)) {
+       (!decl->memo_loops && !r.recursive && r.nfuncs <= 1 && !r.loops)) {
         memo_disable(t);
         return t;
     }
@@ -766,6 +770,12 @@ void Memo__store(const MemoCall* call, const py_TValue* result) {
     t->count += memo_insert(t->entries, t->capacity, &entry) ? 1u : 0u;
 }
 
+/* Where native code reads a table's probe count (Memo__guards_calls in line). */
+size_t Memo__probes_offset(void) {
+    _Static_assert(sizeof(((MemoTable*)0)->probes) == sizeof(uint64_t), "probes is read as a word");
+    return offsetof(MemoTable, probes);
+}
+
 bool Memo__guards_calls(const FuncDecl* decl) {
     if(decl->memo_state == MEMO_OFF) return false;
     const MemoTable* t = decl->memo;
@@ -795,14 +805,19 @@ bool Memo__defers_jit(const RegCode* code) {
 
 void Memo__init_vm(VM* vm) {
     memo_read_settings();
+    /* sum, all and any were pure Python functions of builtins.py before they were native. */
     static const char* names[] = {"abs",   "min", "max",   "len",   "hash",  "divmod",
                                   "round", "chr", "ord",   "pow",   "int",   "float",
-                                  "bool",  "str", "tuple", "range", "isinstance"};
+                                  "bool",  "str", "tuple", "range", "isinstance",
+                                  "sum",   "all", "any"};
     NameDict* builtins = PyObject__dict(vm->builtins->_obj);
     vm->memo_builtin_count = 0;
+    vm->memo_builtin_loops = 0;
     for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         py_TValue* v = NameDict__try_get(builtins, py_name(names[i]));
         if(v == NULL || vm->memo_builtin_count == (int)c11__count_array(vm->memo_builtins)) continue;
+        if(strcmp(names[i], "sum") == 0 || strcmp(names[i], "all") == 0 || strcmp(names[i], "any") == 0)
+            vm->memo_builtin_loops |= UINT32_C(1) << vm->memo_builtin_count;
         vm->memo_builtins[vm->memo_builtin_count++] = *v;
     }
 }

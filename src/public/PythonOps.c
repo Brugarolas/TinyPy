@@ -79,6 +79,10 @@ int py_bool(py_Ref val) {
         case tp_float: return val->_f64 != 0;
         case tp_NoneType: return 0;
         default: {
+            /* Most classes define neither __bool__ nor __len__: known per type. */
+            VM* vm = tinypy_current_vm;
+            py_TypeInfo* ti = c11__at(TypePointer, &vm->types, val->type)->ti;
+            if(ti->truth_version == vm->type_version ? ti->always_true : tinypy_type_truth_resolve(ti)) return 1;
             py_Ref tmp = py_tpfindmagic(val->type, __bool__);
             if(tmp) {
                 if(!py_call(tmp, 1, val)) return -1;
@@ -160,6 +164,10 @@ int py_next(py_Ref val) {
         case tp_dict_iterator: return dict_items__iternext(val);
         case tp_range_iterator: return range_iterator__iternext(val);
         case tp_str_iterator: return str_iterator__iternext(val);
+        case tp_enumerate: return enumerate__iternext(val);
+        case tp_zip: return zip__iternext(val);
+        case tp_map: return map__iternext(val);
+        case tp_filter: return filter__iternext(val);
         default: break;
     }
 
@@ -194,7 +202,26 @@ bool py_str(py_Ref val) {
 
 bool py_repr(py_Ref val) { return tinypy_callmagic(__repr__, 1, val); }
 
-bool py_len(py_Ref val) { return tinypy_callmagic(__len__, 1, val); }
+bool py_len(py_Ref val) {
+    py_Ref method = py_tpfindmagic(val->type, __len__);
+    if(method == NULL) return TypeError("object of type '%t' has no len()", val->type);
+    if(!py_call(method, 1, val)) return false;
+    py_Ref result = py_retval();
+    if(result->type != tp_int) {
+        /* A length is an integer: what __len__ gave, through its __index__. */
+        if(result->type == tp_bool) {
+            py_newint(result, result->_bool);
+            return true;
+        }
+        py_Ref index = py_tpfindmagic(result->type, py_name("__index__"));
+        if(index == NULL) return TypeError("'%t' object cannot be interpreted as an integer", result->type);
+        py_TValue given = *result;
+        if(!py_call(index, 1, &given)) return false;
+        if(result->type != tp_int) return TypeError("__index__ returned non-int (type %t)", result->type);
+    }
+    if(result->_i64 < 0) return ValueError("__len__() should return >= 0");
+    return true;
+}
 
 /* Root every argument before invoking Python. Resolve special methods on the
  * descriptor's type, never on its instance dictionary. */

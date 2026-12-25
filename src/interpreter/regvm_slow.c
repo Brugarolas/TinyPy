@@ -49,8 +49,40 @@ TINYPY_CEVAL_COLD bool RegVM__slow_inplace(RegOpcode op, py_Ref out, py_Ref lhs,
     return RegVM__slow_binary(op, out, lhs, rhs);
 }
 
+static TINYPY_INLINE int slow_type_equality(VM* vm, py_Type type) {
+    py_TypeInfo* ti = c11__at(TypePointer, &vm->types, type)->ti;
+    return ti->equality_version == vm->type_version ? ti->equality : tinypy_type_equality_resolve(ti);
+}
+
+/*
+ * `lhs == rhs` when no Python code can run for it: 1 equal, 0 different, -1
+ * not decided here. A None on either side of a value whose equality is
+ * object's or a builtin type's is never equal to it; a left operand with
+ * object's equality is equal to what it is identical to (tinypy_stack_binaryop
+ * reaches the same answers through the method calls).
+ */
+int RegVM__quick_equal(py_Ref lhs, py_Ref rhs) {
+    VM* vm = tinypy_current_vm;
+    if(rhs->type == tp_NoneType || lhs->type == tp_NoneType) {
+        py_Ref other = rhs->type == tp_NoneType ? lhs : rhs;
+        if(other->type == tp_NoneType) return 1;
+        if(other->type == tp_nil) return -1;
+        return slow_type_equality(vm, other->type) != TINYPY_EQUALITY_OTHER ? 0 : -1;
+    }
+    if(lhs->is_ptr && slow_type_equality(vm, lhs->type) == TINYPY_EQUALITY_IDENTITY)
+        return rhs->is_ptr && rhs->_obj == lhs->_obj;
+    return -1;
+}
+
 TINYPY_CEVAL_COLD bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs) {
     bool ok;
+    if(op == RBC_CMP_EQ || op == RBC_CMP_NE) {
+        const int equal = RegVM__quick_equal(lhs, rhs);
+        if(equal >= 0) {
+            py_newbool(out, op == RBC_CMP_EQ ? equal : !equal);
+            return true;
+        }
+    }
     switch(op) {
         case RBC_ADD: ok = py_binaryadd(lhs, rhs); break;
         case RBC_SUB: ok = py_binarysub(lhs, rhs); break;
@@ -253,15 +285,10 @@ static bool pattern_snapshot_entry(py_Ref key, py_Ref value, void* context) {
 
 /* The builtin types whose instances match one positional sub-pattern as a whole (`int(n)`). */
 static bool pattern_matches_self(py_Type type) {
-    static const py_Type types[] = {tp_bool, tp_int, tp_float, tp_str, tp_bytes, tp_list, tp_tuple, tp_dict};
+    static const py_Type types[] = {tp_bool, tp_int, tp_float, tp_str, tp_bytes, tp_list, tp_tuple, tp_dict,
+                                    tp_set, tp_frozenset, tp_bytearray};
     for(unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++)
         if(py_issubclass(type, types[i])) return true;
-    /* Builtin types without a predefined id. */
-    static const char* const names[] = {"set", "frozenset", "bytearray"};
-    for(unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        py_Ref builtin = py_getbuiltin(py_name(names[i]));
-        if(builtin != NULL && builtin->type == tp_type && py_issubclass(type, py_totype(builtin))) return true;
-    }
     return false;
 }
 

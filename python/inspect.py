@@ -1,3 +1,6 @@
+from _inspect import isgeneratorfunction, is_user_defined_type, _signature_data
+
+
 class _empty:
     pass
 

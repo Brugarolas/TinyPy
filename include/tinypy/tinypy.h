@@ -954,6 +954,17 @@ enum py_PredefinedType {
     tp_traceback,
     tp_traceback_frame,
     tp_traceback_code,
+    /* set and frozenset: the keys of a dict payload (public/PyDict.c) */
+    tp_set,
+    tp_frozenset,
+    /* the native iterators of builtins (modules/builtins_native.c) */
+    tp_enumerate,
+    tp_zip,
+    tp_map,
+    tp_filter,
+    tp_BaseExceptionGroup,
+    tp_ExceptionGroup,
+    tp_bytearray,
 };
 
 #ifndef TINYPY_IS_AMALGAMATED_C

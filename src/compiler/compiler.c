@@ -4241,6 +4241,15 @@ static Error* compile_class(Compiler* self, int decorators) {
     }
     ctx()->class_names = outer_names;
 
+    if(decorators > 0) {
+        /* A decorator is the first program to hold the class: its namespace
+         * is complete from here (`@built`, py_TypeInfo::building). */
+        Ctx__emit_(ctx(), OP_LOAD_GLOBAL, Ctx__add_name(ctx(), py_name("@built")), BC_KEEPLINE);
+        Ctx__emit_(ctx(), OP_ROT_TWO, BC_NOARG, BC_KEEPLINE);
+        Ctx__emit_(ctx(), OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+        Ctx__emit_(ctx(), OP_ROT_TWO, BC_NOARG, BC_KEEPLINE);
+        Ctx__emit_(ctx(), OP_CALL, 1, BC_KEEPLINE);
+    }
     Ctx__s_emit_decorators(ctx(), decorators);
     const NameScope scope = binding_scope(self, name);
     if(!in_class && scope == NAME_GLOBAL) {

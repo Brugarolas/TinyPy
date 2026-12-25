@@ -48,15 +48,28 @@ static bool object__hash__(int argc, py_Ref argv) {
     return true;
 }
 
-static bool object__eq__(int argc, py_Ref argv) {
+bool tinypy_object__eq__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     bool res = py_isidentical(py_arg(0), py_arg(1));
     py_newbool(py_retval(), res);
     return true;
 }
 
-static bool object__ne__(int argc, py_Ref argv) {
+/* object.__ne__: the negation of the class's __eq__ (NotImplemented stays
+ * NotImplemented), whenever that is defined or redefined; identity while
+ * __eq__ is object's own. */
+bool tinypy_object__ne__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    py_Ref eq = py_tpfindmagic(argv->type, __eq__);
+    if(eq != NULL && !(eq->type == tp_nativefunc && eq->_cfunc == tinypy_object__eq__)) {
+        if(!py_call(eq, 2, argv)) return false;
+        if(py_retval()->type == tp_NotImplementedType) return true;
+        py_TValue result = *py_retval();
+        int truth = py_bool(&result);
+        if(truth < 0) return false;
+        py_newbool(py_retval(), !truth);
+        return true;
+    }
     bool res = py_isidentical(py_arg(0), py_arg(1));
     py_newbool(py_retval(), !res);
     return true;
@@ -210,6 +223,7 @@ static bool type__subclasses__(int argc, py_Ref argv) {
 
     for(py_Type i = 1; i < tinypy_current_vm->types.length; i++) {
         py_TypeInfo* ti = tinypy_typeinfo(i);
+        if(ti->building) continue; /* not a class yet: its body is running */
         for(int j = 0; j < ti->base_count; j++) {
             if(ti->bases[j] == base_ti->index) {
                 py_list_append(py_retval(), &ti->self);
@@ -243,8 +257,8 @@ void tinypy_object__register() {
     py_bindmagic(tp_object, __delattr__, tinypy__object_delattr);
 
     py_bindmagic(tp_object, __hash__, object__hash__);
-    py_bindmagic(tp_object, __eq__, object__eq__);
-    py_bindmagic(tp_object, __ne__, object__ne__);
+    py_bindmagic(tp_object, __eq__, tinypy_object__eq__);
+    py_bindmagic(tp_object, __ne__, tinypy_object__ne__);
     py_bindmagic(tp_object, __repr__, object__repr__);
     py_bindmagic(tp_object, __str__, tinypy__object_str);
 

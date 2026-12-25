@@ -70,6 +70,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Code that compares VM::type_version with the value it had at compile time,
+ * as an immediate, stops passing that guard for good once the version moves
+ * (a class attribute assigned, a decorator rewriting its class...). Whoever
+ * bakes it says so here; compile_function() records it in
+ * TinyJitCode::baked_version and native_enter_at() compiles stale code again
+ * after the interpreter has refilled the inline caches.
+ */
+static bool tinyjit_baked_version;
+static sljit_sw jit_bake_type_version(void) {
+    tinyjit_baked_version = true;
+    return (sljit_sw)tinypy_current_vm->type_version;
+}
+/* The same for the version of the builtins namespace (a name added to it). */
+static uint64_t tinyjit_baked_builtins;
+static sljit_sw jit_bake_builtins_version(uint64_t version) {
+    tinyjit_baked_builtins = version;
+    return (sljit_sw)version;
+}
+
 void* tinypy_sljit_alloc(size_t size, void* allocator_data) {
     return allocator_data != NULL ? FrontendArena__alloc((FrontendArena*)allocator_data, size)
                                   : malloc(size);
@@ -155,14 +175,16 @@ _Static_assert(sizeof(py_i64) == sizeof(sljit_sw), "Native int arithmetic needs 
 #define TINYJIT_LOOP_FUEL 32768
 /* The backedges an entry may run before returning to the interpreter:
  * TINYPY_JIT_FUEL=<n> (a test knob) makes every loop leave and re-enter often. */
-static sljit_sw tinyjit_loop_fuel(void) {
-    static sljit_sw fuel = 0;
-    if(fuel == 0) {
-        const char* env = getenv("TINYPY_JIT_FUEL");
-        const long n = env != NULL ? atol(env) : 0;
-        fuel = n > 0 ? (sljit_sw)n : TINYJIT_LOOP_FUEL;
-    }
-    return fuel;
+static sljit_sw tinyjit_fuel_cached;
+static sljit_sw tinyjit_loop_fuel_read(void) {
+    const char* env = getenv("TINYPY_JIT_FUEL");
+    const long n = env != NULL ? atol(env) : 0;
+    tinyjit_fuel_cached = n > 0 ? (sljit_sw)n : TINYJIT_LOOP_FUEL;
+    return tinyjit_fuel_cached;
+}
+/* Every native entry reads it: one load, in line. */
+static TINYPY_INLINE sljit_sw tinyjit_loop_fuel(void) {
+    return tinyjit_fuel_cached != 0 ? tinyjit_fuel_cached : tinyjit_loop_fuel_read();
 }
 /* The fuel's register after the entry (S2 brings the entry PC until then);
  * every return writes it back to TinyJitRun::fuel. */
@@ -386,6 +408,29 @@ typedef struct TinyJitCode {
     uint32_t typed_sites;  /* sites the profile typed at compile time (typed_site_count) */
     uint8_t reprofiled;    /* this code is already the recompilation */
     uint8_t reprofile_due; /* recompile before the next entry */
+    /* VM::type_version its guards carry as an immediate (0: none does). When
+     * the version has moved the code is stale: entries are declined
+     * (stale_entries of them, while the interpreter refills the caches) and
+     * then it is compiled again, version_recompiles times at most. */
+    uint64_t baked_version;
+    uint64_t baked_builtins; /* likewise, the version of the builtins namespace */
+    /* The entry, while a call site of other native code may call it directly
+     * (emit_direct_call): no virtual objects to root, no scalar tier or factory
+     * to try first, nothing asking for a recompile. NULL sends callers through
+     * tinyjit_call, which sorts those out. Read by machine code. */
+    void* direct_entry;
+    /* A number no other code of this process has had: machine code that baked
+     * something of this code (its constructor plan) checks it is still this
+     * one, whatever address a later code gets. */
+    uint64_t serial;
+    uint8_t stale_entries;
+    uint8_t version_recompiles;
+    /* Calls this code made through tinyjit_call, at sites compiled before
+     * their cache named the callee, to functions it could call directly:
+     * enough of them ask for one recompile that has those sites (relinked). */
+    uint16_t slow_calls;
+    uint8_t relinked;   /* this code is already that recompilation */
+    uint8_t relink_due; /* recompile before the next entry (with reprofile_due) */
     /* Scalar-replaced allocations and the type_version each object virtual was
      * last validated at (read by native code). */
     JitEaResult ea;
@@ -393,6 +438,10 @@ typedef struct TinyJitCode {
     /* Callees inlined at call sites (guarded by identity); referenced while this code lives. */
     FuncDecl* inlined[TINYJIT_MAX_INLINED];
     uint32_t inlined_count;
+    /* Callees its call sites call directly (emit_direct_call), referenced
+     * likewise; a list of their own: the inliner budgets `inlined` ahead. */
+    FuncDecl* direct[TINYJIT_MAX_INLINED];
+    uint32_t direct_count;
     TinyGlobalCell cells[TINYJIT_MAX_GLOBAL_CELLS];
     uint32_t cell_count;
     /* Virtual objects its regions materialize (read by tinyjit_region_materialize;
@@ -401,6 +450,16 @@ typedef struct TinyJitCode {
     uint32_t vplan_count;
     struct TinyJitCode* next;
 } TinyJitCode;
+
+#define TINYJIT_STALE_WARMUP 16     /* entries declined before stale code is compiled again */
+#define TINYJIT_STALE_RECOMPILES 4  /* per function: a class that keeps changing is not chased */
+
+/* The type_version this code's guards carry has moved: they all fail now. */
+static TINYPY_INLINE bool code_is_stale(const TinyJitCode* compiled, const VM* vm) {
+    if(compiled->baked_version != 0 && compiled->baked_version != vm->type_version) return true;
+    return compiled->baked_builtins != 0 &&
+           compiled->baked_builtins != PyObject__dict(vm->builtins->_obj)->version;
+}
 
 /* Compilation time per phase (TINYPY_JIT_STATS), nanoseconds. */
 enum {
@@ -465,6 +524,9 @@ static void SLJIT_FUNC tinyjit_refresh_cells(TinyJitCode* code) {
 
 typedef struct TinyJitContext {
     TinyJitCode* code;
+    /* Codes replaced while activations of them were still running (a relink
+     * inside a deep recursion): freed once none is (sweep_retired). */
+    TinyJitCode* retired;
     TinyJitCode* last; /* most recently entered code: hot loops hit this cache */
     uint64_t compiled;
     uint64_t compile_requests; /* attempts, failed ones included */
@@ -486,6 +548,7 @@ typedef struct TinyJitContext {
     uint64_t helper_errors;
     uint64_t released; /* code dropped because its function died */
     uint64_t reprofiled; /* functions recompiled with a helper-recorded type profile */
+    uint64_t version_recompiled; /* functions recompiled after the type version of their guards moved */
     uint64_t virtual_sites;   /* allocations compiled as scalar-replaced objects */
     uint64_t materialized;    /* virtual objects created for real (deopt/force) */
     uint64_t resumed_at[RBC__COUNT]; /* resumes by the opcode resumed at (TINYPY_JIT_STATS) */
@@ -569,6 +632,10 @@ typedef struct TinyJitEmitter {
     /* Native-frame scratch area for inlined callees (SP-relative). */
     sljit_sw inline_stack_base;
     uint32_t inline_stack_size;
+    /* Native-frame area for the frame and run of a directly called function
+     * (emit_direct_call), SP-relative; size 0: no call site, no area. */
+    sljit_sw direct_base;
+    uint32_t direct_size;
     /* Region blocks up to this one were emitted with the compare chain of an
      * earlier block (emit_compare_chain): nothing of their own. */
     int chain_end;
@@ -5966,7 +6033,7 @@ static bool callee_frame_field(const RegionCallPlan* plan, int param, py_Name na
         return false;
     py_TValue* slot_value = ShapeStorage__slot(storage, (uint16_t)slot);
     if(py_isnil(slot_value)) return false;
-    *field = (TinyRegionField){object->type, (uint16_t)slot, (Shape*)shape, tinypy_current_vm->type_version};
+    *field = (TinyRegionField){object->type, (uint16_t)slot, (Shape*)shape, (uint64_t)jit_bake_type_version()};
     *value = slot_value;
     return true;
 }
@@ -9334,7 +9401,7 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
                     v.field[i] = type == RT_FLOAT ? jit_builder_const_f64(rb->builder, 0.0) : rb->dummy;
                     continue;
                 }
-                const TinyRegionField field = {plan->type, plan->slots[i], plan->shape, tinypy_current_vm->type_version};
+                const TinyRegionField field = {plan->type, plan->slots[i], plan->shape, (uint64_t)jit_bake_type_version()};
                 const int index = region_field_index(rb, &field);
                 if(index < 0) {
                     rb->overflow = true;
@@ -11459,7 +11526,7 @@ static bool emit_region_pow_fast(TinyJitEmitter* out, const JitLirFunction* lir,
     if(dst < 0 || !lir_source(lir, uses[0], &x, &xw)) return false;
     struct sljit_compiler* c = out->compiler;
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                        SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                        SLJIT_IMM, jit_bake_type_version()), pc);
     sljit_emit_fop1(c, SLJIT_MOV_F64, SLJIT_FR1, 0, x, xw);
     /* DMATH_POW_FAST_BASE on the raw bits: (bits >> 52) - LO < SPAN, unsigned. */
     sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, SLJIT_FR1, SLJIT_R0);
@@ -11528,7 +11595,7 @@ static bool emit_region_float_divmod(TinyJitEmitter* out, const JitLirFunction* 
     struct sljit_compiler* c = out->compiler;
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
                                         SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                        SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                        SLJIT_IMM, jit_bake_type_version()), pc);
     if(inst->aux3 != (uint32_t)JIT_OP_POW_F64) { /* x ** y never raises for floats */
         sljit_emit_fset64(c, SLJIT_FR0, 0.0);
         emit_guard_exit(out, sljit_emit_fcmp(c, SLJIT_ORDERED_EQUAL, rhs, rhsw, SLJIT_FR0, 0), pc);
@@ -11783,6 +11850,51 @@ static bool emit_region_load_field(TinyJitEmitter* out, const TinyJitIsland* isl
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+typedef struct InlineConstruct {
+    py_Type type;
+    unsigned argc, capacity;
+    size_t size;
+    RegCode* rc;                 /* __init__ */
+    const TinyJitCode* init_code;
+    const JitEaVirtual* plan;
+    const ShapeArena* arena;
+} InlineConstruct;
+static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned argc, InlineConstruct* ic);
+static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow);
+
+/*
+ * The code of the __init__ that `type` is constructed from without running it
+ * (its plan: the fields it stores, each an argument or a constant), with the
+ * plan validated for this class as it is now and the shape its stores lead
+ * to; NULL when the class is not built that way.
+ */
+static TinyJitCode* construct_plan(VM* vm, py_Type type, int argc) {
+    py_TypeInfo* ti = tinypy_typeinfo(type);
+    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
+    if(ti->cached_init.type != tp_function) return NULL;
+    Function* init = py_touserdata(&ti->cached_init);
+    RegCode* rc = init->decl->regcode;
+    if(init->cfunc != NULL || rc == NULL || rc->jit_code == NULL || init->decl->args.length != argc + 1 ||
+       vm->stack.sp + rc->nregs + 2 > vm->stack.end)
+        return NULL;
+    TinyJitCode* code = rc->jit_code;
+    JitEaVirtual* plan = code->constructor;
+    if(plan == NULL) return NULL;
+    if(code->constructor_shape == NULL || plan->type != type || code->constructor_version != vm->type_version) {
+        code->constructor_shape = NULL;
+        plan->type = type;
+        if(!JitEa__object_valid(plan)) return NULL;
+        ShapeArena* arena = tinypy_type_shape_arena(type);
+        Shape* shape = ShapeArena__root(arena);
+        for(int i = 0; i < plan->field_count; i++)
+            shape = ShapeArena__transition(arena, shape, plan->fields[i].name);
+        code->constructor_shape = shape;
+        code->constructor_version = vm->type_version;
+    }
+    return code;
+}
+
 static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv);
 
 /* The compiled code's index of a region's virtual plan (kept with the code:
@@ -11928,11 +12040,28 @@ static bool emit_region_construct(TinyJitEmitter* out, const TinyJitIsland* isla
         if(!emit_value_write(out, lir, value, SLJIT_S1, at, kind)) return false;
     }
     if(used != inst->uses.count) return false;
+    /* In line when the class is known to be built from a plan (the call
+     * below is the instruction's: every scratch register is free here). */
+    InlineConstruct ic;
+    TinyJumpList slow = {.arena = out->arena};
+    struct sljit_jump* done = NULL;
+    if(inline_construct_plan(out, plan->type, plan->argc, &ic)) {
+        if(!emit_inline_construct_body(out, &ic, SLJIT_S1, RUN_FIELD(construct_args), plan->dst, &slow)) return false;
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        if(done == NULL || !jump_list_bind(&slow, sljit_emit_label(c))) return false;
+        jit_trace(NULL, "constructed in line in the region at pc=%d (%d fields, %u slots)", pc,
+                  (int)ic.plan->field_count, ic.capacity);
+    }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM,
                    (sljit_sw)((uint32_t)(uint16_t)plan->type | ((uint32_t)plan->argc << 16) | ((uint32_t)plan->dst << 24)));
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_region_construct));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), pc);
+    if(done != NULL) {
+        struct sljit_label* after = sljit_emit_label(c);
+        if(after == NULL) return false;
+        sljit_set_label(done, after);
+    }
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
@@ -12371,7 +12500,7 @@ static bool emit_region_item_data(TinyJitEmitter* out, const JitLirFunction* lir
     }
     if(!(inst->imm.u32 & TINYJIT_ITEM_VERSION_CHECKED))
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                            SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                            SLJIT_IMM, jit_bake_type_version()), pc);
     const sljit_s32 obj = emit_item_container(c, pointer, object, objectw, reg);
     const sljit_sw ud = (sljit_sw)offsetof(PyObject, flex);
     if(type == tp_list) {
@@ -12540,7 +12669,7 @@ static bool emit_region_item_addr(TinyJitEmitter* out, const JitLirFunction* lir
     /* The builtin __getitem__ was checked at this version (region_item_type). */
     if(!(inst->imm.u32 & TINYJIT_ITEM_VERSION_CHECKED))
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                            SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                            SLJIT_IMM, jit_bake_type_version()), pc);
     /* The index and the container in registers dst does not overwrite (R0, R1
      * otherwise: emitter temporaries the allocator never hands out). */
     sljit_s32 idx = index, obj = SLJIT_R1;
@@ -13528,7 +13657,7 @@ static const JitLirInst* emit_input_chain(TinyJitEmitter* out, const JitLirFunct
         sljit_sw expected;
         if(inst->aux2 == TINYJIT_VERSION_CHECK) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version));
-            expected = (sljit_sw)tinypy_current_vm->type_version;
+            expected = jit_bake_type_version();
         } else {
             sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                            field_offset(inst->aux, offsetof(py_TValue, type)));
@@ -13744,7 +13873,7 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
             if(inst->aux2 == TINYJIT_VERSION_CHECK) {
                 /* Canonical methods were checked at this type_version (compile time). */
                 emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                                    SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                                    SLJIT_IMM, jit_bake_type_version()), pc);
                 goto instruction_done;
             }
             if(inst->aux2 == TINYJIT_RAW_WORD0 || inst->aux2 == TINYJIT_RAW_WORD1) {
@@ -14090,10 +14219,36 @@ static sljit_sw SLJIT_FUNC tinyjit_compare_truth(TinyJitRun* run, sljit_sw pc) {
     return truth;
 }
 
+_Static_assert(sizeof(TypePointer) == 3 * sizeof(void*) && offsetof(TypePointer, ti) == 0,
+               "native code indexes the type table by 24-byte entries");
+
+/*
+ * A per-type fact kept in py_TypeInfo next to the type version it holds at
+ * (equality, always_true): jumps collected in `miss` unless the type in
+ * `type_reg` has the fact fresh and non-zero. Uses R0 and R1 (type_reg may be
+ * either: it is read first).
+ */
+static bool emit_type_fact(TinyJitEmitter* out, sljit_s32 type_reg, size_t version_offset, size_t fact_offset,
+                           TinyJumpList* miss) {
+    struct sljit_compiler* c = out->compiler;
+    sljit_emit_op2(c, SLJIT_SHL, SLJIT_R1, 0, type_reg, 0, SLJIT_IMM, 1);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, type_reg, 0); /* type * 3 */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(VM, types.data));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM2(SLJIT_R0, SLJIT_R1), 3); /* TypePointer::ti */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)version_offset);
+    bool ok = jump_list_push(miss, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1),
+                                                  RUN_FIELD(type_version)));
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)fact_offset);
+    ok = jump_list_push(miss, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0)) && ok;
+    return ok;
+}
+
 /*
  * R0 = truth of R[reg], computed like RegVM: int and bool inline, None is
- * false, anything else (objects with __bool__/__len__, strings, floats, ...)
- * through py_bool() without leaving native code.
+ * false, an instance of a class with neither __bool__ nor __len__ is true
+ * (py_TypeInfo::always_true), anything else (strings, floats, containers,
+ * objects that say) through py_bool() without leaving native code.
  */
 static void emit_truthy_input(TinyJitEmitter* out, unsigned reg, int pc) {
     struct sljit_compiler* c = out->compiler;
@@ -14112,6 +14267,13 @@ static void emit_truthy_input(TinyJitEmitter* out, unsigned reg, int pc) {
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
     struct sljit_jump* join_none = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* generic_label = sljit_emit_label(c);
+    TinyJumpList ask = {.arena = out->arena};
+    bool fact_ok = emit_type_fact(out, SLJIT_R2, offsetof(py_TypeInfo, truth_version),
+                                  offsetof(py_TypeInfo, always_true), &ask);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 1);
+    struct sljit_jump* join_true = sljit_emit_jump(c, SLJIT_JUMP);
+    fact_ok = fact_ok && join_true != NULL && jump_list_bind(&ask, sljit_emit_label(c));
+    if(!fact_ok) { out->failed = true; return; }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)reg);
@@ -14135,6 +14297,7 @@ static void emit_truthy_input(TinyJitEmitter* out, unsigned reg, int pc) {
     sljit_set_label(join_bool, done);
     sljit_set_label(join_none, done);
     sljit_set_label(join_generic, done);
+    sljit_set_label(join_true, done);
 }
 
 /* Load either an exact int or float as F64; return the jump to generic dispatch. */
@@ -14221,6 +14384,34 @@ static void emit_cmp_branch(TinyJitEmitter* out, RegOpcode op,
     sljit_set_label(float_skip, float_other);
     sljit_set_label(generic_a, generic);
     if(generic_b != NULL) sljit_set_label(generic_b, generic);
+    const RegOpcode compare = compare_from_code(mode);
+    if(!imm && (compare == RBC_CMP_EQ || compare == RBC_CMP_NE)) {
+        /* `x == None`, `x != None` (either side): equal when both are None,
+         * different when the other one's equality is object's or a builtin
+         * type's (py_TypeInfo::equality, as RegVM__quick_equal). */
+        const bool equal_to_target = (compare == RBC_CMP_EQ) == ((mode & REG_CMP_BRANCH_TRUE) != 0);
+        TinyJumpList ask = {.arena = out->arena};
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_S0), field_offset(b, offsetof(py_TValue, type)));
+        struct sljit_jump* b_none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, tp_NoneType);
+        bool none_ok = jump_list_push(&ask, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, tp_NoneType));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_R3, 0); /* a is None: b is the other one */
+        struct sljit_label* other_type = sljit_emit_label(c);
+        struct sljit_jump* both_none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, tp_NoneType);
+        none_ok = jump_list_push(&ask, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, tp_nil)) && none_ok;
+        none_ok = emit_type_fact(out, SLJIT_R2, offsetof(py_TypeInfo, equality_version), offsetof(py_TypeInfo, equality),
+                                 &ask) && none_ok;
+        emit_branch(out, pc, equal_to_target ? other : target); /* different */
+        struct sljit_label* equal = sljit_emit_label(c);
+        emit_branch(out, pc, equal_to_target ? target : other);
+        if(!none_ok || b_none == NULL || other_type == NULL || both_none == NULL || equal == NULL ||
+           !jump_list_bind(&ask, sljit_emit_label(c))) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(b_none, other_type);
+        sljit_set_label(both_none, equal);
+    }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
@@ -14531,8 +14722,8 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
 static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc, bool store) {
     const RegInlineCache* outer = c11__at(RegInlineCache, &out->code->inline_caches,
                                          site_cache_index(out->code, pc));
-    const uint64_t version = tinypy_current_vm->type_version;
-    if(outer->version0 != version) return false;
+    if(outer->version0 != tinypy_current_vm->type_version) return false;
+    const uint64_t version = (uint64_t)jit_bake_type_version();
     py_Ref method = (py_Ref)outer->guard1;
     if(method == NULL || method->type != tp_function) return false;
     Function* fn = py_touserdata(method);
@@ -14799,6 +14990,7 @@ static void helper_step_done(TinyJitRun* run, sljit_sw pc) {
          * call) instead of running helpers for up to TINYJIT_LOOP_FUEL more
          * iterations (nbody's advance ran 112k helper steps before). */
         compiled->reprofile_due = 1;
+        compiled->direct_entry = NULL; /* the next call goes where it is recompiled */
         run->fuel = 1;
     }
 }
@@ -14824,7 +15016,7 @@ static TinyFactoryPlan* analyze_factory(const FuncDecl* decl, const RegCode* cod
     values[0] = (Value){F_ARGUMENT, 0};
     values[1] = (Value){F_ARGUMENT, 1};
     TinyFactoryPlan plan = {0};
-    plan.version = tinypy_current_vm->type_version;
+    plan.version = (uint64_t)jit_bake_type_version();
     for(int pc = 0; pc < code->code.length; pc++) {
         RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         RegOpcode op = RBC_OP(inst);
@@ -15033,7 +15225,12 @@ static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref a
        code->function_jit_state != REG_JIT_COMPILED || code->jit_code == NULL ||
        argc != decl->args.length ||
        ((TinyJitCode*)code->jit_code)->valid_entry_pc[0] == 0 ||
-       ((TinyJitCode*)code->jit_code)->reprofile_due || /* the interpreter's entry recompiles first */
+       /* The interpreter's entry recompiles first, when it can: now, or never
+        * while this code runs further up the stack (then declining would only
+        * send every call of a recursion through the interpreter). */
+       (((TinyJitCode*)code->jit_code)->reprofile_due &&
+        (((TinyJitCode*)code->jit_code)->active == 0 || ((TinyJitCode*)code->jit_code)->relink_due)) ||
+       code_is_stale((TinyJitCode*)code->jit_code, vm) || /* and decides about stale code */
        vm->recursion_depth + 1 >= vm->max_recursion_depth)
         return -1;
     py_TValue* p0 = vm->stack.sp;
@@ -15083,7 +15280,9 @@ static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref a
     return result == RES_RETURN;
 }
 
-static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
+#define TINYJIT_RELINK_CALLS 512
+
+static TINYPY_INLINE sljit_sw tinyjit_call_impl(TinyJitRun* run, sljit_sw pc, RegJitStepFn step, bool count_slow) {
     VM* vm = run->vm;
     run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, pc);
     /* A collection can change class/callable bindings through Python callbacks. */
@@ -15099,17 +15298,48 @@ static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStep
     } else if(callbase->type == tp_type && py_isnil(callbase + 1) &&
               native_construct(vm, py_totype(callbase), RBC_B(inst), callbase + 2)) {
         result = 1;
+        /* Built from its plan in C: a site compiled as a helper call can do it in line. */
+        TinyJitCode* compiled = (TinyJitCode*)run->compiled;
+        if(count_slow && compiled != NULL && !compiled->relinked && ++compiled->slow_calls == TINYJIT_RELINK_CALLS) {
+            compiled->relink_due = 1;
+            compiled->reprofile_due = 1;
+            compiled->direct_entry = NULL;
+            run->fuel = 1;
+        }
     }
     if(result < 0) return tinyjit_helper_step(run, pc, step);
     /* A callee may become native before this site's interpreter cache warmed.
      * Keep successful calls visible to subsequent compilations of the caller;
      * otherwise cold calls inside early-compiled loops never become inlinable. */
     if(result && RBC_OP(inst) == RBC_CALL) RegVM__jit_cache_call(run->code, (int32_t)pc, callbase);
+    if(result > 0 && count_slow && callbase->type == tp_function) {
+        /* The callee ran natively, but this site was compiled as a helper call. */
+        TinyJitCode* compiled = (TinyJitCode*)run->compiled;
+        const RegCode* callee = ((Function*)py_touserdata(callbase))->decl->regcode;
+        if(compiled != NULL && !compiled->relinked && callee != NULL && callee->jit_code != NULL &&
+           ((const TinyJitCode*)callee->jit_code)->direct_entry != NULL &&
+           ++compiled->slow_calls == TINYJIT_RELINK_CALLS) {
+            compiled->relink_due = 1;
+            compiled->reprofile_due = 1;
+            compiled->direct_entry = NULL;
+            run->fuel = 1;
+        }
+    }
     if(result) *callbase = vm->last_retval;
     run->caches = (RegInlineCache*)run->code->inline_caches.data;
     run->type_version = vm->type_version;
     run->helper_calls++;
     return result;
+}
+
+/* A CALL compiled as a helper call: its successes count toward a relink. */
+static sljit_sw SLJIT_FUNC tinyjit_call(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
+    return tinyjit_call_impl(run, pc, step, true);
+}
+
+/* The slow path of a CALL that has a direct path (a guard of it failed). */
+static sljit_sw SLJIT_FUNC tinyjit_call_guarded(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
+    return tinyjit_call_impl(run, pc, step, false);
 }
 
 /*
@@ -16523,7 +16753,7 @@ static bool inline_load_builtin(TinyInlineCtx* x, TinyInlineEnv* env, unsigned a
     if(c != NULL) {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)site->guard1);
         table = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(NameDict, version),
-                               SLJIT_IMM, (sljit_sw)site->version1);
+                               SLJIT_IMM, jit_bake_builtins_version(site->version1));
     }
     if(!inline_guard(x, env, table)) return false;
     x->builtin_values[kind] = *value;
@@ -18095,7 +18325,7 @@ static bool emit_numeric_builtin_call(TinyJitEmitter* out, RegBytecode inst, int
                                                SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)));
     if(absolute) {
         ok &= jump_list_push(&fails, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
-                             offsetof(VM, type_version), SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version));
+                             offsetof(VM, type_version), SLJIT_IMM, jit_bake_type_version()));
     }
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 2, offsetof(py_TValue, type)));
     if(!absolute) {
@@ -18195,7 +18425,7 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     x.dst = a;
     x.base = a + (bound ? 1u : 2u);
     x.stack_base = out->inline_stack_base;
-    x.version = tinypy_current_vm->type_version;
+    x.version = (uint64_t)jit_bake_type_version();
     x.code = target;
     if(bound) inline_receiver_hint(out, pc, a, &x);
     TinyInlineEnv* env = NULL;
@@ -18591,7 +18821,7 @@ static void emit_pow_float(TinyJitEmitter* out, RegBytecode inst, int pc) {
     }
     out->local_miss_count = 0;
     local_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                                   SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                                   SLJIT_IMM, jit_bake_type_version()), pc);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_B(inst), offsetof(py_TValue, type)));
     local_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_float), pc);
@@ -18659,6 +18889,19 @@ static void release_inlined(TinyJitCode* code) {
     uint32_t count = code->inlined_count;
     code->inlined_count = 0;
     for(uint32_t i = 0; i < count; i++) TINYPY_DECREF(code->inlined[i]);
+    count = code->direct_count;
+    code->direct_count = 0;
+    for(uint32_t i = 0; i < count; i++) TINYPY_DECREF(code->direct[i]);
+}
+
+/* Keep the callee of a direct call alive while this code lives. */
+static bool direct_hold_decl(TinyJitCode* target, FuncDecl* decl) {
+    for(uint32_t i = 0; i < target->direct_count; i++)
+        if(target->direct[i] == decl) return true;
+    if(target->direct_count >= TINYJIT_MAX_INLINED) return false;
+    TINYPY_INCREF(decl);
+    target->direct[target->direct_count++] = decl;
+    return true;
 }
 
 /*
@@ -18834,7 +19077,7 @@ static void emit_get_iter(TinyJitEmitter* out, RegBytecode inst, int pc) {
     if(reused != NULL) sljit_set_label(reused, after);
 }
 
-static void emit_helper_call(TinyJitEmitter* out, int pc) {
+static void emit_helper_call_raw(TinyJitEmitter* out, int pc, bool guarded) {
     struct sljit_compiler* c = out->compiler;
     const RegJitStepFn step =
         RegVM__jit_step_fn(RBC_OP(c11__getitem(RegBytecode, &out->code->code, pc)));
@@ -18848,11 +19091,603 @@ static void emit_helper_call(TinyJitEmitter* out, int pc) {
     const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &out->code->code, pc));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel), TINYJIT_FUEL, 0); /* helper_step_done may cut it */
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, W, P), SLJIT_IMM,
-                     (op == RBC_CALL || op == RBC_CALL_IC) ? SLJIT_FUNC_ADDR(tinyjit_call)
-                                                         : SLJIT_FUNC_ADDR(tinyjit_helper_step));
+                     (op == RBC_CALL || op == RBC_CALL_IC)
+                         ? (guarded ? SLJIT_FUNC_ADDR(tinyjit_call_guarded) : SLJIT_FUNC_ADDR(tinyjit_call))
+                         : SLJIT_FUNC_ADDR(tinyjit_helper_step));
     sljit_emit_op1(c, SLJIT_MOV, TINYJIT_FUEL, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel));
     remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0),
                     pc, TINYJIT_TARGET_ERROR);
+}
+
+/*
+ * A call whose callee is native code, made from native code without leaving
+ * it. What tinyjit_call -> native_call -> native_enter_at do in C for every
+ * call (the checks, the callee's registers on the value stack, its py_Frame
+ * and its TinyJitRun) is emitted at the call site, and the callee's entry is
+ * called through TinyJitCode::direct_entry. The frame is a complete one, in
+ * this code's native frame, so anything the callee cannot finish natively
+ * (a side exit, an exception) is finished by tinyjit_direct_finish exactly as
+ * native_call would.
+ *
+ * The site's call cache names the callee's declaration; the guards are its
+ * identity and the conditions native_call declines on. A failed guard takes
+ * the helper call that follows (`slow`).
+ */
+#define TINYJIT_DIRECT_FRAME ((sljit_sw)((sizeof(py_Frame) + 15u) & ~(size_t)15u))
+#define TINYJIT_DIRECT_AREA ((uint32_t)(TINYJIT_DIRECT_FRAME + ((sizeof(TinyJitRun) + 15u) & ~(size_t)15u)))
+
+/* The callee left through a side exit or an error (or never entered): the
+ * interpreter finishes its frame. 1: returned (the value is VM::last_retval). */
+static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw result) {
+    VM* vm = callee->vm;
+    TinyJitContext* context = vm->regjit_userdata;
+    py_Frame* frame = callee->frame;
+    RegCode* code = callee->code;
+    py_TValue* p0 = frame->p0;
+    TinyJitCode* compiled = (TinyJitCode*)callee->compiled;
+    FrameResult res;
+    if(result >= TINYJIT_ERROR_BASE && result - TINYJIT_ERROR_BASE < code->code.length) {
+        /* A helper raised: unwind exactly like the interpreter's REG_FAIL. */
+        frame->ip = c11__getitem(int32_t, &code->source_ip, (int)(result - TINYJIT_ERROR_BASE));
+        context->helper_errors++;
+        res = RegVM__slow_error(vm, frame, frame->ip);
+    } else {
+        int pc = 0;
+        if(result >= TINYJIT_RESUME_BASE && result - TINYJIT_RESUME_BASE < code->code.length)
+            pc = (int)(result - TINYJIT_RESUME_BASE);
+        frame->ip = c11__getitem(int32_t, &code->source_ip, pc);
+        context->resumed++;
+        context->resumed_at[RBC_OP(c11__getitem(RegBytecode, &code->code, pc))]++;
+        /* Stale guards leave at once, every time: the next call takes the
+         * path that compiles the function again. */
+        if(code_is_stale(compiled, vm) || result < 0) compiled->direct_entry = NULL;
+        res = RegVM__resume_frame(vm, code, pc);
+    }
+    vm->stack.sp = p0;
+    return res == RES_RETURN;
+}
+
+/* Emits the guards and the direct call of the CALL at `pc`; false when the
+ * site has no native-callable callee in its cache (nothing emitted). The
+ * guards' failures are pushed on `slow`; the call ends with a jump (`done`).
+ * Registers: R1 the function object, R2 the callee's code, R3 its entry,
+ * R4 p0, R5 argv, R6 the VM (fields by offset: no address constants). */
+static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, TinyJumpList* slow,
+                             struct sljit_jump** done) {
+    struct sljit_compiler* c = out->compiler;
+    const RegCode* code = out->code;
+    TinyJitCode* target = (TinyJitCode*)out->target;
+    const unsigned a = RBC_A(inst), argc = RBC_B(inst);
+    if(RBC_C(inst) != 0 || target == NULL || out->direct_size == 0 || a + 1u >= code->nregs) return false;
+    const uint16_t index = site_cache_index(code, pc);
+    if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) {
+        jit_trace(NULL, "pc=%d: call not direct: the site has no cache", pc);
+        return false;
+    }
+    const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
+    if(cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_PY_SIMPLE || cache->argc != argc ||
+       cache->guard1 == 0) {
+        jit_trace(NULL, "pc=%d: call not direct: cache kind %d variant %d argc %d (site %u)", pc, (int)cache->kind,
+                  (int)cache->variant, (int)cache->argc, argc);
+        return false;
+    }
+    FuncDecl* decl = (FuncDecl*)cache->guard1;
+    if(decl->type != FuncType_SIMPLE) return false;
+    bool bound;
+    if(decl->args.length == (int)argc) bound = false;
+    else if(decl->args.length == (int)argc + 1) bound = true;
+    else return false;
+    RegCode* rc = RegVM__ensure_code(decl);
+    const unsigned total = argc + (bound ? 1u : 0u);
+    if(rc == NULL || rc->nregs == 0 || rc->nregs > TINYJIT_MAX_REGS || total > rc->nregs || rc->source_ip.length == 0 ||
+       a + (bound ? 1u : 2u) + total > code->nregs)
+        return false;
+    VM* vm = tinypy_current_vm;
+    TinyJitContext* context = vm->regjit_userdata;
+    /* A function that calls itself needs no reference to its own declaration
+     * (and one would keep both alive for ever). */
+    if(context == NULL || vm->builtins == NULL || vm->builtins->type != tp_module ||
+       (rc != code && !direct_hold_decl(target, decl)))
+        return false;
+    const unsigned nregs = rc->nregs;
+    const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex); /* Function: a Python def has no slots */
+    const sljit_sw F = out->direct_base, U = out->direct_base + TINYJIT_DIRECT_FRAME;
+    const sljit_sw value = (sljit_sw)sizeof(py_TValue);
+    bool ok = true;
+#define SLOW(jump) (ok = jump_list_push(slow, (jump)) && ok)
+#define VMF(field) SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, field)
+#define FRAME(field) SLJIT_MEM1(SLJIT_SP), F + (sljit_sw)offsetof(py_Frame, field)
+#define RUN(field) SLJIT_MEM1(SLJIT_SP), U + (sljit_sw)offsetof(TinyJitRun, field)
+
+    /* The callee: this declaration's function, with module globals and no closure. */
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_function));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)decl);
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, decl), SLJIT_R4, 0));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, closure), SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
+                   fn + (sljit_sw)(offsetof(Function, globals) + offsetof(py_TValue, type)));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_module));
+    /* A method call has its receiver after the callable, a plain call a nil. */
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1u, offsetof(py_TValue, type)));
+    SLOW(sljit_emit_cmp(c, bound ? SLJIT_EQUAL : SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil));
+    /* Calls of a memoized function go through its table (Memo__guards_calls;
+     * R4: the declaration): not when it is off, or on with no probe so far. */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(FuncDecl, memo_state));
+    struct sljit_jump* memo_off = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, MEMO_OFF);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(FuncDecl, memo));
+    SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)Memo__probes_offset(), SLJIT_IMM, 0));
+    struct sljit_label* memo_checked = sljit_emit_label(c);
+    if(memo_off == NULL || memo_checked == NULL) return out->failed = true, true;
+    sljit_set_label(memo_off, memo_checked);
+    /* Its native code, callable directly right now. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(FuncDecl, regcode));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R5), (sljit_sw)offsetof(RegCode, jit_code));
+    SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, direct_entry));
+    SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0));
+    /* What native_call declines on: recursion depth, stack space, a pending
+     * collection (the helper path runs it), tracing. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, VMF(recursion_depth));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R4, 0, VMF(max_recursion_depth));
+    SLOW(sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R4, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, VMF(stack.sp)); /* p0 */
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R4, 0, SLJIT_IMM, (sljit_sw)(nregs + 2u) * value);
+    SLOW(sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R5, 0, VMF(stack.end)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, VMF(heap.gc_counter));
+    struct sljit_jump* no_gc = sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R0, 0, VMF(heap.gc_threshold));
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, VMF(heap.gc_enabled));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0));
+    struct sljit_label* gc_checked = sljit_emit_label(c);
+    if(no_gc == NULL || gc_checked == NULL) return out->failed = true, true;
+    sljit_set_label(no_gc, gc_checked);
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, VMF(trace_info.func), SLJIT_IMM, 0));
+#if TINYPY_ENABLE_WATCHDOG
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, VMF(watchdog_info.max_reset_time), SLJIT_IMM, 0));
+#endif
+#undef SLOW
+    if(!ok) return out->failed = true, true;
+
+    /* The callee's registers at p0 (R4): the function, a nil, the arguments, nils. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, 0);
+    for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, w));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)w, SLJIT_R0, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), value + (sljit_sw)w, SLJIT_R5, 0);
+    }
+    for(unsigned i = 0; i < total; i++) {
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + (bound ? 1u : 2u) + i, w));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)(2u + i) * value + (sljit_sw)w, SLJIT_R0, 0);
+        }
+    }
+    const unsigned rest_words = (nregs - total) * (unsigned)(sizeof(py_TValue) / sizeof(uint64_t));
+    if(rest_words <= 32u) {
+        for(unsigned w = 0; w < rest_words; w++)
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4),
+                           (sljit_sw)(2u + total) * value + (sljit_sw)(w * sizeof(uint64_t)), SLJIT_R5, 0);
+    } else {
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R4, 0, SLJIT_IMM, (sljit_sw)(2u + total) * value);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, (sljit_sw)rest_words);
+        struct sljit_label* loop = sljit_emit_label(c);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)sizeof(uint64_t));
+        sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, SLJIT_R5, 0, SLJIT_R5, 0, SLJIT_IMM, 1);
+        struct sljit_jump* again = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+        if(loop == NULL || again == NULL) return out->failed = true, true;
+        sljit_set_label(again, loop);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, VMF(curr_function), SLJIT_R4, 0);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R4, 0, SLJIT_IMM, 2 * value); /* argv */
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R5, 0, SLJIT_IMM, (sljit_sw)nregs * value);
+    sljit_emit_op1(c, SLJIT_MOV, VMF(stack.sp), SLJIT_R0, 0);
+
+    /* Its frame (Frame__init_native + VM__push_frame). */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, VMF(top_frame));
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(f_back), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, decl));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(FuncDecl, code));
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(co), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(p0), SLJIT_R4, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, module));
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(module), SLJIT_R0, 0);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R1, 0, SLJIT_IMM, fn + (sljit_sw)offsetof(Function, globals));
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(globals), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, FRAME(locals), SLJIT_R5, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, FRAME(is_locals_special), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, FRAME(ip), SLJIT_IMM, (sljit_sw)c11__getitem(int32_t, &rc->source_ip, 0));
+    sljit_emit_op1(c, SLJIT_MOV_U8, FRAME(storage_kind), SLJIT_IMM, FRAME_STORAGE_NATIVE);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP),
+                   F + (sljit_sw)(offsetof(py_Frame, exc_stack) + offsetof(c11_vector, data)), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_SP),
+                   F + (sljit_sw)(offsetof(py_Frame, exc_stack) + offsetof(c11_vector, length)), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_SP),
+                   F + (sljit_sw)(offsetof(py_Frame, exc_stack) + offsetof(c11_vector, capacity)), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_SP),
+                   F + (sljit_sw)(offsetof(py_Frame, exc_stack) + offsetof(c11_vector, elem_size)), SLJIT_IMM,
+                   (sljit_sw)sizeof(FrameExcInfo));
+    sljit_get_local_base(c, SLJIT_R0, 0, F);
+    sljit_emit_op1(c, SLJIT_MOV, VMF(top_frame), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, RUN(frame), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, VMF(recursion_depth));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, VMF(recursion_depth), SLJIT_R0, 0);
+
+    /* Its run (native_enter_at): no virtual objects, so no masks and no roots.
+     * What does not depend on the callee comes from this code's own run. */
+    sljit_emit_op1(c, SLJIT_MOV, RUN(vm), SLJIT_R6, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(scratch));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(scratch), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(builtins));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(builtins), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, VMF(type_version));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(type_version), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, RUN(fuel), SLJIT_IMM, tinyjit_loop_fuel());
+    sljit_emit_op1(c, SLJIT_MOV, RUN(helper_calls), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, RUN(has_closure), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, regcode));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(code), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(RegCode, inline_caches.data));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(caches), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
+                   fn + (sljit_sw)(offsetof(Function, globals) + offsetof(py_TValue, _obj)));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(PyObject, flex));
+    sljit_emit_op1(c, SLJIT_MOV, RUN(globals), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, RUN(compiled), SLJIT_R2, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R0, 0);
+
+    /* entry(argv, run, 0) */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R5, 0);
+    sljit_get_local_base(c, SLJIT_R1, 0, U);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, 0);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, P, W), SLJIT_R3, 0);
+
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, RUN(compiled));
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(TinyJitCode, active));
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R2, 0);
+    /* A register of the callee holds the result, or it returned None; anything
+     * else is the interpreter's to finish. */
+    struct sljit_jump* not_register = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)nregs);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, FRAME(locals));
+    sljit_emit_op2(c, SLJIT_SHL, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 4);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_R0, 0);
+    for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)w);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
+    }
+    struct sljit_jump* have_value = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* check_none = sljit_emit_label(c);
+    struct sljit_jump* unfinished = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_RETURN_NONE);
+    emit_template(c, a, py_None());
+    struct sljit_label* pop = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, FRAME(f_back));
+    sljit_emit_op1(c, SLJIT_MOV, VMF(top_frame), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, VMF(recursion_depth));
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, VMF(recursion_depth), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, FRAME(p0));
+    sljit_emit_op1(c, SLJIT_MOV, VMF(stack.sp), SLJIT_R0, 0);
+    /* As after any helper: the callee may have grown this code's caches or changed a class. */
+    struct sljit_label* tail = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(code));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(RegCode, inline_caches.data));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(caches), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, VMF(type_version));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version), SLJIT_R0, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(helper_calls));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(helper_calls), SLJIT_R0, 0);
+    *done = sljit_emit_jump(c, SLJIT_JUMP);
+    /* tinyjit_direct_finish(callee run, result): it pops the frame. */
+    struct sljit_label* finish = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_R0, 0);
+    sljit_get_local_base(c, SLJIT_R0, 0, U);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_direct_finish));
+    remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), pc, TINYJIT_TARGET_ERROR);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)(offsetof(VM, last_retval) + w));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
+    }
+    struct sljit_jump* finished = sljit_emit_jump(c, SLJIT_JUMP);
+#undef FRAME
+#undef RUN
+#undef VMF
+    if(not_register == NULL || have_value == NULL || check_none == NULL || unfinished == NULL || pop == NULL ||
+       tail == NULL || *done == NULL || finish == NULL || finished == NULL)
+        return out->failed = true, true;
+    sljit_set_label(not_register, check_none);
+    sljit_set_label(have_value, pop);
+    sljit_set_label(unfinished, finish);
+    sljit_set_label(finished, tail);
+    jit_trace(decl, "called directly from pc=%d (%u registers)", pc, nregs);
+    return true;
+}
+
+/*
+ * Allocation in line: the fast case of ManagedHeap__gcnew for an Immix object
+ * of `size` bytes (a multiple of 8, at least 16), as machine code. R6 must
+ * hold the VM; the new object comes in R0 with its header word written
+ * (`header`: type, size, mark bits, slots). Uses R1. The bump pointer past its
+ * limit, or a census of allocations being kept (a GC debug callback), takes
+ * `slow`: the helper allocates then.
+ */
+#define HEAPF(field) SLJIT_MEM1(SLJIT_R6), (sljit_sw)(offsetof(VM, heap) + offsetof(ManagedHeap, field))
+static bool emit_bump_alloc(TinyJitEmitter* out, size_t size, uint64_t header, TinyJumpList* slow) {
+    struct sljit_compiler* c = out->compiler;
+    bool ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEAPF(census_alloc), SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, HEAPF(immix.small.cursor));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)size);
+    ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, HEAPF(immix.small.limit))) && ok;
+    sljit_emit_op1(c, SLJIT_MOV, HEAPF(immix.small.cursor), SLJIT_R1, 0);
+    sljit_emit_op2(c, SLJIT_ADD, HEAPF(immix_bytes_since_gc), HEAPF(immix_bytes_since_gc), SLJIT_IMM, (sljit_sw)size);
+    sljit_emit_op2(c, SLJIT_ADD, HEAPF(gc_counter), HEAPF(gc_counter), SLJIT_IMM, (sljit_sw)size);
+    sljit_emit_op2(c, SLJIT_ADD, HEAPF(objects_since_gc), HEAPF(objects_since_gc), SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, (sljit_sw)header);
+    return ok;
+}
+
+static uint64_t object_header(py_Type type, size_t size, int slots) {
+    PyObject header = {.type = type, .size_8b = (uint8_t)(size >> 3), .gc_marked = 0, .slots = slots};
+    uint64_t word;
+    _Static_assert(sizeof(PyObject) == sizeof(uint64_t), "the object header is one word");
+    memcpy(&word, &header, sizeof(word));
+    return word;
+}
+
+/* The first word of a py_TValue that refers to an object of `type`. */
+static uint64_t object_value_word(py_Type type) {
+    py_TValue value;
+    memset(&value, 0, sizeof(value));
+    value.type = type;
+    value.is_ptr = true;
+    uint64_t word;
+    memcpy(&word, &value, sizeof(word));
+    return word;
+}
+
+/* BUILD_TUPLE A, B, C in line (reg_jit_build_sequence): false when the tuple
+ * is empty or too big for a line (nothing emitted). */
+static bool emit_inline_tuple(TinyJitEmitter* out, RegBytecode inst, TinyJumpList* slow, struct sljit_jump** done) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned a = RBC_A(inst), b = RBC_B(inst), count = RBC_C(inst);
+    const size_t size = sizeof(PyObject) + (size_t)count * sizeof(py_TValue);
+    if(count == 0 || count > 8 || size > TINYPY_IMMIX_MAX_OBJECT || !tinypy_typeinfo(tp_tuple) ||
+       !c11__at(TypePointer, &tinypy_current_vm->types, tp_tuple)->gc_barriered)
+        return false;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    if(!emit_bump_alloc(out, size, object_header(tp_tuple, size, (int)count), slow)) return out->failed = true, true;
+    /* The items; a tuple of none but scalars is not traced (TINYPY_GC_UNTRACKED). */
+    _Static_assert(offsetof(py_TValue, is_ptr) == 2 && sizeof(py_TValue) == 16, "py_TValue layout");
+    for(unsigned i = 0; i < count; i++) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(b + i, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)(sizeof(PyObject) + i * sizeof(py_TValue)), SLJIT_R1, 0);
+        if(i == 0) sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_R1, 0);
+        else sljit_emit_op2(c, SLJIT_OR, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(b + i, 8));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)(sizeof(PyObject) + i * sizeof(py_TValue) + 8), SLJIT_R1, 0);
+    }
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, SLJIT_R2, 0, SLJIT_IMM, 0xFF0000);
+    struct sljit_jump* tracked = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, gc_marked), SLJIT_IMM,
+                   TINYPY_GC_UNTRACKED);
+    struct sljit_label* store = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, 0), SLJIT_IMM, (sljit_sw)object_value_word(tp_tuple));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)), SLJIT_R0, 0);
+    *done = sljit_emit_jump(c, SLJIT_JUMP);
+    if(tracked == NULL || store == NULL || *done == NULL) return out->failed = true, true;
+    sljit_set_label(tracked, store);
+    return true;
+}
+
+/*
+ * `Class(args)` in line, when the class is built from the plan of its
+ * __init__ (native_construct: the fields that __init__ stores, each an
+ * argument or a constant): allocate the instance, give it the shape those
+ * stores lead to and write the fields. No call, no frame. The plan, its shape
+ * and the size of the instance are read at compile time and checked each
+ * time: the code of __init__ is still the one (serial), validated for this
+ * class at the current type version (native_construct revalidates on the
+ * helper path), and the class still sizes its instances the same.
+ */
+
+/* What is known now about constructing `type` with `argc` arguments; false: not in line. */
+static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned argc, InlineConstruct* ic) {
+    VM* vm = tinypy_current_vm;
+    TinyJitCode* target = (TinyJitCode*)out->target;
+    if(target == NULL || type <= 0 || type >= vm->types.length) return false;
+    const TypePointer* tp = c11__at(TypePointer, &vm->types, type);
+    py_TypeInfo* ti = tp->ti;
+    if(!ti->is_python || ti->building || !tp->gc_barriered || tp->dtor != NULL) return false;
+    const TinyJitCode* init_code = construct_plan(vm, type, (int)argc);
+    if(init_code == NULL || ti->shape_arena == NULL) return false;
+    const JitEaVirtual* plan = init_code->constructor;
+    if(plan->field_count > 16) return false;
+    for(int i = 0; i < plan->field_count; i++)
+        if(plan->fields[i].component >= (int)argc) return false;
+    const ShapeArena* arena = ti->shape_arena;
+    if(arena->instances < TINYPY_SHAPE_WARMUP_INSTANCES) return false; /* still sizing its instances */
+    const unsigned capacity = arena->max_slot_count < TINYPY_SHAPE_MAX_INLINE_CAPACITY
+                                  ? arena->max_slot_count : TINYPY_SHAPE_MAX_INLINE_CAPACITY;
+    const size_t size = sizeof(PyObject) + sizeof(void*) + sizeof(ShapeStorage) + (size_t)capacity * sizeof(py_TValue);
+    if(capacity < plan->field_count || capacity > 16 || size > TINYPY_IMMIX_MAX_OBJECT) return false;
+    Function* init = py_touserdata(&ti->cached_init);
+    RegCode* rc = init->decl->regcode;
+    /* The code reads __init__'s RegCode: its declaration stays alive with it. */
+    if(rc != out->code && !direct_hold_decl(target, init->decl)) return false;
+    *ic = (InlineConstruct){type, argc, capacity, size, rc, init_code, plan, arena};
+    return true;
+}
+
+/* The checks and the construction: arguments at [args + args_at], the
+ * instance into register `dst`. Uses R0-R3 and R6. False: out of memory. */
+static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow) {
+    struct sljit_compiler* c = out->compiler;
+    const JitEaVirtual* plan = ic->plan;
+    const ShapeArena* arena = ic->arena;
+    _Static_assert(offsetof(ShapeArena, instances) == offsetof(ShapeArena, max_slot_count) + 2 &&
+                       sizeof(((ShapeArena*)0)->max_slot_count) == 2,
+                   "the two counters of a shape arena are read as one word");
+    _Static_assert(sizeof(ShapeStorage) == 16 && offsetof(ShapeStorage, capacity) == 8 &&
+                       offsetof(ShapeStorage, is_inline) == 10,
+                   "the inline storage header is written as two words");
+    bool ok = true;
+#define SLOW(jump) (ok = jump_list_push(slow, (jump)) && ok)
+    /* The plan: still this code of __init__, valid for this class right now. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->rc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(RegCode, jit_code));
+    SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)ic->init_code->serial);
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, serial), SLJIT_R1, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_version));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->init_code->constructor_shape);
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_shape),
+                        SLJIT_R3, 0));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(JitEaVirtual, type));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, ic->type));
+    /* The class sizes its instances as when this was compiled. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)arena);
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(ShapeArena, max_slot_count));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM,
+                        (sljit_sw)(arena->max_slot_count | ((uint32_t)TINYPY_SHAPE_WARMUP_INSTANCES << 16))));
+    /* What native_construct declines on. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, trace_info.func), SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, recursion_depth));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, max_recursion_depth));
+    SLOW(sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0));
+#if TINYPY_ENABLE_WATCHDOG
+    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, watchdog_info.max_reset_time),
+                        SLJIT_IMM, 0));
+#endif
+#undef SLOW
+    if(!ok || !emit_bump_alloc(out, ic->size, object_header(ic->type, ic->size, TINYPY_OBJ_SHAPED_SLOTS), slow))
+        return false;
+    /* The object (R0): the pointer to its storage, the storage's header, the fields, nils. */
+    const sljit_sw storage = (sljit_sw)(sizeof(PyObject) + sizeof(void*));
+    const sljit_sw values = storage + (sljit_sw)sizeof(ShapeStorage);
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, storage);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)sizeof(PyObject), SLJIT_R1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage, SLJIT_R3, 0); /* the shape */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage + 8, SLJIT_IMM, (sljit_sw)(ic->capacity | (1u << 16)));
+    for(unsigned i = 0; i < ic->capacity; i++) {
+        const JitEaField* field = i < (unsigned)plan->field_count ? &plan->fields[i] : NULL;
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            const sljit_sw at = values + (sljit_sw)(i * sizeof(py_TValue) + w);
+            if(field != NULL && field->component >= 0) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(args),
+                               args_at + (sljit_sw)((size_t)field->component * sizeof(py_TValue) + w));
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), at, SLJIT_R1, 0);
+            } else {
+                uint64_t word = 0;
+                if(field != NULL) memcpy(&word, (const char*)&field->constant + w, sizeof(word));
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), at, SLJIT_IMM, (sljit_sw)word);
+            }
+        }
+    }
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(dst, 0), SLJIT_IMM,
+                   (sljit_sw)object_value_word(ic->type));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(dst, offsetof(py_TValue, _obj)), SLJIT_R0, 0);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/* The CALL at `pc`, when its cache says it constructs a class: false when not
+ * in line (nothing emitted). */
+static bool emit_inline_construct(TinyJitEmitter* out, RegBytecode inst, int pc, TinyJumpList* slow,
+                                  struct sljit_jump** done) {
+    struct sljit_compiler* c = out->compiler;
+    const RegCode* code = out->code;
+    const unsigned a = RBC_A(inst), argc = RBC_B(inst);
+    if(RBC_C(inst) != 0 || a + 2u + argc > code->nregs) return false;
+    const uint16_t index = site_cache_index(code, pc);
+    if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) return false;
+    const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
+    if(cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_CONSTRUCT || cache->argc != argc ||
+       cache->guard0 == 0)
+        return false;
+    VM* vm = tinypy_current_vm;
+    const py_Type type = cache->type;
+    InlineConstruct ic;
+    if(type <= 0 || type >= vm->types.length || tinypy_typeinfo(type)->self._obj != (PyObject*)cache->guard0 ||
+       !inline_construct_plan(out, type, argc, &ic))
+        return false;
+    bool ok = true;
+    /* The class itself, called without a receiver. */
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_type)) && ok;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)cache->guard0);
+    ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S0),
+                                             field_offset(a, offsetof(py_TValue, _obj)), SLJIT_R1, 0)) && ok;
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1u, offsetof(py_TValue, type)));
+    ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil)) && ok;
+    if(!ok || !emit_inline_construct_body(out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, slow))
+        return out->failed = true, true;
+    *done = sljit_emit_jump(c, SLJIT_JUMP);
+    if(*done == NULL) return out->failed = true, true;
+    jit_trace(NULL, "constructed in line at pc=%d (%d fields, %u slots)", pc, (int)ic.plan->field_count, ic.capacity);
+    return true;
+}
+
+static void emit_helper_call(TinyJitEmitter* out, int pc) {
+    const RegBytecode inst = c11__getitem(RegBytecode, &out->code->code, pc);
+    const RegOpcode op = RBC_OP(inst);
+    TinyJumpList slow = {.arena = out->arena};
+    struct sljit_jump* done = NULL;
+    if((op == RBC_CALL || op == RBC_CALL_IC) && emit_inline_construct(out, inst, pc, &slow, &done)) {
+        if(out->failed || !jump_list_bind(&slow, sljit_emit_label(out->compiler))) {
+            out->failed = true;
+            return;
+        }
+        emit_helper_call_raw(out, pc, true);
+        struct sljit_label* after = sljit_emit_label(out->compiler);
+        if(after == NULL || done == NULL) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(done, after);
+        return;
+    }
+    if(op == RBC_BUILD_TUPLE && emit_inline_tuple(out, inst, &slow, &done)) {
+        if(out->failed || !jump_list_bind(&slow, sljit_emit_label(out->compiler))) {
+            out->failed = true;
+            return;
+        }
+        emit_helper_call_raw(out, pc, false);
+        struct sljit_label* after = sljit_emit_label(out->compiler);
+        if(after == NULL || done == NULL) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(done, after);
+        return;
+    }
+    if((op == RBC_CALL || op == RBC_CALL_IC) && emit_direct_call(out, inst, pc, &slow, &done)) {
+        if(out->failed || !jump_list_bind(&slow, sljit_emit_label(out->compiler))) {
+            out->failed = true;
+            return;
+        }
+        emit_helper_call_raw(out, pc, true);
+        struct sljit_label* after = sljit_emit_label(out->compiler);
+        if(after == NULL || done == NULL) {
+            out->failed = true;
+            return;
+        }
+        sljit_set_label(done, after);
+        return;
+    }
+    emit_helper_call_raw(out, pc, false);
 }
 
 /* Unlike binary arithmetic, RegVM always dispatches __neg__, including for
@@ -18878,7 +19713,7 @@ static void emit_neg(TinyJitEmitter* out, RegBytecode inst, int pc) {
     int done_count = 0;
     fail[fail_count++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                        RUN_FIELD(type_version), SLJIT_IMM,
-                                       (sljit_sw)tinypy_current_vm->type_version);
+                                       jit_bake_type_version());
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(src, offsetof(py_TValue, type)));
     if(native_int) {
@@ -19145,7 +19980,7 @@ static void emit_float_divmod(TinyJitEmitter* out, RegBytecode inst, int pc) {
     py_Type types[2];
     if(!profile_float_inputs(out->code, pc, RBC_OP(inst), types)) { out->failed = true; return; }
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                               SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version), pc);
+                               SLJIT_IMM, jit_bake_type_version()), pc);
     /* Exact profiled types also prevent int/int from silently producing float. */
     for(int i = 0; i < 2; i++) {
         unsigned reg = i == 0 ? RBC_B(inst) : RBC_C(inst);
@@ -19181,7 +20016,7 @@ static void emit_list_subscr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     }
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1),
                                RUN_FIELD(type_version), SLJIT_IMM,
-                               (sljit_sw)tinypy_current_vm->type_version), pc);
+                               jit_bake_type_version()), pc);
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(b, offsetof(py_TValue, type)));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_list), pc);
@@ -19378,7 +20213,7 @@ static void emit_dict_mutate(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(object, offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
+                             SLJIT_IMM, jit_bake_type_version());
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, inst);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_dict_mutate));
@@ -19411,7 +20246,7 @@ static void emit_dict_lookup(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(RBC_B(inst), offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_dict);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
+                             SLJIT_IMM, jit_bake_type_version());
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)inst);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
@@ -19444,7 +20279,7 @@ static void emit_tuple_load(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    field_offset(RBC_B(inst), offsetof(py_TValue, type)));
     fail[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_tuple);
     fail[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
-                             SLJIT_IMM, (sljit_sw)tinypy_current_vm->type_version);
+                             SLJIT_IMM, jit_bake_type_version());
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0),
                    field_offset(RBC_C(inst), offsetof(py_TValue, type)));
     fail[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
@@ -19785,7 +20620,7 @@ static void emit_virtual_use(TinyJitEmitter* out, const JitEaSite* site, RegByte
              * mutation restores the object before calling the live method. */
             to_materialize[nmaterialize++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
                 SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version), SLJIT_IMM,
-                (sljit_sw)tinypy_current_vm->type_version);
+                jit_bake_type_version());
         }
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vsave));
         switch(site->action) {
@@ -20483,6 +21318,9 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
             out.inline_stack_base = (sljit_sw)((max_stack_bytes + 15u) & ~15u);
             out.inline_stack_size = TINYJIT_INLINE_STACK;
             max_stack_bytes = (uint32_t)out.inline_stack_base + TINYJIT_INLINE_STACK;
+            out.direct_base = (sljit_sw)max_stack_bytes;
+            out.direct_size = TINYJIT_DIRECT_AREA;
+            max_stack_bytes += TINYJIT_DIRECT_AREA;
             break;
         }
     }
@@ -20596,6 +21434,14 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     /* The scalar tier recurses natively, past the memo table of a memoized function. */
     result->scalar = decl->memo_state != MEMO_OFF ? NULL : JitScalar__compile_with_arena(decl, code, arena);
     result->factory = analyze_factory(decl, code);
+    result->direct_entry = result->valid_entry_pc[0] && result->ea.virtual_count == 0 && result->ea.save_count == 0 &&
+                                   result->scalar == NULL && result->factory == NULL && decl->type == FuncType_SIMPLE
+                               ? executable
+                               : NULL;
+    if(result->direct_entry == NULL)
+        jit_trace(decl, "no direct entry: entry %d, virtuals %d, saved %d, scalar tier %d, factory %d, type %d",
+                  (int)result->valid_entry_pc[0], (int)result->ea.virtual_count, (int)result->ea.save_count,
+                  result->scalar != NULL, result->factory != NULL, (int)decl->type);
     if(result->factory != NULL) jit_trace(decl, "numeric factory: %u fields, %u operations",
                                          result->factory->field_count, result->factory->op_count);
     result->executable_bytes += JitScalar__size(result->scalar);
@@ -20632,8 +21478,16 @@ failure:
 
 static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) {
     FrontendArena arena = {0};
+    tinyjit_baked_version = false;
+    tinyjit_baked_builtins = 0;
     TinyJitCode* result = compile_function_impl(decl, code, &arena);
     FrontendArena__destroy(&arena);
+    if(result != NULL) {
+        static uint64_t next_serial = 1;
+        result->serial = next_serial++;
+        result->baked_version = tinyjit_baked_version ? tinypy_current_vm->type_version : 0;
+        result->baked_builtins = tinyjit_baked_builtins;
+    }
     return result;
 }
 
@@ -20660,6 +21514,19 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
     release_inlined(code);
     free(code->vplans);
     free(code);
+}
+
+/* Retired codes that no activation runs any more. */
+static void sweep_retired(TinyJitContext* context) {
+    for(TinyJitCode** node = &context->retired; *node != NULL;) {
+        TinyJitCode* code = *node;
+        if(code->active != 0) {
+            node = &code->next;
+            continue;
+        }
+        *node = code->next;
+        release_code(context, code);
+    }
 }
 
 static uint64_t code_signature(const FuncDecl* decl, const RegCode* code) {
@@ -20712,6 +21579,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
         node = &(*node)->next;
     }
 
+    sweep_retired(context);
     RegVM__prepare_jit_caches(request->code);
     const int64_t compile_t0 = time_monotonic_ns();
     /* A loop request runs on the frame executing it: its values are evidence
@@ -20811,12 +21679,24 @@ static void note_entry_outcome(TinyJitContext* context, TinyJitCode* compiled,
 }
 
 /*
- * Compile `code` again with the type profile its helper steps recorded, in
- * place of `old` (not running anywhere). Returns the code to enter.
+ * Compile `code` again in place of `old`: with the type profile its helper
+ * steps recorded, because the type_version in its guards has moved (`stale`),
+ * or to call directly what it called through the helper (a relink). Only a
+ * relink may find `old` running (a recursion that never unwinds would never
+ * get it otherwise): `old` is retired then, and freed when its last
+ * activation returns. Returns the code to enter.
  */
-static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, RegCode* code, TinyJitCode* old) {
+static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, RegCode* code, TinyJitCode* old,
+                                   bool stale) {
+    sweep_retired(context);
     old->reprofile_due = 0;
-    if(typed_site_count(code) <= old->typed_sites) {
+    const bool relink = !stale && old->relink_due;
+    old->relink_due = 0;
+    if(relink) old->relinked = 1; /* once, whatever comes of it */
+    if(stale) {
+        old->stale_entries = 0;
+        old->version_recompiles++; /* also when it fails: bounded either way */
+    } else if(!relink && typed_site_count(code) <= old->typed_sites) {
         old->reprofiled = 1; /* the helpers are not about types: never again */
         return old;
     }
@@ -20831,9 +21711,13 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
     context->compile_requests++;
     if(fresh == NULL) return old;
-    jit_trace(decl, "recompiled with the profile of %u helper steps", old->helper_steps);
+    if(relink) jit_trace(decl, "recompiled: %u calls went through the helper to native callees", old->slow_calls);
+    else if(stale) jit_trace(decl, "recompiled: a version its guards carry moved (%u)", old->version_recompiles);
+    else jit_trace(decl, "recompiled with the profile of %u helper steps", old->helper_steps);
     fresh->signature = old->signature;
-    fresh->reprofiled = 1;
+    fresh->reprofiled = stale || relink ? old->reprofiled : 1;
+    fresh->relinked = old->relinked;
+    fresh->version_recompiles = old->version_recompiles;
     for(TinyJitCode** node = &context->code; *node != NULL; node = &(*node)->next) {
         if(*node == old) {
             *node = old->next;
@@ -20841,12 +21725,22 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
         }
     }
     context->generated_bytes -= old->executable_bytes;
-    release_code(context, old);
+    if(old->active == 0) {
+        release_code(context, old);
+    } else {
+        /* Its activations go on in it; every new entry takes the fresh code. */
+        if(context->last == old) context->last = NULL;
+        old->regcode = NULL;
+        old->direct_entry = NULL;
+        old->next = context->retired;
+        context->retired = old;
+    }
     fresh->next = context->code;
     context->code = fresh;
     code->jit_code = fresh;
     context->compiled++;
-    context->reprofiled++;
+    if(stale) context->version_recompiled++;
+    else context->reprofiled++;
     context->generated_bytes += fresh->executable_bytes;
     return fresh;
 }
@@ -20858,8 +21752,15 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
        frame->locals == NULL || code->nregs == 0 || code->nregs > TINYJIT_MAX_REGS ||
        start_pc < 0 || start_pc >= code->code.length) return false;
     TinyJitCode* compiled = find_code(context, code, frame->co);
-    if(compiled != NULL && compiled->reprofile_due && compiled->active == 0)
-        compiled = reprofile_code(context, frame, code, compiled);
+    if(compiled != NULL && compiled->reprofile_due && (compiled->active == 0 || compiled->relink_due))
+        compiled = reprofile_code(context, frame, code, compiled, false);
+    if(compiled != NULL && code_is_stale(compiled, vm) && compiled->version_recompiles < TINYJIT_STALE_RECOMPILES) {
+        /* Every guard on the type version would leave at once. The interpreter
+         * runs the code meanwhile and refills its caches; then compile again. */
+        if(compiled->active != 0 || ++compiled->stale_entries < TINYJIT_STALE_WARMUP) return false;
+        compiled = reprofile_code(context, frame, code, compiled, true);
+        if(compiled != NULL && code_is_stale(compiled, vm)) return false;
+    }
     if(compiled == NULL || compiled->valid_entry_pc[start_pc] == 0) {
         exit->disable = true; /* permanent: tell the interpreter to stop asking */
         return false;
@@ -20969,29 +21870,9 @@ static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
        || vm->watchdog_info.max_reset_time > 0
 #endif
        ) return false;
-    py_TypeInfo* ti = tinypy_typeinfo(type);
-    if(ti->magics_version != vm->type_version) tinypy_tpresolvemagics(ti);
-    if(ti->cached_init.type != tp_function) return false;
-    Function* init = py_touserdata(&ti->cached_init);
-    RegCode* rc = init->decl->regcode;
-    if(init->cfunc != NULL || rc == NULL || rc->jit_code == NULL ||
-       init->decl->args.length != argc + 1 || vm->stack.sp + rc->nregs + 2 > vm->stack.end)
-        return false;
-    TinyJitCode* code = rc->jit_code;
-    JitEaVirtual* plan = code->constructor;
-    if(plan == NULL) return false;
-    if(code->constructor_shape == NULL || plan->type != type ||
-       code->constructor_version != vm->type_version) {
-        code->constructor_shape = NULL;
-        plan->type = type;
-        if(!JitEa__object_valid(plan)) return false;
-        ShapeArena* arena = tinypy_type_shape_arena(type);
-        Shape* shape = ShapeArena__root(arena);
-        for(int i = 0; i < plan->field_count; i++)
-            shape = ShapeArena__transition(arena, shape, plan->fields[i].name);
-        code->constructor_shape = shape;
-        code->constructor_version = vm->type_version;
-    }
+    TinyJitCode* code = construct_plan(vm, type, argc);
+    if(code == NULL) return false;
+    const JitEaVirtual* plan = code->constructor;
     py_newobject(&vm->last_retval, type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     ShapeStorage* storage = ShapeObject__storage(vm->last_retval._obj);
     if(storage->capacity >= plan->field_count) {
@@ -21045,7 +21926,7 @@ void TinyJit__detach(VM* vm) {
                 "resumes=%llu disabled_entries=%llu executable_bytes=%zu "
                 "lir_islands=%llu lir_instructions=%llu "
                 "colored_vregs=%llu spills=%llu shared_ic_sites=%llu helper_call_sites=%llu "
-                "helper_errors=%llu side_exit_sites=%llu released=%llu reprofiled=%llu "
+                "helper_errors=%llu side_exit_sites=%llu released=%llu reprofiled=%llu version_recompiled=%llu "
                 "virtual_allocations=%llu materialized=%llu virtual_factory_returns=%llu\n",
                 (unsigned long long)context->compiled,
                 (unsigned long long)context->entered,
@@ -21065,6 +21946,7 @@ void TinyJit__detach(VM* vm) {
                 (unsigned long long)context->side_exit_sites,
                 (unsigned long long)context->released,
                 (unsigned long long)context->reprofiled,
+                (unsigned long long)context->version_recompiled,
                 (unsigned long long)context->virtual_sites,
                 (unsigned long long)context->materialized,
                 (unsigned long long)context->virtual_factory_returns);
@@ -21120,6 +22002,13 @@ void TinyJit__detach(VM* vm) {
     }
     TinyJitCode* code = context->code;
     context->code = NULL;
+    while(code != NULL) {
+        TinyJitCode* next = code->next;
+        release_code(NULL, code);
+        code = next;
+    }
+    code = context->retired;
+    context->retired = NULL;
     while(code != NULL) {
         TinyJitCode* next = code->next;
         release_code(NULL, code);

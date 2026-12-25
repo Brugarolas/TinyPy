@@ -20,6 +20,7 @@ RegCode* RegVM__ensure_code(FuncDecl* decl);
 /* Recompute VM::reg_versioned; type_namespace is the type whose namespace
  * changed (0 for any other reason). Cheap unless it is list, tuple or object. */
 void RegVM__refresh_versioned(VM* self, py_Type type_namespace);
+bool RegVM__class_built(int argc, py_Ref argv);
 /* Before anything outside a frame's code reads or writes its locals: the
  * bindings its scalar banks keep virtual become real (hir_opt.h PyHirBanks). */
 void RegVM__force_frame(VM* self, py_Frame* frame);

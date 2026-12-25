@@ -40,6 +40,12 @@ typedef struct py_TypeInfo {
     bool class_statement;
     /* A BaseException subclass (its layout base is one). */
     bool is_exception;
+    /* Its class statement (or type() call) is still filling the namespace: no
+     * program can hold the class yet, so nothing has looked a name up through
+     * it and its namespace changes without moving VM::type_version (which
+     * every compiled guard and inline cache of the running program checks).
+     * tinypy_type_built() ends it. */
+    bool building;
 
     bool (*getattribute)(py_Ref self, py_Name name) PY_RAISE PY_RETURN;
     bool (*setattribute)(py_Ref self, py_Name name, py_Ref val) PY_RAISE;
@@ -72,12 +78,39 @@ typedef struct py_TypeInfo {
     py_ItemRef descr_set;
     py_ItemRef descr_delete;
 
+    /* What `==` / `!=` with one of its instances on the left runs
+     * (TINYPY_EQUALITY_*), valid at equality_version. */
+    uint64_t equality_version;
+    uint8_t equality;
+    /* Its instances are true without a call (no __bool__, no __len__), valid
+     * at truth_version. */
+    uint8_t always_true;
+    uint64_t truth_version;
+
     py_TValue annotations;
     py_Dtor dtor;  // destructor for this type, NULL if no dtor
     void (*on_end_subclass)(struct py_TypeInfo*);  // backdoor for enum module
 } py_TypeInfo;
 
 py_TypeInfo* tinypy_typeinfo(py_Type type);
+
+/*
+ * How `==` and `!=` resolve for a type, so that the common comparisons need
+ * no call: IDENTITY when both are object's own (the answer is `is`); BUILTIN
+ * for the exact builtin types, whose native methods answer NotImplemented to
+ * a None; OTHER when a class says what equality is.
+ */
+enum {
+    TINYPY_EQUALITY_OTHER = 0,
+    TINYPY_EQUALITY_IDENTITY = 1,
+    TINYPY_EQUALITY_BUILTIN = 2,
+};
+bool tinypy_object__eq__(int argc, py_Ref argv);
+bool tinypy_object__ne__(int argc, py_Ref argv);
+int tinypy_type_equality_resolve(py_TypeInfo* ti);
+bool tinypy_type_truth_resolve(py_TypeInfo* ti);
+/* The class is complete: from now on a write to its namespace is a change. */
+void tinypy_type_built(py_TypeInfo* ti);
 py_ItemRef tinypy_tpfindname(py_TypeInfo* ti, py_Name name);
 /* The name along ti's MRO starting at position `from` (super() lookups). */
 py_ItemRef tinypy_tpfindname_from(const py_TypeInfo* ti, int from, py_Name name);

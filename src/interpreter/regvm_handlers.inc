@@ -958,6 +958,21 @@ REG_HANDLER_BODY
             }
         }
     }
+    if(op == RBC_FOR_UNPACK && (R[A].type == tp_enumerate || R[A].type == tp_zip) && !slow_checks &&
+       !reg_slow_checks(self)) {
+        /* `for i, x in enumerate(...)`, `for a, b in zip(...)`: likewise. */
+        const RegBytecode next = REG_PEEK_WORD();
+        if(RBC_OP(next) == RBC_UNPACK_SEQUENCE && RBC_B(next) == A + 1u && RBC_C(next) == 2) {
+            const int res = tinypy_pair_iternext2(&R[A], &R[RBC_A(next)]);
+            if(res != -2) {
+                if(res < 0) REG_FAIL();
+                if(REG_PROFILING) RegProfile__record_branch(rc, here, res == 0);
+                if(res) REG_SKIP(1); /* the unpack is done */
+                else REG_BRANCH_REL(RBC_SBX(inst));
+                REG_DISPATCH_NEXT();
+            }
+        }
+    }
     int res = reg_specialized_next(op, &R[A]);
     if(res == -2) {
         if(op != RBC_FOR_UNPACK) (void)reg_specialization_miss(rc, here, RBC_FOR_ITER);

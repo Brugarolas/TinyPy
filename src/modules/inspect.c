@@ -1,7 +1,6 @@
 #include "tinypy/tinypy.h"
 #include "tinypy/objects/object.h"
 #include "tinypy/interpreter/vm.h"
-#include "tinypy/common/_generated.h"
 
 static bool inspect_isgeneratorfunction(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
@@ -90,15 +89,13 @@ static bool inspect__signature_data(int argc, py_Ref argv) {
     return true;
 }
 
+/* The natives behind `inspect`. The module itself is python/inspect.py, which
+ * imports them: it is compiled when a program first imports it, not at every
+ * start. */
 void tinypy__add_module_inspect() {
-    py_Ref mod = py_newmodule("inspect");
+    py_Ref mod = py_newmodule("_inspect");
 
     py_bindfunc(mod, "isgeneratorfunction", inspect_isgeneratorfunction);
     py_bindfunc(mod, "is_user_defined_type", inspect_is_user_defined_type);
     py_bindfunc(mod, "_signature_data", inspect__signature_data);
-
-    if(!py_exec(kPythonLibs_inspect, "inspect.py", EXEC_MODE, mod)) {
-        py_printexc();
-        c11__abort("failed to execute inspect.py");
-    }
 }

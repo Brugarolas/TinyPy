@@ -148,6 +148,12 @@ typedef struct VM {
     struct MemoTable* memo_tables;
     py_TValue memo_builtins[24];
     int memo_builtin_count;
+    /* Bit i: memo_builtins[i] walks an iterable (sum, all, any): a hit saves a loop. */
+    uint32_t memo_builtin_loops;
+    /* The "<bind>" source every native function bound by a signature shares
+     * (py_newfunction); made with the first, released with the VM. Cold
+     * fields go here, after the stack: the hot ones above keep their places. */
+    void* bind_source;
 } VM;
 
 /*
@@ -271,6 +277,10 @@ py_Type tinypy_bytes__register();
 py_Type tinypy_bytes_iterator__register();
 py_Type tinypy_dict__register();
 py_Type tinypy_dict_items__register();
+py_Type tinypy_set__register();
+py_Type tinypy_frozenset__register();
+py_Type tinypy_bytearray__register();
+void tinypy_ExceptionGroup__register(py_Ref builtins);
 py_Type tinypy_list__register();
 py_Type tinypy_tuple__register();
 py_Type tinypy_list_iterator__register();

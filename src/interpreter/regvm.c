@@ -2322,6 +2322,7 @@ static TINYPY_REGVM_COLD bool reg_create_class(VM* self, py_GlobalRef module, en
     /* Types are numbered with 16 bits and never freed: a class statement that
      * runs without end (in a function, in a loop) must stop here. */
     if(self->types.length >= INT16_MAX - 1) return RuntimeError("too many classes created");
+    const int types_before = self->types.length;
     py_Type type = tinypy_newtypewithmode(name,
                                       bases[layout],
                                       module,
@@ -2335,6 +2336,8 @@ static TINYPY_REGVM_COLD bool reg_create_class(VM* self, py_GlobalRef module, en
         tinypy_type_update_hooks(type);
     }
     tinypy_typeinfo(type)->class_statement = true;
+    /* A new type (a reload redefines one that programs already hold). */
+    tinypy_typeinfo(type)->building = (int)type >= types_before;
     *slot = *py_tpobject(type);
     return true;
 }
@@ -2349,15 +2352,19 @@ static TINYPY_REGVM_COLD bool reg_begin_class(VM* self, py_Frame* frame, py_Name
 }
 
 /* END_CLASS: bind the (possibly decorated) class and finish it. */
-/* `!=` of a class that defines only `__eq__`: its negation. */
-static bool reg_ne_from_eq(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(2);
-    py_Ref eq = py_tpfindmagic(argv->type, __eq__);
-    if(eq == NULL || !py_call(eq, 2, argv)) return false;
-    if(py_retval()->type == tp_NotImplementedType) return true;
-    int truth = py_bool(py_retval());
-    if(truth < 0) return false;
-    py_newbool(py_retval(), !truth);
+/* The body of a class is over: the last thing its namespace gets before any
+ * program can hold the class (a decorator, a base's hook, the binding). */
+static void reg_seal_class(py_Ref value) {
+    py_TypeInfo* ti = py_touserdata(value);
+    if(!ti->building) return;
+    tinypy_type_built(ti);
+}
+
+/* `@built`(cls) -> cls: what the compiler calls before a class's decorators. */
+bool RegVM__class_built(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(py_istype(argv, tp_type)) reg_seal_class(argv);
+    py_assign(py_retval(), argv);
     return true;
 }
 
@@ -2365,14 +2372,10 @@ static bool reg_ne_from_eq(int argc, py_Ref argv) {
 static bool reg_finish_class(py_Ref value) {
     if(!py_istype(value, tp_type)) return true;
     py_TypeInfo* ti = py_touserdata(value);
+    reg_seal_class(value);
     if(ti->base != tp_object) {
         py_TypeInfo* base_ti = ti->base_ti;
         if(base_ti->on_end_subclass) base_ti->on_end_subclass(ti);
-    }
-    if(py_getdict(&ti->self, __eq__) != NULL && py_getdict(&ti->self, __ne__) == NULL) {
-        py_TValue ne;
-        py_newnativefunc(&ne, reg_ne_from_eq);
-        py_setdict(value, __ne__, &ne);
     }
     /* `__init_subclass__(cls)` of the nearest base that defines one. */
     static py_Name init_subclass;
@@ -2429,20 +2432,12 @@ static TINYPY_REGVM_COLD bool reg_add_class_annotation(VM* self, py_Name name, p
 static TINYPY_REGVM_COLD bool reg_build_set(VM* self, py_TValue* frame_limit, py_Ref out,
                                         py_Ref begin, int count) {
     self->stack.sp = frame_limit;
-    py_Ref set_type = py_getdict(self->builtins, py_name("set"));
-    assert(set_type != NULL);
-    py_push(set_type);
-    py_pushnil();
-    if(!py_vectorcall(0, 0)) goto fail;
-    py_push(py_retval());  // the set, rooted
-    py_Name id_add = py_name("add");
+    py_StackRef set = py_pushtmp();  // rooted
+    tinypy_set_new(set);
     for(int i = 0; i < count; i++) {
-        py_push(py_peek(-1));
-        if(!py_pushmethod(id_add)) c11__abort("BUILD_SET: failed to load method 'add'");
-        py_push(begin + i);
-        if(!py_vectorcall(1, 0)) goto fail;
+        if(!tinypy_set_add(set, begin + i)) goto fail;
     }
-    *out = *py_peek(-1);
+    *out = *set;
     self->stack.sp = frame_limit;
     return true;
 fail:
@@ -2452,6 +2447,7 @@ fail:
 
 static TINYPY_REGVM_COLD bool reg_set_add(VM* self, py_TValue* frame_limit, py_Ref set, py_Ref value) {
     self->stack.sp = frame_limit;
+    if(set->type == tp_set) return tinypy_set_add(set, value);
     py_push(set);
     if(!py_pushmethod(py_name("add"))) c11__abort("SET_ADD: failed to load method 'add'");
     py_push(value);
@@ -3187,6 +3183,11 @@ int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t 
     if(offset == 1 && RBC_C(unpack) == 2 &&
        R[A].type == tp_dict_iterator) {
         int res = dict_items__iternext2(&R[A], &R[dst]);
+        if(res != -2) return res < 0 ? 0 : res == 0 ? 2 : 1;
+    }
+    if(offset == 1 && RBC_C(unpack) == 2 && (R[A].type == tp_enumerate || R[A].type == tp_zip) &&
+       !reg_slow_checks(self)) {
+        int res = tinypy_pair_iternext2(&R[A], &R[dst]);
         if(res != -2) return res < 0 ? 0 : res == 0 ? 2 : 1;
     }
     int res = op == RBC_FOR_ITER ? -2 : reg_specialized_next(op, &R[A]);

@@ -243,10 +243,8 @@ static bool builtins_bin(int argc, py_Ref argv) {
 
 static bool builtins_iter(int argc, py_Ref argv) {
     if(argc == 2) {
-        // iter(callable, sentinel): python/builtins.py
-        py_Ref helper = py_getbuiltin(py_name("_iter_sentinel"));
-        if(helper == NULL) return RuntimeError("iter(): builtins are not loaded");
-        return py_call(helper, 2, argv);
+        if(!py_callable(argv)) return TypeError("iter(v, w): v must be callable");
+        return tinypy_callable_iterator(argv, py_arg(1));
     }
     PY_CHECK_ARGC(1);
     return py_iter(argv);
@@ -786,6 +784,7 @@ py_GlobalRef tinypy_builtins__register() {
     py_bindfunc(builtins, "quit", tinypy_builtins_exit);
     py_bindfunc(builtins, "@defaults", builtins_set_defaults);
     py_bindfunc(builtins, "@await", builtins_await_toplevel);
+    py_bindfunc(builtins, "@built", RegVM__class_built);
     py_bindfunc(builtins, "@raise_from", tinypy_exception_raise_from);
     py_bindfunc(builtins, "@list", builtins_unpack_list);
     py_bindfunc(builtins, "@tuple", builtins_unpack_tuple);
@@ -917,13 +916,13 @@ static bool builtins_unpack_tuple(int argc, py_Ref argv) {
 
 static bool builtins_unpack_set(int argc, py_Ref argv) {
     if(!builtins_unpack_list(argc, argv)) return false;
-    /* set(list): the set type lives in builtins (python/builtins.py) */
-    py_Ref set_type = py_getdict(tinypy_current_vm->builtins, py_name("set"));
-    assert(set_type != NULL);
-    py_push(set_type);
-    py_pushnil();
-    py_push(py_retval());
-    return py_vectorcall(1, 0);
+    py_StackRef list = py_pushtmp();
+    *list = *py_retval();
+    py_StackRef set = py_pushtmp();
+    const bool ok = tinypy_set_from(set, list);
+    if(ok) py_assign(py_retval(), set);
+    py_shrink(2);
+    return ok;
 }
 
 static bool builtins_unpack_dict(int argc, py_Ref argv) {

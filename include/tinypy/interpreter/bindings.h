@@ -18,6 +18,18 @@ int dict_items__iternext(py_Ref self);
  * tuple: 1 = item, 0 = exhausted, -1 = error, -2 = not an items() iterator. */
 int dict_items__iternext2(py_Ref self, py_Ref out);
 int range_iterator__iternext(py_Ref self);
+int enumerate__iternext(py_Ref self);
+int zip__iternext(py_Ref self);
+int map__iternext(py_Ref self);
+int filter__iternext(py_Ref self);
+/* enumerate, or a zip of two: the next pair to out[0], out[1] without a tuple
+ * (1 = pair, 0 = exhausted, -1 = error, -2 = not such an iterator). */
+int tinypy_pair_iternext2(py_Ref self, py_Ref out);
+/* iter(callable, sentinel) */
+bool tinypy_callable_iterator(py_Ref callable, py_Ref sentinel);
+void tinypy_builtins_native__register_types(py_Type expected);
+void tinypy_builtins_native__register(py_Ref builtins);
+bool tinypy_list_sort(int argc, py_Ref argv);
 int str_iterator__iternext(py_Ref self);
 
 /// Raise `StopIteration` for an `__iternext` result of `0`.

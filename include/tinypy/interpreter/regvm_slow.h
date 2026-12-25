@@ -13,6 +13,7 @@ extern "C" {
 py_Name RegVM__inplace_name(RegOpcode op);
 bool RegVM__slow_inplace(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs);
 bool RegVM__slow_binary(RegOpcode op, py_Ref out, py_Ref lhs, py_Ref rhs);
+int RegVM__quick_equal(py_Ref lhs, py_Ref rhs);
 bool RegVM__slow_contains(py_Ref out, py_Ref container, py_Ref needle, bool invert);
 bool RegVM__slow_build_imag(VM* self, py_Ref out, py_Ref value);
 bool RegVM__slow_build_string(VM* self, py_Ref out, py_Ref begin, uint8_t count);
