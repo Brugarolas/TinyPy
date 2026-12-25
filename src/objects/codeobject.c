@@ -191,6 +191,14 @@ void Function__ctor(Function* self, FuncDecl_ decl, py_GlobalRef module, py_Ref 
     self->closure = NULL;
     self->clazz = NULL;
     self->cfunc = NULL;
+    self->attrs = NULL;
+}
+
+void Function__setattr(py_Ref self, py_Name name, py_Ref value) {
+    Function* func = py_touserdata(self);
+    if(func->attrs == NULL) func->attrs = NameDict__new(TINYPY_INST_ATTR_LOAD_FACTOR);
+    PyObject__write_barrier_value(self->_obj, value);
+    NameDict__set(func->attrs, name, value);
 }
 
 int CodeObject__add_varname(CodeObject* self, py_Name name) {
@@ -217,5 +225,6 @@ void Function__dtor(Function* self) {
     // self->decl->code.src->filename->data);
     TINYPY_DECREF(self->decl);
     if(self->closure) NameDict__delete(self->closure);
+    if(self->attrs) NameDict__delete(self->attrs);
     memset(self, 0, sizeof(Function));
 }

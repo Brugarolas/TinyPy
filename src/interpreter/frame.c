@@ -74,6 +74,12 @@ py_Frame* Frame__new(const CodeObject* co,
 }
 
 void Frame__delete(py_Frame* self) {
+    /* A frame left from inside a handler (return, a generator dropped there). */
+    if(self->exc_stack.length > 0) {
+        const FrameExcInfo* entries = self->exc_stack.data;
+        for(int i = 0; i < self->exc_stack.length; i++)
+            if(!py_isnil(&entries[i].exc)) tinypy_current_vm->handled_exceptions--;
+    }
     c11_vector__dtor(&self->exc_stack);
     if(self->storage_kind == FRAME_STORAGE_POOL) {
         FixedMemoryPool__dealloc(&tinypy_current_vm->pool_frame, self);
@@ -92,6 +98,7 @@ int32_t Frame__find_handler(py_Frame* self, py_Ref exc) {
             if(exc->is_ptr) ((BaseException*)py_touserdata(exc))->skip_caller_frame = false;
             return p[i].handler;
         }
+        tinypy_current_vm->handled_exceptions--;
         self->exc_stack.length--;
     }
     return -1;
@@ -109,10 +116,19 @@ FrameExcInfo* Frame__top_exc_info(py_Frame* self) {
 }
 
 py_Ref Frame__handled_exception(const py_Frame* self) {
+    /* No handler is running anywhere (VM::handled_exceptions): the usual
+     * case, answered without visiting every frame of a deep stack. */
+    const bool none = tinypy_current_vm->handled_exceptions == 0;
+#ifdef NDEBUG
+    if(none) return NULL;
+#endif
     for(; self; self = self->f_back) {
         FrameExcInfo* entries = self->exc_stack.data;
         for(int i = self->exc_stack.length - 1; i >= 0; i--)
-            if(!py_isnil(&entries[i].exc)) return &entries[i].exc;
+            if(!py_isnil(&entries[i].exc)) {
+                assert(!none);
+                return &entries[i].exc;
+            }
     }
     return NULL;
 }

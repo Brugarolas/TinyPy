@@ -458,6 +458,15 @@ bool tinypy_exception_raise_from(int argc, py_Ref argv) {
     return true;
 }
 
+/* SystemExit.code: None, the one argument, or the tuple of them. */
+bool tinypy_SystemExit_code(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    BaseException* ud = py_touserdata(argv);
+    if(py_isnil(&ud->args)) py_newnone(py_retval());
+    else py_assign(py_retval(), &ud->args);
+    return true;
+}
+
 static bool StopIteration_value(int argc, py_Ref argv) {
     BaseException* ud = py_touserdata(argv);
     PY_CHECK_ARGC(1);

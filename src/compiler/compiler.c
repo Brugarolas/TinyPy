@@ -316,6 +316,43 @@ UnaryExpr* UnaryExpr__new(FrontendArena* arena, int line, Expr* child, Opcode op
     return self;
 }
 
+/* Module code (and its outlined loops): there is no coroutine to suspend. */
+static bool Ctx__is_toplevel(const Ctx* ctx) { return ctx->func == NULL || ctx->is_outline; }
+
+/* Waits for the awaitable on the stack and leaves its result. A coroutine
+ * suspends on it (GET_AWAITABLE + AWAIT). Module code cannot suspend, so a
+ * top-level await runs the awaitable to completion: the hidden builtin
+ * `@await`, called on it. */
+static void Ctx__emit_await(Ctx* ctx, int line) {
+    if(!Ctx__is_toplevel(ctx)) {
+        Ctx__emit_(ctx, OP_GET_AWAITABLE, BC_NOARG, line);
+        Ctx__emit_(ctx, OP_AWAIT, BC_NOARG, line);
+        return;
+    }
+    Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, py_name("@await")), line);  // [awaitable, f]
+    Ctx__emit_(ctx, OP_ROT_TWO, BC_NOARG, BC_KEEPLINE);                            // [f, awaitable]
+    Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);                          // [f, awaitable, NULL]
+    Ctx__emit_(ctx, OP_ROT_TWO, BC_NOARG, BC_KEEPLINE);                            // [f, NULL, awaitable]
+    Ctx__emit_(ctx, OP_CALL, 1, BC_KEEPLINE);
+}
+
+/* `await child`, and the wait for an asynchronous comprehension's result. */
+static void AwaitExpr__emit_(Expr* self_, Ctx* ctx) {
+    UnaryExpr* self = (UnaryExpr*)self_;
+    vtemit_(self->child, ctx);
+    Ctx__emit_await(ctx, self->line);
+}
+
+static Expr* AwaitExpr__new(FrontendArena* arena, int line, Expr* child) {
+    const static ExprVt Vt = {.emit_ = AwaitExpr__emit_};
+    UnaryExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(UnaryExpr));
+    self->vt = &Vt;
+    self->line = line;
+    self->child = child;
+    self->opcode = OP_AWAIT;
+    return (Expr*)self;
+}
+
 typedef struct FStringSpecExpr {
     EXPR_COMMON_HEADER
     Expr* child;
@@ -1691,6 +1728,7 @@ typedef struct Compiler {
     /* Inside the later alternatives of an or-pattern: the first capture the
      * alternatives share (they bind the same names); else -1. */
     int pattern_reuse;
+    int star_handlers; /* try statements with `except*` so far: their hidden names */
     c11_vector /*T=CodeEmitContext*/ contexts;
 } Compiler;
 
@@ -1703,6 +1741,7 @@ static void Compiler__ctor(Compiler* self, SourceData_ src, FrontendArena* arena
     self->i = 0;
     self->comprehension_iter = 0;
     self->pattern_reuse = -1;
+    self->star_handlers = 0;
     c11_vector__ctor(&self->contexts, sizeof(Ctx));
 }
 
@@ -1754,6 +1793,12 @@ static bool in_async_function(Compiler* self) {
     return in_function(self) && !ctx()->is_compiling_class &&
            (ctx()->func->type == FuncType_COROUTINE ||
             (ctx()->is_genexpr && ctx()->genexpr_await));
+}
+
+/* Where `await`, `async for` and `async with` may stand: an async function,
+ * or module code (top-level await, Ctx__emit_await), but no class body. */
+static bool can_await(Compiler* self) {
+    return in_async_function(self) || (!in_function(self) && !ctx()->is_compiling_class);
 }
 
 Error* SyntaxError(Compiler* self, const char* fmt, ...) {
@@ -2513,12 +2558,11 @@ static Error* exprBinaryOp(Compiler* self) {
 static Error* exprAwait(Compiler* self) {
     Error* err;
     int line = prev()->line;
-    if(!in_async_function(self))
+    if(!can_await(self))
         return SyntaxError(self, "'await' outside async function");
     if(ctx()->is_genexpr) ctx()->func->type = FuncType_COROUTINE;
     check(parse_expression(self, PREC_PRIMARY, false));
-    Expr* child = (Expr*)UnaryExpr__new(self->arena, line, Ctx__s_popx(ctx()), OP_GET_AWAITABLE);
-    Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, child, OP_AWAIT));
+    Ctx__s_push(ctx(), AwaitExpr__new(self->arena, line, Ctx__s_popx(ctx())));
     return NULL;
 }
 
@@ -2682,7 +2726,7 @@ static Error* compile_scoped_comp(Compiler* self, int line, Opcode build, bool a
                        build == OP_BUILD_SET ? "<setcomp>" : "<dictcomp>";
     /* In an async function a comprehension may await: its function is then a
      * coroutine, awaited where the comprehension stands. */
-    const bool awaitable = generator || in_async_function(self);
+    const bool awaitable = generator || can_await(self);
     FuncDecl_ decl = push_f_context(self, (c11_sv){name, (int)strlen(name)}, &decl_index);
     decl->code.start_line = line;
     ctx()->is_genexpr = ctx()->genexpr_lexical = true;
@@ -2770,10 +2814,7 @@ static Error* compile_scoped_comp(Compiler* self, int line, Opcode build, bool a
     *result = (GeneratorExpr){.vt=&vt,.line=line,.index=decl_index,
                              .outer_iter=outer_iter,.asynchronous=outer_async};
     Expr* value = (Expr*)result;
-    if(!generator && decl->type == FuncType_COROUTINE) {
-        value = (Expr*)UnaryExpr__new(self->arena, line, value, OP_GET_AWAITABLE);
-        value = (Expr*)UnaryExpr__new(self->arena, line, value, OP_AWAIT);
-    }
+    if(!generator && decl->type == FuncType_COROUTINE) value = AwaitExpr__new(self->arena, line, value);
     Ctx__s_push(ctx(), value);
     return NULL;
 }
@@ -2826,7 +2867,7 @@ static Error* compile_inline_comp(Compiler* self, int line, Opcode build) {
 
 static Error* compile_comprehension(Compiler* self, int line, Opcode build, const CompAhead* ahead) {
     if(ahead->asynchronous) {
-        if(!in_async_function(self))
+        if(!can_await(self))
             return SyntaxError(self, "asynchronous comprehension outside of an asynchronous function");
         return compile_scoped_comp(self, line, build, true);
     }
@@ -3593,8 +3634,7 @@ static Error* compile_async_for(Compiler* self) {
     Ctx__enter_block(ctx(), CodeBlockType_TRY);
     Ctx__emit_(ctx(), OP_BEGIN_TRY, 0, BC_KEEPLINE);
     Ctx__emit_(ctx(), OP_GET_ANEXT, 0, BC_KEEPLINE);
-    Ctx__emit_(ctx(), OP_GET_AWAITABLE, 0, BC_KEEPLINE);
-    Ctx__emit_(ctx(), OP_AWAIT, 0, BC_KEEPLINE);
+    Ctx__emit_await(ctx(), BC_KEEPLINE);
     Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
     int body = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
     Ctx__exit_block(ctx());
@@ -3615,20 +3655,39 @@ static Error* compile_async_for(Compiler* self) {
     return NULL;
 }
 
-static void emit_async_exit(Ctx* context, int flags, int line) {
+/*
+ * `with` and `async with` share their shape. WITH_ENTER leaves the bound exit
+ * method, the manager and the result of entering on the stack; the body is a
+ * try region whose handler calls the exit method with the exception being
+ * handled and re-raises unless it answered true; the normal path calls it
+ * with None. `async with` awaits both calls. ASYNC_WITH_ENTER's argument
+ * chooses the protocol: 0 `__aenter__`/`__aexit__`, 1 `__enter__`/`__exit__`.
+ */
+static void emit_with_exit(Ctx* context, bool asynchronous, int flags, int line) {
     Ctx__emit_(context, OP_ASYNC_WITH_EXIT, flags, line);
-    Ctx__emit_(context, OP_GET_AWAITABLE, 0, line);
-    Ctx__emit_(context, OP_AWAIT, 0, line);
+    if(asynchronous) Ctx__emit_await(context, line);
 }
 
-static Error* compile_async_with(Compiler* self, bool parenthesized) {
+/* `with (a as x, b as y):` or `with (a, b):`: the parenthesis closes right before the colon. */
+static bool with_is_parenthesized(Compiler* self) {
+    if(curr()->type != TK_LPAREN) return false;
+    int depth = 0;
+    for(int i = self->i; i + 1 < self->tokens_length; i++) {
+        const TokenIndex type = tk(i)->type;
+        if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) depth++;
+        else if((type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) && --depth == 0)
+            return tk(i + 1)->type == TK_COLON;
+    }
+    return false;
+}
+
+static Error* compile_with(Compiler* self, bool parenthesized, bool asynchronous) {
     Error* err;
     check(EXPR(self));
     Ctx__s_emit_top(ctx());
-    Ctx__emit_(ctx(), OP_ASYNC_WITH_ENTER, 0, BC_KEEPLINE);
-    Ctx__emit_(ctx(), OP_GET_AWAITABLE, 0, BC_KEEPLINE);
-    Ctx__emit_(ctx(), OP_AWAIT, 0, BC_KEEPLINE);
-    Ctx__enter_block(ctx(), CodeBlockType_ASYNC_WITH);
+    Ctx__emit_(ctx(), OP_ASYNC_WITH_ENTER, asynchronous ? 0 : 1, BC_KEEPLINE);
+    if(asynchronous) Ctx__emit_await(ctx(), BC_KEEPLINE);
+    Ctx__enter_block(ctx(), asynchronous ? CodeBlockType_ASYNC_WITH : CodeBlockType_WITH);
     // Include assignment to the 'as' target in the protected region.
     Ctx__emit_(ctx(), OP_BEGIN_TRY, 1, BC_KEEPLINE);
     if(match(TK_AS)) {
@@ -3636,12 +3695,12 @@ static Error* compile_async_with(Compiler* self, bool parenthesized) {
         Expr* target = Ctx__s_popx(ctx());
         bool ok = vtemit_store(target, ctx());
 
-        if(!ok) return SyntaxError(self, "invalid async with target");
+        if(!ok) return SyntaxError(self, asynchronous ? "invalid async with target" : "invalid with target");
     } else {
         Ctx__emit_(ctx(), OP_POP_TOP, 0, BC_KEEPLINE);
     }
     if(match(TK_COMMA) && !(parenthesized && curr()->type == TK_RPAREN)) {
-        check(compile_async_with(self, parenthesized));
+        check(compile_with(self, parenthesized, asynchronous));
     } else {
         if(parenthesized) consume(TK_RPAREN);
         check(compile_block_body(self));
@@ -3650,14 +3709,14 @@ static Error* compile_async_with(Compiler* self, bool parenthesized) {
     int normal = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
     Ctx__exit_block(ctx());
     Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
-    emit_async_exit(ctx(), 1, BC_KEEPLINE);
+    emit_with_exit(ctx(), asynchronous, 1, BC_KEEPLINE);
     int propagate = Ctx__emit_(ctx(), OP_POP_JUMP_IF_FALSE, 0, BC_KEEPLINE);
     Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
     int suppressed = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
     Ctx__patch_jump(ctx(), propagate);
     Ctx__emit_(ctx(), OP_RE_RAISE, 0, BC_KEEPLINE);
     Ctx__patch_jump(ctx(), normal);
-    emit_async_exit(ctx(), 0, BC_KEEPLINE);
+    emit_with_exit(ctx(), asynchronous, 0, BC_KEEPLINE);
     Ctx__emit_(ctx(), OP_POP_TOP, 0, BC_KEEPLINE);
     Ctx__patch_jump(ctx(), suppressed);
     return NULL;
@@ -3732,13 +3791,10 @@ static Error* emit_exit_cleanup(Compiler* self, int line, bool returning,
                 Ctx__emit_(ctx(), OP_END_TRY, 0, line);
                 break;
             case CodeBlockType_ASYNC_WITH:
-                Ctx__emit_(ctx(), OP_END_TRY, 0, line);
-                emit_async_exit(ctx(), returning ? 2 : 0, line);
-                Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
-                break;
             case CodeBlockType_WITH:
-                if(returning) Ctx__emit_(ctx(), OP_ROT_TWO, 0, line);
-                Ctx__emit_(ctx(), OP_WITH_EXIT, 0, line);
+                Ctx__emit_(ctx(), OP_END_TRY, 0, line);
+                emit_with_exit(ctx(), block.type == CodeBlockType_ASYNC_WITH, returning ? 2 : 0, line);
+                Ctx__emit_(ctx(), OP_POP_TOP, 0, line);
                 break;
             default: break;
         }
@@ -4402,7 +4458,69 @@ static Error* compile_try_except(Compiler* self) {
          * own failures propagate outside this handler and still run finally. */
         Ctx__emit_(ctx(), OP_HANDLE_EXCEPTION, 0, BC_KEEPLINE);
         bool bare = false;
-        do {
+        if(tk(self->i + 1)->type == TK_MUL) {
+            /*
+             * except* handlers: what was raised (a lone exception counts as a
+             * group of one) is split by each handler's types in turn,
+             *     match, rest = _eg_split(rest, types)
+             * the handler runs if something matched, and what no handler
+             * took is raised again. `rest` and an unnamed match live in
+             * hidden names of this try statement.
+             */
+            char hidden[24];
+            snprintf(hidden, sizeof(hidden), ".eg%d", ++self->star_handlers);
+            const py_Name rest_name = py_name(hidden);
+            snprintf(hidden, sizeof(hidden), ".egm%d", self->star_handlers);
+            const py_Name match_name = py_name(hidden);
+            NameExpr* rest = NameExpr__new(self->arena, prev()->line, rest_name, name_scope(self));
+            Ctx__emit_(ctx(), OP_PUSH_EXCEPTION, 0, BC_KEEPLINE);
+            vtemit_store((Expr*)rest, ctx());
+            Ctx__enter_block(ctx(), CodeBlockType_EXCEPT);
+            do {
+                consume(TK_EXCEPT);
+                if(!match(TK_MUL))
+                    return SyntaxError(self, "cannot have both 'except' and 'except*' on the same 'try'");
+                int line = prev()->line;
+                Ctx__emit_(ctx(), OP_LOAD_GLOBAL, Ctx__add_name(ctx(), py_name("_eg_split")), line);
+                Ctx__emit_(ctx(), OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+                vtemit_((Expr*)rest, ctx());
+                check(EXPR(self));
+                Ctx__s_emit_top(ctx());
+                Ctx__emit_(ctx(), OP_CALL, 2, line);
+                py_Name as_name = match_name;
+                if(match(TK_AS)) {
+                    consume(TK_ID);
+                    as_name = py_namev(Token__sv(prev()));
+                }
+                NameExpr* matched = NameExpr__new(self->arena, line, as_name,
+                                                  as_name == match_name ? name_scope(self) : binding_scope(self, as_name));
+                Ctx__emit_(ctx(), OP_UNPACK_SEQUENCE, 2, line);
+                vtemit_store((Expr*)matched, ctx());
+                vtemit_store((Expr*)rest, ctx());
+                vtemit_((Expr*)matched, ctx());
+                Ctx__emit_(ctx(), OP_LOAD_NONE, BC_NOARG, BC_KEEPLINE);
+                Ctx__emit_(ctx(), OP_IS_OP, 0, BC_KEEPLINE);
+                int skip = Ctx__emit_(ctx(), OP_POP_JUMP_IF_TRUE, 0, BC_KEEPLINE);
+                check(compile_block_body(self));
+                Ctx__patch_jump(ctx(), skip);
+                /* The name does not outlive its clause. */
+                Ctx__emit_(ctx(), OP_LOAD_NONE, BC_NOARG, BC_KEEPLINE);
+                vtemit_store((Expr*)matched, ctx());
+                vtemit_del((Expr*)matched, ctx());
+            } while(curr()->type == TK_EXCEPT);
+            vtemit_((Expr*)rest, ctx());
+            Ctx__emit_(ctx(), OP_LOAD_NONE, BC_NOARG, BC_KEEPLINE);
+            Ctx__emit_(ctx(), OP_IS_OP, 0, BC_KEEPLINE);
+            int all_handled = Ctx__emit_(ctx(), OP_POP_JUMP_IF_TRUE, 0, BC_KEEPLINE);
+            vtemit_((Expr*)rest, ctx());
+            Ctx__emit_(ctx(), OP_RAISE, BC_NOARG, BC_KEEPLINE);
+            Ctx__patch_jump(ctx(), all_handled);
+            vtemit_del((Expr*)rest, ctx());
+            Ctx__exit_block(ctx());
+            Ctx__emit_(ctx(), OP_END_TRY, 0, BC_KEEPLINE);
+            int done = Ctx__emit_(ctx(), OP_JUMP_FORWARD, 0, BC_KEEPLINE);
+            FrontendArena__push(int, self->arena, &handled, done);
+        } else do {
             if(bare) return SyntaxError(self, "default except must be last");
             py_Name as_name = 0;
             consume(TK_EXCEPT);
@@ -4568,23 +4686,13 @@ static Error* compile_stmt(Compiler* self) {
             if(match(TK_DEF)) {
                 check(compile_function(self, 0, true));
             } else {
-                if(!in_async_function(self))
+                if(!can_await(self))
                     return SyntaxError(self, "async for/with outside async function");
                 if(match(TK_FOR)) { check(compile_async_for(self)); }
                 else if(match(TK_WITH)) {
-                    bool parenthesized = false;
-                    if(curr()->type == TK_LPAREN) {
-                        int depth = 0;
-                        for(int i = self->i; i + 1 < self->tokens_length; i++) {
-                            if(tk(i)->type == TK_LPAREN) depth++;
-                            if(tk(i)->type == TK_RPAREN && --depth == 0) {
-                                parenthesized = tk(i + 1)->type == TK_COLON;
-                                break;
-                            }
-                        }
-                    }
+                    const bool parenthesized = with_is_parenthesized(self);
                     if(parenthesized) advance();
-                    check(compile_async_with(self, parenthesized));
+                    check(compile_with(self, parenthesized, true));
                 }
                 else return SyntaxError(self, "expected def, for or with after async");
             }
@@ -4676,28 +4784,9 @@ static Error* compile_stmt(Compiler* self) {
             consume_end_stmt();
         } break;
         case TK_WITH: {
-            check(EXPR(self));  // [ <expr> ]
-            Ctx__s_emit_top(ctx());
-            Ctx__enter_block(ctx(), CodeBlockType_WITH);
-            NameExpr* as_name = NULL;
-            if(match(TK_AS)) {
-                consume(TK_ID);
-                py_Name name = py_namev(Token__sv(prev()));
-                as_name = NameExpr__new(self->arena, prev()->line, name, binding_scope(self, name));
-            }
-            Ctx__emit_(ctx(), OP_WITH_ENTER, BC_NOARG, prev()->line);
-            // [ <expr> <expr>.__enter__() ]
-            if(as_name) {
-                bool ok = vtemit_store((Expr*)as_name, ctx());
-
-                if(!ok) return SyntaxError(self, "invalid syntax");
-            } else {
-                // discard `__enter__()`'s return value
-                Ctx__emit_(ctx(), OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
-            }
-            check(compile_block_body(self));
-            Ctx__emit_(ctx(), OP_WITH_EXIT, BC_NOARG, prev()->line);
-            Ctx__exit_block(ctx());
+            const bool parenthesized = with_is_parenthesized(self);
+            if(parenthesized) advance();
+            check(compile_with(self, parenthesized, false));
         } break;
         /*************************************************/
         // handle dangling expression or assignment

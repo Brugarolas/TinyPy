@@ -472,19 +472,34 @@ static Error* eat_string(Lexer* self, char quote, enum StringType type) {
 
 static Error* eat_number(Lexer* self) {
     const char* i = self->token_start;
-    while(is_possible_number_char(*i))
+    bool grouped = false; /* `1_000`: underscores between digits */
+    while(is_possible_number_char(*i) || (*i == '_' && i > self->token_start)) {
+        grouped |= *i == '_';
         i++;
+    }
 
     bool is_scientific_notation = false;
     if(*(i - 1) == 'e' && (*i == '+' || *i == '-')) {
         i++;
-        while(isdigit(*i) || *i == 'j')
+        while(isdigit(*i) || *i == 'j' || *i == '_') {
+            grouped |= *i == '_';
             i++;
+        }
         is_scientific_notation = true;
     }
 
     c11_sv text = {self->token_start, i - self->token_start};
     self->curr_char = i;
+    if(grouped) {
+        char* digits = FrontendArena__alloc_or_abort(self->arena, (size_t)text.size + 1);
+        int size = 0;
+        for(int k = 0; k < text.size; k++) {
+            if(text.data[k] != '_') digits[size++] = text.data[k];
+            else if(k + 1 == text.size || text.data[k + 1] == '_') return LexerError(self, "invalid decimal literal");
+        }
+        digits[size] = '\0';
+        text = (c11_sv){digits, size};
+    }
 
     if(text.data[0] != '.' && !is_scientific_notation) {
         // try integer

@@ -168,4 +168,10 @@ typedef struct {
     char* path;   /* owned copy */
     char mode[8]; /* as given to open() */
     bool binary;
+    /* Text files are binary streams too: `newline` decides what is translated
+     * (io_Newline; the platform's C text mode never is). */
+    uint8_t newline;
+    /* 'r' or 'w' after a read or a write: a stream opened for update needs a
+     * seek between the two (C11 7.21.5.3). */
+    char last_op;
 } io_FileIO;

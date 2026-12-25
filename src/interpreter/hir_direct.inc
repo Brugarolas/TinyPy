@@ -1078,7 +1078,7 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
             break;
         }
         case OP_ASYNC_WITH_ENTER:
-            if(!alloc_range(b,3,&dst) || !emit_raw(b,RBC_ABC(RBC_ASYNC_WITH_ENTER,dst,r[0],0))) return false;
+            if(!alloc_range(b,3,&dst) || !emit_raw(b,RBC_ABC(RBC_ASYNC_WITH_ENTER,dst,r[0],op->arg&1u))) return false;
             break;
         case OP_ASYNC_WITH_EXIT:
             /* SSA already models the optional preserved return value. Only

@@ -84,3 +84,17 @@ def _siftup(heap, pos):
     # to its final resting place (by sifting its parents down).
     heap[pos] = newitem
     _siftdown(heap, startpos, pos)
+
+def nlargest(n, iterable, key=None):
+    return sorted(iterable, key=key, reverse=True)[:n]
+
+def nsmallest(n, iterable, key=None):
+    return sorted(iterable, key=key)[:n]
+
+def merge(*iterables, key=None, reverse=False):
+    items = []
+    for iterable in iterables:
+        items.extend(iterable)
+    items.sort(key=key, reverse=reverse)
+    return iter(items)
+

@@ -1,5 +1,6 @@
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/tinypy.h"
+#include "tinypy/interpreter/types.h"
 
 /* https://github.com/clibs/mt19937ar
 
@@ -251,6 +252,48 @@ static bool Random_shuffle(int argc, py_Ref argv) {
     return true;
 }
 
+/* sample(population, k): k distinct items, by a partial shuffle of a copy. */
+static bool Random_sample(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(3);
+    PY_CHECK_ARG_TYPE(2, tp_int);
+    if(!py_tpcall(tp_list, 1, py_arg(1))) return false;
+    py_StackRef pool = py_pushtmp();
+    *pool = *py_retval();
+    mt19937* ud = py_touserdata(py_arg(0));
+    const int n = py_list_len(pool);
+    const py_i64 k = py_toint(py_arg(2));
+    if(k < 0 || k > n) {
+        py_pop();
+        return ValueError("Sample larger than population or is negative");
+    }
+    for(int i = 0; i < k; i++) py_list_swap(pool, i, (int)mt19937__randint(ud, i, n - 1));
+    py_StackRef out = py_pushtmp();
+    py_newlist(out);
+    for(int i = 0; i < k; i++) {
+        py_TValue item;
+        tinypy_list_read(pool, i, &item);
+        py_list_append(out, &item);
+    }
+    py_assign(py_retval(), out);
+    py_shrink(2);
+    return true;
+}
+
+/* randrange(stop) / randrange(start, stop[, step]) */
+static bool Random_randrange(int argc, py_Ref argv) {
+    if(argc < 2 || argc > 4) return TypeError("randrange() takes 1 to 3 arguments (%d given)", argc - 1);
+    for(int i = 1; i < argc; i++) PY_CHECK_ARG_TYPE(i, tp_int);
+    mt19937* ud = py_touserdata(py_arg(0));
+    py_i64 start = argc == 2 ? 0 : py_toint(py_arg(1));
+    py_i64 stop = argc == 2 ? py_toint(py_arg(1)) : py_toint(py_arg(2));
+    py_i64 step = argc == 4 ? py_toint(py_arg(3)) : 1;
+    if(step == 0) return ValueError("zero step for randrange()");
+    py_i64 count = step > 0 ? (stop - start + step - 1) / step : (start - stop - step - 1) / -step;
+    if(count <= 0) return ValueError("empty range for randrange()");
+    py_newint(py_retval(), start + step * mt19937__randint(ud, 0, count - 1));
+    return true;
+}
+
 static bool Random_randint(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     PY_CHECK_ARG_TYPE(1, tp_int);
@@ -360,6 +403,8 @@ void tinypy__add_module_random() {
     py_bindmethod(type, "uniform", Random_uniform);
     py_bindmethod(type, "randint", Random_randint);
     py_bindmethod(type, "shuffle", Random_shuffle);
+    py_bindmethod(type, "sample", Random_sample);
+    py_bindmethod(type, "randrange", Random_randrange);
     py_bindmethod(type, "choice", Random_choice);
     py_bind(py_tpobject(type), "choices(self, population, weights=None, k=1)", Random_choices);
 
@@ -378,6 +423,8 @@ void tinypy__add_module_random() {
     ADD_INST_BOUNDMETHOD("uniform");
     ADD_INST_BOUNDMETHOD("randint");
     ADD_INST_BOUNDMETHOD("shuffle");
+    ADD_INST_BOUNDMETHOD("sample");
+    ADD_INST_BOUNDMETHOD("randrange");
     ADD_INST_BOUNDMETHOD("choice");
     ADD_INST_BOUNDMETHOD("choices");
 

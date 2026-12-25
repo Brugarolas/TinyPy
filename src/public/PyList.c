@@ -298,6 +298,11 @@ static bool list__eq__(int argc, py_Ref argv) {
     return tinypy_wrapper__arrayequal(tp_list, argc, argv);
 }
 
+static bool list__lt__(int argc, py_Ref argv) { return tinypy_wrapper__arraycompare(tp_list, 0, argc, argv); }
+static bool list__le__(int argc, py_Ref argv) { return tinypy_wrapper__arraycompare(tp_list, 1, argc, argv); }
+static bool list__gt__(int argc, py_Ref argv) { return tinypy_wrapper__arraycompare(tp_list, 2, argc, argv); }
+static bool list__ge__(int argc, py_Ref argv) { return tinypy_wrapper__arraycompare(tp_list, 3, argc, argv); }
+
 static bool list__ne__(int argc, py_Ref argv) {
     if(!list__eq__(argc, argv)) return false;
     if(py_isbool(py_retval())) {
@@ -931,6 +936,10 @@ py_Type tinypy_list__register() {
     py_bindmagic(type, __ne__, list__ne__);
     py_bindmagic(type, __new__, list__new__);
     py_bindmagic(type, __init__, tinypy_list__init__);
+    py_bindmagic(type, __lt__, list__lt__);
+    py_bindmagic(type, __le__, list__le__);
+    py_bindmagic(type, __gt__, list__gt__);
+    py_bindmagic(type, __ge__, list__ge__);
     py_bindmagic(type, __getitem__, tinypy_list__getitem__);
     py_bindmagic(type, __setitem__, tinypy_list__setitem__);
     py_bindmagic(type, __delitem__, list__delitem__);

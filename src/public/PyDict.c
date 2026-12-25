@@ -649,6 +649,28 @@ static bool dict__eq__(int argc, py_Ref argv) {
     return true;
 }
 
+/* d | other: a new dict with the items of both; d |= other updates d. */
+static bool dict__or__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!py_isinstance(py_arg(1), tp_dict)) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    py_StackRef out = py_pushtmp();
+    py_newdict(out);
+    bool ok = tinypy_dict_merge(out, py_arg(0), true) && tinypy_dict_merge(out, py_arg(1), true);
+    if(ok) py_assign(py_retval(), out);
+    py_pop();
+    return ok;
+}
+
+static bool dict__ior__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!tinypy_dict_merge(py_arg(0), py_arg(1), false)) return false;
+    py_assign(py_retval(), py_arg(0));
+    return true;
+}
+
 static bool dict__ne__(int argc, py_Ref argv) {
     if(!dict__eq__(argc, argv)) return false;
     if(py_isbool(py_retval())) {
@@ -794,6 +816,8 @@ py_Type tinypy_dict__register() {
     py_bindmagic(type, __repr__, dict__repr__);
     py_bindmagic(type, __eq__, dict__eq__);
     py_bindmagic(type, __ne__, dict__ne__);
+    py_bindmagic(type, __or__, dict__or__);
+    py_bindmagic(type, __ior__, dict__ior__);
     py_bindmagic(type, __iter__, tinypy_dict_keys);
 
     py_bindmethod(type, "clear", dict_clear);
@@ -864,8 +888,109 @@ bool dict_items__len__(int argc, py_Ref argv) {
     return true;
 }
 
+/* What keys(), values() and items() return iterates once, but it also answers
+ * as the view it stands for: membership, and the set operations, computed on
+ * a set of the dict's current keys or items (the object itself is not
+ * consumed by them). */
+static bool dict_view_as_set(py_Ref view, py_OutRef out) {
+    if(view->type != tp_dict_iterator) {
+        py_assign(out, view);
+        return true;
+    }
+    DictIterator* iter = py_touserdata(view);
+    py_Ref set_type = py_getbuiltin(py_name("set"));
+    if(set_type == NULL || set_type->type != tp_type) return RuntimeError("set is not available");
+    py_StackRef fresh = py_pushtmp();
+    DictIterator* ud = py_newobject(fresh, tp_dict_iterator, 1, sizeof(DictIterator));
+    iter = py_touserdata(view);
+    DictIterator__ctor(ud, iter->dict, iter->mode);
+    py_setslot(fresh, 0, py_getslot(view, 0));
+    bool ok = py_tpcall(py_totype(set_type), 1, fresh);
+    if(ok) py_assign(out, py_retval());
+    py_pop();
+    return ok;
+}
+
+static bool dict_view_binary(py_Ref argv, py_Name op, py_Name rop) {
+    py_StackRef sides = py_pushtmp();
+    py_newnone(sides);
+    py_newnone(py_pushtmp());
+    bool ok = dict_view_as_set(&argv[0], &sides[0]) && dict_view_as_set(&argv[1], &sides[1]) &&
+              py_binaryop(&sides[0], &sides[1], op, rop);
+    py_shrink(2);
+    return ok;
+}
+
+static bool dict_view__and__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __and__, __rand__); }
+static bool dict_view__or__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __or__, __ror__); }
+static bool dict_view__sub__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __sub__, __rsub__); }
+static bool dict_view__xor__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __xor__, __rxor__); }
+static bool dict_view__le__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __le__, __ge__); }
+static bool dict_view__ge__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __ge__, __le__); }
+static bool dict_view__lt__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __lt__, __gt__); }
+static bool dict_view__gt__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __gt__, __lt__); }
+static bool dict_view__eq__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __eq__, __eq__); }
+static bool dict_view__ne__(int argc, py_Ref argv) { PY_CHECK_ARGC(2); return dict_view_binary(argv, __ne__, __ne__); }
+
+static bool dict_view__contains__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    DictIterator* iter = py_touserdata(argv);
+    py_Ref dict = py_getslot(argv, 0);
+    if(iter->mode == 0) {
+        int found = py_dict_getitem(dict, py_arg(1));
+        if(found < 0) return false;
+        py_newbool(py_retval(), found == 1);
+        return true;
+    }
+    if(iter->mode == 2) {
+        /* (key, value): the dict has the key with an equal value */
+        if(!py_istuple(py_arg(1)) || py_tuple_len(py_arg(1)) != 2) {
+            py_newbool(py_retval(), false);
+            return true;
+        }
+        int found = py_dict_getitem(dict, py_tuple_getitem(py_arg(1), 0));
+        if(found < 0) return false;
+        if(found == 1) {
+            py_StackRef value = py_pushtmp();
+            *value = *py_retval();
+            found = py_equal(value, py_tuple_getitem(py_arg(1), 1));
+            py_pop();
+            if(found < 0) return false;
+        }
+        py_newbool(py_retval(), found == 1);
+        return true;
+    }
+    /* values: a scan of the dict as it is now */
+    Dict* self = py_touserdata(dict);
+    for(int i = 0; i < self->entries.length; i++) {
+        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(py_isnil(&entry->key)) continue;
+        py_TValue value = entry->val;
+        int equal = py_equal(&value, py_arg(1));
+        if(equal < 0) return false;
+        if(equal) {
+            py_newbool(py_retval(), true);
+            return true;
+        }
+        self = py_touserdata(dict);
+    }
+    py_newbool(py_retval(), false);
+    return true;
+}
+
 py_Type tinypy_dict_items__register() {
     py_Type type = tinypy_newtype("dict_iterator", tp_object, NULL, NULL, false, true);
+    py_bindmagic(type, __and__, dict_view__and__);
+    py_bindmagic(type, __or__, dict_view__or__);
+    py_bindmagic(type, __sub__, dict_view__sub__);
+    py_bindmagic(type, __xor__, dict_view__xor__);
+    py_bindmagic(type, __le__, dict_view__le__);
+    py_bindmagic(type, __ge__, dict_view__ge__);
+    py_bindmagic(type, __lt__, dict_view__lt__);
+    py_bindmagic(type, __gt__, dict_view__gt__);
+    py_bindmagic(type, __eq__, dict_view__eq__);
+    py_bindmagic(type, __ne__, dict_view__ne__);
+    py_bindmagic(type, __contains__, dict_view__contains__);
     py_bindmagic(type, __iter__, tinypy_wrapper__self);
     py_bindmagic(type, __next__, dict_items__next__);
     py_bindmagic(type, __len__, dict_items__len__);

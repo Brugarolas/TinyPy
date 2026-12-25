@@ -248,7 +248,13 @@ typedef struct Function {
     NameDict* closure;
     PyObject* clazz;
     py_CFunction cfunc;
+    /* Attributes the program set on the function (`f.calls = 0`,
+     * functools.wraps); NULL until the first one. */
+    NameDict* attrs;
 } Function;
+
+/* `f.name = value` on a function object. */
+void Function__setattr(py_Ref self, py_Name name, py_Ref value);
 
 void Function__ctor(Function* self, FuncDecl_ decl, py_GlobalRef module, py_Ref globals);
 void Function__dtor(Function* self);

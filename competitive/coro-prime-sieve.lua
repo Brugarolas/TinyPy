@@ -23,7 +23,7 @@ local function filter(co, prime)
     end)
 end
 
-local n = 2000
+local n = 500
 co = generate()
 for i=1,n do
     local ok, prime = coroutine.resume(co)

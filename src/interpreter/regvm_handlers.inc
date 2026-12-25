@@ -1209,7 +1209,7 @@ REG_HANDLER_END
 REG_HANDLER_BEGIN(END_TRY)
 REG_HANDLES(RBC_END_TRY)
 REG_HANDLER_BODY
-    c11_vector__pop(&frame->exc_stack);
+    VM__pop_exc_info(self, frame);
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
@@ -1220,6 +1220,7 @@ REG_HANDLER_BODY
     FrameExcInfo* info = Frame__top_exc_info(frame);
     assert(info != NULL && py_isnil(&info->exc));
     info->exc = self->unhandled_exc;
+    self->handled_exceptions += !py_isnil(&info->exc);
     py_newnil(&self->unhandled_exc);
     REG_DISPATCH_NEXT();
 }
@@ -1257,7 +1258,7 @@ REG_HANDLER_BODY
     FrameExcInfo* info = Frame__top_exc_info(frame);
     assert(info != NULL && !py_isnil(&info->exc));
     self->unhandled_exc = info->exc;
-    c11_vector__pop(&frame->exc_stack);
+    VM__pop_exc_info(self, frame);
     REG_UNWIND();
 }
 
@@ -1341,10 +1342,10 @@ REG_HANDLER_BODY
     assert(info != NULL && !py_isnil(&info->exc));
     if(!py_isinstance(&info->exc, tp_StopAsyncIteration)) {
         self->unhandled_exc = info->exc;
-        c11_vector__pop(&frame->exc_stack);
+        VM__pop_exc_info(self, frame);
         REG_UNWIND();
     }
-    c11_vector__pop(&frame->exc_stack);
+    VM__pop_exc_info(self, frame);
     REG_SET_NEXT_FROM_HERE(RBC_SBX(inst));
     REG_DISPATCH_NEXT();
 }
@@ -1354,7 +1355,7 @@ REG_HANDLER_BEGIN(ASYNC_WITH_ENTER)
 REG_HANDLES(RBC_ASYNC_WITH_ENTER)
 REG_HANDLER_BODY
     REG_SYNC_IP();
-    if(!reg_async_with_enter(self, &R[A], &R[B])) REG_FAIL();
+    if(!reg_async_with_enter(self, &R[A], &R[B], C != 0)) REG_FAIL();
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 

@@ -61,6 +61,45 @@ bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv) {
     return true;
 }
 
+/* Lexicographic order of two lists or two tuples: the first pair of items
+ * that differ decides, else the lengths. `op`: 0 <, 1 <=, 2 >, 3 >=. */
+bool tinypy_wrapper__arraycompare(py_Type type, int op, int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!py_isinstance(py_arg(1), type)) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    for(int i = 0;; i++) {
+        /* Reloaded each time: comparing items runs code that may resize a list. */
+        const int lhs_length = type == tp_list ? py_list_len(py_arg(0)) : py_tuple_len(py_arg(0));
+        const int rhs_length = type == tp_list ? py_list_len(py_arg(1)) : py_tuple_len(py_arg(1));
+        if(i >= lhs_length || i >= rhs_length) {
+            py_newbool(py_retval(), op == 0 ? lhs_length < rhs_length : op == 1 ? lhs_length <= rhs_length :
+                                    op == 2 ? lhs_length > rhs_length : lhs_length >= rhs_length);
+            return true;
+        }
+        py_StackRef pair = py_pushtmp();
+        py_newnone(py_pushtmp());
+        if(type == tp_list) {
+            tinypy_list_read(py_arg(0), i, &pair[0]);
+            tinypy_list_read(py_arg(1), i, &pair[1]);
+        } else {
+            pair[0] = *py_tuple_getitem(py_arg(0), i);
+            pair[1] = *py_tuple_getitem(py_arg(1), i);
+        }
+        int equal = py_equal(&pair[0], &pair[1]);
+        bool ok = equal >= 0;
+        if(ok && !equal) {
+            ok = op == 0 ? py_lt(&pair[0], &pair[1]) : op == 1 ? py_le(&pair[0], &pair[1]) :
+                 op == 2 ? py_gt(&pair[0], &pair[1]) : py_ge(&pair[0], &pair[1]);
+            py_shrink(2);
+            return ok;
+        }
+        py_shrink(2);
+        if(!ok) return false;
+    }
+}
+
 bool tinypy_arraycontains(py_Ref self, py_Ref val) {
     bool list = self->type == tp_list || (self->type != tp_tuple && py_isinstance(self, tp_list));
     if(!list && self->type != tp_tuple && !py_isinstance(self, tp_tuple))

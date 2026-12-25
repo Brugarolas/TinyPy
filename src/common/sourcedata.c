@@ -20,16 +20,22 @@ static void SourceData__ctor(struct SourceData* self,
 
     // Skip utf8 BOM if there is any.
     if(strncmp(source, "\xEF\xBB\xBF", 3) == 0) source += 3;
-    // Drop all '\r'
-    c11_sbuf ss;
-    c11_sbuf__ctor(&ss);
-    while(true) {
-        char c = *source;
-        if(c == '\0') break;
-        if(c != '\r') c11_sbuf__write_char(&ss, c);
-        source++;
+    // Drop all '\r': whole pieces between them are copied (usually the one piece)
+    const size_t source_size = strlen(source);
+    const char* cr = memchr(source, '\r', source_size);
+    if(cr == NULL) {
+        self->source = c11_string__new2(source, (int)source_size);
+    } else {
+        c11_sbuf ss;
+        c11_sbuf__ctor(&ss);
+        const char* const source_end = source + source_size;
+        for(; cr != NULL; cr = memchr(source, '\r', (size_t)(source_end - source))) {
+            c11_sbuf__write_cstrn(&ss, source, (int)(cr - source));
+            source = cr + 1;
+        }
+        c11_sbuf__write_cstrn(&ss, source, (int)(source_end - source));
+        self->source = c11_sbuf__submit(&ss);
     }
-    self->source = c11_sbuf__submit(&ss);
     // remove trailing newline
     int last_index = self->source->size - 1;
     while(last_index >= 0 && isspace((unsigned char)self->source->data[last_index])) {

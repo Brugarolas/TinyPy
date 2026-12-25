@@ -1,5 +1,179 @@
 # TinyPy lightweight tracing-region JIT
 
+## Top-level await; `with`; exits; text files and newlines (2026-12-25)
+
+**The `with` statement** was the old dialect: `__exit__()` was called without
+arguments (so the usual `def __exit__(self, exc_type, exc, tb)` failed), it was
+not called at all when the body raised (a file stayed open), its result could
+not suppress the exception, and there was one manager and a plain name after
+`as`. It is now compiled exactly like `async with` minus the awaits
+(`compile_with`): ASYNC_WITH_ENTER with argument 1 looks up `__exit__` and
+`__enter__` (0: the asynchronous pair) and leaves the bound exit, the manager
+and the entered value; the body is a try region; its handler calls the exit
+with `(type, exception, traceback)` and re-raises unless the answer is true;
+the normal path and `return` / `break` / `continue` call it with three None.
+Several managers (`with a as x, b as y:`, also in parentheses) nest, and the
+target is any assignment target. The exit call receives the real traceback
+object (`async with` too; it was None). WITH_ENTER / WITH_EXIT stay in the
+runtime for code files compiled before (code file minor version 3). A loop
+around a `with` costs what it did (105 ns per iteration here: the JIT still
+runs these opcodes in the interpreter). Test: `tests/521_with_statement.py`.
+
+**Exits.** `exit()` called C's `exit()` on the spot (no `finally`, no
+`__exit__`), and an unhandled `sys.exit(n)` printed a traceback and returned
+1. `exit`, `quit` and `sys.exit` raise `SystemExit` (`.code`: None, the
+argument, or the tuple of them); the command line (examples/main.c,
+`take_system_exit`) ends quietly with the code: an int as is, None 0, a bool
+1/0, anything else printed to stderr with status 1. The REPL leaves the same
+way. A program that embeds the VM sees an ordinary exception and decides.
+
+**The exception being handled, in constant time.** Every raise asks for it
+(`py_raise` sets `__context__`), and `Frame__handled_exception` walked every
+frame of the stack to answer "none". `VM::handled_exceptions` counts the try
+entries that hold an exception (HANDLE_EXCEPTION adds one; `VM__pop_exc_info`,
+`Frame__find_handler` and `Frame__delete` take theirs away), so the usual
+answer needs no walk; a debug build walks anyway and asserts the counter never
+says "none" wrongly. A suspended generator stopped inside an `except` keeps
+its entry, so the count can be positive with nothing handled in the running
+frames: then the walk happens, as before. Raise and catch at recursion depth
+500: 630 ns -> 85 ns; competitive/coro-prime-sieve at 1500 primes: 1.10 s ->
+0.25 s (CPython 0.18 s). An empty `try` in an interpreted loop costs 0 to 2%
+more (one load and a subtraction when it ends). Test:
+`tests/287_exit_and_context.py`.
+
+
+**Top-level await.** `await`, `async for`, `async with` and asynchronous
+comprehensions are accepted in module code (and in the code `exec` / `eval`
+compile), as CPython accepts them with `PyCF_ALLOW_TOP_LEVEL_AWAIT`; class
+bodies, plain functions and lambdas keep the SyntaxError. Module code is no
+coroutine and there is no event loop, so nothing suspends: the wait is a call
+of the hidden builtin `@await` (builtins.c), which takes the awaitable's
+iterator (`tinypy_getawaitable`) and resumes it with None until it finishes;
+its return value is the value of the `await`. The compiler decides where it
+emits the wait (`Ctx__emit_await`: GET_AWAITABLE + AWAIT in a coroutine, the
+call in module code and in outlined module loops), so no opcode, HIR or JIT
+change was needed. Test: `tests/535_top_level_await.py` (expected values from
+CPython in top-level-await mode).
+
+**Text files.** A file object's C stream is always binary now; what Python
+calls `newline` is done here (os.c, `io_Newline`), the same on every platform:
+
+- Reading with the default `newline=None` is universal: `\r\n` and `\r`
+  arrive as `\n` (they did not on POSIX). `newline=''` translates nothing but
+  ends lines at `\n`, `\r` or `\r\n`; `'\n'`, `'\r'`, `'\r\n'` end lines
+  only there.
+- Writing turns `\n` into `os.linesep` by default (`\r\n` on Windows, as
+  CPython and as the C runtime's text mode did before), into the given
+  `newline` otherwise, and into nothing else with `''` or `'\n'`.
+- `read(n)` of a text file counts characters, not bytes (it could cut a UTF-8
+  sequence), `write` returns the characters written, `tell`/`seek` are byte
+  offsets, and a stream opened for update repositions between a read and a
+  write (C requires it; Windows enforces it).
+- `os.linesep` is `\r\n` on Windows. `TINYPY_IO_LINESEP` can be defined to
+  build another platform's behaviour (how the Windows path was tested on
+  macOS: the whole suite passes with it forced to `\r\n`).
+
+`tests/794_file_objects.py` wrote its fixture with the default newline and
+then read it in binary, which is `\r\n` on Windows under CPython too: the
+fixture now says `newline='\n'`. New `tests/795_file_newlines.py`.
+
+Also: `repr` of bytes escapes every byte outside printable ASCII (`b'\xc3\xb1'`,
+it printed the raw bytes as text) and chooses the quote as CPython does; the
+source text of a compilation is copied in whole pieces instead of byte by
+byte (the VM's start compiles builtins.py: about 40 us less).
+
+Start-up cost, measured: builtins.py grew from 178 to 517 lines in the round
+below (sets, `bytearray`, exception groups) and it is compiled at every start:
+VM creation went from about 245 us to 395 us (a process: 2.2 ms to 2.4 ms;
++0.5 MiB). Loading those classes on first use is not possible yet: defining
+any class after the JIT has compiled code bumps `VM::type_version`, which that
+code checks as an immediate, so it leaves through its guards from then on
+(measured: a method-call loop 36 ms -> 74 ms, for good, after one unrelated
+`class` statement or `import functools`).
+
+## Sequences, sets, exception groups, library (2026-12-24)
+
+Another pass over everyday Python compared with CPython.
+
+**Language and core objects.**
+
+- Numeric literals with underscores (`1_000`, `0x_ff`, `1_0.5e1_0`): the
+  lexer strips them.
+- `except*` and `ExceptionGroup` / `BaseExceptionGroup` (Python classes in
+  builtins.py, with `split`, `subgroup`, `derive`). The handlers of one try
+  compile to one catch-all handler: what was raised is split clause by
+  clause, `match, rest = _eg_split(rest, types)`, a clause runs when
+  something matched, and what is left is raised again. `rest` and unnamed
+  matches live in hidden names (`.eg1`, `.egm1`), deleted when the handlers
+  end. `return`/`break` inside a clause are not rejected as CPython does.
+- Lists and tuples order with `< <= > >=` (`tinypy_wrapper__arraycompare`;
+  lists had none, tuples only `<`).
+- `range` is a sequence: `len`, `in`, indexing, slicing (a range), `==`,
+  `repr`, `index`, `count`, `start/stop/step`.
+- `obj.__class__` (assigning it records the value in the object's namespace
+  as before: the type of an object cannot change here).
+- Functions take attributes (`Function::attrs`, a table made on the first
+  store), and `__name__`, `__doc__`, `__module__` can be set (what
+  `functools.wraps` does); `__defaults__`, `__qualname__`.
+- `__init_subclass__(cls)` is called when a class statement ends
+  (`reg_finish_class`).
+- `hash()` uses the nearest `__hash__` in the MRO; an `__eq__` without one
+  in a nearer class makes the type unhashable. Before, `__hash__` and
+  `__eq__` had to be in the same class, so a subclass adding `__hash__`
+  stayed unhashable.
+- `slice(stop)`, `slice(start, stop)`; `iter(callable, sentinel)`;
+  `__builtins__`; `ascii()`; `filter(None, it)`; `zip(strict=True)`;
+  `zip()` of nothing is empty (it never ended).
+
+**Sets and dicts.**
+
+- `set` (still a Python class over a dict) was rewritten on a shared base
+  with `frozenset` (new, hashable): comparisons (`<= < >= >`), in-place
+  operators, `pop`, `issubset/issuperset/isdisjoint` over any iterable,
+  `union/intersection/difference` with several arguments; the operators
+  require a set on the other side, as in Python. Equality compared through
+  a symmetric difference: it is now a membership scan (12 times faster),
+  and `& | -` about twice as fast.
+- `dict | dict`, `|=`.
+- What `keys()` / `items()` / `values()` return still iterates once, but
+  answers as a view: `in`, and the set operations and comparisons, computed
+  on a fresh set of the dict's keys or items (`dict_view_as_set`).
+
+**Numbers, text, bytes.**
+
+- `int.to_bytes`, `int.from_bytes` (any size, signed), `bytes.hex`,
+  `bytes.fromhex`, `bytes(n)`, `bytes(text, encoding)`, `bytes(iterable)`,
+  `__bytes__`; `bytearray` (a Python class over a list of ints).
+- `str.translate`, `str.maketrans`.
+- `repr` of a complex number as Python writes it (`(1+2j)`, `2j`).
+
+**Modules.**
+
+- `math`: `hypot dist sinh cosh tanh asinh acosh atanh prod comb perm isqrt
+  lcm tau`.
+- `random.sample`, `random.randrange`.
+- `os.path`: `basename dirname split splitext join isabs normpath abspath
+  isfile isdir getsize`; `os.sep linesep name getenv listdir mkdir rmdir
+  rename`.
+- `sys.version_info` (3.12: the Python the language follows), `maxsize`,
+  `path`, `byteorder`.
+- `functools`: `wraps update_wrapper total_ordering cmp_to_key
+  cached_property`.
+- `enum.auto()` (one more than the largest value the class body has bound).
+- `typing.NamedTuple` as a base class (through `__init_subclass__`).
+- `heapq.nlargest nsmallest merge`.
+- New Python modules: `copy` (`copy`, `deepcopy` with cycles), `string`
+  (constants, `capwords`, `Template`), `textwrap` (`dedent indent wrap fill
+  shorten`).
+
+Tests, run under CPython too: `tests/765_library_forms.py`,
+`tests/286_exception_groups.py`. `tests/710_cmath.py` asserted the old repr
+of complex numbers.
+
+Left: `keys()` views are consumed by iteration (a second `for` over the
+same view object is empty); `functools.wraps` of a native function keeps
+the wrapper's name (natives have no `__name__`); `json` is `JSON` here.
+
 ## exec scopes, subclasses of list and tuple, library forms (2026-12-24)
 
 **`exec` cannot rebind the caller's locals** (user decision, CPython's
@@ -59,7 +233,7 @@ Tests, run under CPython too: `tests/764_builtins_forms.py`,
 `tests/402_builtin_subclasses.py`, `tests/156_match_classes.py`.
 
 Left: instances of a tuple subclass cannot hold attributes; `print(file=)`
-writes the whole line with one `write`; `zip(strict=)`; `re`.
+writes the whole line with one `write`; `re`.
 
 ## Classes anywhere, format specifications, mappings (2026-12-24)
 

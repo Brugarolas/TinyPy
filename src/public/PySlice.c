@@ -21,12 +21,15 @@ void py_newsliceint(py_OutRef out, py_i64 start, py_i64 stop, py_i64 step) {
 }
 
 static bool slice__new__(int argc, py_Ref argv) {
-    PY_CHECK_ARGC(1 + 3);
-    py_Ref slice = py_retval();
+    // slice(stop), slice(start, stop), slice(start, stop, step)
+    if(argc < 2 || argc > 4) return TypeError("slice expected 1 to 3 arguments, got %d", argc - 1);
+    py_StackRef slice = py_pushtmp();
     py_newslice(slice);
-    py_setslot(slice, 0, py_arg(1));
-    py_setslot(slice, 1, py_arg(2));
-    py_setslot(slice, 2, py_arg(3));
+    py_setslot(slice, 0, argc == 2 ? py_None() : py_arg(1));
+    py_setslot(slice, 1, argc == 2 ? py_arg(1) : py_arg(2));
+    py_setslot(slice, 2, argc == 4 ? py_arg(3) : py_None());
+    py_assign(py_retval(), slice);
+    py_pop();
     return true;
 }
 

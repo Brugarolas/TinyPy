@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/generator.h"
 #include "tinypy/common/str.h"
 #include "tinypy/interpreter/intops.h"
 #include "tinypy/interpreter/regvm.h"
@@ -23,15 +24,14 @@ static bool builtins_unpack_set(int argc, py_Ref argv);
 static bool builtins_unpack_dict(int argc, py_Ref argv);
 
 
-static bool builtins_exit(int argc, py_Ref argv) {
-    int code = 0;
-    if(argc > 1) return TypeError("exit() takes at most 1 argument");
-    if(argc == 1) {
-        PY_CHECK_ARG_TYPE(0, tp_int);
-        code = py_toint(argv);
-    }
-    exit(code);
-    return false;
+/* exit(code=None), quit(code=None), sys.exit(code=None): raise SystemExit, so
+ * `finally` suites and context managers run on the way out. The program that
+ * embeds the VM decides what an unhandled SystemExit does (the command line
+ * exits with its code: examples/main.c). */
+bool tinypy_builtins_exit(int argc, py_Ref argv) {
+    if(argc > 1) return TypeError("exit() takes at most 1 argument (%d given)", argc);
+    if(argc == 1 && py_isnone(argv)) argc = 0;
+    return py_tpcall(tp_SystemExit, argc, argv) && py_raise(py_retval());
 }
 
 static bool builtins_input(int argc, py_Ref argv) {
@@ -242,6 +242,12 @@ static bool builtins_bin(int argc, py_Ref argv) {
 }
 
 static bool builtins_iter(int argc, py_Ref argv) {
+    if(argc == 2) {
+        // iter(callable, sentinel): python/builtins.py
+        py_Ref helper = py_getbuiltin(py_name("_iter_sentinel"));
+        if(helper == NULL) return RuntimeError("iter(): builtins are not loaded");
+        return py_call(helper, 2, argv);
+    }
     PY_CHECK_ARGC(1);
     return py_iter(argv);
 }
@@ -754,10 +760,32 @@ static bool NotImplementedType__repr__(int argc, py_Ref argv) {
     return true;
 }
 
+/* @await(awaitable): a top-level `await` (and the waits of `async for` / `async
+ * with` in module code). Module code is no coroutine, so nothing can suspend:
+ * the awaitable runs to completion here, resumed with None whenever it yields. */
+static bool builtins_await_toplevel(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(!tinypy_getawaitable(argv)) return false;
+    py_StackRef iterator = py_pushtmp();
+    *iterator = *py_retval();
+    py_StackRef sent = py_pushtmp();
+    py_newnone(sent);
+    while(true) {
+        const int result = tinypy_resume_iterator(iterator, sent, false);
+        if(result < 0) return false;
+        if(result == 0) break;
+    }
+    if(py_isnil(py_retval())) py_newnone(py_retval());
+    py_shrink(2);
+    return true;
+}
+
 py_GlobalRef tinypy_builtins__register() {
     py_GlobalRef builtins = py_newmodule("builtins");
-    py_bindfunc(builtins, "exit", builtins_exit);
+    py_bindfunc(builtins, "exit", tinypy_builtins_exit);
+    py_bindfunc(builtins, "quit", tinypy_builtins_exit);
     py_bindfunc(builtins, "@defaults", builtins_set_defaults);
+    py_bindfunc(builtins, "@await", builtins_await_toplevel);
     py_bindfunc(builtins, "@raise_from", tinypy_exception_raise_from);
     py_bindfunc(builtins, "@list", builtins_unpack_list);
     py_bindfunc(builtins, "@tuple", builtins_unpack_tuple);
@@ -813,6 +841,8 @@ py_GlobalRef tinypy_builtins__register() {
     py_setdict(py_tpobject(tp_ellipsis), __hash__, py_None());
     py_bindmagic(tp_NotImplementedType, __repr__, NotImplementedType__repr__);
     py_setdict(py_tpobject(tp_NotImplementedType), __hash__, py_None());
+    /* `__builtins__` is this module, wherever it is read. */
+    py_setdict(builtins, py_name("__builtins__"), builtins);
     return builtins;
 }
 
@@ -923,13 +953,26 @@ void function__gc_mark(void* ud, c11_vector* p_stack) {
             tinypy__mark_value(&kv->value);
         }
     }
+    if(func->attrs) {
+        NameDict* dict = func->attrs;
+        for(int i = 0; i < dict->capacity; i++) {
+            NameDict_KV* kv = &dict->items[i];
+            if(kv->key == NULL) continue;
+            tinypy__mark_value(&kv->value);
+        }
+    }
     FuncDecl__gc_mark(func->decl, p_stack);
 }
+
+static py_Ref function_own(py_Ref self, const char* name);
 
 static bool function__doc__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Function* func = py_touserdata(py_arg(0));
-    if(func->decl->docstring) {
+    py_Ref own = function_own(py_arg(0), "__doc__");
+    if(own != NULL) {
+        py_assign(py_retval(), own);
+    } else if(func->decl->docstring) {
         py_newstr(py_retval(), func->decl->docstring);
     } else {
         py_newnone(py_retval());
@@ -937,10 +980,74 @@ static bool function__doc__(int argc, py_Ref argv) {
     return true;
 }
 
+/* An attribute the program gave the function (`f.__name__ = ...`, wraps). */
+static py_Ref function_own(py_Ref self, const char* name) {
+    Function* func = py_touserdata(self);
+    return func->attrs != NULL ? NameDict__try_get(func->attrs, py_name(name)) : NULL;
+}
+
 static bool function__name__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Function* func = py_touserdata(py_arg(0));
-    py_newstr(py_retval(), func->decl->code.name->data);
+    py_Ref own = function_own(py_arg(0), "__name__");
+    if(own != NULL) py_assign(py_retval(), own);
+    else py_newstr(py_retval(), func->decl->code.name->data);
+    return true;
+}
+
+static bool function__set_name__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    Function__setattr(py_arg(0), py_name("__name__"), py_arg(1));
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool function__set_doc__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    Function__setattr(py_arg(0), py_name("__doc__"), py_arg(1));
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool function__module__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    Function* func = py_touserdata(py_arg(0));
+    py_Ref own = function_own(py_arg(0), "__module__");
+    py_Ref name = own == NULL && func->module != NULL ? py_getdict(func->module, __name__) : NULL;
+    if(own != NULL) py_assign(py_retval(), own);
+    else if(name != NULL) py_assign(py_retval(), name);
+    else py_newstr(py_retval(), "builtins");
+    return true;
+}
+
+static bool function__set_module__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    Function__setattr(py_arg(0), py_name("__module__"), py_arg(1));
+    py_newnone(py_retval());
+    return true;
+}
+
+/* The defaults of the parameters that may be passed by position, or None. */
+static bool function__defaults__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    Function* func = py_touserdata(py_arg(0));
+    const FuncDecl* decl = func->decl;
+    const int count = decl->kw_positional;
+    if(count == 0) {
+        py_newnone(py_retval());
+        return true;
+    }
+    py_StackRef out = py_pushtmp();
+    py_Ref items = py_newtuple(out, count);
+    func = py_touserdata(py_arg(0));
+    for(int i = 0; i < count; i++) {
+        const FuncDeclKwArg* kw = c11__at(FuncDeclKwArg, &func->decl->kwargs, i);
+        if(kw->dynamic && !py_isnil(&func->defaults)) items[i] = *py_tuple_getitem(&func->defaults, i);
+        else items[i] = kw->value;
+    }
+    py_assign(py_retval(), out);
+    py_pop();
     return true;
 }
 
@@ -962,8 +1069,11 @@ static bool function__repr__(int argc, py_Ref argv) {
 py_Type tinypy_function__register() {
     py_Type type =
         tinypy_newtype("function", tp_object, NULL, (void (*)(void*))Function__dtor, false, true);
-    py_bindproperty(type, "__doc__", function__doc__, NULL);
-    py_bindproperty(type, "__name__", function__name__, NULL);
+    py_bindproperty(type, "__doc__", function__doc__, function__set_doc__);
+    py_bindproperty(type, "__name__", function__name__, function__set_name__);
+    py_bindproperty(type, "__qualname__", function__name__, function__set_name__);
+    py_bindproperty(type, "__module__", function__module__, function__set_module__);
+    py_bindproperty(type, "__defaults__", function__defaults__, NULL);
     py_bindmagic(type, __repr__, function__repr__);
     return type;
 }

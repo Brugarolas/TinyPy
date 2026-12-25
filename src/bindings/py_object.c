@@ -115,6 +115,32 @@ static bool type__new__(int argc, py_Ref argv) {
     return true;
 }
 
+/* `obj.__class__`: its type. An object's type cannot change here (every
+ * reference carries it): assigning `__class__` only records the value in the
+ * object's namespace, and reading gives it back, as it always did. */
+static bool object__set_class__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    if(!argv->is_ptr || !PyObject__has_namespace(argv->_obj)) return TypeError("__class__ assignment is not supported for '%t'", argv->type);
+    py_setdict(argv, py_name("__class__"), py_arg(1));
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool object__class__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    if(argv->is_ptr && argv->type != tp_type && argv->type != tp_module && PyObject__has_namespace(argv->_obj)) {
+        py_Ref assigned = py_getdict(argv, py_name("__class__"));
+        if(assigned != NULL) {
+            py_assign(py_retval(), assigned);
+            return true;
+        }
+    }
+    py_Type type = py_typeof(py_arg(0));
+    if(type == tp_bigint) type = tp_int;
+    py_assign(py_retval(), py_tpobject(type));
+    return true;
+}
+
 static bool type__base__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_TypeInfo* ti = py_touserdata(argv);
@@ -233,6 +259,7 @@ void tinypy_object__register() {
     py_bindproperty(tp_type, "__mro__", type__mro__, NULL);
     py_bindproperty(tp_type, "__name__", type__name__, type__set_name__);
     py_bindproperty(tp_object, "__dict__", object__dict__, NULL);
+    py_bindproperty(tp_object, "__class__", object__class__, object__set_class__);
     py_bindproperty(tp_type, "__annotations__", type__annotations__, NULL);
     py_bindmethod(tp_type, "__subclasses__", type__subclasses__);
 }

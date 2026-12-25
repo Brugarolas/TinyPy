@@ -465,6 +465,107 @@ static bool float_is_integer(int argc, py_Ref argv) {
     return true;
 }
 
+/* int.to_bytes(length=1, byteorder='big', signed=False), through the hexadecimal text. */
+static bool int_to_bytes(int argc, py_Ref argv) {
+    PY_CHECK_ARG_TYPE(1, tp_int);
+    PY_CHECK_ARG_TYPE(2, tp_str);
+    PY_CHECK_ARG_TYPE(3, tp_bool);
+    const py_i64 length = py_toint(py_arg(1));
+    const bool little = c11__streq(py_tostr(py_arg(2)), "little");
+    if(!little && !c11__streq(py_tostr(py_arg(2)), "big")) return ValueError("byteorder must be either 'little' or 'big'");
+    if(length < 0 || length > 1 << 24) return ValueError("length argument must be non-negative");
+    const bool negative = tinypy_int_is_negative(py_arg(0));
+    if(negative && !py_tobool(py_arg(3))) return OverflowError("can't convert negative int to unsigned");
+    py_StackRef value = py_pushtmp();
+    *value = *py_arg(0);
+    if(negative) {
+        /* two's complement: value + 256 ** length */
+        py_StackRef modulus = py_pushtmp();
+        py_newint(modulus, 1);
+        py_StackRef shift = py_pushtmp();
+        py_newint(shift, 8 * length);
+        bool ok = py_binaryop(modulus, shift, __lshift__, __rlshift__);
+        if(ok) {
+            *modulus = *py_retval();
+            ok = py_binaryadd(value, modulus);
+        }
+        py_shrink(2);
+        if(!ok) return false;
+        *value = *py_retval();
+        if(tinypy_int_is_negative(value)) {
+            py_pop();
+            return OverflowError("int too big to convert");
+        }
+    }
+    c11_sbuf digits;
+    c11_sbuf__ctor(&digits);
+    if(!tinypy_int_write(&digits, value, 16, false)) {
+        c11_sbuf__dtor(&digits);
+        return false;
+    }
+    const char* d = (const char*)digits.data.data + sizeof(c11_string);
+    const int n = digits.data.length - (int)sizeof(c11_string);
+    /* A signed positive value needs a clear top bit; a negative one must have fit. */
+    const bool top = n == 2 * length && d[0] >= '8';
+    if((n + 1) / 2 > length || (py_tobool(py_arg(3)) && negative != top && n == 2 * length)) {
+        c11_sbuf__dtor(&digits);
+        py_pop();
+        return OverflowError("int too big to convert");
+    }
+    unsigned char* out = py_newbytes(py_retval(), (int)length);
+    memset(out, 0, (size_t)length);
+    for(int i = 0; i < n; i++) {
+        const char c = d[n - 1 - i];
+        const int nibble = c <= '9' ? c - '0' : c - 'a' + 10;
+        const py_i64 at = little ? i / 2 : length - 1 - i / 2;
+        out[at] |= (unsigned char)(nibble << (4 * (i & 1)));
+    }
+    c11_sbuf__dtor(&digits);
+    py_pop();
+    return true;
+}
+
+/* int.from_bytes(bytes, byteorder='big', signed=False) */
+static bool int_from_bytes(int argc, py_Ref argv) {
+    PY_CHECK_ARG_TYPE(0, tp_bytes);
+    PY_CHECK_ARG_TYPE(1, tp_str);
+    PY_CHECK_ARG_TYPE(2, tp_bool);
+    const bool little = c11__streq(py_tostr(py_arg(1)), "little");
+    if(!little && !c11__streq(py_tostr(py_arg(1)), "big")) return ValueError("byteorder must be either 'little' or 'big'");
+    int size;
+    const unsigned char* data = py_tobytes(py_arg(0), &size);
+    if(size == 0) {
+        py_newint(py_retval(), 0);
+        return true;
+    }
+    char* text = py_malloc((size_t)size * 2 + 1);
+    for(int i = 0; i < size; i++) {
+        const unsigned char byte = data[little ? size - 1 - i : i];
+        text[2 * i] = TINYPY_HEX_TABLE[byte >> 4];
+        text[2 * i + 1] = TINYPY_HEX_TABLE[byte & 15];
+    }
+    const bool negative = py_tobool(py_arg(2)) && text[0] >= '8';
+    py_StackRef value = py_pushtmp();
+    bool ok = tinypy_int_from_text(value, (c11_sv){text, size * 2}, 16);
+    py_free(text);
+    if(ok && negative) {
+        py_StackRef modulus = py_pushtmp();
+        py_newint(modulus, 1);
+        py_StackRef shift = py_pushtmp();
+        py_newint(shift, 8 * (py_i64)size);
+        ok = py_binaryop(modulus, shift, __lshift__, __rlshift__);
+        if(ok) {
+            *modulus = *py_retval();
+            ok = py_binarysub(value, modulus);
+        }
+        if(ok) *value = *py_retval();
+        py_shrink(2);
+    }
+    if(ok) py_assign(py_retval(), value);
+    py_pop();
+    return ok;
+}
+
 static bool int_bitwise(enum tinypy_IntOp op, int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_Ref lhs = &argv[0], rhs = &argv[1];
@@ -878,6 +979,8 @@ void tinypy_number__register() {
 
     // int.bit_length
     py_bindmethod(tp_int, "bit_length", int_bit_length);
+    py_bind(py_tpobject(tp_int), "to_bytes(self, length=1, byteorder='big', signed=False)", int_to_bytes);
+    py_bind(py_tpobject(tp_int), "from_bytes(bytes, byteorder='big', signed=False)", int_from_bytes);
 
     // the numeric tower's attributes
     py_bindproperty(tp_int, "real", number_self, NULL);

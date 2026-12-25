@@ -2362,8 +2362,8 @@ static bool reg_ne_from_eq(int argc, py_Ref argv) {
 }
 
 /* What ends the making of a class, whatever a decorator returned for it. */
-static void reg_finish_class(py_Ref value) {
-    if(!py_istype(value, tp_type)) return;
+static bool reg_finish_class(py_Ref value) {
+    if(!py_istype(value, tp_type)) return true;
     py_TypeInfo* ti = py_touserdata(value);
     if(ti->base != tp_object) {
         py_TypeInfo* base_ti = ti->base_ti;
@@ -2374,6 +2374,20 @@ static void reg_finish_class(py_Ref value) {
         py_newnativefunc(&ne, reg_ne_from_eq);
         py_setdict(value, __ne__, &ne);
     }
+    /* `__init_subclass__(cls)` of the nearest base that defines one. */
+    static py_Name init_subclass;
+    if(init_subclass == 0) init_subclass = py_name("__init_subclass__");
+    py_Ref hook = ti->mro_count > 1 ? tinypy_tpfindname_from(ti, 1, init_subclass) : NULL;
+    if(hook != NULL) {
+        py_StackRef callable = py_pushtmp();
+        *callable = hook->type == tp_classmethod ? *py_getslot(hook, 0) : *hook;
+        py_StackRef cls = py_pushtmp();
+        *cls = *value;
+        bool ok = py_call(callable, 1, cls);
+        py_shrink(2);
+        return ok;
+    }
+    return true;
 }
 
 static TINYPY_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name name, py_Ref value) {
@@ -2381,8 +2395,7 @@ static TINYPY_REGVM_COLD bool reg_end_class(VM* self, py_Frame* frame, py_Name n
     if(py_name2str(name)[0] != '@' && !Frame__setglobal(frame, name, value)) return false;
     /* The body is over, whatever the decorators made of the class. */
     self->curr_class = self->outer_class_count ? self->outer_classes[--self->outer_class_count] : NULL;
-    reg_finish_class(value);
-    return true;
+    return reg_finish_class(value);
 }
 
 static bool reg_class_attribute(py_Ref key, py_Ref value, void* ctx) {
@@ -2399,10 +2412,8 @@ bool RegVM__make_class(py_Name name, py_Ref bases, py_Ref namespace_, py_OutRef 
     py_GlobalRef module = self->top_frame != NULL ? self->top_frame->module : self->main;
     bool ok = reg_create_class(self, module, EXEC_MODE, name, slot) &&
               py_dict_apply(namespace_, reg_class_attribute, slot);
-    if(ok) {
-        reg_finish_class(slot);
-        *out = *slot;
-    }
+    ok = ok && reg_finish_class(slot);
+    if(ok) *out = *slot;
     py_pop();
     return ok;
 }
@@ -2493,18 +2504,20 @@ static TINYPY_REGVM_COLD int reg_exception_match(py_Frame* frame, py_Ref spec) {
     if(has_invalid) {
         // raise first, so `py_raise` can chain `info->exc`, then drop it
         TypeError("catching classes that do not inherit from BaseException is not allowed");
-        c11_vector__pop(&frame->exc_stack);
+        VM__pop_exc_info(tinypy_current_vm, frame);
         return -1;
     }
     return ok;
 }
 
-/* ASYNC_WITH_ENTER A, B: R[A..A+2] = __aexit__, manager, manager.__aenter__(). */
-static TINYPY_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref manager) {
-    py_Ref enter = py_tpfindmagic(manager->type, __aenter__);
-    py_Ref exit = py_tpfindmagic(manager->type, __aexit__);
+/* ASYNC_WITH_ENTER A, B, C: R[A..A+2] = __aexit__, manager, manager.__aenter__();
+ * with C = 1 (a plain `with`) the methods are __exit__ and __enter__. */
+static TINYPY_REGVM_NOINLINE bool reg_async_with_enter(VM* self, py_Ref out, py_Ref manager, bool sync) {
+    py_Ref enter = py_tpfindmagic(manager->type, sync ? __enter__ : __aenter__);
+    py_Ref exit = py_tpfindmagic(manager->type, sync ? __exit__ : __aexit__);
     if(enter == NULL || exit == NULL) {
-        return TypeError("'%t' object does not support the asynchronous context manager protocol",
+        return TypeError(sync ? "'%t' object does not support the context manager protocol"
+                              : "'%t' object does not support the asynchronous context manager protocol",
                          manager->type);
     }
     py_TValue enter_fn = *enter;
@@ -2516,11 +2529,12 @@ static TINYPY_REGVM_COLD bool reg_async_with_enter(VM* self, py_Ref out, py_Ref 
 }
 
 /*
- * ASYNC_WITH_EXIT A, B: R[A] = R[A](R[A + 1], type, exc, None) with the
- * exception being handled (B = 1) or None. Arguments live on the value stack.
+ * ASYNC_WITH_EXIT A, B: R[A] = R[A](R[A + 1], type, exc, traceback) with the
+ * exception being handled (B = 1) or three None. Arguments live on the value
+ * stack. `with` and `async with` both leave through here.
  */
-static TINYPY_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_TValue* frame_limit,
-                                              py_Ref base, bool with_exception) {
+static TINYPY_REGVM_NOINLINE bool reg_async_with_exit(VM* self, py_Frame* frame, py_TValue* frame_limit,
+                                                  py_Ref base, bool with_exception) {
     self->stack.sp = frame_limit;
     py_StackRef args = self->stack.sp;
     py_push(&base[1]);
@@ -2528,11 +2542,13 @@ static TINYPY_REGVM_COLD bool reg_async_with_exit(VM* self, py_Frame* frame, py_
         FrameExcInfo* info = Frame__top_exc_info(frame);
         py_push(py_tpobject(info->exc.type));
         py_push(&info->exc);
+        py_pushnone();
+        if(tinypy_exception_traceback(1, py_peek(-2))) *py_peek(-1) = self->last_retval;
     } else {
         py_pushnone();
         py_pushnone();
+        py_pushnone();
     }
-    py_pushnone(); /* TinyPy exceptions do not expose traceback objects. */
     py_TValue exit_fn = base[0];
     bool ok = py_call(&exit_fn, 4, args);
     self->stack.sp = frame_limit;

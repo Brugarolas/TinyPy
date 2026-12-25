@@ -25,6 +25,33 @@ static char* readfile(const char* path, int* data_size) {
 
 static char buf[2048];
 
+/* An unhandled SystemExit ends the program quietly, as in Python: with its
+ * code when that is an int, 0 for None, and 1 after printing anything else to
+ * stderr. True (the exception cleared, `status` set) when that is what is
+ * pending; any other exception is left alone. */
+static bool take_system_exit(int* status) {
+    if(!py_checkexc() || !py_matchexc(tp_SystemExit)) return false;
+    py_StackRef exc = py_pushtmp();
+    py_assign(exc, py_retval());
+    py_clearexc(NULL);
+    *status = 1;
+    if(py_getattr(exc, py_name("code"))) {
+        py_assign(exc, py_retval()); /* the code, out of the return slot */
+        if(py_isnone(exc)) {
+            *status = 0;
+        } else if(py_isint(exc)) {
+            *status = (int)py_toint(exc);
+        } else if(py_isbool(exc)) {
+            *status = py_tobool(exc) ? 1 : 0;
+        } else if(py_str(exc)) {
+            fprintf(stderr, "%s\n", py_tostr(py_retval()));
+        }
+    }
+    if(py_checkexc()) py_clearexc(NULL);
+    py_pop();
+    return true;
+}
+
 int main(int argc, char** argv) {
 #if _WIN32
     SetConsoleCP(CP_UTF8);
@@ -84,6 +111,8 @@ int main(int argc, char** argv) {
     }
 
     const char* filename = arg1;
+    bool exited = false; /* by an unhandled SystemExit, with exit_status */
+    int exit_status = 0;
     if(filename == NULL) {
         if(profile) printf("Warning: --profile is ignored in REPL mode.\n");
         if(debug) printf("Warning: --debug is ignored in REPL mode.\n");
@@ -107,6 +136,11 @@ int main(int argc, char** argv) {
             if(size >= 0) {
                 py_StackRef p0 = py_peek(0);
                 if(!py_exec(buf, "<stdin>", SINGLE_MODE, NULL)) {
+                    int status;
+                    if(take_system_exit(&status)) {
+                        py_finalize();
+                        return status;
+                    }
                     py_printexc();
                     py_clearexc(p0);
                 }
@@ -138,7 +172,10 @@ int main(int argc, char** argv) {
             } else {
                 ok = py_exec(data, filename, EXEC_MODE, NULL);
             }
-            if(!ok) py_printexc();
+            if(!ok) {
+                exited = take_system_exit(&exit_status);
+                if(!exited) py_printexc();
+            }
 
             if(profile) {
                 char* json_report = py_profiler_report();
@@ -157,7 +194,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    int code = py_checkexc() ? 1 : 0;
+    int code = exited ? exit_status : py_checkexc() ? 1 : 0;
     py_finalize();
 
     if(debug) py_debugger_exit(code);

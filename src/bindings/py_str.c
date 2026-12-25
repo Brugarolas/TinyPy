@@ -126,6 +126,10 @@ static bool str__hash__(int argc, py_Ref argv) {
     return true;
 }
 
+static bool str_translate(int argc, py_Ref argv);
+static bool str_maketrans(int argc, py_Ref argv);
+static bool bytes_fromhex(int argc, py_Ref argv);
+
 static bool str__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_newint(py_retval(), tinypy_str_length(argv));
@@ -1635,6 +1639,7 @@ py_Type tinypy_str__register() {
     py_bind(t, "startswith(self, prefix, start=None, end=None)", str_startswith);
     py_bind(t, "endswith(self, suffix, start=None, end=None)", str_endswith);
     py_bindmethod(tp_str, "join", str_join);
+    py_bindmethod(tp_str, "translate", str_translate);
     py_bind(t, "replace(self, old, new, count=-1)", str_replace);
     py_bind(t, "split(self, sep=None, maxsplit=-1)", str_split);
     py_bind(t, "rsplit(self, sep=None, maxsplit=-1)", str_rsplit);
@@ -1700,6 +1705,8 @@ py_Type tinypy_str__register() {
 /* Bindings that need types registered after str (staticmethod). */
 void tinypy_str__register_late(void) {
     py_bindstaticmethod(tp_str, "fromCharCode", str_fromCharCode);
+    py_bindstaticmethod(tp_str, "maketrans", str_maketrans);
+    py_bindstaticmethod(tp_bytes, "fromhex", bytes_fromhex);
     py_bindstaticmethod(tp_str, "fromCodePoint", str_fromCharCode);
 }
 
@@ -1733,11 +1740,41 @@ static bool bytes__new__(int argc, py_Ref argv) {
         py_newbytes(py_retval(), 0);
         return true;
     }
+    if(argc == 3 && py_isstr(&argv[1])) {
+        // bytes(text, encoding): the text is UTF-8 already
+        c11_sv sv = py_tosv(&argv[1]);
+        memcpy(py_newbytes(py_retval(), sv.size), sv.data, (size_t)sv.size);
+        return true;
+    }
     if(argc > 2) return TypeError("bytes() takes at most 1 argument");
+    if(argv[1].type == tp_bytes) {
+        py_assign(py_retval(), &argv[1]);
+        return true;
+    }
+    if(argv[1].type == tp_int) {
+        // bytes(n): n zero bytes
+        const py_i64 n = py_toint(&argv[1]);
+        if(n < 0 || n > INT32_MAX) return ValueError("negative count");
+        memset(py_newbytes(py_retval(), (int)n), 0, (size_t)n);
+        return true;
+    }
+    if(py_isstr(&argv[1])) return TypeError("string argument without an encoding");
     py_TValue* p;
     int length = tinypy_arrayview(&argv[1], &p);
-    if(length == -1) return TypeError("bytes() argument must be a list or tuple");
+    if(length == -1) {
+        /* an object with __bytes__, or any iterable of ints */
+        py_Ref convert = py_tpfindname(argv[1].type, py_name("__bytes__"));
+        if(convert != NULL) {
+            if(!py_call(convert, 1, &argv[1])) return false;
+            if(py_retval()->type != tp_bytes) return TypeError("__bytes__ returned non-bytes");
+            return true;
+        }
+        if(!py_tpcall(tp_list, 1, &argv[1])) return false;
+        argv[1] = *py_retval();
+        length = tinypy_arrayview(&argv[1], &p);
+    }
     unsigned char* data = py_newbytes(py_retval(), length);
+    length = tinypy_arrayview(&argv[1], &p);
     for(int i = 0; i < length; i++) {
         if(!py_checktype(&p[i], tp_int)) return false;
         py_i64 v = py_toint(&p[i]);
@@ -1752,8 +1789,28 @@ static bool bytes__repr__(int argc, py_Ref argv) {
     c11_bytes* self = py_touserdata(&argv[0]);
     c11_sbuf buf;
     c11_sbuf__ctor(&buf);
+    /* Every byte outside printable ASCII is \xNN (bytes are not text); double
+     * quotes only when there is a ' and no ". */
+    const bool single = memchr(self->data, '\'', (size_t)self->size) == NULL ||
+                        memchr(self->data, '"', (size_t)self->size) != NULL;
+    const char quote = single ? '\'' : '"';
     c11_sbuf__write_char(&buf, 'b');
-    c11_sbuf__write_quoted(&buf, (c11_sv){(const char*)self->data, self->size}, '\'');
+    c11_sbuf__write_char(&buf, quote);
+    for(int i = 0; i < self->size; i++) {
+        const unsigned char c = self->data[i];
+        if(c == quote || c == '\\') {
+            c11_sbuf__write_char(&buf, '\\');
+            c11_sbuf__write_char(&buf, (char)c);
+        } else if(c == '\n') c11_sbuf__write_cstrn(&buf, "\\n", 2);
+        else if(c == '\r') c11_sbuf__write_cstrn(&buf, "\\r", 2);
+        else if(c == '\t') c11_sbuf__write_cstrn(&buf, "\\t", 2);
+        else if(c < 0x20 || c >= 0x7f) {
+            c11_sbuf__write_cstrn(&buf, "\\x", 2);
+            c11_sbuf__write_char(&buf, TINYPY_HEX_TABLE[c >> 4]);
+            c11_sbuf__write_char(&buf, TINYPY_HEX_TABLE[c & 0xf]);
+        } else c11_sbuf__write_char(&buf, (char)c);
+    }
+    c11_sbuf__write_char(&buf, quote);
     c11_sbuf__py_submit(&buf, py_retval());
     return true;
 }
@@ -1840,6 +1897,163 @@ static bool bytes_decode(int argc, py_Ref argv) {
     return true;
 }
 
+static bool bytes_hex(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    int size;
+    unsigned char* data = py_tobytes(&argv[0], &size);
+    char* text = py_malloc((size_t)size * 2 + 1);
+    for(int i = 0; i < size; i++) {
+        text[2 * i] = TINYPY_HEX_TABLE[data[i] >> 4];
+        text[2 * i + 1] = TINYPY_HEX_TABLE[data[i] & 15];
+    }
+    py_newstrv(py_retval(), (c11_sv){text, size * 2});
+    py_free(text);
+    return true;
+}
+
+static int hex_digit(char c) {
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool bytes_fromhex(int argc, py_Ref argv) {
+    // bytes.fromhex(text): pairs of hex digits, spaces between the bytes allowed
+    py_Ref text = py_arg(argc - 1);
+    if(!py_checkstr(text)) return false;
+    c11_sv sv = py_tosv(text);
+    unsigned char* out = py_malloc((size_t)sv.size / 2 + 1);
+    int n = 0;
+    for(int i = 0; i < sv.size;) {
+        if(sv.data[i] == ' ' || sv.data[i] == '\t' || sv.data[i] == '\n') {
+            i++;
+            continue;
+        }
+        const int high = hex_digit(sv.data[i]), low = i + 1 < sv.size ? hex_digit(sv.data[i + 1]) : -1;
+        if(high < 0 || low < 0) {
+            py_free(out);
+            return ValueError("non-hexadecimal number found in fromhex() arg at position %d", high < 0 ? i : i + 1);
+        }
+        out[n++] = (unsigned char)(high * 16 + low);
+        i += 2;
+    }
+    memcpy(py_newbytes(py_retval(), n), out, (size_t)n);
+    py_free(out);
+    return true;
+}
+
+/* str.translate(table): each character through table[ord(c)]; a missing key
+ * keeps it, None deletes it, an int is a code point, a str replaces it. */
+static bool str_translate(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    c11_sbuf buf;
+    c11_sbuf__ctor(&buf);
+    py_StackRef key = py_pushtmp();
+    py_newnone(key);
+    c11_sv self = py_tosv(py_arg(0));
+    for(int i = 0; i < self.size;) {
+        const int n = c11__u8_header((unsigned char)self.data[i], false);
+        const int code = c11__u8_value(n, self.data + i);
+        py_newint(key, code);
+        py_StackRef p0 = py_peek(0);
+        if(!py_getitem(py_arg(1), key)) {
+            if(!py_matchexc(tp_LookupError)) {
+                c11_sbuf__dtor(&buf);
+                return false;
+            }
+            py_clearexc(p0);
+            self = py_tosv(py_arg(0));
+            c11_sbuf__write_cstrn(&buf, self.data + i, n);
+        } else if(py_isstr(py_retval())) {
+            c11_sbuf__write_sv(&buf, py_tosv(py_retval()));
+        } else if(py_retval()->type == tp_int) {
+            char utf8[4];
+            const py_i64 mapped = py_toint(py_retval());
+            if(mapped < 0 || mapped > 0x10FFFF) {
+                c11_sbuf__dtor(&buf);
+                return ValueError("character mapping must be in range(0x110000)");
+            }
+            c11_sbuf__write_cstrn(&buf, utf8, c11__u32_to_u8((uint32_t)mapped, utf8));
+        } else if(!py_isnone(py_retval())) {
+            c11_sbuf__dtor(&buf);
+            return TypeError("character mapping must return integer, None or str");
+        }
+        self = py_tosv(py_arg(0));
+        i += n;
+    }
+    py_pop();
+    c11_sbuf__py_submit(&buf, py_retval());
+    return true;
+}
+
+/* str.maketrans(mapping) / str.maketrans(from, to[, delete]) */
+static bool str_maketrans(int argc, py_Ref argv) {
+    if(argc < 1 || argc > 3) return TypeError("maketrans() takes 1 to 3 arguments (%d given)", argc);
+    py_StackRef table = py_pushtmp();
+    py_newdict(table);
+    py_StackRef key = py_pushtmp();
+    py_newnone(key);
+    py_StackRef value = py_pushtmp();
+    py_newnone(value);
+    bool ok = true;
+    if(argc == 1) {
+        /* keys that are one-character strings become code points */
+        if(!py_checkinstance(py_arg(0), tp_dict)) ok = false;
+        if(ok && (ok = py_iter(py_arg(0)))) {
+            py_StackRef iterator = py_pushtmp();
+            *iterator = *py_retval();
+            while(ok) {
+                int status = py_next(iterator);
+                if(status <= 0) {
+                    ok = status == 0;
+                    break;
+                }
+                *key = *py_retval();
+                if((ok = py_getitem(py_arg(0), key))) {
+                    *value = *py_retval();
+                    if(py_isstr(key)) {
+                        c11_sv sv = py_tosv(key);
+                        if(c11_sv__u8_length(sv) != 1) ok = ValueError("string keys in translate table must be of length 1");
+                        else py_newint(key, c11__u8_value(c11__u8_header((unsigned char)sv.data[0], false), sv.data));
+                    }
+                    ok = ok && py_dict_setitem(table, key, value);
+                }
+            }
+            py_pop();
+        }
+    } else {
+        ok = py_checkstr(py_arg(0)) && py_checkstr(py_arg(1)) && (argc < 3 || py_checkstr(py_arg(2)));
+        if(ok && c11_sv__u8_length(py_tosv(py_arg(0))) != c11_sv__u8_length(py_tosv(py_arg(1))))
+            ok = ValueError("the first two maketrans arguments must have equal length");
+        if(ok) {
+            c11_sv from = py_tosv(py_arg(0)), to = py_tosv(py_arg(1));
+            for(int i = 0, j = 0; ok && i < from.size;) {
+                const int n = c11__u8_header((unsigned char)from.data[i], false);
+                const int m = c11__u8_header((unsigned char)to.data[j], false);
+                py_newint(key, c11__u8_value(n, from.data + i));
+                py_newint(value, c11__u8_value(m, to.data + j));
+                ok = py_dict_setitem(table, key, value);
+                i += n;
+                j += m;
+            }
+        }
+        if(ok && argc == 3) {
+            c11_sv gone = py_tosv(py_arg(2));
+            py_newnone(value);
+            for(int i = 0; ok && i < gone.size;) {
+                const int n = c11__u8_header((unsigned char)gone.data[i], false);
+                py_newint(key, c11__u8_value(n, gone.data + i));
+                ok = py_dict_setitem(table, key, value);
+                i += n;
+            }
+        }
+    }
+    if(ok) py_assign(py_retval(), table);
+    py_shrink(3);
+    return ok;
+}
+
 static bool bytes__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     c11_bytes* self = py_touserdata(&argv[0]);
@@ -1901,6 +2115,7 @@ py_Type tinypy_bytes__register() {
 
 
     py_bindmethod(tp_bytes, "decode", bytes_decode);
+    py_bindmethod(tp_bytes, "hex", bytes_hex);
     return type;
 }
 

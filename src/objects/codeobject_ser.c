@@ -8,7 +8,10 @@
 // Magic number for CodeObject serialization: "CO" = 0x434F
 #define CODEOBJECT_MAGIC 0x434F
 #define CODEOBJECT_VER_MAJOR 3 /* Nested functions carry their captures (FuncCapture). */
-#define CODEOBJECT_VER_MINOR 2 /* Parameter kinds: kw_positional, posonly, required. */
+/* 2: parameter kinds (kw_positional, posonly, required). 3: no new field; `with`
+ * is a try region around ASYNC_WITH_ENTER/EXIT (older files keep WITH_ENTER /
+ * WITH_EXIT, whose exit ignores exceptions, until they are compiled again). */
+#define CODEOBJECT_VER_MINOR 3
 #define CODEOBJECT_VER_MINOR_MIN 1
 
 // Forward declarations

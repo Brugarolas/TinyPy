@@ -1,6 +1,7 @@
 async def main():
-    n = 2000
+    n = 500
     ch = generate()
+    print(ch)
     for i in range(0, n):
         prime = await ch.__anext__()
         print(prime)
@@ -9,7 +10,7 @@ async def main():
 
 async def generate():
     i = 2
-    while true:
+    while True:
         yield i
         i += 1
 
@@ -19,4 +20,4 @@ async def filter(ch, prime):
         if i % prime != 0:
             yield i
 
-main()
+await main()

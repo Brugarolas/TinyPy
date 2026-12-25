@@ -1104,7 +1104,7 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_ASYNC_WITH_ENTER: {
             uint16_t manager, base;
             if(!vpop(b, &manager) || !alloc_range(b, 3, &base)) return false;
-            if(!emit_raw(b, RBC_ABC(RBC_ASYNC_WITH_ENTER, base, manager, 0))) return false;
+            if(!emit_raw(b, RBC_ABC(RBC_ASYNC_WITH_ENTER, base, manager, bc->arg & 1))) return false;
             return vpush(b, base) && vpush(b, base+1) && vpush(b, base+2);
         }
         case OP_ASYNC_WITH_EXIT: {
@@ -2954,7 +2954,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_GET_AITER:
             case RBC_GET_ANEXT:
             case RBC_EXCEPTION_MATCH: ok = verify_reg(code, a) && verify_reg(code, b); break;
-            case RBC_ASYNC_WITH_ENTER: ok = verify_range(code, a, 3) && verify_reg(code, b); break;
+            case RBC_ASYNC_WITH_ENTER: ok = verify_range(code, a, 3) && verify_reg(code, b) && c <= 1; break;
             case RBC_ASYNC_WITH_EXIT: ok = verify_range(code, a, 2) && b <= 1; break;
             case RBC_END_ASYNC_FOR: {
                 int32_t target = pc + RBC_SBX(inst);

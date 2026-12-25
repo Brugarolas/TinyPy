@@ -88,6 +88,11 @@ typedef struct VM {
 
     py_TValue last_retval;
     py_TValue unhandled_exc;
+    /* How many exc_stack entries hold an exception: the handlers running in
+     * any frame (suspended generators included). While it is 0 nothing is
+     * being handled, and Frame__handled_exception() answers without walking
+     * the frames (every raise asks it, for the exception's __context__). */
+    int handled_exceptions;
 
     int recursion_depth;
     int max_recursion_depth;
@@ -187,6 +192,13 @@ static inline void VM__push_frame(VM* self, py_Frame* frame) {
     if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_PUSH);
 }
 
+/* Drops the frame's innermost try entry (its exception, when a handler was running). */
+static inline void VM__pop_exc_info(VM* self, py_Frame* frame) {
+    assert(frame->exc_stack.length > 0);
+    const int top = --frame->exc_stack.length;
+    self->handled_exceptions -= !py_isnil(&((const FrameExcInfo*)frame->exc_stack.data)[top].exc);
+}
+
 static inline void VM__pop_frame(VM* self) {
     assert(self->top_frame);
     py_Frame* frame = self->top_frame;
@@ -231,6 +243,7 @@ const char* tinypy_opname(Opcode op);
 
 int tinypy_arrayview(py_Ref self, py_TValue** p);
 bool tinypy_wrapper__arrayequal(py_Type type, int argc, py_Ref argv);
+bool tinypy_wrapper__arraycompare(py_Type type, int op, int argc, py_Ref argv);
 bool tinypy_arraycontains(py_Ref self, py_Ref val);
 
 bool tinypy_loadmethod(py_StackRef self, py_Name name);

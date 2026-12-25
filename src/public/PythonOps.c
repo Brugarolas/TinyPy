@@ -125,16 +125,18 @@ bool py_hash(py_Ref val, int64_t* out) {
     const py_TypeInfo* owner = tinypy_typeinfo(val->type);
     for(int i = 0; i < owner->mro_count; i++) {
         py_TypeInfo* ti = tinypy_typeinfo(owner->mro[i]);
+        /* The nearest class that says how: its own __hash__; none (None, or
+         * an __eq__ without a __hash__ next to it) makes the type unhashable. */
         py_Ref slot_hash = py_getdict(&ti->self, __hash__);
-        if(slot_hash && py_isnone(slot_hash)) break;
-        py_Ref slot_eq = py_getdict(&ti->self, __eq__);
-        if(slot_eq) {
-            if(!slot_hash) break;
-            if(!py_call(slot_hash, 1, val)) return false;
-            if(!py_checkint(py_retval())) return false;
-            *out = py_toint(py_retval());
-            return true;
+        if(slot_hash == NULL) {
+            if(py_getdict(&ti->self, __eq__) != NULL) break;
+            continue;
         }
+        if(py_isnone(slot_hash)) break;
+        if(!py_call(slot_hash, 1, val)) return false;
+        if(!py_checkint(py_retval())) return false;
+        *out = py_toint(py_retval());
+        return true;
     }
     return TypeError("unhashable type: '%t'", val->type);
 }
@@ -468,6 +470,15 @@ bool tinypy_object_getattr(py_Ref self, py_Name name) {
             return true;
         }
     }
+    /* A function: the attributes the program set on it. */
+    if(self->type == tp_function) {
+        Function* func = py_touserdata(self);
+        py_Ref res = func->attrs != NULL ? NameDict__try_get(func->attrs, name) : NULL;
+        if(res) {
+            py_assign(py_retval(), res);
+            return true;
+        }
+    }
 
     return AttributeError(self, name);
 }
@@ -504,6 +515,10 @@ bool tinypy_object_setattr(py_Ref self, py_Name name, py_Ref val) {
         tinypy_exception_setattr(self, name, val);
         return true;
     }
+    if(self->type == tp_function) {
+        Function__setattr(self, name, val);
+        return true;
+    }
 
     return TypeError("cannot set attribute");
 }
@@ -524,6 +539,11 @@ bool tinypy_object_delattr(py_Ref self, py_Name name) {
     }
     if(ti->is_exception && self->_obj->slots == 0) {
         if(tinypy_exception_delattr(self, name)) return true;
+        return AttributeError(self, name);
+    }
+    if(self->type == tp_function) {
+        Function* func = py_touserdata(self);
+        if(func->attrs != NULL && NameDict__del(func->attrs, name)) return true;
         return AttributeError(self, name);
     }
     return TypeError("cannot delete attribute");

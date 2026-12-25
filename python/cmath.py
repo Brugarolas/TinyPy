@@ -17,11 +17,13 @@ class complex:
         return complex(self.real, -self.imag)
     
     def __repr__(self):
-        s = ['(', str(self.real)]
-        s.append('-' if self.imag < 0 else '+')
-        s.append(str(abs(self.imag)))
-        s.append('j)')
-        return ''.join(s)
+        def part(x):
+            text = str(x)
+            return text[:-2] if text.endswith('.0') else text
+        if self._real == 0 and str(self._real)[0] != '-':
+            return part(self._imag) + 'j'
+        sign = '' if str(self._imag)[0] == '-' else '+'
+        return '(' + part(self._real) + sign + part(self._imag) + 'j)'
     
     def __eq__(self, other):
         if type(other) is complex:

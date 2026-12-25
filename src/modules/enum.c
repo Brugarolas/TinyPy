@@ -75,8 +75,29 @@ static bool Enum__value(int argc, py_Ref argv) {
     return true;
 }
 
+/* auto(): one more than the largest int value the class body has bound so
+ * far (the values are still plain while the body runs), 1 for the first. */
+static bool Enum__auto_field(py_Name name, py_Ref value, void* ctx) {
+    c11_sv name_sv = py_name2sv(name);
+    if(name_sv.size == 0 || name_sv.data[0] == '_' || value->type != tp_int) return true;
+    py_i64* largest = ctx;
+    if(py_toint(value) > *largest) *largest = py_toint(value);
+    return true;
+}
+
+static bool enum_auto(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(0);
+    VM* vm = tinypy_current_vm;
+    if(vm->curr_class == NULL) return RuntimeError("auto() must be called in an Enum class body");
+    py_i64 largest = 0;
+    py_applydict(vm->curr_class, Enum__auto_field, &largest);
+    py_newint(py_retval(), largest + 1);
+    return true;
+}
+
 void tinypy__add_module_enum() {
     py_Ref mod = py_newmodule("enum");
+    py_bindfunc(mod, "auto", enum_auto);
     py_Type type = py_newtype("Enum", tp_object, mod, NULL);
 
     py_bindmagic(type, __new__, Enum__new__);

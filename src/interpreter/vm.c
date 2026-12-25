@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/bindings.h"
 #include "tinypy/jit/native.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/jitbridge.h"
@@ -106,6 +107,7 @@ void VM__ctor(VM* self) {
 
     self->last_retval = *py_NIL();
     self->unhandled_exc = *py_NIL();
+    self->handled_exceptions = 0;
     self->type_version = 1;  // 0 means "never resolved" in py_TypeInfo
     self->reg_builtin_version = 0;  // never equal: computed on first use
     self->reg_builtin_flags = 0;
@@ -210,6 +212,7 @@ void VM__ctor(VM* self) {
     } while(0)
 
     INJECT_BUILTIN_EXC(SystemExit, tp_BaseException);
+    py_bindproperty(tp_SystemExit, "code", tinypy_SystemExit_code, NULL);
     INJECT_BUILTIN_EXC(KeyboardInterrupt, tp_BaseException);
 
     validate(tp_StopIteration, tinypy_StopIteration__register());

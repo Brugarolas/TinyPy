@@ -249,7 +249,9 @@ coro.close()
 assert closed == [True]
 
 # Syntax errors must be caught while compiling, including dead branches.
-for source in ['await f()', 'async for x in xs: pass', 'async with x: pass',
+# (Module code itself may await: tests/535_top_level_await.py.)
+for source in ['class C:\n    await f()', 'def f():\n    async for x in xs: pass',
+               'def f():\n    async with x: pass', 'lambda: await f()',
                'def f():\n    await g()', 'async def f():\n    yield from g()',
                'async def f():\n    yield 1\n    return 2',
                'async def f():\n    def g():\n        await h()',

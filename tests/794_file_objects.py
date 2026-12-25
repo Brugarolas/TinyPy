@@ -63,7 +63,8 @@ def check(name, value):
 
 T = 'tmp_probe5.txt'
 def w1():
-    with open(T, 'w') as f:
+    # newline='\n': the same bytes on every platform (the default writes os.linesep)
+    with open(T, 'w', newline='\n') as f:
         n = f.write('alpha\nbeta\n')
         f.writelines(['gamma\n', 'delta'])
     return n
