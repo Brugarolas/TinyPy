@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
         printf(" (DEBUG)");
 #endif
         printf("\n");
-        printf("https://github.com/tinypy/tinypy\n");
+        printf("https://github.com/Brugarolas/tinypy\n");
         printf("Type \"exit()\" to exit.\n");
 
         while(true) {

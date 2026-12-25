@@ -312,6 +312,12 @@ class deque[T]:
             yield self._data[i]
             i = (i + 1) % self._capacity
 
+    def __reversed__(self):
+        i = self._tail
+        while i != self._head:
+            i = (i - 1) % self._capacity
+            yield self._data[i]
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, deque):
             return NotImplemented

@@ -86,6 +86,11 @@ void ImmixSpace__sweep_minor(ImmixSpace* self);
 
 size_t ImmixSpace__committed_bytes(const ImmixSpace* self);
 
+/* `bytes` of zeroed memory from the OS, page aligned and committed as it is
+ * touched where the OS can (malloc elsewhere); NULL when there is none. */
+void* ImmixOs__map(size_t bytes);
+void ImmixOs__unmap(void* memory, size_t bytes);
+
 /* Evacuation: choose candidate blocks (major collections: the sparse recyclable
  * blocks, or every non-free one when `all`), pin lines, ask whether an object
  * may move, and allocate its copy. */

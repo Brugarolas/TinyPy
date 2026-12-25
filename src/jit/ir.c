@@ -174,6 +174,7 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_CHECK_HEADER:
         case JIT_OP_UNPACK_CHECK:
         case JIT_OP_LOAD_FIELD:
+        case JIT_OP_OBJECT_SLOTS:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_CONSTRUCT:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_READ_HEAP |
@@ -197,6 +198,7 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_ITEM_LOAD:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_ITEM_STORE:
+        case JIT_OP_FIELD_STORE:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP | JIT_EFFECT_WRITE_HEAP;
         case JIT_OP_TRUTH:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
@@ -327,6 +329,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(INLINE_CHECK);
         CASE(CHECK_METHOD);
         CASE(LOAD_FIELD);
+        CASE(OBJECT_SLOTS);
         CASE(CHECK_TYPE);
         CASE(CHECK_HEADER);
         CASE(RANGE_MATERIALIZE);
@@ -342,6 +345,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(ITEM_LENGTH);
         CASE(ITEM_LOAD);
         CASE(ITEM_STORE);
+        CASE(FIELD_STORE);
         CASE(TRUTH);
         CASE(SELECT);
         CASE(DICT_FIND);

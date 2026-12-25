@@ -119,6 +119,8 @@ void ManagedHeap__ctor(ManagedHeap* self) {
     /* Assume most survive (no copying) until a minor collection measures it:
      * startup builds long-lived structures. */
     self->last_young_survival = 1024;
+    self->young_growth = 1;
+    self->promotes_garbage = false;
     self->total_evacuated_objects = 0;
     self->total_evacuated_bytes = 0;
     self->total_young_copied = 0;
@@ -1146,11 +1148,39 @@ static void gc_debug_read_env(void) {
  */
 static size_t next_threshold(const ManagedHeap* self) {
     if(gc_stress_threshold > 0) return (size_t)gc_stress_threshold * 64u;
-    size_t next = TINYPY_GC_YOUNG_BYTES;
+    size_t next = (size_t)TINYPY_GC_YOUNG_BYTES * self->young_growth;
     const size_t paced = (size_t)self->marker.rescan.length * 4096u;
     if(next < paced) next = paced;
     if(next > (size_t)TINYPY_GC_MAX_PACED_THRESHOLD) next = (size_t)TINYPY_GC_MAX_PACED_THRESHOLD;
     return next;
+}
+
+/*
+ * How much to allocate before the next minor, from what this one found. A
+ * program that builds a structure for a while and then drops it (a tree per
+ * iteration) has minors that find nearly everything alive: they free nothing
+ * and promote objects that die right after, as old garbage only a major
+ * reclaims. Collecting later lets those objects die young. That is the case
+ * when minors find most of the young alive and the last major found most of
+ * the old dead; only then does the budget double, and it stays within the
+ * size of the old generation. When the old generation is live data (a table
+ * growing for good) a larger budget would only mark the same objects later,
+ * out of the cache: primes lost 5% with it.
+ */
+#ifndef TINYPY_GC_YOUNG_GROWTH_MAX
+#define TINYPY_GC_YOUNG_GROWTH_MAX 16u
+#endif
+
+static void young_pace(ManagedHeap* self, size_t survived, size_t allocated) {
+    const size_t survival = survived * 1024u / allocated;
+    if(survival > 512u && self->promotes_garbage) {
+        const size_t old = self->live_bytes_at_last_major + self->promoted_bytes_since_major + survived;
+        if(self->young_growth < TINYPY_GC_YOUNG_GROWTH_MAX &&
+           (size_t)TINYPY_GC_YOUNG_BYTES * self->young_growth * 2u <= old)
+            self->young_growth *= 2u;
+    } else if(survival < 128u && self->young_growth > 1u) {
+        self->young_growth /= 2u;
+    }
 }
 
 int ManagedHeap__threshold_allocations(const ManagedHeap* self) {
@@ -1273,7 +1303,12 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         marker->census = census_now;
     }
     /* A pass as big as the last one of its kind is worth all the markers at once. */
-    marker->parallel_hint = (major ? self->last_major_work : self->last_minor_work) >= TINYPY_GC_PARALLEL_HINT_WORK;
+    /* A minor's work is spread thin (roots, the remembered set, short chains
+     * of young objects): the workers cost it more than they give until it is
+     * several times what starts a major in parallel (primes: 8 minors of 320k
+     * values took 24.6 ms with them, 11.1 ms without). */
+    marker->parallel_hint = major ? self->last_major_work >= TINYPY_GC_PARALLEL_HINT_WORK
+                                  : self->last_minor_work >= TINYPY_GC_PARALLEL_HINT_WORK * 8u;
     ManagedHeap__mark(self);
     c11_vector pending_python;
     c11_vector__ctor(&pending_python, sizeof(PyObject*));
@@ -1334,6 +1369,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
     if(major) sweep_finalizers(self, &self->old_finalizers, &self->old_finalizers, small_types);
     sweep_finalizers(self, &self->young_finalizers, &self->old_finalizers, small_types);
     const int large_freed = sweep_large_objects(self, large_types);
+    if(automatic && !major && immix_allocated >= (size_t)TINYPY_GC_YOUNG_BYTES / 8) young_pace(self, marker->marked_bytes, immix_allocated);
     if(automatic || gc_stress_threshold > 0) self->gc_threshold = next_threshold(self);
     /* Keep the free blocks the next cycle should need: its share of Immix
      * allocation (the rest goes to large objects and external buffers) of the
@@ -1360,8 +1396,11 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         if(automatic) {
             if(old_dead * 4 < old_bytes) {
                 if(self->major_growth < 4) self->major_growth *= 2; /* growing with live data */
+                self->promotes_garbage = false;
+                self->young_growth = 1;
             } else if(old_dead * 2 > old_bytes) {
                 self->major_growth = 1;
+                self->promotes_garbage = true;
             }
         }
         self->live_bytes_at_last_major = live_bytes;

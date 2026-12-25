@@ -22,6 +22,8 @@ int enumerate__iternext(py_Ref self);
 int zip__iternext(py_Ref self);
 int map__iternext(py_Ref self);
 int filter__iternext(py_Ref self);
+int reversed__iternext(py_Ref self);
+bool tinypy_pair_type_canonical(py_Type type);
 /* enumerate, or a zip of two: the next pair to out[0], out[1] without a tuple
  * (1 = pair, 0 = exhausted, -1 = error, -2 = not such an iterator). */
 int tinypy_pair_iternext2(py_Ref self, py_Ref out);

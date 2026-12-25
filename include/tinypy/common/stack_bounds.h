@@ -11,3 +11,5 @@ int c11_cpu_count(void);
 
 /* Highest address of the calling thread's stack; false when unknown. */
 bool c11_thread_stack_top(void** top);
+/* Its lowest address as well (what the thread may grow down to). */
+bool c11_thread_stack_range(void** low, void** top);

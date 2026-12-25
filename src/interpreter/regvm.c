@@ -231,14 +231,49 @@ static TINYPY_INLINE uintptr_t reg_unpack_identity(py_Ref value) {
 /* FOR_UNPACK profile (a shape observation): the iterator type and, for a list
  * iterator, its list's compact item type (bit 16 set). Native regions iterate
  * a list the interpreter always saw in registers (native.c profile_list_iterator). */
+/* A list iterator over an exact list: its list's storage as 0 (values), 1
+ * (bools), 2 (ints), 3 (floats); -1: anything else. */
+static TINYPY_INLINE int reg_list_iter_storage(py_Ref it) {
+    if(it->type != tp_list_iterator || !it->is_ptr || it->_obj->slots != 1) return -1;
+    py_TValue* list = PyObject__slots(it->_obj);
+    if(list->type != tp_list) return -1;
+    const py_Type item = ((const List*)py_touserdata(list))->item_type;
+    return item == tp_bool ? 1 : item == tp_int ? 2 : item == tp_float ? 3 : 0;
+}
+
 static TINYPY_INLINE uintptr_t reg_iter_identity(py_Ref it) {
     if(it->type == tp_list_iterator && it->is_ptr && it->_obj->slots == 1) {
         py_TValue* list = PyObject__slots(it->_obj);
         if(list->type == tp_list)
             return (uintptr_t)(uint16_t)((const List*)py_touserdata(list))->item_type | 0x10000u;
     }
+    /* enumerate over a list iterator, zip of two (not strict): bit 16 and the
+     * storages (two bits each). Native regions step these in registers too
+     * (native.c region_pair_iterator). */
+    uintptr_t counted = 0;
+    if(it->type == tp_enumerate && it->is_ptr && it->_obj->slots == 2) {
+        py_TValue* slots = PyObject__slots(it->_obj);
+        if(slots[1].type != tp_int) return (uintptr_t)0xFFFFFFFFu;
+        const int storage = reg_list_iter_storage(&slots[0]);
+        if(storage >= 0) return 0x10000u | (uintptr_t)storage;
+        /* enumerate(zip(list, list)): bit 17 as well. */
+        counted = 0x20000u;
+        it = &slots[0];
+    }
+    if(it->type == tp_zip && it->is_ptr && it->_obj->slots == 2) {
+        py_TValue* slots = PyObject__slots(it->_obj);
+        if(slots[0].type == tp_tuple && py_tuple_len(&slots[0]) == 2 && slots[1].type == tp_bool && !slots[1]._bool) {
+            py_TValue* first = py_tuple_getitem(&slots[0], 0);
+            py_TValue* second = py_tuple_getitem(&slots[0], 1);
+            const int a = reg_list_iter_storage(first), b = reg_list_iter_storage(second);
+            if(a >= 0 && b >= 0 && first->_obj != second->_obj)
+                return 0x10000u | counted | (uintptr_t)a | ((uintptr_t)b << 2);
+        }
+    }
     return (uintptr_t)0xFFFFFFFFu;
 }
+
+uintptr_t RegVM__iter_identity(py_Ref it) { return reg_iter_identity(it); }
 
 
 static TINYPY_INLINE RegRuntimeSite* reg_runtime_site(RegCode* code, int32_t pc) {
@@ -1787,7 +1822,7 @@ FrameResult RegVM__resume_generator(VM* self, RegResume* resume) {
 static TINYPY_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, RegCode* rc,
                                                FrameResult* result) {
     py_TValue* frame_limit = frame->locals + rc->nregs;
-    if(self->recursion_depth >= self->max_recursion_depth || frame_limit > self->stack.end)
+    if(self->recursion_depth >= self->max_recursion_depth || frame_limit > self->stack.end || VM__c_stack_low(self))
         return false; /* reg_run() raises the precise error */
     self->stack.sp = frame_limit;
     frame->ip = c11__getitem(int32_t, &rc->source_ip, 0);
@@ -3814,7 +3849,7 @@ static const RegHandler reg_tcp_replica[TINYPY_REGVM_REPLICAS - 1][RBC__COUNT] =
 static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCode* rc_in, int32_t start_pc,
                                                          RegResume* resume_in) {
     py_Frame* frame = self->top_frame;
-    if(TINYPY_REGVM_UNLIKELY(self->recursion_depth >= self->max_recursion_depth)) {
+    if(TINYPY_REGVM_UNLIKELY(self->recursion_depth >= self->max_recursion_depth || VM__c_stack_low(self))) {
         py_exception(tp_RecursionError, "maximum recursion depth exceeded");
         return RegVM__slow_error(self, frame, frame->ip);
     }

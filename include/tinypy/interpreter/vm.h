@@ -96,6 +96,13 @@ typedef struct VM {
 
     int recursion_depth;
     int max_recursion_depth;
+    /* The native stack of the thread running this VM: Python calls nest on
+     * it, so a recursion ends (RecursionError) when it would go below
+     * `c_stack_limit`, whatever the recursion limit says. `c_stack_span` is
+     * the distance from that limit to the stack's top; 0, UINTPTR_MAX: not
+     * known, nothing is checked. */
+    uintptr_t c_stack_limit;
+    uintptr_t c_stack_span;
 
     py_TValue reg[14];  // users' registers
     void* ctx;          // user-defined context
@@ -254,6 +261,20 @@ bool tinypy_arraycontains(py_Ref self, py_Ref val);
 
 bool tinypy_loadmethod(py_StackRef self, py_Name name);
 bool tinypy_callmagic(py_Name name, int argc, py_Ref argv);
+
+/* The bounds of the calling thread's native stack, into `self`. */
+void VM__c_stack_bounds(VM* self);
+/* Out of line: `sp` is outside the bounds `self` has. True when the native
+ * stack is nearly used up (after reading the bounds again, if another thread
+ * runs the VM now). */
+bool VM__c_stack_exhausted(VM* self, uintptr_t sp);
+/* May native code nest another Python call? One comparison when it may. */
+static inline bool VM__c_stack_low(VM* self) {
+    char here;
+    const uintptr_t sp = (uintptr_t)&here;
+    if(sp - self->c_stack_limit <= self->c_stack_span) return false;
+    return VM__c_stack_exhausted(self, sp);
+}
 
 bool tinypy_exec(CodeObject* co, py_Ref module);
 bool tinypy_execdyn(CodeObject* co, py_Ref module, py_Ref globals, py_Ref locals);

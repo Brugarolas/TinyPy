@@ -117,6 +117,8 @@ bool tinypy_list__len__(int argc, py_Ref argv);
 bool tinypy_tuple__len__(int argc, py_Ref argv);
 /* Builtin functions the JIT recognizes by their C function. */
 bool tinypy_builtins_len(int argc, py_Ref argv);
+/* list.append: native code recognizes the method by this function. */
+bool tinypy_list_append(int argc, py_Ref argv);
 bool tinypy_builtins_abs(int argc, py_Ref argv);
 bool tinypy_builtins_min(int argc, py_Ref argv); /* min(*args, key=None), bound with a signature */
 bool tinypy_builtins_max(int argc, py_Ref argv);

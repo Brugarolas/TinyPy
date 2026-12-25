@@ -9,11 +9,14 @@ void FastLocals__to_dict(py_TValue* locals, const CodeObject* co) PY_RETURN;
 typedef struct ValueStack {
     py_TValue* sp;
     py_TValue* end;
-    // We allocate extra places to keep `_sp` valid to detect stack overflow
-    /* Cache-line aligned, so frame registers keep the same alignment however
-     * the VM fields before the stack grow or shrink. */
-    _Alignas(64) py_TValue begin[TINYPY_VM_STACK_SIZE + TINYPY_MAX_CO_VARNAMES];
+    /* TINYPY_VM_STACK_SIZE values (plus TINYPY_MAX_CO_VARNAMES past `end`, which
+     * keep `sp` valid while an overflow is detected), in a mapping of their
+     * own (ImmixOs__map: page aligned, and only the pages a program reaches
+     * are ever committed). */
+    py_TValue* begin;
 } ValueStack;
+
+#define TINYPY_VM_STACK_BYTES ((size_t)(TINYPY_VM_STACK_SIZE + TINYPY_MAX_CO_VARNAMES) * sizeof(py_TValue))
 
 /*
  * One active `try` region of a frame. `handler` is the register-bytecode pc of

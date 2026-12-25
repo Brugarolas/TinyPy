@@ -1,3 +1,4 @@
+#include "tinypy/common/stack_bounds.h"
 #include "tinypy/interpreter/bindings.h"
 #include "tinypy/jit/native.h"
 #include "tinypy/interpreter/vm.h"
@@ -137,8 +138,14 @@ void VM__ctor(VM* self) {
     FixedMemoryPool__ctor(&self->pool_frame, sizeof(py_Frame), 32);
 
     ManagedHeap__ctor(&self->heap);
+    self->stack.begin = ImmixOs__map(TINYPY_VM_STACK_BYTES);
+    if(self->stack.begin == NULL) c11__abort("out of memory");
     self->stack.sp = self->stack.begin;
     self->stack.end = self->stack.begin + TINYPY_VM_STACK_SIZE;
+    VM__c_stack_bounds(self);
+    /* Without the native stack's bounds, the value stack is what ends a
+     * runaway recursion before the native one overflows: keep it short. */
+    if(self->c_stack_limit == 0 && TINYPY_VM_STACK_SIZE > 16384) self->stack.end = self->stack.begin + 16384;
 
     CachedNames__ctor(&self->cached_names);
 
@@ -431,6 +438,32 @@ void VM__dtor(VM* self) {
     c11__foreach(ShapeArena*, &shape_arenas, arena) ShapeArena__delete(*arena);
     c11_vector__dtor(&shape_arenas);
     c11_vector__dtor(&self->types);
+    ImmixOs__unmap(self->stack.begin, TINYPY_VM_STACK_BYTES);
+    self->stack.begin = self->stack.sp = self->stack.end = NULL;
+}
+
+void VM__c_stack_bounds(VM* self) {
+    void *low, *top;
+    self->c_stack_limit = 0;
+    self->c_stack_span = UINTPTR_MAX;
+    if(!c11_thread_stack_range(&low, &top) || (uintptr_t)top <= (uintptr_t)low) return;
+    /* Room below the last call allowed: its own frames, the helpers it runs,
+     * a collection, the traceback of the RecursionError. */
+    const uintptr_t size = (uintptr_t)top - (uintptr_t)low;
+    uintptr_t margin = size / 8;
+    if(margin > 256u * 1024u) margin = 256u * 1024u;
+    if(margin < 64u * 1024u) margin = size < 128u * 1024u ? size / 2 : 64u * 1024u;
+    self->c_stack_limit = (uintptr_t)low + margin;
+    self->c_stack_span = (uintptr_t)top - self->c_stack_limit;
+}
+
+bool VM__c_stack_exhausted(VM* self, uintptr_t sp) {
+    if(self->c_stack_limit == 0) return false;
+    /* Below the limit, or on the stack of another thread than the bounds
+     * describe: read them again (only here, where a recursion is ending or
+     * the VM changed threads), then answer. */
+    VM__c_stack_bounds(self);
+    return self->c_stack_limit != 0 && sp - self->c_stack_limit > self->c_stack_span;
 }
 
 static void _clip_int(int* value, int min, int max) {

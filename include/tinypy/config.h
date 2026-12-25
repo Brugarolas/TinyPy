@@ -38,8 +38,15 @@
 
 // This is the maximum size of the value stack in py_TValue units
 // The actual size in bytes equals `sizeof(py_TValue) * TINYPY_VM_STACK_SIZE`
+// Where the OS commits memory as it is touched (64-bit, mmap or VirtualAlloc)
+// the stack is reserved large: its size no longer ends a recursion before
+// the recursion limit does. Elsewhere it is allocated whole.
 #ifndef TINYPY_VM_STACK_SIZE            // can be overridden by cmake
-    #define TINYPY_VM_STACK_SIZE        16384
+    #if (defined(_WIN64) || defined(__LP64__)) && !defined(__EMSCRIPTEN__)
+        #define TINYPY_VM_STACK_SIZE    (1 << 18)
+    #else
+        #define TINYPY_VM_STACK_SIZE    16384
+    #endif
 #endif
 
 // This is the maximum number of local variables in a function

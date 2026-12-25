@@ -23,8 +23,14 @@ void FuncDecl__dtor(void* p) {
     if(self->docstring) py_free(self->docstring);
 }
 
+uint64_t FuncDecl__next_serial(void) {
+    static uint64_t next = 1;
+    return next++;
+}
+
 FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name) {
     FuncDecl* self = py_malloc(sizeof(FuncDecl));
+    self->serial = FuncDecl__next_serial();
     self->rc.count = 1;
     self->rc.dtor = FuncDecl__dtor;
     CodeObject__ctor(&self->code, src, name);

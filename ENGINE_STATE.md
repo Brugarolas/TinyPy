@@ -1,5 +1,237 @@
 # TinyPy lightweight tracing-region JIT
 
+## Attribute stores in regions, one check per object, inner-loop invariants (2026-12-25)
+
+`competitive/nbody_objects.py` (nbody.lua line by line: one instance per body)
+ran at 347 ms against 49 ms for the list version and 37 ms for LuaJIT. Its
+`advance` was not one region: `STORE_ATTR` had no region form, so every store
+was a hole (an island on the shared cache), the registers around it went
+through the frame, and the inner `range(i + 1, nbody)` fell back to the
+helpers. What changed, in the order the benchmark asked for it:
+
+**`object.name = value` in regions** (`region_field_store`, `JIT_OP_FIELD_STORE`).
+A site whose cache holds the SLOT variant at the current type_version (an
+attribute the instance already has; no setattr hook, no data descriptor:
+`region_store_field_site`) writes the slot behind the object's checks: a
+number from its register as a whole value, anything else copied from the
+frame behind the write barrier, inline (no exit, no call: a loop that links
+old nodes stays native). New attributes (transitions), setters and
+`__setattr__` stay holes; a class or a shape that changes later fails the
+checks and the interpreter stores.
+
+- A slot store never changes a class, a shape or a container, and an object
+  has one shape, so it only ends the typed loads of *its own field plan* (one
+  slot of one shape): `field_store_clobbers` in load forwarding and LICM
+  (`LicmEffects::fields`). Reads of other fields, of other shapes, list
+  headers and items stay forwarded and hoisted across it. Inside a block the
+  read of the slot just written through the same storage is the value stored
+  (`field_store_value`).
+- A region keeps no instance virtual of a class whose slots it writes
+  (`RegionBuild::stored_types`, `region_vplan`): a virtual object is its
+  fields as values, and one that was built, or that entered from memory
+  (carried), has other names a store may go through.
+- Liveness (`instruction_registers`) took `STORE_ATTR` for a read of every
+  register, which made every iterator in a loop with a store "not private":
+  no virtual `range`, list, dict or pair iteration there. It reads its two
+  registers, like `LOAD_ATTR` (a setter runs in a frame of its own).
+- That also lets the range prologue take loops with a store in their body.
+  One whose body leaves at a hole on every iteration (a descriptor's setter)
+  came back through a side entry that resolved and checked the prologue's
+  `range` global each time (`benchmarks/descriptors.py` +14 %): a global only
+  the prologue uses is now resolved at the prologue's entry alone
+  (`RegionBuild::pro_global_only`).
+
+**One check per object** (`JIT_OP_OBJECT_SLOTS`, `region_object_slots`). A
+field read used to repeat the instance's checks (type, type_version, pointer,
+shaped, shape: 15 instructions) at every field. They are now one instruction
+whose result is the slot storage; `LOAD_FIELD` and `FIELD_STORE` take it as an
+operand and only touch the slot (4 and 3 instructions). Load forwarding merges
+the repeats (the immediate names the shape by its first plan, so every field
+of an object agrees), LICM hoists it, and the type_version is checked apart:
+once per entry when no Python code runs inside, else by its own guard.
+
+**Invariants of an inner loop entered at its header** (`licm_component`,
+`LicmScc::header`). A hot inner loop is a side entry of its region, so it has
+two predecessors outside, no preheader, and the natural-loop pass skipped it;
+the component pass only saw the whole outer loop. Nothing invariant in the
+inner loop alone was hoisted: the outer loop's object and its fields, a row's
+header (`row[j]`). Such a loop is now a component of its own: copies on each
+entry edge, one phi at the header (which dominates the loop, so resume states
+may name it too).
+- A guard copied to the edge from the outer body needs the frame as it is
+  there. The region's builder now leaves it on every edge into an inner
+  header (`region_edge`: a `SAFEPOINT` tagged `JIT_IMM_ENTRY_STATE`, no code:
+  the registers pending on that edge, the iterator the loop has not made),
+  and LICM takes it from there (`licm_entry_state`). Before, LICM derived it
+  from the header's own state (its backedge poll's) by swapping loop-carried
+  values for their phis' entry operands (`licm_hoist_state`, removed). That
+  has no sound answer in general: a register the loop writes as an int that
+  came in as raw words got the entry payload under the int tag (a float's
+  bits returned as an int once a hoisted check failed: caught by the fuel
+  stress the moment hoisting reached these loops; `tests/jit/nested_invariants.py`
+  has the case). It rarely applied, because the header's state named every
+  pending temporary and gave up.
+
+**A field read moved into a local** (`region_moved_use_type`). `bix = bi.x`
+before an inner loop had no numeric consumer in the straight line, so the
+field was copied through the frame and each iteration read the local back
+with a type check; an accumulator (`bivx`) went through the frame on every
+iteration. When every typed read of the local in the region wants one type
+and the frame being compiled holds that type, the load is typed: the value is
+a number in a register from the load on, carried into the inner loop
+(`region_choose_hoists` runs twice: the reads, then the writes typed by
+them; a `MOVE` of the temporary the instruction before wrote takes that
+write's type, whatever else the temporary holds elsewhere).
+
+Measured (M-series, release, min of 15 runs; LuaJIT 2.1 runs nbody.lua in
+36.8 ms, 334 ms with `-joff`):
+
+| `competitive/nbody_objects.py` (500k steps) | time |
+| --- | --- |
+| before | 347 ms |
+| stores in regions (one region, the inner range still through helpers) | 245 ms |
+| `STORE_ATTR` precise in liveness (virtual inner range) | 130 ms |
+| one check per object | 95 ms |
+| field reads typed by the local they are moved into | 67 ms |
+| `competitive/nbody.py` (lists; unchanged) | 49 ms |
+
+The inner loop of `advance` went from about 330 machine instructions (as one
+region, before the split) to 137. With 80 bodies (the inner loop long, the
+calls rare) the same program takes 39 ms against 163 ms. Two loops over
+3000 x 40 items whose inner loop reads something of the outer one:
+`t += x * o.k + o.w` 0.232 -> 0.162 ms, `t += row[j] * (j + 1)` 0.127 ->
+0.113 ms. The benchmark suite is unchanged (geomean 1.0025, every program
+within 3 %).
+
+What is left in it, by the profile of the final build:
+
+- **The call and the heading loop, about a third of the time**: 21 % in
+  `main` (the direct call sequence of `advance`), 4 % allocating the heading
+  loop's range iterator once per call (it is stepped in memory because the
+  region has a side entry) and its steps.
+- **Frame stores of the body's locals** (`dz`, `dist2`, `mag`, `bm`: 18 of the
+  137 instructions): the `range(...)` call makes every named local live
+  (a call may be `locals()`, `exec` or `eval`), so they are not dead at the
+  header, and only three floats are carried raw.
+- **`bodies[j]`** is copied into the frame and its object check reads it back
+  (24 instructions); the raw words of the item would do.
+- Seven field reads still check the value's type (21), raw-carried registers
+  rebuild their constant header word on every backedge (5), `** 0.5` checks
+  the type_version every iteration (3).
+- Code after a hot inner loop that had not run when the loop was compiled
+  (the stores at the end of an outer iteration, with long inner loops) has no
+  profile and no cache yet: it stays islands until the function is compiled
+  again. `nbody_objects` escapes it (five bodies: the stores run first).
+
+Not covered: stores that add an attribute (transitions), stores into a
+virtual instance (its class is not kept virtual in a region that writes its
+slots), `STORE_ATTR` in inlined callees. Tests: `tests/jit/field_stores.py`,
+`tests/jit/nested_invariants.py`.
+
+## Pair loops in registers, nested loops, collector pacing, open items (2026-12-25)
+
+**`for i, x in enumerate(xs)`, `for a, b in zip(xs, ys)` and
+`for i, (a, b) in enumerate(zip(xs, ys))`** were a helper call per step
+(`tinypy_pair_iternext2`: no tuple, but two `py_next` and the unpack) and their
+loops never got a region. Regions now step them like a list loop (jit/native.c,
+`RANGE_ITER_ENUM`, `RANGE_ITER_ZIP`, `RANGE_ITER_ENUMZIP`):
+
+- The index is one register for both lists; the items are read from the
+  lists' storage (compact int/float lists included) straight into the targets
+  of the `UNPACK_SEQUENCE` that follows, which then does nothing, as the dict
+  items step does. The count of an enumerate is the index plus its lead over
+  it (`RANGE_BIAS`: a start, or an iterator handed over half-way). For
+  `i, (a, b)` the inner tuple is never made: its register must be a temporary
+  only the inner unpack reads (`region_pair_shape`).
+- Evidence: the FOR_UNPACK profile (`reg_iter_identity` now describes an
+  enumerate over a list iterator, a zip of two that is not strict, and an
+  enumerate of such a zip, with the lists' storages), else the frame being
+  compiled. `RANGE_LOAD` checks the objects at every entry: the types, an int
+  count, two different list iterators at the same index (`zip(it, it)` is one
+  iterator consumed twice a step: left to the interpreter).
+- With real iterators (a loop entered at its header, or one whose iterator
+  the program keeps) every exit writes the index back: each list iterator's,
+  and the enumerate's count moved by as much (`emit_pair_current_write`). A
+  zip that ends at its header has taken one more item of its first iterator
+  unless that one ran out: the write on that edge adds it
+  (`TINYJIT_RANGE_STORE_EXHAUSTED`), so `it = iter(xs); for a, b in zip(it,
+  ys): ...; list(it)` gives what CPython gives.
+- Without iterators at all: `enumerate(x)`, `zip(x, y)` and
+  `enumerate(zip(x, y))` feeding an inner loop are call plans (`CALL_PAIR`,
+  `region_pair_loop_after`, `region_enumzip_plan`: one window for both calls of
+  the last). The names must be the builtin types with their native
+  constructors (`tinypy_pair_type_canonical`; the global slots are checked at
+  every entry), the arguments exactly lists (`region_virtual_pair`). Exits
+  make the objects (`tinyjit_materialize_iter`). The loop heading a region
+  still reads real iterators, as a list or dict-items loop does.
+- An outer loop headed by a destructuring step keeps its registers when the
+  only ways into it are its inner loops' headers (it has no step in memory:
+  before, such a region failed). And the in-memory step of an outer loop the
+  interpreter never quickened (the inner loop got hot first) took its iterator
+  for a range's: a list's left the region at every iteration. It is now the
+  step the iterator needs (`region_for_op`).
+
+Measured (M-series, release; 100k items, or 20000 rows of 12):
+
+| loop | before | after |
+| --- | --- | --- |
+| `for i, x in enumerate(xs)` | 1.61 ms | 0.07 ms |
+| `for a, b in zip(xs, ys)` | 2.47 ms | 0.07 ms |
+| `for i, (a, b) in enumerate(zip(xs, ys))` | 5.03 ms | 0.09 ms |
+| rows: `for c, v in enumerate(row)` | 6.15 ms | 0.29 ms |
+| rows: `for v, w in zip(row, weights)` | 8.73 ms | 0.21 ms |
+| rows: `for j, (v, w) in enumerate(zip(row, weights))` | 15.1 ms | 0.25 ms |
+| rows: `for v in row` | 0.80 ms | 0.13 ms |
+
+Not covered: `enumerate(xs, start)` and zips of other things than two lists
+without iterators (they run in registers on their real iterators, or through
+the helper); tuples, ranges and strings inside enumerate/zip; three or more
+iterables. Test: `tests/jit/pair_loops.py`.
+
+**The collector in merkletrees.** On the main thread the program is 87%
+compiled code; collections are about a tenth. What they did wrong: a tree
+built over several megabytes survives every 2 MB minor whole (the minor frees
+nothing, promotes it), then dies as old garbage that waits for a major. Now
+the bytes between minors double (up to 16 times `TINYPY_GC_YOUNG_BYTES`, within
+the size of the old generation) while minors find most of the young alive
+and the last major found most of the old dead (`young_pace`,
+`ManagedHeap::promotes_garbage`); a major that finds the old generation alive
+resets it. Without the second condition a program that only builds (primes)
+marked the same objects later, out of the cache: +5%. Minors also stay serial
+until eight times the work that starts a major in parallel (8 minors of 320k
+values: 24.6 ms with the workers, 11.1 ms without). merkletrees: mark time
+125 -> 83 ms, 1.22 -> 1.19 s. The rest is in the calls: `cal_hash` is 55% of
+the run, a third of it in its four call sites.
+
+**Open items closed.**
+
+- Direct calls hold no reference to their callee. `FuncDecl::serial` (never
+  reused) is compared instead of the declaration's address, read through the
+  function object being called, so a freed declaration is never touched and
+  two functions that call each other no longer keep each other alive.
+- `xs.append(v)` as a method call is the append in line when the site's cache
+  says the callee is `list.append` (`emit_inline_list_append`: the method
+  checked by its C function, the receiver exactly a list), None as its value.
+  A loop of appends of ints: 27 -> 9.3 ms per 2 M.
+- The value stack is a mapping of its own (`ImmixOs__map`, 4 MB reserved on
+  64-bit, committed as it is touched) instead of 262 KB inside the VM: frames
+  of many registers reach the recursion limit, and a VM reset no longer
+  clears it. What it protected by accident is now checked: Python calls nest
+  on the native stack (1 to 2 KB each), so `reg_run`, `native_call` and the
+  direct calls compare the stack pointer with `VM::c_stack_limit` (the
+  thread's stack bounds less a margin, `c11_thread_stack_range`; read again
+  when another thread runs the VM). `sys.setrecursionlimit(10**7)` and a
+  recursion without end is a RecursionError at about 4000 to 8000 calls deep
+  on an 8 MB stack, not a crash. Without the bounds (other platforms) the
+  stack keeps its old size.
+- `reversed` is a type whose instances iterate `seq[len - 1]` down to
+  `seq[0]` (or what `__reversed__` gives: ranges return a range iterator,
+  dicts and their views a snapshot, deque its own generator), with a fixed id
+  for `py_next`. `reversed(x) == [...]` is false, as in CPython
+  (tests/070_listcomp.py compared them).
+
+Tests: `tests/768_reversed_recursion.py`.
+
 ## Calls between compiled functions; allocation in machine code (2026-12-25)
 
 **A call that was not inlined left machine code**: `tinyjit_call` ->
@@ -87,9 +319,10 @@ a recursive tree build of instances 30 -> 16.5 ms, of tuples 23.6 -> 11.9 ms;
 recursive counting through a function or a method 14.5 -> 8.7 ms; one million
 calls of a small function in a loop 29.4 -> 17.4 ms; `[Box(i) for i in
 range(n)]` 51 -> 31 ms per 2 M; benchmarks/sort.py (one recursive quicksort)
-17.4 -> 15.6 ms. What is left in merkletrees: 46% compiled
-code, 40% marking (every collection marks the long-lived tree again), 14%
-finding free lines.
+17.4 -> 15.6 ms. (A first version of this note gave merkletrees as 40%
+marking: that profile had added the samples of the seven marker threads to
+the main thread's. On the main thread alone it is 87% compiled code and about
+10% collection: see the next section up.)
 
 Two parity fixes found by the new tests: `len(x)` of an object without
 `__len__` raised AttributeError (TypeError now, CPython's message; the result

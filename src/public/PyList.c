@@ -601,7 +601,7 @@ static bool list__mul__(int argc, py_Ref argv) {
 
 static bool list__rmul__(int argc, py_Ref argv) { return list__mul__(argc, argv); }
 
-static bool list_append(int argc, py_Ref argv) {
+bool tinypy_list_append(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_list_append(py_arg(0), py_arg(1));
     py_newnone(py_retval());
@@ -952,7 +952,7 @@ py_Type tinypy_list__register() {
     py_bindmagic(type, __iter__, tinypy_list__iter__);
     py_bindmagic(type, __contains__, list__contains__);
 
-    py_bindmethod(type, "append", list_append);
+    py_bindmethod(type, "append", tinypy_list_append);
     py_bindmethod(type, "extend", tinypy_list_extend);
     py_bindmethod(type, "count", list_count);
     py_bindmethod(type, "clear", list_clear);

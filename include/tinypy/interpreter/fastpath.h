@@ -77,6 +77,7 @@ static TINYPY_INLINE int tinypy_ceval_next(py_Ref val) {
         case tp_zip: return zip__iternext(val);
         case tp_map: return map__iternext(val);
         case tp_filter: return filter__iternext(val);
+        case tp_reversed: return reversed__iternext(val);
         default: return py_next(val);
     }
 }

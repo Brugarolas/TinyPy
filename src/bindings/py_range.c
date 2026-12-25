@@ -52,6 +52,29 @@ static py_i64 range_length(const Range* r) {
     return r->start > r->stop ? (py_i64)(((uint64_t)r->start - (uint64_t)r->stop - 1) / (0u - (uint64_t)r->step)) + 1 : 0;
 }
 
+/* reversed(range): the iterator of the same values, last first. */
+static bool range__reversed__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    const Range r = *(Range*)py_touserdata(argv);
+    const py_i64 n = range_length(&r);
+    RangeIterator* ud = py_newobject(py_retval(), tp_range_iterator, 0, sizeof(RangeIterator));
+    if(n == 0) {
+        ud->range = (Range){0, 0, 1};
+    } else {
+        /* last = start + (n - 1) * step; it stops one step before the start. */
+        const uint64_t last = (uint64_t)r.start + (uint64_t)(n - 1) * (uint64_t)r.step;
+        ud->range.start = (py_i64)last;
+        ud->range.step = (py_i64)(0u - (uint64_t)r.step);
+        ud->range.stop = (py_i64)((uint64_t)r.start - (uint64_t)r.step);
+        /* A stop beyond the ints (start is their first or last value): the
+         * iterator ends at the limit, one value late; give it there. */
+        if(r.step > 0 ? ud->range.stop > r.start : ud->range.stop < r.start)
+            ud->range.stop = r.step > 0 ? INT64_MIN : INT64_MAX;
+    }
+    ud->current = ud->range.start;
+    return true;
+}
+
 static bool range__len__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_newint(py_retval(), range_length(py_touserdata(argv)));
@@ -168,6 +191,7 @@ py_Type tinypy_range__register() {
     py_bindmagic(type, __repr__, range__repr__);
     py_bindmagic(type, __eq__, range__eq__);
     py_bindmagic(type, __ne__, range__ne__);
+    py_bindmethod(type, "__reversed__", range__reversed__);
     py_bindmethod(type, "index", range_index);
     py_bindmethod(type, "count", range_count);
     py_bindproperty(type, "start", range_start, NULL);

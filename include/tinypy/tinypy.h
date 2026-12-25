@@ -962,6 +962,7 @@ enum py_PredefinedType {
     tp_zip,
     tp_map,
     tp_filter,
+    tp_reversed,
     tp_BaseExceptionGroup,
     tp_ExceptionGroup,
     tp_bytearray,

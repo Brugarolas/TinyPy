@@ -42,6 +42,19 @@ typedef uint32_t JitLoopId;
 #define JIT_IMM_RANGE_KIND_RANGE 0u
 #define JIT_IMM_RANGE_HINT_NONNEG 0x1000000u
 #define JIT_RANGE_BOUND_UNPLACED 0xFFu
+/* SAFEPOINT immediate: its resume state is the frame as an inner loop's
+ * header finds it on the way in that ends here (the edge's last instruction
+ * but the jump). A guard hoisted out of that loop onto the edge leaves
+ * through it. No code. */
+#define JIT_IMM_ENTRY_STATE UINT32_C(0x454E5452)
+/* FIELD_STORE immediate: its field plan (low 32 bits), the kind of a number
+ * operand (bits 32-39) and its type as LOAD_FIELD names one (bits 48-63), or
+ * the COPY bit: the value is copied from a register. */
+#define JIT_IMM_FIELD_STORE_COPY (UINT64_C(1) << 40)
+#define JIT_IMM_FIELD_STORE_TYPE(imm) ((uint32_t)(((imm) >> 48) & 0xFFFFu))
+/* LOAD_FIELD immediate: the type of the value it guards and reads (0: the
+ * slot's address). */
+#define JIT_IMM_FIELD_TYPE(imm) ((uint32_t)(((imm) >> 32) & 0xFFFFu))
 #define JIT_INVALID_INST UINT32_MAX
 #define JIT_INVALID_BLOCK UINT32_MAX
 #define JIT_INVALID_STATE UINT32_MAX
@@ -287,11 +300,19 @@ typedef enum JitOpcode {
     /* Objects in an active native region. LOAD_FIELD: field plan imm.u32 of the
      * object in register aux (shape-checked); a numeric result (type imm >> 32,
      * tp_int or tp_float) guards its type, type 0 gives the slot's address
-     * (ITEM_LOAD copies the value from it). CHECK_TYPE: exits
+     * (ITEM_LOAD copies the value from it). With an operand (OBJECT_SLOTS's
+     * result) the object is checked already: only the slot is read (aux 0).
+     * OBJECT_SLOTS: the slot storage of the instance in register aux (0x100 |
+     * k: global slot k), which must be of field plan imm.u32's class with its
+     * shape (the plan stands for its shape: the first of the region with it,
+     * so every field of an object shares one check); the type_version is
+     * checked apart. One per object, however many of its slots are read or
+     * written. CHECK_TYPE: exits
      * unless register aux holds exactly type imm.u32. CONSTRUCT: a new instance
      * from the region's construction plan imm.u32 (operands: the numeric
      * arguments), stored into its register; exits when the class changed. */
     JIT_OP_LOAD_FIELD,
+    JIT_OP_OBJECT_SLOTS,
     JIT_OP_CHECK_TYPE,
     /* CHECK_HEADER: exits unless the value header word (operand 0: the first
      * word of a py_TValue, held in a register) names exactly type imm.u32;
@@ -371,6 +392,17 @@ typedef enum JitOpcode {
      * (0x100 | k: global slot k). Bits 20-21 carry ITEM_ADDR's storage;
      * a store changing the element type exits before mutation. */
     JIT_OP_ITEM_STORE,
+    /* FIELD_STORE: a value into a slot of the instance whose storage is
+     * operand 0 (OBJECT_SLOTS's, after the object's checks: the slot exists
+     * and neither a setattr hook nor a data descriptor intercepts the
+     * write): operand 1, an int / bool / float (kind (imm.u64 >> 32) & 0xFF =
+     * 0 / 1 / 2, its type in imm.u64 >> 48), or with JIT_IMM_FIELD_STORE_COPY
+     * the value in register aux >> 16, after the write barrier for the
+     * instance in register aux & 0x1FF (0x100 | k: global slot k). Never
+     * exits. imm.u64 & 0xFFFFFFFF is the field plan: only a typed LOAD_FIELD
+     * of the same plan may read the slot written (an object has one shape,
+     * and a plan is one slot of one shape). */
+    JIT_OP_FIELD_STORE,
     /* TRUTH: the truth of the value in register aux as a bool, decided
      * without Python code: bool, int, float, None, and a list, tuple, dict
      * or str by its length; imm.u64 holds up to four more types (16 bits

@@ -342,6 +342,7 @@ static FuncDecl_ FuncDecl__deserialize(c11_deserializer* d, SourceData_ embedded
     FuncDecl_ self = py_malloc(sizeof(FuncDecl));
     /* Fields that are never serialized (regcode, regcode_state) must start cleared. */
     memset(self, 0, sizeof(FuncDecl));
+    self->serial = FuncDecl__next_serial();
     self->rc.count = 1;
     self->rc.dtor = FuncDecl__dtor;
 

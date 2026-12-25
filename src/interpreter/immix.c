@@ -104,6 +104,30 @@ static void immix_chunk_unmap(ImmixChunk* chunk) {
 #endif
 }
 
+void* ImmixOs__map(size_t bytes) {
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(IMMIX_MMAP)
+    void* memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+#else
+    return py_malloc(bytes);
+#endif
+}
+
+void ImmixOs__unmap(void* memory, size_t bytes) {
+    if(memory == NULL) return;
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(memory, 0, MEM_RELEASE);
+#elif defined(IMMIX_MMAP)
+    munmap(memory, bytes);
+#else
+    (void)bytes;
+    py_free(memory);
+#endif
+}
+
 static ImmixBlock* immix_block_at(const ImmixChunk* chunk, int i) {
     return (ImmixBlock*)(chunk->blocks + (size_t)i * TINYPY_IMMIX_BLOCK_SIZE);
 }

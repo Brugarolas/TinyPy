@@ -186,6 +186,10 @@ typedef struct FuncDecl {
     /* Lazily generated register bytecode; never serialized. */
     RegCode* regcode;
     uint8_t regcode_state;
+    /* A number no other declaration of the process has had. Machine code that
+     * calls a function directly compares it instead of the declaration's
+     * address, which a later declaration may get: it holds no reference. */
+    uint64_t serial;
 
     /*
      * Auto-memoization (interpreter/memo.h), computed from parser HIR or
@@ -222,6 +226,7 @@ typedef struct FuncDecl {
 
 typedef FuncDecl* FuncDecl_;
 
+uint64_t FuncDecl__next_serial(void);
 FuncDecl_ FuncDecl__rcnew(SourceData_ src, c11_sv name);
 bool FuncDecl__is_duplicated_arg(const FuncDecl* self, py_Name name);
 void FuncDecl__add_arg(FuncDecl* self, py_Name name);

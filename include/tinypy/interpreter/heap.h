@@ -60,6 +60,12 @@ typedef struct ManagedHeap {
     /* Young survivors of the last minor collection, per 1024 bytes allocated:
      * copying them only pays while few survive (see young_copy_wanted). */
     unsigned last_young_survival;
+    /* The bytes allocated between collections are TINYPY_GC_YOUNG_BYTES times
+     * this (1..TINYPY_GC_YOUNG_GROWTH_MAX): see young_pace(). */
+    unsigned young_growth;
+    /* The last automatic major found most of the old generation dead: minors
+     * are promoting objects that die soon after. */
+    bool promotes_garbage;
 
     /*
      * Per-type census, only while a GC debug callback is installed: dead

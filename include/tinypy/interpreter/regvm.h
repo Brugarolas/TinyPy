@@ -96,6 +96,8 @@ int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 /* The same, fused with a following UNPACK_SEQUENCE. */
 int RegVM__jit_iter_next_unpack(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
+/* What the FOR_UNPACK profile records of an iterator (regvm.c reg_iter_identity). */
+uintptr_t RegVM__iter_identity(py_Ref it);
 
 /*
  * TINYPY_REGVM_OPSTATS=1: dispatched-instruction and pair counts, reported at

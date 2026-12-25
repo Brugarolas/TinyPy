@@ -30,6 +30,15 @@ bool c11_thread_stack_top(void** top) {
     return true;
 }
 
+bool c11_thread_stack_range(void** low, void** top) {
+    /* The reservation the stack lives in starts at its lowest address. */
+    MEMORY_BASIC_INFORMATION info;
+    if(!c11_thread_stack_top(top) || VirtualQuery(&info, &info, sizeof(info)) == 0 || info.AllocationBase == NULL)
+        return false;
+    *low = info.AllocationBase;
+    return true;
+}
+
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <unistd.h>
@@ -44,6 +53,13 @@ int c11_cpu_count(void) {
 bool c11_thread_stack_top(void** top) {
     *top = pthread_get_stackaddr_np(pthread_self());
     return *top != NULL;
+}
+
+bool c11_thread_stack_range(void** low, void** top) {
+    const size_t size = pthread_get_stacksize_np(pthread_self());
+    if(!c11_thread_stack_top(top) || size == 0) return false;
+    *low = (char*)*top - size;
+    return true;
 }
 
 #elif defined(__linux__)
@@ -72,6 +88,19 @@ bool c11_thread_stack_top(void** top) {
     return true;
 }
 
+bool c11_thread_stack_range(void** low, void** top) {
+    pthread_attr_t attr;
+    if(pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    void* addr = NULL;
+    size_t size = 0;
+    const int ok = pthread_attr_getstack(&attr, &addr, &size);
+    pthread_attr_destroy(&attr);
+    if(ok != 0 || addr == NULL || size == 0) return false;
+    *low = addr;
+    *top = (char*)addr + size;
+    return true;
+}
+
 #else
 
 size_t c11_process_commit_bytes(void) { return 0; }
@@ -79,6 +108,12 @@ size_t c11_process_commit_bytes(void) { return 0; }
 int c11_cpu_count(void) { return 1; }
 
 bool c11_thread_stack_top(void** top) {
+    (void)top;
+    return false;
+}
+
+bool c11_thread_stack_range(void** low, void** top) {
+    (void)low;
     (void)top;
     return false;
 }

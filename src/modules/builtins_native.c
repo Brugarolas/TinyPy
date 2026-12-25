@@ -420,18 +420,86 @@ TINYPY_DEFINE_NEXT_WRAPPER(callable_iterator)
 /* ------------------------------------------------------------------------- */
 /* reversed, sorted, ascii, dir, help, complex                                */
 
-/* reversed(iterable): a new list, back to front. */
-static bool builtins_reversed(int argc, py_Ref argv) {
+/*
+ * reversed(seq): the object's own __reversed__(), or an iterator that reads
+ * seq[len - 1] down to seq[0] (the sequence protocol: __len__ and
+ * __getitem__). Slots: the sequence, the next index (-1: exhausted).
+ */
+static bool reversed__new__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_Ref seq = py_arg(1);
+    py_Ref own = py_tpfindmagic(seq->type, py_name("__reversed__"));
+    if(own != NULL) {
+        if(py_isnone(own)) return TypeError("'%t' object is not reversible", seq->type);
+        return py_call(own, 1, seq);
+    }
+    if(py_tpfindmagic(seq->type, __len__) == NULL || py_tpfindmagic(seq->type, __getitem__) == NULL)
+        return TypeError("'%t' object is not reversible", seq->type);
+    if(!py_len(seq)) return false;
+    const py_i64 length = py_toint(py_retval());
+    py_newobject(py_retval(), tp_reversed, 2, 0);
+    py_setslot(py_retval(), 0, seq);
+    py_newint(py_getslot(py_retval(), 1), length - 1);
+    return true;
+}
+
+/* dict.__reversed__ (and its views'): the keys (values, items) as they are now, last first. */
+static bool mapping__reversed__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     if(!py_tpcall(tp_list, 1, argv)) return false;
     py_StackRef list = py_pushtmp();
     *list = *py_retval();
-    const int n = py_list_len(list);
-    for(int i = 0; i < n / 2; i++) py_list_swap(list, i, n - i - 1);
-    py_assign(py_retval(), list);
+    const int length = py_list_len(list);
+    py_newobject(py_retval(), tp_reversed, 2, 0);
+    py_setslot(py_retval(), 0, list);
+    py_newint(py_getslot(py_retval(), 1), length - 1);
     py_pop();
     return true;
 }
+
+int reversed__iternext(py_Ref self) {
+    py_Ref seq = py_getslot(self, 0);
+    py_Ref next = py_getslot(self, 1);
+    const py_i64 index = next->_i64;
+    if(index < 0) {
+        py_newnil(py_retval());
+        return 0;
+    }
+    if(seq->type == tp_list || seq->type == tp_tuple) {
+        /* A list that shrank below the index has nothing more to give. */
+        const int length = seq->type == tp_list ? py_list_len(seq) : py_tuple_len(seq);
+        if(index >= length) {
+            next->_i64 = -1;
+            py_newnil(py_retval());
+            return 0;
+        }
+        if(seq->type == tp_list) tinypy_list_read(seq, (int)index, py_retval());
+        else *py_retval() = *py_tuple_getitem(seq, (int)index);
+        next->_i64 = index - 1;
+        return 1;
+    }
+    py_TValue key;
+    py_newint(&key, index);
+    py_StackRef holder = py_pushtmp();
+    *holder = *self; /* __getitem__ may run Python: the iterator stays reachable */
+    const bool ok = py_getitem(seq, &key);
+    py_Ref it = holder;
+    if(ok) {
+        py_getslot(it, 1)->_i64 = index - 1;
+        py_pop();
+        return 1;
+    }
+    if(py_matchexc(tp_IndexError) || py_matchexc(tp_StopIteration)) {
+        py_clearexc(NULL);
+        py_getslot(it, 1)->_i64 = -1;
+        py_pop();
+        py_newnil(py_retval());
+        return 0;
+    }
+    py_pop();
+    return -1;
+}
+TINYPY_DEFINE_NEXT_WRAPPER(reversed)
 
 /* sorted(iterable, key=None, reverse=False) */
 static bool builtins_sorted(int argc, py_Ref argv) {
@@ -571,6 +639,22 @@ static py_Type iterator_type(const char* name, py_CFunction next) {
     return type;
 }
 
+/* enumerate or zip as registered: the constructor and the stepping are the
+ * native ones (native code builds and steps them without calling either). */
+bool tinypy_pair_type_canonical(py_Type type) {
+    if(type != tp_enumerate && type != tp_zip) return false;
+    py_Ref make = py_tpfindmagic(type, __new__);
+    py_Ref step = py_tpfindmagic(type, __next__);
+    py_Ref self = py_tpfindmagic(type, __iter__);
+    py_Ref init = py_tpfindmagic(type, __init__);
+    if(make == NULL || make->type != tp_function || step == NULL || step->type != tp_nativefunc || self == NULL ||
+       self->type != tp_nativefunc || self->_cfunc != tinypy_wrapper__self || init != py_tpfindmagic(tp_object, __init__))
+        return false;
+    const Function* fn = py_touserdata(make);
+    return type == tp_enumerate ? fn->cfunc == enumerate__new__ && step->_cfunc == enumerate__next__
+                                : fn->cfunc == zip__new__ && step->_cfunc == zip__next__;
+}
+
 /* The iterator types, in the order of their ids. */
 void tinypy_builtins_native__register_types(py_Type expected) {
     py_Type type = iterator_type("enumerate", enumerate__next__);
@@ -585,6 +669,11 @@ void tinypy_builtins_native__register_types(py_Type expected) {
     type = iterator_type("filter", filter__next__);
     if(type != tp_filter) c11__abort("filter: unexpected type id");
     py_bindmagic(type, __new__, filter__new__);
+    type = iterator_type("reversed", reversed__next__);
+    if(type != tp_reversed) c11__abort("reversed: unexpected type id");
+    py_bindmagic(type, __new__, reversed__new__);
+    py_bindmethod(tp_dict, "__reversed__", mapping__reversed__);
+    py_bindmethod(tp_dict_iterator, "__reversed__", mapping__reversed__);
 }
 
 /* The functions and the types' names, into the builtins module. */
@@ -593,7 +682,7 @@ void tinypy_builtins_native__register(py_Ref builtins) {
     py_bindfunc(builtins, "all", builtins_all);
     py_bindfunc(builtins, "any", builtins_any);
     py_bind(builtins, "sum(iterable, start=0)", builtins_sum);
-    py_bindfunc(builtins, "reversed", builtins_reversed);
+    py_setdict(builtins, py_name("reversed"), py_tpobject(tp_reversed));
     py_bind(builtins, "sorted(iterable, key=None, reverse=False)", builtins_sorted);
     py_bindfunc(builtins, "ascii", builtins_ascii);
     py_bindfunc(builtins, "dir", builtins_dir);
