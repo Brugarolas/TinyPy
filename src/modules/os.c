@@ -12,12 +12,41 @@
 #if PY_SYS_PLATFORM == 0
 #include <direct.h>
 #include <io.h>
+#include <sys/stat.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 
 int platform_chdir(const char* path) { return _chdir(path); }
 
 bool platform_getcwd(char* buf, size_t size) { return _getcwd(buf, size) != NULL; }
 
 bool platform_path_exists(const char* path) { return _access(path, 0) == 0; }
+
+/* Attributes, not _stat(): that one refuses a directory with a trailing separator in msvcrt. */
+static bool platform_isdir(const char* path) {
+    const DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static bool platform_isfile(const char* path) {
+    const DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0;
+}
+
+static int platform_getsize(const char* path, py_i64* size) {
+    struct __stat64 st;
+    if(_stat64(path, &st) != 0) return -1;
+    *size = (py_i64)st.st_size;
+    return 0;
+}
+
+static int platform_mkdir(const char* path) { return _mkdir(path); }
+
+static int platform_rmdir(const char* path) { return _rmdir(path); }
+
+#define TINYPY_OS_FILES 1
 
 #elif PY_SYS_PLATFORM == 3 || PY_SYS_PLATFORM == 5
 #include <unistd.h>
@@ -30,7 +59,29 @@ bool platform_path_exists(const char* path) { return access(path, F_OK) == 0; }
 
 #include <sys/stat.h>
 #include <dirent.h>
-#define TINYPY_OS_POSIX 1
+
+static bool platform_isdir(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool platform_isfile(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int platform_getsize(const char* path, py_i64* size) {
+    struct stat st;
+    if(stat(path, &st) != 0) return -1;
+    *size = (py_i64)st.st_size;
+    return 0;
+}
+
+static int platform_mkdir(const char* path) { return mkdir(path, 0777); }
+
+static int platform_rmdir(const char* path) { return rmdir(path); }
+
+#define TINYPY_OS_FILES 1
 #else
 
 int platform_chdir(const char* path) { return -1; }
@@ -83,11 +134,32 @@ static bool os_system(int argc, py_Ref argv) {
 #endif
 }
 
+/*
+ * Windows refuses to delete or rename a file that is open, and a file object
+ * nothing refers to any more stays open until it is collected (in CPython it
+ * closes at once): `open(p).read(); os.remove(p)` would fail there and only
+ * there. So such a refusal collects, and the caller tries once more. The
+ * collection may move strings: paths are read again after it.
+ */
+static bool os_closed_unreachable_files(void) {
+#ifdef _WIN32
+    if(errno != EACCES) return false;
+    py_gc_collect();
+    return true;
+#else
+    return false;
+#endif
+}
+
 static bool os_remove(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
     const char* path = py_tostr(py_arg(0));
     int code = remove(path);
+    if(code != 0 && os_closed_unreachable_files()) {
+        path = py_tostr(py_arg(0));
+        code = remove(path);
+    }
     if(code != 0) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, path);
@@ -262,33 +334,31 @@ static bool os_path_abspath(int argc, py_Ref argv) {
     return true;
 }
 
-#ifdef TINYPY_OS_POSIX
+#ifdef TINYPY_OS_FILES
 static bool os_path_isfile(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
-    struct stat st;
-    py_newbool(py_retval(), stat(py_tostr(py_arg(0)), &st) == 0 && S_ISREG(st.st_mode));
+    py_newbool(py_retval(), platform_isfile(py_tostr(py_arg(0))));
     return true;
 }
 
 static bool os_path_isdir(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
-    struct stat st;
-    py_newbool(py_retval(), stat(py_tostr(py_arg(0)), &st) == 0 && S_ISDIR(st.st_mode));
+    py_newbool(py_retval(), platform_isdir(py_tostr(py_arg(0))));
     return true;
 }
 
 static bool os_path_getsize(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
-    struct stat st;
+    py_i64 size = 0;
     const char* path = py_tostr(py_arg(0));
-    if(stat(path, &st) != 0) {
+    if(platform_getsize(path, &size) != 0) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, path);
     }
-    py_newint(py_retval(), (py_i64)st.st_size);
+    py_newint(py_retval(), size);
     return true;
 }
 
@@ -299,20 +369,52 @@ static bool os_listdir(int argc, py_Ref argv) {
         PY_CHECK_ARG_TYPE(0, tp_str);
         path = py_tostr(py_arg(0));
     }
+#ifdef _WIN32
+    /* The pattern is the path and a star: an existing directory always matches at least "." (or, empty root, nothing). */
+    c11_sbuf pattern;
+    c11_sbuf__ctor(&pattern);
+    c11_sbuf__write_cstr(&pattern, path);
+    const size_t path_size = strlen(path);
+    if(path_size > 0 && !os_is_sep(path[path_size - 1]) && path[path_size - 1] != ':')
+        c11_sbuf__write_char(&pattern, TINYPY_PLATFORM_SEP);
+    c11_sbuf__write_char(&pattern, '*');
+    c11_string* pattern_str = c11_sbuf__submit(&pattern);
+    struct __finddata64_t entry;
+    const intptr_t dir = _findfirst64(pattern_str->data, &entry);
+    const int find_error = errno;
+    c11_string__delete(pattern_str);
+    const bool empty_root = dir == -1 && find_error == ENOENT && platform_isdir(path);
+    if(dir == -1 && !empty_root) {
+        const char* msg = strerror(find_error);
+        return OSError("[Errno %d] %s: '%s'", find_error, msg, path);
+    }
+#else
     DIR* dir = opendir(path);
     if(dir == NULL) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, path);
     }
+#endif
     py_StackRef out = py_pushtmp();
     py_newlist(out);
     py_StackRef name = py_pushtmp();
+#ifdef _WIN32
+    if(!empty_root) {
+        do {
+            if(strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0) continue;
+            py_newstr(name, entry.name);
+            py_list_append(out, name);
+        } while(_findnext64(dir, &entry) == 0);
+        _findclose(dir);
+    }
+#else
     for(struct dirent* entry; (entry = readdir(dir)) != NULL;) {
         if(strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         py_newstr(name, entry->d_name);
         py_list_append(out, name);
     }
     closedir(dir);
+#endif
     py_assign(py_retval(), out);
     py_shrink(2);
     return true;
@@ -322,7 +424,7 @@ static bool os_mkdir(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
     const char* path = py_tostr(py_arg(0));
-    if(mkdir(path, 0777) != 0) {
+    if(platform_mkdir(path) != 0) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, path);
     }
@@ -334,7 +436,7 @@ static bool os_rmdir(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     PY_CHECK_ARG_TYPE(0, tp_str);
     const char* path = py_tostr(py_arg(0));
-    if(rmdir(path) != 0) {
+    if(platform_rmdir(path) != 0) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, path);
     }
@@ -347,7 +449,9 @@ static bool os_rename(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     PY_CHECK_ARG_TYPE(0, tp_str);
     PY_CHECK_ARG_TYPE(1, tp_str);
-    if(rename(py_tostr(py_arg(0)), py_tostr(py_arg(1))) != 0) {
+    int code = rename(py_tostr(py_arg(0)), py_tostr(py_arg(1)));
+    if(code != 0 && os_closed_unreachable_files()) code = rename(py_tostr(py_arg(0)), py_tostr(py_arg(1)));
+    if(code != 0) {
         const char* msg = strerror(errno);
         return OSError("[Errno %d] %s: '%s'", errno, msg, py_tostr(py_arg(0)));
     }
@@ -394,7 +498,7 @@ void tinypy__add_module_os() {
     py_bindfunc(path_object, "abspath", os_path_abspath);
     char sep[2] = {TINYPY_PLATFORM_SEP, 0};
     py_newstr(py_emplacedict(path_object, py_name("sep")), sep);
-#ifdef TINYPY_OS_POSIX
+#ifdef TINYPY_OS_FILES
     py_bindfunc(path_object, "isfile", os_path_isfile);
     py_bindfunc(path_object, "isdir", os_path_isdir);
     py_bindfunc(path_object, "getsize", os_path_getsize);
@@ -405,7 +509,7 @@ void tinypy__add_module_os() {
     py_newstr(py_emplacedict(mod, py_name("name")), TINYPY_PLATFORM_SEP == '/' ? "posix" : "nt");
     py_bindfunc(mod, "rename", os_rename);
     py_bindfunc(mod, "getenv", os_getenv);
-#ifdef TINYPY_OS_POSIX
+#ifdef TINYPY_OS_FILES
     py_bindfunc(mod, "listdir", os_listdir);
     py_bindfunc(mod, "mkdir", os_mkdir);
     py_bindfunc(mod, "rmdir", os_rmdir);

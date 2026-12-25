@@ -104,7 +104,10 @@ def rnd():
 case('random_new', rnd)
 case('range_seq', lambda: (3 in range(5), len(range(0, 10, 3)), range(10)[-1], range(10)[2:5], list(range(10)[::3]), range(1, 5, 2), range(0) == range(5, 5), range(10).index(4), 7 in range(10, 0, -3)))
 p = os.path
-case('os_path', lambda: (p.basename('/a/b.txt'), p.splitext('x.tar.gz'), p.splitext('.bashrc'), p.dirname('/a/b'), p.join('a', 'b', 'c'), p.join('a/', '/b', 'c'), p.isfile('/nope'), p.isdir('/'), os.sep, p.split('/a/b/c.py'), p.normpath('a//b/./c/../d'), p.normpath('../a/../..'), p.isabs('/x'), p.abspath('/a/../b'), os.getenv('NOPE_X', 'd'), type(os.listdir('.')).__name__))
+def slashes(values):
+    # Windows joins with its own separator: the expected values are written with `/`
+    return tuple([v.replace(os.sep, '/') if isinstance(v, str) else v for v in values])
+case('os_path', lambda: slashes((p.basename('/a/b.txt'), p.splitext('x.tar.gz'), p.splitext('.bashrc'), p.dirname('/a/b'), p.join('a', 'b', 'c'), p.join('a/', '/b', 'c'), p.isfile('/nope'), p.isdir('/'), os.sep, p.split('/a/b/c.py'), p.normpath('a//b/./c/../d'), p.normpath('../a/../..'), p.isabs('/x'), p.abspath('/a/../b'), os.getenv('NOPE_X', 'd'), type(os.listdir('.')).__name__)))
 case('sys_info', lambda: (sys.version_info >= (3, 0), sys.maxsize > 2**31, isinstance(sys.path, list), sys.byteorder))
 def ft():
     def deco(fn):
