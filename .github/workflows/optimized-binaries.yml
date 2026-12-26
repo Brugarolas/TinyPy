@@ -34,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {platform: linux, arch: x64, runner: ubuntu-26.04, compiler: clang}
-          - {platform: linux, arch: arm64, runner: ubuntu-26.04-arm, compiler: clang}
+          - {platform: linux, arch: x64, runner: ubuntu-24.04, compiler: clang}
+          - {platform: linux, arch: arm64, runner: ubuntu-24.04-arm, compiler: clang}
           - {platform: macos, arch: arm64, runner: macos-latest, compiler: clang}
           - platform: windows
             arch: x64
