@@ -1643,8 +1643,10 @@ static bool licm_guarded_candidate(const JitInst* inst, const LicmEffects* loop)
             return !loop->heap_dirty && inst->type.representation != JIT_TYPE_VOID &&
                    (inst->operands.count != 0 || licm_receiver_stable(inst, loop)) && !licm_field_stored(inst, loop);
         case JIT_OP_OBJECT_SLOTS:
-            /* No slot store changes an object's class, shape or storage. */
-            return !loop->heap_dirty && licm_receiver_stable(inst, loop);
+            /* No slot store changes an object's class, shape or storage. Of
+             * a register, or of an object's words (invariant operands; the
+             * shape constant is an operand of both forms). */
+            return !loop->heap_dirty && (inst->operands.count >= 2 || licm_receiver_stable(inst, loop));
         case JIT_OP_ITEM_DATA:
             return !loop->heap_dirty && (inst->operands.count != 0 || licm_receiver_stable(inst, loop));
         default: return false;
@@ -2770,9 +2772,17 @@ static bool load_forwardable(const JitInst* inst) {
 
 static bool load_clobbered(const JitInst* inst, const JitInst* load) {
     const uint32_t reg = load->aux;
-    /* A slot read through an object's storage reads no frame register. */
-    const bool reads_reg = !(load->op == JIT_OP_LOAD_FIELD && load->operands.count != 0);
+    /* A slot read through an object's storage, a storage read through the
+     * object's words (the shape constant alone is an operand of the register
+     * form too) and a header checked in registers read no frame register. */
+    const bool reads_reg = !(load->op == JIT_OP_LOAD_FIELD && load->operands.count != 0) &&
+                           !(load->op == JIT_OP_OBJECT_SLOTS && load->operands.count >= 2) &&
+                           load->op != JIT_OP_CHECK_HEADER;
     if(inst->removed || inst->op == JIT_OP_ITEM_STORE) return false;
+    /* A poll only counts and leaves (it calls nothing), a safepoint emits
+     * nothing: what was read before one is still there after it. Loads were
+     * never forwarded around a loop for the poll on its backedge alone. */
+    if(inst->op == JIT_OP_POLL || inst->op == JIT_OP_SAFEPOINT) return false;
     if(inst->op == JIT_OP_FIELD_STORE) return field_store_clobbers(inst, load);
     if(inst->op == JIT_OP_STORE_REG) return reads_reg && inst->aux == reg;
     /* ITEM_LOAD without a result copies the item into register aux. */

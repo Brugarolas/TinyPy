@@ -40,7 +40,7 @@ int main(void) {
     assert(ShapeStorage__slot_count(s1) == 5);
     assert(py_toint(ShapeStorage__try_get(s1, e)) == 50);
 
-    assert(ShapeStorage__del(s1, c));
+    assert(ShapeStorage__del(arena, s1, c));
     assert(ShapeStorage__try_get(s1, c) == NULL);
     ShapeStorage__set(arena, &s1, c, &vc);
     assert(py_toint(ShapeStorage__try_get(s1, c)) == 30);
@@ -48,7 +48,7 @@ int main(void) {
     int count=0;
     assert(ShapeStorage__apply(s1, count_cb, &count));
     assert(count == 5);
-    ShapeStorage__clear(s1);
+    ShapeStorage__clear(arena, s1);
     count=0;
     assert(ShapeStorage__apply(s1, count_cb, &count));
     assert(count == 0);

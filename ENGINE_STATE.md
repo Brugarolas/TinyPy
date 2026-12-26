@@ -1,5 +1,131 @@
 # TinyPy lightweight tracing-region JIT
 
+## A field's type after its users were compiled; list items as words; loop details (2026-12-26)
+
+**Four slowdowns the field types brought, found by reading the benchmark
+comparison that had not been read before the commit** (`e36cc7e`).
+`benchmarks/descriptors.py` took 24 ms where it had taken 6. All four are
+the same mistake: compiled code that settled, when it was compiled, what a
+field's node had to say, and then refused or failed for ever.
+
+- *The forwarding descriptor's setter* (`emit_descriptor_field`) was compiled
+  into its site only once the node knew no type; while it knew one, `obj.value
+  = i` called `__set__` every time. It now compares the value's type with the
+  node's when it runs, as `emit_store_attr` does (another type calls the
+  descriptor, whose store tells the node). descriptors.py: 24.1 ->
+  6.3 ms.
+- *A setter method compiled into its call site* (`inline_store_attr`) was
+  refused when the argument's type was not known statically, which is every
+  boxed argument. Same comparison at run time; another type runs the call. A
+  loop of `p.set(v)`: 44.8 -> 28.9 ms.
+- *A construction in line* (`emit_inline_construct_body`) compared each
+  argument with the type the node knew when the code was compiled; once a
+  field had met a second type, every construction took the slow path. It now
+  looks at the node again on a mismatch (the first one tells it). Three
+  million constructions after such a change: 95.9 -> 37.7 ms.
+- *A region whose class had a field change type* left at every entry (the
+  epoch check), 32 times, and was then disabled: the function ran in the
+  interpreter from then on. A reference stored into a field that had only
+  held one class, then `None`: 78.7 -> 7.9 ms. The code is now stale when
+  an epoch it compares has moved (`code_epoch_stale`; the code keeps the
+  arenas and epochs its regions baked, `jit_bake_field_epoch`), and stale
+  code is compiled again as it is for the type version. A field changes type
+  once, so this is bounded; the second time for one function the new code
+  reads no field as typed and depends on no epoch (`TINYJIT_EPOCH_RECOMPILES`).
+  And the check of a value copied into a typed field (`CHECK_TYPE` with the
+  field plan) passes once the node knows no type, instead of failing for
+  every other value after the node gave up.
+
+`tests/jit/field_types.py` has the cases (a setter fed other types through
+the same compiled site: a build without the run-time comparison reads a
+float's bits as an int there; every field of a class changing type after its
+users were compiled, one at a time). `benchmarks/polymorphic_fields.py` is the
+benchmark that would have shown three of them (35 ms with `e36cc7e`, 17
+before it and now).
+
+**A list item that is not a number is held as its two words**
+(`region_subscript` -> `region_raw_field`, as a destructured field already
+was). `bj = bodies[j]` was copied into the frame and its type and pointer
+read back from there on every iteration. What reads it as an instance checks
+the header in the register and takes the storage through the pointer
+(`OBJECT_SLOTS` with the two words as operands, for classes whose type alone
+says "shape-backed": `region_raw_instance`); a list or a tuple was read that
+way already; anything else (a call, an exit, the end of the loop) writes the
+words then. A reference copied into such an instance's field needs the
+instance for the write barrier: `FIELD_STORE` takes its pointer as an operand
+(a first version read the stale frame register there; `tests/jit/raw_items.py`
+stores through it and a build with that mistake dies in it). A compact list
+whose item is not read as a number (a bool list) keeps the copy.
+An item that is a local of an inner loop, dead at its start, is written when
+the loop ends like the numbers were (`region_late_value`).
+
+**The shape is compared with a register.** A 48-bit immediate cost three of
+the six instructions of every shape check. It is a constant kept in a
+register now (`CONST_I64` with aux 2, an operand of `OBJECT_SLOTS`), which
+LICM takes out of the loops and GVN merges: one per shape and region.
+
+**A poll does not end what was read before it** (`load_clobbered`). Loads
+were never forwarded around a loop, for the poll on its backedge alone; a
+poll counts and leaves, it calls nothing. `bi`'s checks after the pair loop
+are the ones made before it.
+
+**Values only exits read weigh next to nothing in the allocator**
+(regalloc.c: 0.02 of the block's frequency per state, was 0.25). The two
+changes above each took a register across the inner loop and together made
+the allocator spill the loops' counters: an object held only for the exits of
+an inner loop, named by a dozen guards, outweighed them. Benchmarks: geomean
+0.997 on its own.
+
+**Smaller things.** A compare whose only use is the `SELECT` after it sets
+the flags the select tests (`TINYJIT_LIR_FUSED_SELECT`: the length of
+`range(i + 1, n)`, six instructions -> three). `RANGE_BOUND` of a loop by
+ones builds its bound once and checks one side of the start and of the end
+(the other sides follow from a count that is not negative): 14 instructions
+-> 9, one comparison when the start is a constant
+(`tests/jit/loop_details.py` has starts and stops on both sides of 2**30
+with a product that only fits inside; builds without either check fail it). The fast forms of `**` read
+their base where it is and build the result where it goes
+(`emit_region_pow_fast`: `dist2 ** 0.5` was copy, FSQRT, copy).
+`TINYPY_JIT_TRACE=1 TINYPY_JIT_TRACE_MIR=1` prints each region's MIR once
+optimized; that is how the poll and the redundant checks were seen.
+
+**Operand windows in the bytecode** (`direct_window`, hir_direct.inc). The
+lowering evaluates operands into ascending temporaries, so a local between
+two computed arguments left the later ones a slot short and the whole window
+was moved: `f(G, i, 0.01)` was three loads, a nil and five moves. The window
+now stays where its first operand is when every slot it covers is free or
+holds an operand that dies there; only what is out of place moves, and the
+last operand computed is written straight into its slot (the same call: one
+move, the local's; 14 registers -> 10). Not onto a slot the instruction
+itself reads: `BUILD_TUPLE A=4 B=4` builds the tuple before it reads its
+items and the tuple held itself (`direct_retarget_safe`;
+`tests/hir_operand_windows.py`). A loop of two such calls: 41.8 ->
+37.3 ms; the benchmarks do not move.
+
+nbody_objects, same session, minimum of alternating runs: 35.4 ->
+28.9 ms (LuaJIT 38.6); five million steps 303 -> 225 ms (LuaJIT
+355). Per call of `advance`, about 1230 -> 1050 instructions: the pair loop
+77 -> 69, the outer loop's body 77 -> 58.
+
+**The C test runners run again.** `tests/run_mir_tests.sh` and
+`tests_c/run_regvm_tests.sh` had not linked since the JSON module moved to
+yyjson (its library was not on their list), and that hid two more breaks:
+`adaptive_smoke` (a tentative definition in regvm.c is a common symbol for
+the system compiler, which then loaded the library's regvm.o on top of the
+unit that includes regvm.c: 24 duplicate symbols), and the two shape smoke
+tests, which still called `ShapeStorage__del` and `__clear` without the arena
+the field types gave them. `shape_ic_smoke.c` now checks the states of a
+field's type as well. Both runners pass.
+
+**Left.** The `RANGE_BOUND` checks of `range(i + 1, n)` (9 instructions per
+outer iteration) follow from the outer range's own check and `i < n`: a
+small interval analysis would remove them. The spliced call's
+identity checks run per call (25 instructions; they belong at the region's
+entries). Float constants are not hoisted (`0.01` is rebuilt per call, the
+dead `0.5` of the fast power per iteration). The bounds check of `bodies[j]`
+could be asked once before the loop. `(-4.0) ** 0.5` is `nan` (CPython: a
+complex number).
+
 ## Field types in shapes; what a type says about its instances (2026-12-26)
 
 After the splice below nbody_objects ran within 3% of LuaJIT in steady state.
@@ -20,14 +146,21 @@ another type, or the nil of a `del`, makes it "any" (`Shape__retype`):
 - compiled baseline stores (`emit_store_attr`: the value's type against the
   node's, another type takes the slow path, which tells the node);
 - constructions: `emit_inline_construct_body` checks each argument against
-  the type its field's node knows (three instructions, none once the node
-  knows no type); the C constructions tell the nodes (`shape_note_fields`);
-- the inliners and forwarding descriptors store only what the node allows
-  (`field_store_free`), else they are not used;
+  the type its field's node knows (three instructions run, none once the
+  node knows no type; on another type the node is asked again); the C
+  constructions tell the nodes (`shape_note_fields`);
+- a setter compiled into its call site and a forwarding descriptor's setter
+  compare the value's type with the node's when they run; a value whose type
+  is known when compiling and is not the node's is not compiled in
+  (`field_store_free`);
 - region stores (`region_field_store`): a number of the node's type, or
   anything once it knows none; a value copied from a register is checked to
-  have the node's type first; a number of another type is not compiled into
-  the region.
+  have the node's type, or any once the node knows none; a number of another
+  type is not compiled into the region.
+
+(The second and third items first settled the question when the code was
+compiled, which cost a factor of two to eight once a field met a second
+type: the section above.)
 
 **What compiled code does with it** (`region_field_typed`). In a region that
 runs no Python code, a typed read of a field whose node says "always that
@@ -38,7 +171,8 @@ a number into such a field writes the payload only
 counter of the class, `ShapeArena::field_epoch`, and each entry of the region
 compares the counters of the classes it relied on (`JIT_OP_FIELD_EPOCH`, at
 most eight). Not the VM's type_version: only code that reads this class's
-fields unchecked is concerned, and it leaves once.
+fields unchecked is concerned; it leaves, and is compiled again (the section
+above: without that it stayed in the interpreter).
 
 **A missed store would be silent** (a float read where an int was stored), so
 the collector checks: with `TINYPY_GC_VERIFY=1` every slot of every shaped

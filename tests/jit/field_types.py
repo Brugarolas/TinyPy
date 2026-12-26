@@ -134,6 +134,137 @@ def link_values():
     return s, t, a.value, b.value, type(a.nxt).__name__
 
 
+class Forward:
+    def __get__(self, obj, owner):
+        return obj._value
+
+    def __set__(self, obj, value):
+        obj._value = value
+
+
+class Cell:
+    value = Forward()
+
+    def __init__(self, v):
+        self._value = v
+
+
+def fill(cell, values, n):
+    for i in range(n):
+        cell.value = values[i]      # the setter's own store, compiled into this site
+    return cell.value
+
+
+def cell_sum(cells, n):
+    s = 0
+    for i in range(n):
+        c = cells[i]
+        s = s + c._value            # read without a look while every _value is an int
+    return s
+
+
+def through_a_setter():
+    cells = [Cell(k) for k in range(4)]
+    # lists that end with a None store their items alike, whatever the items are: the site that reads them is the same
+    # compiled code for all three
+    ints = list(range(49)) + [None]
+    a = 0
+    for r in range(300):
+        a += fill(cells[r % 4], ints, 49 - r % 3) + cell_sum(cells, 4)
+    b = fill(cells[1], [0.5 * k for k in range(49)] + [None], 49)   # floats through the same compiled site
+    c = cell_sum(cells, 4)
+    fill(cells[2], ['w%d' % k for k in range(49)] + [None], 49)     # and strings
+    try:
+        d = cell_sum(cells, 4)
+    except TypeError as e:
+        d = type(e).__name__
+    e = 0
+    for r in range(300):
+        e += fill(cells[3], ints, 49 - r % 5)
+    return a, b, c, d, e, [type(x._value).__name__ for x in cells]
+
+
+class Slot:
+    def __init__(self, ref, n, w):
+        self.ref = ref
+        self.n = n
+        self.w = w
+
+    def put(self, v):
+        self.ref = v
+
+    def count(self, d):
+        self.n = self.n + d
+
+
+def relink(slots, targets, n):
+    # a reference copied into a field (checked against the field's type while it has one), next to a field read
+    # without a look
+    s = 0
+    for i in range(n):
+        l = slots[i & 7]
+        l.ref = targets[i & 7]
+        s += l.n
+    return s
+
+
+def weigh(slots, n):
+    t = 0.0
+    for i in range(n):
+        l = slots[i & 7]
+        t += l.w * l.n
+    return t
+
+
+def through_methods(slots, values, n):
+    for i in range(n):
+        l = slots[i & 7]
+        l.put(values[i & 7])        # a setter compiled into its call site
+        l.count(1)
+    return [l.n for l in slots]
+
+
+def build_slots(refs, counts, n):
+    out = [None] * 8
+    for i in range(n):
+        out[i & 7] = Slot(refs[i & 7], counts[i & 7], 0.5)
+    return out
+
+
+def types_after_compiling():
+    # Every field starts with one type, the code is compiled, and then each field meets another one, a field at a
+    # time: the compiled code must go on computing the same things (it is compiled again as the fields change).
+    links = [Link(k, None) for k in range(8)]
+    slots = [Slot(links[k], k, 0.5 * k) for k in range(8)]
+    out = []
+    for r in range(40):
+        out.append(relink(slots, links, 500) + int(weigh(slots, 500)))
+    mixed = list(links)
+    mixed[3] = None
+    mixed[5] = 7
+    for r in range(40):
+        out.append(relink(slots, mixed, 500) + int(weigh(slots, 500)))      # ref: a Link, None or an int
+    slots[2].w = 3                                                         # w: an int among floats
+    for r in range(40):
+        out.append(relink(slots, mixed, 500) + int(weigh(slots, 500)))
+    slots[6].n = 2.5                                                       # n: a float among ints
+    for r in range(40):
+        out.append(relink(slots, mixed, 500) + int(weigh(slots, 500)))
+    a = sum(out), type(slots[3].ref).__name__, type(slots[5].ref).__name__, slots[6].n
+    words = ['a', 'b', 'c', 'd', 'e', 'f', 'g', None]
+    for r in range(40):
+        b = through_methods(slots, links, 400)
+    for r in range(40):
+        b = through_methods(slots, words, 400)                             # strings through the compiled setter
+    ints = [1, 2, 3, 4, 5, 6, 7, None]
+    for r in range(40):
+        made = build_slots(links, ints[:7] + [8], 400)                     # constructed in line: Links and ints
+    for r in range(40):
+        made = build_slots(words, [0.5] * 8, 400)                          # then strings, None and floats
+    c = [(m.ref, m.n) for m in made]
+    return a, b, [type(l.ref).__name__ for l in slots], c
+
+
 EXPECTED = {
     'an_int_assigned': "(301409944625.0, 2105226954625.0, 4931724426125.0, 'float')",
     'through_setattr': '(155207601250.0, 1051625374875.0)',
@@ -143,6 +274,8 @@ EXPECTED = {
     'through_dict': '(70091546500.0, 488273054500.0)',
     'copied': '(70091546500.0, 512368187250.0)',
     'link_values': "(112522500, 72024000.0, 9001, 12002.5, 'int')",
+    'through_a_setter': "(70234, 24.0, 163.0, 'TypeError', 13800, ['int', 'float', 'str', 'int'])",
+    'types_after_compiling': "((959680.0, 'NoneType', 'int', 2.5), [4000, 4001, 4002, 4003, 4004, 4005, 4002.5, 4007], ['str', 'str', 'str', 'str', 'str', 'str', 'str', 'NoneType'], [('a', 0.5), ('b', 0.5), ('c', 0.5), ('d', 0.5), ('e', 0.5), ('f', 0.5), ('g', 0.5), (None, 0.5)])",
 }
 RESULTS = {
     'an_int_assigned': an_int_assigned(),
@@ -153,6 +286,8 @@ RESULTS = {
     'through_dict': through_dict(),
     'copied': copied(),
     'link_values': link_values(),
+    'through_a_setter': through_a_setter(),
+    'types_after_compiling': types_after_compiling(),
 }
 for name in RESULTS:
     got = str(RESULTS[name])

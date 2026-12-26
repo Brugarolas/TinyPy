@@ -29,6 +29,8 @@ EOF
 )"
 LIBS="$BUILD/lib/libtinypy.a $BUILD/lib/libmimalloc.a $BUILD/lib/libxxhash.a"
 [ -f "$BUILD/lib/libsljit.a" ] && LIBS="$LIBS $BUILD/lib/libsljit.a"
+# The JSON module is yyjson's (a library of its own since the build links it).
+[ -f "$BUILD/lib/libyyjson.a" ] && LIBS="$LIBS $BUILD/lib/libyyjson.a"
 SYSLIBS="-lm"
 [ "$(uname)" = Linux ] && SYSLIBS="$SYSLIBS -pthread -ldl"
 

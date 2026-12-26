@@ -310,8 +310,16 @@ typedef enum JitOpcode {
      * shape (the plan stands for its shape: the first of the region with it,
      * so every field of an object shares one check); the type_version is
      * checked apart. One per object, however many of its slots are read or
-     * written. CHECK_TYPE: exits
-     * unless register aux holds exactly type imm.u32. CONSTRUCT: a new instance
+     * written. Its last operand is the shape, a constant kept in a register
+     * (none when the object is checked on entry, TINYJIT_FIELD_CHECKED).
+     * Before it, the instance's two words (header, payload) when they are in
+     * registers and not in memory (aux 0), of a class whose type alone says
+     * it is a heap object with shape storage: the header's type and the
+     * shape are compared, nothing is read from the frame. CHECK_TYPE: exits
+     * unless register aux holds exactly type imm.u32 & 0xFFFF; with a field
+     * plan + 1 in imm.u32 >> 16 (a value about to be copied into that slot)
+     * it also passes once the slot's shape node knows no type any more
+     * (Shape::field_type). CONSTRUCT: a new instance
      * from the region's construction plan imm.u32 (operands: the numeric
      * arguments), stored into its register; exits when the class changed. */
     JIT_OP_LOAD_FIELD,
@@ -401,7 +409,8 @@ typedef enum JitOpcode {
      * write): operand 1, an int / bool / float (kind (imm.u64 >> 32) & 0xFF =
      * 0 / 1 / 2, its type in imm.u64 >> 48), or with JIT_IMM_FIELD_STORE_COPY
      * the value in register aux >> 16, after the write barrier for the
-     * instance in register aux & 0x1FF (0x100 | k: global slot k). Never
+     * instance in register aux & 0x1FF (0x100 | k: global slot k), or for
+     * the instance whose pointer is operand 1 when it is not in memory. Never
      * exits. imm.u64 & 0xFFFFFFFF is the field plan: only a typed LOAD_FIELD
      * of the same plan may read the slot written (an object has one shape,
      * and a plan is one slot of one shape). */

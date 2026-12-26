@@ -300,17 +300,24 @@ static bool build_liveness(JitLirFunction* lir, FrontendArena* arena, Liveness* 
             }
             BlockUseCtx state_ctx = {use, def};
             visit_state_operands(lir, inst->state, state_block_use, &state_ctx);
+            /* A value a resume state names is read only by the exit's stub,
+             * from a register or a stack slot alike: it weighs next to
+             * nothing here (what its spill costs is the store at its
+             * definition, counted below). At a quarter of the block's
+             * frequency per guard, an object held for the exits of an inner
+             * loop (two words, a dozen guards) outweighed the loop's own
+             * counters, which were spilled in its place. */
             if(inst->state != JIT_INVALID_LIR_STATE && inst->state < (JitLirStateId)lir->states.length) {
                 const JitLirState* state = c11__at(JitLirState, &lir->states, inst->state);
                 const JitLirOperand* locals = jit_lir_state_locals(lir, state);
                 const JitLirOperand* stack = jit_lir_state_stack(lir, state);
                 for(uint32_t i = 0; i < state->locals.count; i++) {
                     if(operand_allocatable(lir, locals[i]))
-                        c11__at(JitVReg, &lir->vregs, locals[i].as.vreg)->spill_weight += weight * 0.25;
+                        c11__at(JitVReg, &lir->vregs, locals[i].as.vreg)->spill_weight += weight * 0.02;
                 }
                 for(uint32_t i = 0; i < state->stack.count; i++) {
                     if(operand_allocatable(lir, stack[i]))
-                        c11__at(JitVReg, &lir->vregs, stack[i].as.vreg)->spill_weight += weight * 0.25;
+                        c11__at(JitVReg, &lir->vregs, stack[i].as.vreg)->spill_weight += weight * 0.02;
                 }
             }
             for(uint32_t i = 0; i < inst->defs.count; i++) {

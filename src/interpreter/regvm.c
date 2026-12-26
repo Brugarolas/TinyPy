@@ -3268,9 +3268,13 @@ int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc)
 
 #undef REG_JIT_HELPER_PROLOGUE
 
-/* TINYPY_JIT_STATS: how often native code called a helper, by opcode. */
+/* TINYPY_JIT_STATS: how often native code called a helper, by opcode.
+ * (Initialized: a tentative definition is a common symbol for some
+ * compilers, and a unit that includes this file while linking the library,
+ * tests_c/adaptive_smoke.c, then got the library's regvm.o loaded on top of
+ * itself: 24 duplicate symbols.) */
 bool tinypy_jit_helper_stats = false;
-uint64_t tinypy_jit_helper_calls[RBC__COUNT];
+uint64_t tinypy_jit_helper_calls[RBC__COUNT] = {0};
 RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
     if((op >= RBC_ADD && op <= RBC_CMP_GE) || (op >= RBC_ADD_INT && op <= RBC_CMP_GE_NUM) ||
        reg_i8_base(op) != RBC_NOP)

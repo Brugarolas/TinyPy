@@ -171,6 +171,42 @@ static bool direct_inplace(HirDirect* d,uint16_t src,uint16_t width,uint16_t* ds
     if(direct_reusable(d,src,width)) { for(unsigned i=1;i<width;++i) temp_mark_busy(b,src+i); *dst=src; return ensure_reg(b,src+width-1u); }
     return alloc_range(b,width,dst) && emit_move(b,*dst,src);
 }
+static bool direct_parallel_copy(HirDirect* d,uint16_t base,uint16_t* src,unsigned n,const uint8_t* live,uint16_t* cond);
+/* Operands land in ascending temporaries, so one that needs no temporary (a
+ * local between two computed arguments) leaves the later ones a slot short
+ * of their place. The window can still start at its first operand when every
+ * slot it covers is free or holds an operand that dies here: then only the
+ * operands out of place move, not the whole window. */
+static bool direct_window_shiftable(const HirDirect* d,const uint16_t* regs,unsigned n) {
+    const RegBuilder* b=d->b;
+    const unsigned base=regs[0];
+    if(base<b->alloc_base || base+n>REG_MAX_REGISTERS) return false;
+    for(unsigned i=0;i<n;++i) {
+        const unsigned r=base+i;
+        if(d->refs[r] || direct_pinned_bank(d,r)) return false;
+        if(!temp_is_busy(b,r)) continue;
+        bool operand=false;
+        for(unsigned j=0;j<n && !operand;++j) operand=regs[j]==r;
+        if(!operand) return false;
+    }
+    return true;
+}
+/* May a retargetable definition be written to the temporary `slot` instead?
+ * Not when the instruction could read `slot`: a window builder creates its
+ * result before it reads its items, so `BUILD_TUPLE A=4 B=4` would put the
+ * tuple inside itself. (A local or a bank register, the other places a
+ * definition moves to, is never part of a window.) */
+static bool direct_retarget_safe(RegBytecode w,unsigned slot) {
+    switch(RBC_OP(w)) {
+        case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_NIL: case RBC_LOAD_ELLIPSIS: case RBC_LOAD_I16:
+        case RBC_LOAD_NAME_INT: case RBC_LOAD_GLOBAL: case RBC_LOAD_NONLOCAL: case RBC_LOAD_FUNCTION:
+        case RBC_BUILD_BYTES: case RBC_LOAD_NAME: case RBC_LOAD_CLASS_GLOBAL: case RBC_IMPORT_PATH:
+            return true; /* No register operand. */
+        default: break;
+    }
+    const unsigned rb=RBC_B(w),rc=RBC_C(w);
+    return slot!=rb && slot!=rc && !(slot>rb && slot<=rb+2u*rc);
+}
 static bool direct_window(HirDirect* d,const uint16_t* regs,unsigned n,uint16_t* dst) {
     RegBuilder* b=d->b;
     if(!n) { *dst=0; return true; }
@@ -183,6 +219,28 @@ static bool direct_window(HirDirect* d,const uint16_t* regs,unsigned n,uint16_t*
             if(d->refs[r] || direct_pinned_bank(d,r)) reuse=false;
             for(unsigned j=0;reuse && j<n;++j) if(j!=i && regs[j]==r) reuse=false;
         } else if(temp_is_busy(b,r) || (src>=base && src<(unsigned)base+n)) reuse=false;
+    }
+    if(!reuse && direct_window_shiftable(d,regs,n)) {
+        uint16_t src[256];
+        memcpy(src,regs,n*sizeof(src[0]));
+        /* The previous instruction's result, when it is an operand dying
+         * here, is written straight into its window slot. */
+        if(b->last_def_retargetable && b->last_def>=b->alloc_base && !d->refs[b->last_def] &&
+           !direct_pinned_bank(d,b->last_def)) {
+            unsigned at=n,uses=0;
+            for(unsigned i=0;i<n;++i) if(src[i]==b->last_def) { at=i; ++uses; }
+            const uint16_t slot=(uint16_t)(base+at);
+            bool move=uses==1 && src[at]!=slot;
+            for(unsigned j=0;move && j<n;++j) if(src[j]==slot) move=false;
+            RegBytecode* inst=c11__at(RegBytecode,&b->out->code,b->last_def_code_index);
+            if(move && direct_retarget_safe(*inst,slot)) {
+                *inst=(*inst&~UINT32_C(0xff00))|((uint32_t)slot<<8);
+                b->last_def=slot; src[at]=slot;
+            }
+        }
+        for(unsigned i=0;i<n;++i) temp_mark_busy(b,base+i);
+        if(!ensure_reg(b,base+n-1) || !direct_parallel_copy(d,base,src,n,NULL,NULL)) return false;
+        *dst=base; return true;
     }
     if(!reuse && !alloc_range(b,(uint16_t)n,&base)) return false;
     for(unsigned i=0;i<n;++i) {
