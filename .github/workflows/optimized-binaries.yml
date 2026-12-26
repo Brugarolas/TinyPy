@@ -107,10 +107,6 @@ jobs:
           "$llvm_bin/llvm-profdata" --version
           "$llvm_bin/ld.lld" --version
 
-      - name: Check required glibc
-        if: runner.os == 'Linux'
-        run: objdump -T ruta/al/tinypy | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
-
       - name: Select a matching Clang / llvm-profdata on macOS
         if: runner.os == 'macOS'
         shell: bash

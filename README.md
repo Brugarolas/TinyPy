@@ -8,7 +8,7 @@ TinyPy is a tiny Python 3 engine with a register-based interpreter, a generation
 It has a competitive performance, exceeding by far CPython 3.15 performance, with a much lower impact on memory and CPU usage.
 Developers are able to write Python bindings via C-API or pybind11 compatible interfaces.
 
-It's main purpose is to serve as an embedible engine, where it has a lot of potential for example on videogames, or as a very tiny Python engine.
+Its main purpose is to serve as an embedible engine, where it has a lot of potential for example on videogames, or as a very tiny Python engine.
 
 ## Supported Platforms
 
@@ -156,7 +156,7 @@ Measured in MacOS M3 Max (all benchmarks are measured with `hyperfine --warmup 2
 
 ### CPython (CPU Speed)
 
-(Note: this are old benchmarks. TinyPy v0.5.0 and newer versions have improved performance even more)
+(Note: these are old benchmarks. TinyPy v0.5.0 and newer versions have improved performance even more)
 
 | Benchmark            | CPython v3.15.2 | TinyPy v0.4.0 | TinyPy vs CPython       |
 | -------------------- | --------------- | ------------- | ----------------------- |
@@ -242,7 +242,7 @@ Measured in ARM64 MacOS (all benchmarks are measured with `hyperfine --warmup 2`
 
 ### PyPy (CPU Speed)
 
-(Note: this are old benchmarks. TinyPy v0.5.0 and newer versions have improved performance even more)
+(Note: these are old benchmarks. TinyPy v0.5.0 and newer versions have improved performance even more)
 
 | Benchmark            | PyPy v8.1.1     | TinyPy v0.4.0 | TinyPy vs PyPy          |
 | -------------------- | --------------- | ------------- | ----------------------- |
@@ -1009,3 +1009,22 @@ TinyPy is an exploration of how much performance can be achieved by combining ca
 High performance does not necessarily require a heavyweight runtime.
 
 **TinyPy is tiny by design, fast by engineering, and embeddable by nature.**
+
+## Acknowledgements
+
+TinyPy would not exist without [PocketPy](https://github.com/pocketpy/pocketpy),
+created by [blueloveTH](https://github.com/blueloveTH). These parts of TinyPy
+come from it, used with the author's permission:
+
+- The parser and its error reporting.
+- Most of the built-in modules (`json` is TinyPy's own).
+- The design of the C embedding API.
+
+Thank you for the great work, and for your kindness and support.
+
+TinyPy also builds on these excellent projects:
+
+- [SLJIT](https://github.com/zherczeg/sljit): machine code generation.
+- [mimalloc](https://github.com/microsoft/mimalloc): memory allocation.
+- [yyjson](https://github.com/ibireme/yyjson): JSON parsing and writing.
+- [xxHash](https://github.com/Cyan4973/xxHash): hashing.
