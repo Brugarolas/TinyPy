@@ -107,6 +107,7 @@ static Shape* shape_new(ShapeArena* arena,
     shape->parent = parent;
     shape->added_name = added_name;
     shape->added_slot = added_slot;
+    shape->field_type = TINYPY_FIELD_EMPTY;
     shape->slot_count = parent == NULL ? 0 : (uint16_t)(parent->slot_count + 1u);
     if(shape->slot_count > arena->max_slot_count) arena->max_slot_count = shape->slot_count;
     shape->id = arena->next_id++;
@@ -213,6 +214,19 @@ ShapeStorage* ShapeStorage__new(Shape* root) {
     return storage;
 }
 
+void Shape__retype(ShapeArena* arena, Shape* node, int type) {
+    if(node->field_type == TINYPY_FIELD_ANY) return;
+    if(node->field_type == TINYPY_FIELD_EMPTY && type != tp_nil) {
+        node->field_type = (int16_t)type;
+        return;
+    }
+    /* Another type, or nil (a deleted attribute reads as missing): nothing
+     * can be said of the slot any more. Code that relied on the type leaves
+     * at its next entry. */
+    node->field_type = TINYPY_FIELD_ANY;
+    if(arena != NULL) arena->field_epoch++;
+}
+
 ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root, uint16_t capacity) {
     assert(root != NULL && root->parent == NULL);
     ShapeStorage* storage = block;
@@ -289,19 +303,26 @@ void ShapeStorage__set(ShapeArena* arena,
         slot = next->added_slot;
         *self = storage;
     }
+    Shape* node = Shape__slot_node(storage->shape, (unsigned)slot);
+    if(node != NULL) Shape__note_type(arena, node, value->type);
     storage->values[slot] = *value;
 }
 
-bool ShapeStorage__del(ShapeStorage* self, py_Name name) {
+bool ShapeStorage__del(ShapeArena* arena, ShapeStorage* self, py_Name name) {
     if(self == NULL) return false;
     int slot = Shape__lookup(self->shape, name);
     if(slot < 0 || py_isnil(&self->values[slot])) return false;
+    /* The slot stays (the shape does not change) and holds nil from here. */
+    Shape* node = Shape__slot_node(self->shape, (unsigned)slot);
+    if(node != NULL) Shape__note_type(arena, node, tp_nil);
     py_newnil(&self->values[slot]);
     return true;
 }
 
-void ShapeStorage__clear(ShapeStorage* self) {
+void ShapeStorage__clear(ShapeArena* arena, ShapeStorage* self) {
     if(self == NULL || self->shape == NULL) return;
+    for(Shape* node = self->shape; node != NULL && node->parent != NULL; node = node->parent)
+        Shape__note_type(arena, node, tp_nil);
     for(uint16_t i = 0; i < self->shape->slot_count; i++) py_newnil(&self->values[i]);
 }
 

@@ -56,7 +56,8 @@ TINYPY_INLINE void py_setdict(py_Ref self, py_Name name, py_Ref val) {
 bool py_deldict(py_Ref self, py_Name name) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
-    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) return ShapeStorage__del(ShapeObject__storage(obj), name);
+    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS)
+        return ShapeStorage__del(tinypy_type_shape_arena(obj->type), ShapeObject__storage(obj), name);
     const bool found = NameDict__del(PyObject__dict(obj), name);
     if(self->type == tp_type) tinypy_type_namespace_changed(self, name);
     return found;
@@ -92,7 +93,7 @@ void py_cleardict(py_Ref self) {
     assert(self && self->is_ptr);
     PyObject* obj = self->_obj;
     if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
-        ShapeStorage__clear(ShapeObject__storage(obj));
+        ShapeStorage__clear(tinypy_type_shape_arena(obj->type), ShapeObject__storage(obj));
         return;
     }
     NameDict* dict = PyObject__dict(obj);

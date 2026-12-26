@@ -1,5 +1,84 @@
 # TinyPy lightweight tracing-region JIT
 
+## Field types in shapes; what a type says about its instances (2026-12-26)
+
+After the splice below nbody_objects ran within 3% of LuaJIT in steady state.
+Of the inner loop's 108 instructions, 21 checked that seven fields held
+floats and 5 of the 15 of the object check asked what the type already says.
+
+**A shape node knows the type of its field** (`Shape::field_type`, shape.h).
+The node that adds an attribute keeps what has been stored in its slot, in
+every instance that has it (descendants share the node; no shape is added):
+nothing yet, one type, or any. It only moves forward, so a field changes at
+most once and nothing is recompiled in a loop. Every store into a shaped slot
+compares the value's type with the node's (`Shape__note_type`) and a value of
+another type, or the nil of a `del`, makes it "any" (`Shape__retype`):
+
+- C: `ShapeStorage__set`, `__del`, `__clear` (py_setdict, setattr, pickle and
+  `RegVM__class_build` go through them);
+- the interpreter's STORE_ATTR cache (the node is kept in the cache);
+- compiled baseline stores (`emit_store_attr`: the value's type against the
+  node's, another type takes the slow path, which tells the node);
+- constructions: `emit_inline_construct_body` checks each argument against
+  the type its field's node knows (three instructions, none once the node
+  knows no type); the C constructions tell the nodes (`shape_note_fields`);
+- the inliners and forwarding descriptors store only what the node allows
+  (`field_store_free`), else they are not used;
+- region stores (`region_field_store`): a number of the node's type, or
+  anything once it knows none; a value copied from a register is checked to
+  have the node's type first; a number of another type is not compiled into
+  the region.
+
+**What compiled code does with it** (`region_field_typed`). In a region that
+runs no Python code, a typed read of a field whose node says "always that
+type" has no check of the header word (`TINYJIT_FIELD_TYPED`), and a store of
+a number into such a field writes the payload only
+(`JIT_IMM_FIELD_STORE_TYPED`). The region's own stores cannot change the node
+(above), and nothing else runs inside it. A store anywhere else moves a
+counter of the class, `ShapeArena::field_epoch`, and each entry of the region
+compares the counters of the classes it relied on (`JIT_OP_FIELD_EPOCH`, at
+most eight). Not the VM's type_version: only code that reads this class's
+fields unchecked is concerned, and it leaves once.
+
+**A missed store would be silent** (a float read where an int was stored), so
+the collector checks: with `TINYPY_GC_VERIFY=1` every slot of every shaped
+object it marks must hold what its node says, or the process stops with the
+class, the field and both types. The suites run clean under it (release,
+debug, `TINYPY_JIT_FUEL=5`, GC stress on the JIT, class, pickle and dataclass
+tests). `tests/jit/field_types.py` changes field types every way there is
+(assignment, setattr, `del`, the constructor, `__dict__`, a copy); a build
+with the epoch check removed fails it.
+
+**The type vouches for the storage** (`py_TypeInfo::unshaped_instance`). An
+instance's storage kind is fixed when it is made, and instances of a pure
+Python class are made shape-backed, so the object check before a field need
+not ask for the pointer bit or `PyObject::slots`: the type, the storage, the
+shape. One hole was found and closed first: `list.__new__(P)` (and tuple,
+dict, set, Exception) makes an instance of a pure Python class P that is a
+list inside (CPython raises TypeError; not changed here). The allocator now
+marks the class when it makes such an instance and moves type_version, and
+compiled code leaves the two checks out only for classes not marked.
+
+Also fixed, in the splice of the section below: a temporary of the caller
+that is live across the spliced callee was dropped at the end of its block
+(a call is one instruction, so temporaries were taken to die with their
+block). `x = a.b + f(y)` and, at module level, every `g += f(y)` computed
+with a stale value. `region_survives` keeps them now; the cases are in
+`tests/jit/spliced_calls.py`.
+
+| ms, min of alternating runs in one session | before | now | LuaJIT |
+|---|---|---|---|
+| competitive/nbody_objects.py (500k steps) | 51.9 | 35.2 | 38.5 |
+| the same, 5M steps | 473 | 302 | 357 |
+
+("before" is the build before the splice.) The spliced region went from 570
+machine instructions to 491.
+
+Not done: the bytecode still moves a whole call window when a local sits in
+the middle of the arguments (src/compiler/hir_regalloc.c); `bodies[j]` is
+still copied through the frame before its check; a region that runs Python
+code (a call it does not inline) checks field types as before.
+
 ## A callee with loops spliced into its caller's loop (2026-12-26)
 
 After the round below `main`'s loop around `advance(BODIES, nbody, 0.01)` was

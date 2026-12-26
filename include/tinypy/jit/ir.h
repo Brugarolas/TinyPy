@@ -51,6 +51,9 @@ typedef uint32_t JitLoopId;
  * operand (bits 32-39) and its type as LOAD_FIELD names one (bits 48-63), or
  * the COPY bit: the value is copied from a register. */
 #define JIT_IMM_FIELD_STORE_COPY (UINT64_C(1) << 40)
+/* The slot is known to hold this type already (its shape node says every
+ * value stored was of it): only the payload is written. */
+#define JIT_IMM_FIELD_STORE_TYPED (UINT64_C(1) << 41)
 #define JIT_IMM_FIELD_STORE_TYPE(imm) ((uint32_t)(((imm) >> 48) & 0xFFFFu))
 /* LOAD_FIELD immediate: the type of the value it guards and reads (0: the
  * slot's address). */
@@ -403,6 +406,11 @@ typedef enum JitOpcode {
      * of the same plan may read the slot written (an object has one shape,
      * and a plan is one slot of one shape). */
     JIT_OP_FIELD_STORE,
+    /* FIELD_EPOCH: the 32-bit counter at address imm.u64 (a class's
+     * ShapeArena::field_epoch) must still be aux, as when the region was
+     * compiled: no field of the class whose type it relied on has taken a
+     * value of another type since. Checked at a region's entries. */
+    JIT_OP_FIELD_EPOCH,
     /* SLOT_CONST: None (imm.u32 1) or nil (0) into register aux. */
     JIT_OP_SLOT_CONST,
     /* SPLICE_ENTER: the entry of a callee spliced into its caller's region

@@ -41,6 +41,9 @@ typedef struct TypePointer {
     bool gc_movable;
     /* Mirrored here so allocation need not dereference the type's metadata. */
     bool has_del;
+    /* A pure Python class (py_TypeInfo::is_python): its instances are
+     * shape-backed, which compiled code relies on (py_TypeInfo::unshaped_instance). */
+    bool python_layout;
 } TypePointer;
 
 struct RegJitHooks;

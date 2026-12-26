@@ -138,6 +138,66 @@ def keeps_locals(values, n, rounds):
     return x, y, z, r, sorted(k for k in d if k in ('x', 'y', 'z', 'r', 'n'))
 
 
+class Cell:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+
+def cells_total(cells, n):
+    t = 0.0
+    for i in range(n):
+        c = cells[i]
+        t += c.x + c.y
+        c.x = c.x + 1.0
+    return t
+
+
+def across(cells, box, rounds):
+    # operands computed before the call and used after it live in temporaries across the callee
+    s = 0.0
+    for r in range(rounds):
+        s = box.x * 2.0 + cells_total(cells, 4) - (box.y + r)
+        box.x = s * 0.001
+    return round(s, 6), round(box.x, 9)
+
+
+def odd_instance(rounds):
+    # an instance of the class that is not built as its class's instances are: list.__new__(Cell) makes one
+    # here (CPython refuses: None stands in, which has no attribute x either)
+    cells = [Cell(float(i), 0.5) for i in range(6)]
+    acc = 0.0
+    for r in range(rounds):
+        acc += cells_total(cells, 6)
+    try:
+        cells[3] = list.__new__(Cell)
+    except TypeError:
+        cells[3] = None
+    failed = False
+    try:
+        for r in range(rounds):
+            acc += cells_total(cells, 6)
+    except AttributeError:
+        failed = True
+    cells[3] = Cell(1.0, 2.0)
+    for r in range(rounds):
+        acc += cells_total(cells, 6)
+    return acc, failed
+
+
+# at module level the accumulators are globals, loaded into temporaries before the call
+G_CELLS = [Cell(float(i), 0.5) for i in range(8)]
+g_acc = 0.0
+g_count = 0
+for g_r in range(3000):
+    g_acc += cells_total(G_CELLS, 8)
+    g_count += 1
+G_INTS = list(range(10))
+g_sum = 0
+for g_r in range(3000):
+    g_sum = g_sum + total(G_INTS, 10) - g_r
+
+
 EXPECTED = {
     'simulate': '([55.667266319, 54.523402827, 57.641950662, 56.340126459, 55.399914041], [2.276234604, 0.207617504, -1.117744857, 2.417634894, 2.198245077])',
     'sums': '8173500',
@@ -148,6 +208,9 @@ EXPECTED = {
     'no_iterations': '-3000',
     'nested': '120000',
     'keeps_locals': "(1, 1502.5, 36, 2999, ['n', 'r', 'x', 'y', 'z'])",
+    'across': '(9019.533054, 9.019533054)',
+    'odd_instance': '(44065000.0, True)',
+    'module_level': '(36084000.0, 3000, -4363500, 2999)',
 }
 VALUES = list(range(50))
 RESULTS = {
@@ -160,6 +223,9 @@ RESULTS = {
     'no_iterations': no_iterations(VALUES, 3000),
     'nested': nested(VALUES, 10, 60, 50),
     'keeps_locals': keeps_locals(VALUES, 9, 3000),
+    'across': across([Cell(float(i), 0.25) for i in range(4)], Cell(1.5, 2.5), 3000),
+    'odd_instance': odd_instance(2000),
+    'module_level': (g_acc, g_count, g_sum, g_r),
 }
 for name in RESULTS:
     got = str(RESULTS[name])

@@ -1057,6 +1057,10 @@ static bool reg_store_attr_cache_fill(VM* self,
     cache->guard0 = (uintptr_t)before;
     cache->guard1 = (uintptr_t)after;
     cache->index0 = (uint32_t)slot;
+    /* The node whose type every store into the slot keeps (Shape::field_type). */
+    Shape* node = Shape__slot_node(after, (unsigned)slot);
+    if(node == NULL) return false;
+    cache->version1 = (uint64_t)(uintptr_t)node;
     return true;
 }
 
@@ -1077,6 +1081,8 @@ static TINYPY_INLINE bool reg_store_attr_cache_apply(VM* self,
         return false;
     }
     PyObject__write_barrier_value(object->_obj, value);
+    Shape* node = (Shape*)(uintptr_t)cache->version1;
+    if(node->field_type != value->type) Shape__retype(tinypy_type_shape_arena(object->type), node, value->type);
     storage->values[cache->index0] = *value;
     return true;
 }

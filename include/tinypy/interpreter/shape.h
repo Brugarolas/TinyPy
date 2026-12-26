@@ -40,7 +40,21 @@ struct Shape {
     uint16_t added_slot;
     uint16_t slot_count;
     uint32_t id;
+    /*
+     * What has been stored in the slot this node adds, in every instance that
+     * has it (descendants share the node): TINYPY_FIELD_EMPTY until the first
+     * store, then the py_Type of every value stored so far, then
+     * TINYPY_FIELD_ANY once a value of another type (or nil: a `del`) was.
+     * It only moves forward. Every store into a shaped slot keeps it
+     * (Shape__note_type): compiled code that found "always float" here reads
+     * the slot without checking the type, behind the class's
+     * ShapeArena::field_epoch.
+     */
+    int16_t field_type;
 };
+
+#define TINYPY_FIELD_EMPTY (-1)
+#define TINYPY_FIELD_ANY (-2)
 
 struct ShapeArena {
     Shape* root;
@@ -51,6 +65,11 @@ struct ShapeArena {
     uint16_t max_slot_count;
     /* Instances created so far, saturating at TINYPY_SHAPE_WARMUP_INSTANCES. */
     uint16_t instances;
+    /* Moves when a field of the class stops being of one type (a node goes
+     * from a type to TINYPY_FIELD_ANY): what compiled code that relied on a
+     * field's type compares on entry. Not the VM's type_version: only code
+     * that reads this class's fields without checks is concerned. */
+    uint32_t field_epoch;
 };
 
 /*
@@ -99,6 +118,18 @@ Shape* ShapeArena__root(ShapeArena* self);
 Shape* ShapeArena__transition(ShapeArena* self, Shape* from, py_Name name);
 int Shape__lookup(const Shape* shape, py_Name name);
 
+/* The node that adds `slot` on the path of `shape` (its own, or an ancestor's). */
+static inline Shape* Shape__slot_node(Shape* shape, unsigned slot) {
+    while(shape != NULL && shape->parent != NULL && shape->added_slot != slot) shape = shape->parent;
+    return shape != NULL && shape->parent != NULL ? shape : NULL;
+}
+/* A value of `type` is stored in the node's slot when the node says otherwise. */
+void Shape__retype(ShapeArena* arena, Shape* node, int type);
+/* Every store into a shaped slot: the node's type stays true. */
+static inline void Shape__note_type(ShapeArena* arena, Shape* node, int type) {
+    if(node->field_type != (int16_t)type) Shape__retype(arena, node, type);
+}
+
 ShapeStorage* ShapeStorage__new(Shape* root);
 /* Initialize the inline storage block (`capacity` slots) of a freshly allocated
  * shaped object. */
@@ -118,8 +149,8 @@ static inline py_Ref ShapeStorage__slot(ShapeStorage* self, uint16_t slot) {
 }
 py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name);
 void ShapeStorage__set(ShapeArena* arena, ShapeStorage** self, py_Name name, py_Ref value);
-bool ShapeStorage__del(ShapeStorage* self, py_Name name);
-void ShapeStorage__clear(ShapeStorage* self);
+bool ShapeStorage__del(ShapeArena* arena, ShapeStorage* self, py_Name name);
+void ShapeStorage__clear(ShapeArena* arena, ShapeStorage* self);
 bool ShapeStorage__apply(ShapeStorage* self,
                          bool (*f)(py_Name name, py_Ref value, void* ctx),
                          void* ctx);

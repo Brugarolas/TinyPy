@@ -2642,6 +2642,11 @@ static py_Type item_storage_type(uint32_t flags) {
 }
 /* LOAD_FIELD imm.u64 bit: the object (type, shape) and type_version were checked on entry. */
 #define TINYJIT_FIELD_CHECKED (UINT64_C(1) << 48)
+/* LOAD_FIELD imm.u64 bit: the slot holds the expected type (its shape node
+ * says every value stored there was of it; region_field_typed), not checked. */
+#define TINYJIT_FIELD_TYPED (UINT64_C(1) << 49)
+/* Classes whose field types one region relies on (their epochs are checked at its entries). */
+#define TINYJIT_REGION_TYPED_CLASSES 8
 /* Loop-carried registers (checked + raw words) left for raw carrying: the
  * allocator has 8 GPRs (6 scratch, 2 callee-saved) and 4 FPRs, and the body
  * needs some for temporaries. */
@@ -2923,6 +2928,12 @@ typedef struct RegionBuild {
      * entry_check/side_check: the blocks after each entry that hold them. */
     bool no_python;
     bool entry_version;     /* a type_version check at each entry (builtin methods relied on) */
+    /* Classes with a field the region reads or writes as the one type its
+     * shape node knows (region_field_typed): each one's
+     * ShapeArena::field_epoch is compared at every entry. */
+    ShapeArena* typed_arena[TINYJIT_REGION_TYPED_CLASSES];
+    uint32_t typed_epoch[TINYJIT_REGION_TYPED_CLASSES];
+    int typed_count;
     int entry_method_count;
     int entry_method_pc[TINYJIT_REGION_ENTRY_METHODS];
     unsigned entry_method_reg[TINYJIT_REGION_ENTRY_METHODS];
@@ -3013,6 +3024,14 @@ static const py_Frame* compile_frame_of(const CodeObject* source, unsigned reg) 
     if(sp != NULL && source == &sp->source && frame->co == sp->caller_source && reg < (unsigned)sp->caller->nregs)
         return frame;
     return NULL;
+}
+
+/* An instance built in C with its final shape set at once: its nodes are told
+ * what each slot holds (Shape::field_type), as every store tells them. */
+static void shape_note_fields(py_Type type, ShapeStorage* storage) {
+    ShapeArena* arena = tinypy_type_shape_arena(type);
+    for(Shape* node = storage->shape; node != NULL && node->parent != NULL; node = node->parent)
+        Shape__note_type(arena, node, storage->values[node->added_slot].type);
 }
 
 /* A register the compiler made (an operand slot, an iterator), not a named
@@ -5188,12 +5207,21 @@ static bool region_is_global(const RegionBuild* rb, unsigned reg) {
 }
 
 /* Values that outlive a block: locals, globals and the range state (temporaries die at joins). */
+static bool region_live_at(const RegionBuild* rb, int pc, unsigned reg);
+
 static bool region_survives(const RegionBuild* rb, unsigned reg) {
-    /* A spliced call's register outlives the block that returns into it (a
-     * temporary otherwise dies with its block): the callee's last blocks
-     * write the result there, the caller's next one reads it. */
+    /* Around a spliced call the caller's temporaries outlive their block (a
+     * temporary otherwise dies with it: a call is one instruction): the
+     * call's register, which the callee's last blocks write the result into
+     * and the caller's next one reads, and any operand computed before the
+     * call and used after it (`x = a.b + f(y)`; at module level every
+     * `g += f(y)`, whose g is loaded into a temporary first). Those are the
+     * ones live where the callee ends. */
     const TinyInlineSplice* splice = splice_of(rb->code);
     if(splice != NULL && reg == splice->result) return true;
+    if(splice != NULL && reg < (unsigned)splice->caller->nregs && reg_is_temp(rb->code, reg) &&
+       region_live_at(rb, splice->after, reg))
+        return true;
     return !reg_is_temp(rb->code, reg) || reg >= (unsigned)rb->code->nregs;
 }
 
@@ -6085,11 +6113,37 @@ static JitValueId region_object_slots(RegionBuild* rb, unsigned object, int fiel
     return slots;
 }
 
+/*
+ * The slot of field plan `field` holds a value of `type`, without looking:
+ * the shape node that adds the slot says every value ever stored there was
+ * of that type (Shape::field_type). That stays true while the region runs:
+ * it runs no Python code (no_python), and its own stores into the slot are
+ * of the node's type (region_field_store checks or refuses the others). A
+ * store elsewhere moves the class's epoch, which every entry of the region
+ * compares (JIT_OP_FIELD_EPOCH, region_entry_checks); the class is noted
+ * here for that. False: the type is checked as before.
+ */
+static bool region_field_typed(RegionBuild* rb, const TinyRegionField* field, py_Type type) {
+    if(!rb->no_python || type <= 0) return false;
+    const Shape* node = Shape__slot_node(field->shape, field->slot);
+    if(node == NULL || node->field_type != (int16_t)type) return false;
+    ShapeArena* arena = tinypy_type_shape_arena(field->type);
+    if(arena == NULL) return false;
+    for(int i = 0; i < rb->typed_count; i++)
+        if(rb->typed_arena[i] == arena) return true;
+    if(rb->typed_count == TINYJIT_REGION_TYPED_CLASSES) return false;
+    rb->typed_arena[rb->typed_count] = arena;
+    rb->typed_epoch[rb->typed_count++] = arena->field_epoch;
+    return true;
+}
+
 /* LOAD_FIELD of field plan `field` through an object's storage: a number of
- * py_Type `type` (guarded), or with type 0 the slot's address. */
+ * py_Type `type` (guarded, unless the shape knows the type), or with type 0
+ * the slot's address. */
 static JitValueId region_slot_load(RegionBuild* rb, JitValueId slots, int field, py_Type type, uint8_t rt,
                                    JitStateId state) {
     JitImmediate imm = {.u64 = (uint64_t)(uint32_t)field | ((uint64_t)(uint16_t)type << 32)};
+    if(type != 0 && region_field_typed(rb, &rb->data.fields[field], type)) imm.u64 |= TINYJIT_FIELD_TYPED;
     const JitValueId value = jit_builder_emit_value(rb->builder, JIT_OP_LOAD_FIELD, region_type(rt), &slots, 1, imm, 0);
     region_def(rb, value)->resume_state = state;
     return value;
@@ -6337,6 +6391,19 @@ static bool region_list_store(RegionBuild* rb, int pc, RegBytecode word) {
  * memory behind the write barrier. A failed check resumes at the store,
  * nothing written. False (nothing emitted) for another site.
  */
+/*
+ * Stores compiled against a shape keep its nodes' field types
+ * (Shape::field_type) like every other store. May code compiled now store a
+ * value of `type` (0: not known until it runs) into the node's slot without
+ * a word to the node? Yes when the node has given up (any type: it never
+ * goes back), or when the type is the one it knows (it can only give up
+ * later, which a store of that type does not contradict).
+ */
+static bool field_store_free(const Shape* node, py_Type type) {
+    return node != NULL &&
+           (node->field_type == TINYPY_FIELD_ANY || (type != 0 && node->field_type == (int16_t)type));
+}
+
 static bool region_field_store(RegionBuild* rb, int pc, RegBytecode word) {
     const unsigned a = RBC_A(word), nregs = (unsigned)rb->code->nregs;
     TinyRegionField field;
@@ -6349,6 +6416,16 @@ static bool region_field_store(RegionBuild* rb, int pc, RegBytecode word) {
     const uint8_t value_type = v->type;
     const JitValueId value = number ? region_value(v) : JIT_INVALID_VALUE;
     unsigned value_reg = a;
+    /* The slot's node (Shape::field_type): a number of the type it knows, or
+     * anything once it knows none, is stored as is. A value copied from a
+     * register is checked to have the node's type first (below); a number of
+     * another type is not stored here at all: the instruction is left to the
+     * code that tells the node. */
+    const Shape* node = Shape__slot_node(field.shape, field.slot);
+    if(node == NULL) return false;
+    if(number && !field_store_free(node, value_type == RT_INT ? tp_int : value_type == RT_BOOL ? tp_bool : tp_float))
+        return false;
+    if(!number && node->field_type == TINYPY_FIELD_EMPTY) return false;
     if(!number) {
         value_reg = region_source(rb, a);
         if(value_reg >= nregs) value_reg = a; /* a global: copied from its register */
@@ -6360,12 +6437,20 @@ static bool region_field_store(RegionBuild* rb, int pc, RegBytecode word) {
     region_flush(rb, object);
     const JitStateId state = region_state(rb, rb->st, pc);
     const uint32_t object_reg = region_operand_reg(rb, object);
+    if(!number && node->field_type != TINYPY_FIELD_ANY) {
+        JitImmediate expected = {.u32 = (uint32_t)node->field_type};
+        const JitInstId check = jit_builder_emit(rb->builder, JIT_OP_CHECK_TYPE, jit_type_unknown(JIT_TYPE_VOID), NULL, 0,
+                                                 expected, region_operand_reg(rb, value_reg));
+        jit_region_inst(rb->region, check)->resume_state = state;
+    }
     JitValueId operands[2] = {region_object_slots(rb, object, index, state), value};
     JitImmediate imm = {.u64 = (uint64_t)(uint32_t)index};
     if(number) {
         const uint64_t kind = value_type == RT_INT ? 0u : value_type == RT_BOOL ? 1u : 2u;
         const py_Type type = value_type == RT_INT ? tp_int : value_type == RT_BOOL ? tp_bool : tp_float;
         imm.u64 |= (kind << 32) | ((uint64_t)(uint16_t)type << 48);
+        /* The slot holds that type already: the header word is not rewritten. */
+        if(value_type != RT_BOOL && region_field_typed(rb, &field, type)) imm.u64 |= JIT_IMM_FIELD_STORE_TYPED;
     } else {
         imm.u64 |= JIT_IMM_FIELD_STORE_COPY;
     }
@@ -10538,6 +10623,12 @@ static void region_entry_checks(RegionBuild* rb, JitBlockId block, int pc, JitBl
         jit_region_inst(rb->region, fill)->resume_state = JIT_INVALID_STATE;
     }
     if(rb->entry_version) region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, JIT_INVALID_STATE);
+    for(int i = 0; i < rb->typed_count; i++) {
+        JitImmediate at = {.u64 = (uint64_t)(uintptr_t)&rb->typed_arena[i]->field_epoch};
+        const JitInstId check = jit_builder_emit(rb->builder, JIT_OP_FIELD_EPOCH, jit_type_unknown(JIT_TYPE_VOID), NULL, 0,
+                                                 at, rb->typed_epoch[i]);
+        jit_region_inst(rb->region, check)->resume_state = JIT_INVALID_STATE;
+    }
     for(int i = 0; i < rb->entry_method_count; i++) {
         JitImmediate site = {.u32 = (uint32_t)rb->entry_method_pc[i]};
         const JitInstId check = jit_builder_emit(rb->builder, JIT_OP_CHECK_METHOD, jit_type_unknown(JIT_TYPE_VOID),
@@ -10765,6 +10856,7 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
     memset(rb->call_decl, 0, sizeof(rb->call_decl));
     rb->no_python = true;
     rb->entry_version = false;
+    rb->typed_count = 0;
     rb->entry_method_count = 0;
     rb->entry_item_count = 0;
     rb->entry_object_count = 0;
@@ -13294,6 +13386,15 @@ static void emit_object_slots(TinyJitEmitter* out, const TinyRegionField* field,
     sljit_s32 base;
     sljit_sw at;
     emit_region_target(c, reg, global, SLJIT_R0, &base, &at);
+    /* Of a pure Python class every instance is a heap object with shape
+     * storage (py_TypeInfo::unshaped_instance: until one is made otherwise,
+     * which moves type_version): the type says both, and the checks of the
+     * pointer bit and of PyObject::slots, five instructions of fifteen, are
+     * left out. The version is the one this code is baked for. */
+    const py_TypeInfo* ti = tinypy_typeinfo(field->type);
+    const bool shaped = ti != NULL && ti->is_python && !ti->unshaped_instance &&
+                        field->version == (uint64_t)tinypy_current_vm->type_version;
+    if(shaped) (void)jit_bake_type_version();
     if(!checked) {
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, type));
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, field->type), pc);
@@ -13303,11 +13404,13 @@ static void emit_object_slots(TinyJitEmitter* out, const TinyRegionField* field,
             emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version),
                                                 SLJIT_IMM, (sljit_sw)field->version), pc);
         }
-        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, is_ptr));
-        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+        if(!shaped) {
+            sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, is_ptr));
+            emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
+        }
     }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _obj));
-    if(!checked)
+    if(!checked && !shaped)
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
                                             (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
@@ -13384,8 +13487,10 @@ static bool emit_region_load_field(TinyJitEmitter* out, const TinyJitIsland* isl
         sljit_emit_op2(c, SLJIT_ADD, dst, 0, storage, 0, SLJIT_IMM, value);
         return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
     }
-    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(storage), value + (sljit_sw)offsetof(py_TValue, type));
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, expected), pc);
+    if((inst->imm.u64 & TINYJIT_FIELD_TYPED) == 0) {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(storage), value + (sljit_sw)offsetof(py_TValue, type));
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, expected), pc);
+    }
     if(fpr) {
         sljit_emit_fop1(c, expected == tp_int ? SLJIT_CONV_F64_FROM_SW : SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(storage),
                         value + (sljit_sw)offsetof(py_TValue, _f64));
@@ -13490,6 +13595,7 @@ static void SLJIT_FUNC tinyjit_region_materialize(TinyJitRun* run, sljit_sw pack
     if(storage != NULL && storage->capacity >= plan->nfields) {
         storage->shape = plan->shape;
         for(int i = 0; i < plan->nfields; i++) storage->values[plan->slots[i]] = fields[i];
+        shape_note_fields(plan->type, storage);
     } else {
         for(int i = 0; i < plan->nfields; i++) py_setdict(&object, plan->names[i], (py_Ref)&fields[i]);
     }
@@ -14627,8 +14733,10 @@ static bool emit_region_field_store(TinyJitEmitter* out, const TinyJitIsland* is
     sljit_s32 base = SLJIT_R1;
     if(lir_is_gpr(storage)) base = storage; /* no copy of a pointer already in a register */
     else sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, storage, storagew);
+    const bool typed = (inst->imm.u64 & JIT_IMM_FIELD_STORE_TYPED) != 0 && (kind == 0u || kind == 2u);
     if(copy) emit_store_value(c, base, at, value_reg);
-    else if(!emit_value_write(out, lir, jit_lir_inst_uses(lir, inst)[1], base, at, kind)) return false;
+    else if(!emit_value_write(out, lir, jit_lir_inst_uses(lir, inst)[1], base, at, typed ? (kind == 2u ? 6u : 5u) : kind))
+        return false;
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
@@ -15774,6 +15882,10 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_item_store(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_FIELD_STORE) {
                 if(!emit_region_field_store(out, island, lir, inst)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_FIELD_EPOCH) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)inst->imm.u64);
+                sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), 0);
+                emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)inst->aux), pc);
             } else if(inst->aux3 == (uint32_t)JIT_OP_SLOT_CONST) {
                 if(inst->aux >= TINYJIT_MAX_REGS) return false;
                 emit_template(c, inst->aux, inst->imm.u32 != 0 ? py_None() : py_NIL());
@@ -16707,6 +16819,9 @@ static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc,
     const py_Name name = c11__getitem(py_Name, &decl->code.names, RBC_BX(words[field_pc]));
     if(!inline_shape_slot_valid(field->type, field->guard0, name, (int)field->index0) ||
        (store && tinypy_typeinfo(field->type)->setattribute != NULL)) return false;
+    /* A store keeps the slot's node (Shape::field_type): once it knows no
+     * type any value goes; until then the descriptor itself is called. */
+    if(store && !field_store_free(Shape__slot_node((Shape*)field->guard0, field->index0), 0)) return false;
     if(!store && outer->variant == REG_ATTR_CACHE_DESCRIPTOR) {
         const py_Name public_name = c11__getitem(py_Name, &out->target->source->names, RBC_BX(inst));
         if(Shape__lookup((const Shape*)field->guard0, public_name) >= 0) return false;
@@ -16787,6 +16902,21 @@ static void emit_store_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
     const unsigned a = RBC_A(inst);
     emit_cache_entry(out, pc, REG_IC_KIND_STORE_ATTR);
     emit_shape_guard(out, pc, a + 1);
+    /* The slot's node knows the type of everything stored there
+     * (Shape::field_type; the cache holds the node): a value of that type, or
+     * any once it knows none, is stored here; another takes the slow path,
+     * which tells the node. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(version1));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(Shape, field_type));
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+    struct sljit_jump* typed = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_R3, 0);
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, TINYPY_FIELD_ANY), pc);
+    struct sljit_label* typed_done = sljit_emit_label(c);
+    if(typed == NULL || typed_done == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(typed, typed_done);
     /* R0 = cache, R1 = storage: log the instance (R2) before writing it. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1, offsetof(py_TValue, _obj)));
     emit_write_barrier_for(c, SLJIT_R2, SLJIT_R3, a);
@@ -18453,6 +18583,8 @@ static bool inline_can_store(TinyInlineCtx* x, const TinyInlineEnv* env, const T
 
 /* STORE_ATTR to an existing instance slot (reg_store_attr_cache_fill's SLOT
  * variant): checked now, written when the body returns. */
+static py_Type iv_static_type(const TinyInlineEnv* env, const TinyIv* v);
+
 static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
     const unsigned a = RBC_A(inst);
     if(a + 1u >= (unsigned)env->rc->nregs) return inline_reject(x, "register out of range");
@@ -18479,6 +18611,9 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
     py_Ref cls_var = ti != NULL ? tinypy_tpfindname(ti, name) : NULL;
     if(ti == NULL || ti->setattribute != NULL || tinypy_is_data_descriptor(cls_var))
         return inline_reject(x, "attribute writes are customized");
+    /* The slot's node knows this type, or none any more (Shape::field_type). */
+    if(!field_store_free(Shape__slot_node((Shape*)shape, (unsigned)slot), iv_static_type(env, &value)))
+        return inline_reject(x, "the attribute's type is still being learned");
     if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     if(env->effects) {
         /* R0 = the instance's ShapeStorage. */
@@ -21646,6 +21781,26 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
     SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, watchdog_info.max_reset_time),
                         SLJIT_IMM, 0));
 #endif
+    /* Each field's node knows what is stored in its slot (Shape::field_type):
+     * an argument must be of the type the node knows (three instructions;
+     * none once the node knows no type, which is for good). What cannot be
+     * checked against a type (nothing stored yet, a constant of another
+     * type) makes the node give up now. */
+    for(unsigned i = 0; i < (unsigned)plan->field_count && i < ic->capacity; i++) {
+        const JitEaField* field = &plan->fields[i];
+        Shape* node = Shape__slot_node(ic->init_code->constructor_shape, i);
+        if(node == NULL) return false;
+        if(node->field_type == TINYPY_FIELD_ANY) continue;
+        if(node->field_type == TINYPY_FIELD_EMPTY ||
+           (field->component < 0 && node->field_type != field->constant.type)) {
+            Shape__retype((ShapeArena*)arena, node, tp_nil);
+            continue;
+        }
+        if(field->component < 0) continue;
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(args),
+                       args_at + (sljit_sw)((size_t)field->component * sizeof(py_TValue) + offsetof(py_TValue, type)));
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, node->field_type));
+    }
 #undef SLOW
     if(!ok || !emit_bump_alloc(out, ic->size, object_header(ic->type, ic->size, TINYPY_OBJ_SHAPED_SLOTS), slow))
         return false;
@@ -24017,6 +24172,7 @@ static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
             const py_TValue* src = field->component < 0 ? &field->constant : &argv[field->component];
             memcpy(&storage->values[i], src, sizeof(py_TValue));
         }
+        shape_note_fields(type, storage);
     } else {
         for(int i = 0; i < plan->field_count; i++) {
             const JitEaField* field = &plan->fields[i];

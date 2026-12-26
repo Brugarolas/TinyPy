@@ -163,6 +163,8 @@ uint32_t jit_opcode_effects(JitOpcode op) {
         case JIT_OP_SYNC_STATE:
         case JIT_OP_SLOT_CONST:
             return JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_BARRIER;
+        case JIT_OP_FIELD_EPOCH:
+            return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_READ_HEAP;
         case JIT_OP_SPLICE_ENTER:
             return JIT_EFFECT_READ_RUNTIME | JIT_EFFECT_WRITE_RUNTIME | JIT_EFFECT_READ_HEAP | JIT_EFFECT_BARRIER;
         case JIT_OP_GLOBAL_SLOT:
@@ -349,6 +351,7 @@ const char* jit_opcode_name(JitOpcode op) {
         CASE(ITEM_LOAD);
         CASE(ITEM_STORE);
         CASE(FIELD_STORE);
+        CASE(FIELD_EPOCH);
         CASE(SLOT_CONST);
         CASE(SPLICE_ENTER);
         CASE(TRUTH);

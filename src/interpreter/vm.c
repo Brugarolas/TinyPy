@@ -22,6 +22,24 @@
 #include <stdbool.h>
 #include <assert.h>
 
+#include <stdio.h>
+
+/* TINYPY_GC_VERIFY=1: every slot of a shaped object the collector marks must
+ * hold what its shape node says was ever stored there (Shape::field_type). A
+ * store that did not keep the node would let compiled code read the slot as
+ * the wrong type; the stress runs find such a store here. */
+static bool tinypy_shape_verify;
+static void tinypy_shape_verify_object(PyObject* obj, ShapeStorage* storage) {
+    for(Shape* node = storage->shape; node != NULL && node->parent != NULL; node = node->parent) {
+        const py_TValue* value = &storage->values[node->added_slot];
+        if(node->field_type == TINYPY_FIELD_ANY || node->field_type == value->type) continue;
+        fprintf(stderr, "shape verify: %s instance, slot %u (%s) holds type %d, its node says %d\n",
+                py_tpname(obj->type), (unsigned)node->added_slot, py_name2str(node->added_name), (int)value->type,
+                (int)node->field_type);
+        abort();
+    }
+}
+
 static char* tinypy_default_importfile(const char* path, int* data_size) {
 #if TINYPY_ENABLE_OS
     FILE* f = fopen(path, "rb");
@@ -85,6 +103,10 @@ static int BinTree__cmp_cstr(void* lhs, void* rhs) {
 }
 
 void VM__ctor(VM* self) {
+    {
+        const char* verify = getenv("TINYPY_GC_VERIFY");
+        tinypy_shape_verify = verify != NULL && verify[0] != '\0' && verify[0] != '0';
+    }
     self->top_frame = NULL;
     self->reg_versioned = self->reg_versioned_ready = false;
     self->hir_classes = NULL;
@@ -959,6 +981,7 @@ static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
         for(uint16_t i = 0; i < count; i++) {
             tinypy__mark_value(&storage->values[i]);
         }
+        if(tinypy_shape_verify) tinypy_shape_verify_object(obj, storage);
         return 1 + (size_t)count;
     }
     c11_vector__push(PyObject*, p_stack, obj);

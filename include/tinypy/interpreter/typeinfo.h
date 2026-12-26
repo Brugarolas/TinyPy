@@ -46,6 +46,15 @@ typedef struct py_TypeInfo {
      * every compiled guard and inline cache of the running program checks).
      * tinypy_type_built() ends it. */
     bool building;
+    /* A pure Python class (is_python) of which some instance is NOT
+     * shape-backed: one made through a native type's __new__
+     * (`list.__new__(P)`, which TinyPy accepts) or by C code giving
+     * py_newobject other slots. While it is false, an instance's type alone
+     * says it is a heap object with a ShapeStorage, and compiled code checks
+     * no more than the type before reading the shape (native.c,
+     * emit_object_slots). ManagedHeap__gcnew sets it and moves
+     * VM::type_version, which that code is checked against. */
+    bool unshaped_instance;
 
     bool (*getattribute)(py_Ref self, py_Name name) PY_RAISE PY_RETURN;
     bool (*setattribute)(py_Ref self, py_Name name, py_Ref val) PY_RAISE;

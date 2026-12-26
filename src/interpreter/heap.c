@@ -1647,6 +1647,13 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
     /* A type's own object may be created before its TypePointer exists (bootstrap). */
     const c11_vector* types = &tinypy_current_vm->types;
     const TypePointer* tp = type < types->length ? c11__at(TypePointer, types, type) : NULL;
+    /* An instance of a pure Python class that is not shape-backed: compiled
+     * code that took the type for a promise of a shape is stale from here
+     * (py_TypeInfo::unshaped_instance). */
+    if(slots != TINYPY_OBJ_SHAPED_SLOTS && tp != NULL && tp->python_layout && !tp->ti->unshaped_instance) {
+        tp->ti->unshaped_instance = true;
+        tinypy_current_vm->type_version++;
+    }
     /* Namespace dicts are written everywhere without barriers: rescanned. */
     if(slots == TINYPY_OBJ_DICT_SLOTS || tp == NULL || !tp->gc_barriered) obj->gc_marked |= TINYPY_GC_RESCAN;
     /* Native resources: run PyObject__dtor when it dies. Large objects are
