@@ -611,6 +611,7 @@ typedef struct TinyJitEmitter {
     int code_length;
     bool failed;
     const RegCode* code;
+    const struct TinyInlineSplice* splice; /* a callee spliced into a region: its PCs follow the code's (code_length counts them) */
     const uint8_t* kind; /* TinyJitSiteKind per PC */
     const bool* entry;   /* block starts (branch targets, loop headers) */
     const uint8_t* covered; /* PCs emitted inside an island/region other than its first */
@@ -2955,6 +2956,76 @@ static JitValueId region_item_addr_split(RegionBuild* rb, JitValueId index, JitV
 
 typedef struct RegionVirtual RegionVirtual;
 
+/*
+ * A call spliced into its caller (inlining a callee that has loops,
+ * splice_build): `code` is the caller's bytecode with the callee's in place
+ * of the CALL, compiled by the region builder as one body. Registers of the
+ * callee sit at `shift` + r, where a direct call lays its frame (the function
+ * and a nil in the two registers before), so memory is right for both frames
+ * when an exit writes it. PCs: [0, call_pc) the caller's, call_pc the entry
+ * (callee checked, its registers nil), the argument moves, [body, after) the
+ * callee's instructions, then the caller's from call_pc + 1.
+ */
+typedef struct TinyInlineSplice TinyInlineSplice;
+struct TinyInlineSplice {
+    RegCode code;
+    CodeObject source;      /* the caller's, with the callee's constants and names appended */
+    const RegCode* caller;
+    const CodeObject* caller_source;
+    const RegCode* callee;
+    FuncDecl* decl;         /* the callee */
+    int call_pc, body, after;
+    unsigned shift;         /* callee register r is register shift + r */
+    unsigned result;        /* the call's A: the function, then the result */
+    unsigned argc;
+    int* callee_at;         /* the pc in `code` of each callee pc */
+    int32_t* real;          /* per pc of `code`: the caller's pc, or caller length + callee pc */
+    bool* entry;
+    uint8_t* kind;
+    uint8_t* loop_targets;
+};
+
+/* The splice being compiled (the region builder's code is its `code`), or NULL. */
+static _Thread_local const TinyInlineSplice* tinyjit_splice;
+
+/* The splice a region of the function being compiled was built over (its
+ * emitter needs room for the callee's PCs, emit_splice_resumes), or NULL. */
+static _Thread_local const TinyInlineSplice* tinyjit_spliced;
+
+static const TinyInlineSplice* splice_of(const RegCode* code) {
+    return tinyjit_splice != NULL && code == &tinyjit_splice->code ? tinyjit_splice : NULL;
+}
+
+static _Thread_local const py_Frame* tinyjit_compile_frame; /* defined below */
+#define TINYJIT_ORIGIN_GLOBAL 0x10000u
+
+/*
+ * The frame running `source` while it is compiled (its values tell what the
+ * profile does not), to read register `reg` of: NULL when no such frame is
+ * known. A splice's code has the caller's frame for the caller's registers
+ * only; the callee's have no frame.
+ */
+static const py_Frame* compile_frame_of(const CodeObject* source, unsigned reg) {
+    const py_Frame* frame = tinyjit_compile_frame;
+    if(frame == NULL || source == NULL) return NULL;
+    if(frame->co == source) return frame;
+    const TinyInlineSplice* sp = tinyjit_splice;
+    if(sp != NULL && source == &sp->source && frame->co == sp->caller_source && reg < (unsigned)sp->caller->nregs)
+        return frame;
+    return NULL;
+}
+
+/* A register the compiler made (an operand slot, an iterator), not a named
+ * local; in a splice, of whichever frame it belongs to. */
+static bool reg_is_temp(const RegCode* code, unsigned reg) {
+    const TinyInlineSplice* sp = splice_of(code);
+    if(sp != NULL && reg >= (unsigned)sp->caller->nregs) {
+        if(reg < sp->shift || reg >= sp->shift + (unsigned)sp->callee->nregs) return true;
+        return reg - sp->shift >= (unsigned)sp->callee->temp_base;
+    }
+    return reg >= (unsigned)code->temp_base;
+}
+
 static bool rset_test(const uint64_t* set, unsigned i) { return ((set[i >> 6] >> (i & 63u)) & 1u) != 0; }
 static void rset_add(uint64_t* set, unsigned i) { set[i >> 6] |= UINT64_C(1) << (i & 63u); }
 
@@ -3014,6 +3085,13 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
     *reads_all = false;
 #define READ(r) do { if((r) < nregs && (r) < TINYJIT_MAX_REGS) rset_add(reads, (r)); } while(0)
 #define WRITE(r) do { if((r) < nregs && (r) < TINYJIT_MAX_REGS) rset_add(writes, (r)); } while(0)
+    const TinyInlineSplice* splice = splice_of(code);
+    if(splice != NULL && pc == splice->call_pc) {
+        /* The spliced callee is entered: its frame starts anew (every register nil). */
+        READ(splice->result);
+        for(unsigned r = splice->shift - 2u; r < nregs; r++) WRITE(r);
+        return;
+    }
     if(is_island_op(op) || op == RBC_TRUEDIV || op == RBC_POW || op == RBC_IS || op == RBC_IS_NOT ||
        op == RBC_CONTAINS || op == RBC_NOT_CONTAINS) {
         READ(b);
@@ -3074,11 +3152,21 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
              * iterator stays private across a call in its body (nb_flat's
              * range() calls inside range loops). */
             case RBC_CALL: case RBC_CALL_IC: {
-                if(code->nlocals > nregs) {
+                if(splice != NULL) {
+                    /* The named locals of the frame the call is made from. */
+                    const bool inner = pc >= splice->body && pc < splice->after;
+                    const RegCode* frame = inner ? splice->callee : splice->caller;
+                    if(frame->nlocals > (unsigned)frame->nregs) {
+                        *reads_all = true;
+                        break;
+                    }
+                    for(unsigned r = 0; r < frame->nlocals; r++) READ((inner ? splice->shift : 0u) + r);
+                } else if(code->nlocals > nregs) {
                     *reads_all = true;
                     break;
+                } else {
+                    for(unsigned r = 0; r < code->nlocals; r++) READ(r);
                 }
-                for(unsigned r = 0; r < code->nlocals; r++) READ(r);
                 const unsigned window = 2u + b + 2u * c;
                 for(unsigned r = a; r < a + window; r++) READ(r);
                 WRITE(a);
@@ -3432,8 +3520,8 @@ static _Thread_local const py_Frame* tinyjit_compile_frame; /* defined below */
 /* The frame being compiled holds, in `reg`, an exact list iterator over a
  * list: FOR_UNPACK may then head a region iterated in registers like FOR_LIST. */
 static bool frame_list_iterator(const RegCode* code, const CodeObject* source, unsigned reg, uint32_t* storage) {
-    const py_Frame* frame = tinyjit_compile_frame;
-    if(frame == NULL || frame->co != source || frame->locals == NULL || frame->is_locals_special ||
+    const py_Frame* frame = compile_frame_of(source, reg);
+    if(frame == NULL || frame->locals == NULL || frame->is_locals_special ||
        reg >= (unsigned)code->nregs || frame->locals[reg].type != tp_list_iterator)
         return false;
     PyObject* iterator = frame->locals[reg]._obj;
@@ -3517,8 +3605,8 @@ static bool region_pair_shape(const RegCode* code, const CodeObject* source, int
                  pair_iterator_shape(site->shapes.first.type, site->shapes.first.shape, &shape->kind, &shape->storage,
                                      &shape->storage2);
     if(!known) {
-        const py_Frame* frame = tinyjit_compile_frame;
-        if(frame == NULL || frame->co != source || frame->locals == NULL || frame->is_locals_special ||
+        const py_Frame* frame = compile_frame_of(source, reg);
+        if(frame == NULL || frame->locals == NULL || frame->is_locals_special ||
            reg >= (unsigned)code->nregs)
             return false;
         py_TValue* it = &frame->locals[reg];
@@ -3554,7 +3642,7 @@ static bool region_pair_shape(const RegCode* code, const CodeObject* source, int
      * unpack reads while the loop runs (after it, a temporary is written
      * before it is read again). */
     const int loop_end = pc + RBC_SBX(c11__getitem(RegBytecode, &code->code, pc));
-    if(target + 1u < (unsigned)code->temp_base || loop_end <= q || loop_end > code->code.length) return false;
+    if(!reg_is_temp(code, target + 1u) || loop_end <= q || loop_end > code->code.length) return false;
     for(int p = pc + 1; p < loop_end; p++) {
         if(p == q) continue;
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
@@ -3628,8 +3716,8 @@ static bool region_unpack_site(const RegCode* code, const CodeObject* source, in
     if(profile_unpack_imm(code, pc, imm)) return true;
     const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
     const unsigned a = RBC_A(word), b = RBC_B(word), n = RBC_C(word), nregs = (unsigned)code->nregs;
-    const py_Frame* frame = tinyjit_compile_frame;
-    if(n == 0 || n > 8 || a + n > nregs || b >= nregs || frame == NULL || frame->co != source ||
+    const py_Frame* frame = compile_frame_of(source, b);
+    if(n == 0 || n > 8 || a + n > nregs || b >= nregs || frame == NULL ||
        frame->locals == NULL || frame->is_locals_special)
         return false;
     py_Ref value = &frame->locals[b];
@@ -3692,8 +3780,8 @@ static NameDict* region_module_dict(const RegCode* code, const CodeObject* sourc
             dict = (NameDict*)cache->guard0;
         }
     }
-    const py_Frame* frame = tinyjit_compile_frame;
-    if(dict == NULL && frame_fallback && frame != NULL && frame->co == source && frame->globals != NULL &&
+    const py_Frame* frame = compile_frame_of(source, 0);
+    if(dict == NULL && frame_fallback && frame != NULL && frame->globals != NULL &&
        frame->globals->type == tp_module && frame->globals->is_ptr && frame->globals->_obj != NULL &&
        frame->globals->_obj->slots == -1)
         dict = PyObject__dict(frame->globals->_obj);
@@ -4286,8 +4374,8 @@ static bool region_dict_view_call(const RegCode* code, const CodeObject* source,
 
 /* The frame being compiled holds an exact dict in `reg` (evidence for iterating it in registers). */
 static bool frame_exact_dict(const RegCode* code, const CodeObject* source, unsigned reg) {
-    const py_Frame* frame = tinyjit_compile_frame;
-    return frame != NULL && frame->co == source && frame->locals != NULL && !frame->is_locals_special &&
+    const py_Frame* frame = compile_frame_of(source, reg);
+    return frame != NULL && frame->locals != NULL && !frame->is_locals_special &&
            reg < (unsigned)code->nregs && frame->locals[reg].type == tp_dict;
 }
 
@@ -4526,11 +4614,10 @@ static bool region_call_from_start(const RegCode* code, const CodeObject* source
  * local register, read directly or through an attribute (`name`, else -1),
  * moved into temporaries in straight-line code. */
 /* subscript_origin: `local` is a module global (TINYJIT_ORIGIN_GLOBAL | its name index), not a register. */
-#define TINYJIT_ORIGIN_GLOBAL 0x10000u
 static py_TValue* frame_origin_value(const CodeObject* source, unsigned local, int name);
 static bool subscript_origin(const RegCode* code, int pc, unsigned reg, unsigned* local, int* name) {
     *name = -1;
-    for(int p = pc - 1; reg >= (unsigned)code->temp_base; p--) {
+    for(int p = pc - 1; reg_is_temp(code, reg); p--) {
         if(p < 0 || pc - p > 12 || region_targets_between(code, p, pc)) return false;
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
         const RegOpcode op = RBC_OP(w);
@@ -4598,9 +4685,8 @@ static bool truth_plan_add(TinyTruthPlan* plan, py_Type type) {
 /* The value a local holds in the compiled loop's frame, read directly or
  * through an attribute stored in the instance (no descriptor runs). */
 static py_TValue* frame_origin_value(const CodeObject* source, unsigned local, int name) {
-    const py_Frame* frame = tinyjit_compile_frame;
-    if(frame == NULL || source == NULL || frame->co != source || frame->is_locals_special || frame->locals == NULL)
-        return NULL;
+    const py_Frame* frame = compile_frame_of(source, (local & TINYJIT_ORIGIN_GLOBAL) ? 0u : local);
+    if(frame == NULL || frame->is_locals_special || frame->locals == NULL) return NULL;
     py_TValue* value;
     if(local & TINYJIT_ORIGIN_GLOBAL) {
         /* A module global: its binding now (region entries check the namespace). */
@@ -4637,7 +4723,7 @@ static bool region_truth_plan(const RegCode* code, const CodeObject* source, int
     memset(plan, 0, sizeof(*plan));
     if(tinyjit_compile_frame == NULL || reg >= (unsigned)code->nregs) return false;
     int name = -1;
-    for(int p = pc - 1; reg >= (unsigned)code->temp_base; p--) {
+    for(int p = pc - 1; reg_is_temp(code, reg); p--) {
         if(p < 0 || pc - p > 12 || region_targets_between(code, p, pc)) return false;
         const RegBytecode w = c11__getitem(RegBytecode, &code->code, p);
         const RegOpcode op = RBC_OP(w);
@@ -4694,6 +4780,16 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
     const RegOpcode op = RBC_OP(word);
     if(kind[pc] == TINYJIT_SITE_ISLAND || kind[pc] == TINYJIT_SITE_FLOAT_ISLAND) return true;
     RegionCallPlan plan;
+    const TinyInlineSplice* splice = splice_of(code);
+    if(splice != NULL && pc == splice->call_pc) return true; /* the spliced callee's entry (region_splice_enter) */
+    /* A nil or None into a register: the call's window, a return's value. */
+    if(splice != NULL && (op == RBC_LOAD_NIL || op == RBC_LOAD_NONE) && RBC_A(word) < (unsigned)code->nregs) return true;
+    /* The callee and its arguments, loaded for the spliced call: any module
+     * global, copied through memory. */
+    if(splice != NULL && is_region_global(op) && op != RBC_STORE_GLOBAL && pc < splice->call_pc &&
+       RBC_A(word) < (unsigned)code->nregs && !reg_may_alias_virtual(ea, RBC_A(word)) &&
+       region_global_dict(code, source, pc, NULL) != NULL)
+        return true;
     if(is_region_global(op)) {
         /* Module globals in place (see JIT_OP_GLOBAL_SLOT): numeric loads and
          * any store. Other values are copied through memory, which only pays
@@ -5093,7 +5189,12 @@ static bool region_is_global(const RegionBuild* rb, unsigned reg) {
 
 /* Values that outlive a block: locals, globals and the range state (temporaries die at joins). */
 static bool region_survives(const RegionBuild* rb, unsigned reg) {
-    return reg < (unsigned)rb->code->temp_base || reg >= (unsigned)rb->code->nregs;
+    /* A spliced call's register outlives the block that returns into it (a
+     * temporary otherwise dies with its block): the callee's last blocks
+     * write the result there, the caller's next one reads it. */
+    const TinyInlineSplice* splice = splice_of(rb->code);
+    if(splice != NULL && reg == splice->result) return true;
+    return !reg_is_temp(rb->code, reg) || reg >= (unsigned)rb->code->nregs;
 }
 
 static bool region_alias(const RegionBuild* rb, unsigned reg) {
@@ -5934,7 +6035,7 @@ static JitValueId region_emit_load_field(RegionBuild* rb, unsigned reg, int fiel
  * it or change its class, shape or the type_version; the field's value is
  * still checked at each read. */
 static bool region_entry_object(RegionBuild* rb, unsigned reg, int field) {
-    if(!rb->no_python || (reg >= (unsigned)rb->code->temp_base && !region_is_global(rb, reg)) ||
+    if(!rb->no_python || (reg_is_temp(rb->code, reg) && !region_is_global(rb, reg)) ||
        reg >= TINYJIT_REGION_STATE || rb->written[reg] || rb->st[reg].pending || rb->st[reg].type != RT_NONE)
         return false;
     const TinyRegionField* f = &rb->data.fields[field];
@@ -7310,7 +7411,7 @@ static int region_call_start(RegionBuild* rb, int pc, RegBytecode word) {
     if(method) {
         /* A receiver the region never changes is checked once per entry. */
         const bool invariant = rb->no_python &&
-                               (receiver < (unsigned)rb->code->temp_base || region_is_global(rb, receiver)) &&
+                               (!reg_is_temp(rb->code, receiver) || region_is_global(rb, receiver)) &&
                                !rb->written[receiver] && !rb->st[receiver].pending && rb->st[receiver].type == RT_NONE;
         int known = -1;
         for(int i = 0; i < rb->entry_method_count; i++)
@@ -7851,7 +7952,7 @@ static bool region_dict_get(RegionBuild* rb, int pc, RegBytecode word) {
 /* Is `reg`, an ITEM_ADDR container of `type`, checked on entry (a local or
  * global the region never writes, its type then checked once per entry)? */
 static bool region_entry_item(RegionBuild* rb, unsigned reg, py_Type type) {
-    if((reg >= (unsigned)rb->code->temp_base && !region_is_global(rb, reg)) || reg >= TINYJIT_REGION_STATE ||
+    if((reg_is_temp(rb->code, reg) && !region_is_global(rb, reg)) || reg >= TINYJIT_REGION_STATE ||
        rb->written[reg] || rb->st[reg].pending || rb->st[reg].type != RT_NONE)
         return false;
     for(int i = 0; i < rb->entry_item_count; i++)
@@ -8567,6 +8668,7 @@ static bool region_inst_may_exit(const JitInst* inst) {
         case JIT_OP_RANGE_STORE: case JIT_OP_RANGE_MATERIALIZE: case JIT_OP_RANGE_VAR_SYNC: case JIT_OP_SYNC_STATE:
         case JIT_OP_JUMP: case JIT_OP_BRANCH: case JIT_OP_DICT_NEXT: case JIT_OP_SAFEPOINT: case JIT_OP_ITEM_LENGTH:
         case JIT_OP_MATERIALIZE: /* a build: allocation never fails or leaves */
+        case JIT_OP_SLOT_CONST:
         case JIT_OP_FIELD_STORE:  /* behind OBJECT_SLOTS's checks; the barrier is inline */
             return false;
         case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64:
@@ -8636,17 +8738,57 @@ static void region_check_stateless_exits(const RegionBuild* rb, int pc, const bo
  */
 static py_Type region_moved_use_type(const RegionBuild* rb, int pc, unsigned reg) {
     const RegCode* code = rb->code;
-    if(pc < rb->first || pc >= rb->last || reg < (unsigned)code->temp_base || reg >= (unsigned)code->nregs) return 0;
+    if(pc < rb->first || pc >= rb->last || !reg_is_temp(code, reg) || reg >= (unsigned)code->nregs) return 0;
     const RegBytecode move = c11__getitem(RegBytecode, &code->code, pc);
     const unsigned local = RBC_A(move);
-    if(RBC_OP(move) != RBC_MOVE || RBC_B(move) != reg || local >= (unsigned)code->temp_base ||
+    if(RBC_OP(move) != RBC_MOVE || RBC_B(move) != reg || reg_is_temp(code, local) ||
        local >= TINYJIT_REGION_STATE || !rb->member[pc - rb->first])
         return 0;
     const uint8_t need = rb->read_need[local];
     if(need != RT_INT && need != RT_FLOAT) return 0;
     const py_Type type = need == RT_FLOAT ? tp_float : tp_int;
+    /* A spliced callee's local has no frame to ask: its reads were quickened for that type. */
+    const TinyInlineSplice* splice = splice_of(code);
+    if(splice != NULL && local >= splice->shift) return type;
     const py_TValue* now = frame_origin_value(rb->source, local, -1);
     return now != NULL && now->type == type ? type : 0;
+}
+
+/* None or nil into register `reg`, in memory at once (JIT_OP_SLOT_CONST). */
+static void region_slot_const(RegionBuild* rb, unsigned reg, bool none) {
+    region_forget(rb, reg);
+    JitImmediate imm = {.u32 = none ? 1u : 0u};
+    jit_builder_emit(rb->builder, JIT_OP_SLOT_CONST, jit_type_unknown(JIT_TYPE_VOID), NULL, 0, imm, reg);
+}
+
+/*
+ * The entry of the spliced callee (JIT_OP_SPLICE_ENTER): the function being
+ * called is in memory for the check (and for the interpreter, should it have
+ * to finish the call: tinyjit_splice_finish reads it there).
+ *
+ * The callee's registers are not set to nil at each call (54 words of stores
+ * for nbody_objects' advance, 10% of the run): they keep what the call before
+ * left. That is not observable: a spliced callee has no instruction that
+ * tells an unassigned local from an assigned one (no CHECK_BOUND, no `del`,
+ * no call that is not compiled away, so no locals()), and its registers are
+ * read by the region only behind type checks. It is safe for the collector:
+ * what a stale register refers to was alive when the register was written,
+ * in this entry of the region, and nothing is collected while the region
+ * runs (it does not allocate). Across entries that does not hold, so each
+ * entry sets them to nil (TINYJIT_SPLICE_FILL in region_entry_checks).
+ */
+#define TINYJIT_SPLICE_FILL (UINT32_C(1) << 24)
+static bool region_splice_enter(RegionBuild* rb, const TinyInlineSplice* splice, int pc) {
+    const unsigned nregs = (unsigned)splice->callee->nregs;
+    if(splice->result >= (unsigned)rb->code->nregs || splice->shift + nregs > TINYJIT_REGION_STATE) return false;
+    region_flush(rb, splice->result);
+    const JitStateId state = region_state(rb, rb->st, pc);
+    JitImmediate serial = {.u64 = splice->decl->serial};
+    const JitInstId enter = jit_builder_emit(rb->builder, JIT_OP_SPLICE_ENTER, jit_type_unknown(JIT_TYPE_VOID), NULL, 0,
+                                             serial, splice->result | (splice->shift << 8) | (nregs << 16));
+    jit_region_inst(rb->region, enter)->resume_state = state;
+    for(unsigned reg = splice->shift - 2u; reg < splice->shift + nregs; reg++) region_forget(rb, reg);
+    return true;
 }
 
 static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
@@ -8666,6 +8808,12 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
         return 0;
     }
     jit_builder_set_source(builder, rb->window_start >= 0 ? rb->window_start : pc, -1);
+    const TinyInlineSplice* splice = splice_of(code);
+    if(splice != NULL && pc == splice->call_pc) return region_splice_enter(rb, splice, pc) ? 0 : -1;
+    if(splice != NULL && (op == RBC_LOAD_NIL || op == RBC_LOAD_NONE) && a < nregs && rb->window_start < 0) {
+        region_slot_const(rb, a, op == RBC_LOAD_NONE);
+        return 0;
+    }
     if(is_load_attr(op)) {
         /* A field: a number typed for its consumer, else copied (region_capable). */
         TinyRegionField field;
@@ -9019,6 +9167,9 @@ static bool region_find_blocks(RegionBuild* rb) {
          * the compiled code there (a long inner loop) through a side entry. */
         bool profiled = false, side_already = false;
         c11__foreach(RegLoopProfile, &code->loop_profiles, loop) profiled |= loop->header_pc == rb->blocks[h].start;
+        const TinyInlineSplice* splice = splice_of(code);
+        /* Not inside a spliced callee: the interpreter runs that in a frame of its own. */
+        if(splice != NULL && rb->blocks[h].start >= splice->call_pc && rb->blocks[h].start < splice->after) profiled = false;
         for(int k = 0; k < rb->side_count; k++) side_already |= rb->side_pc[k] == rb->blocks[h].start;
         if(profiled && !side_already) {
             if(rb->side_count == TINYJIT_REGION_MAX_BLOCKS) return false;
@@ -9124,7 +9275,7 @@ static void region_choose_hoists_pass(RegionBuild* rb, bool final) {
                     case RBC_MOVE:
                         reads[nreads++] = x;
                         written = (int)a;
-                        if((int)x == prev_written && x >= (unsigned)code->temp_base && x < nregs && !iterator[x] &&
+                        if((int)x == prev_written && reg_is_temp(code, x) && x < nregs && !iterator[x] &&
                            (prev_type == RT_INT || prev_type == RT_FLOAT)) {
                             /* Of the temporary the instruction before wrote with a
                              * number: that type, whatever else the temporary holds
@@ -10376,6 +10527,16 @@ static void region_entry_state(RegionBuild* rb, RegionReg* out, int pc, bool raw
 static void region_entry_checks(RegionBuild* rb, JitBlockId block, int pc, JitBlockId target) {
     jit_builder_set_block(rb->builder, block);
     jit_builder_set_source(rb->builder, pc, -1);
+    const TinyInlineSplice* splice = splice_of(rb->code);
+    if(splice != NULL) {
+        /* The spliced callee's registers: room for them, and nil in each
+         * (TINYJIT_SPLICE_FILL), once per entry. See region_splice_enter. */
+        JitImmediate none = {0};
+        const JitInstId fill = jit_builder_emit(rb->builder, JIT_OP_SPLICE_ENTER, jit_type_unknown(JIT_TYPE_VOID), NULL, 0,
+                                                none, splice->result | (splice->shift << 8) |
+                                                          ((uint32_t)splice->callee->nregs << 16) | TINYJIT_SPLICE_FILL);
+        jit_region_inst(rb->region, fill)->resume_state = JIT_INVALID_STATE;
+    }
     if(rb->entry_version) region_load(rb, 0, TINYJIT_VERSION_CHECK, RT_INT, JIT_INVALID_STATE);
     for(int i = 0; i < rb->entry_method_count; i++) {
         JitImmediate site = {.u32 = (uint32_t)rb->entry_method_pc[i]};
@@ -11378,8 +11539,8 @@ static bool add_region_effect_islands(TinyJitIsland* islands, int parent_index, 
 #define TINYJIT_PROLOGUE_LONG_LOOP 4096u
 
 static bool region_prologue_long_loop(const RegCode* code, const CodeObject* source, unsigned r) {
-    const py_Frame* frame = tinyjit_compile_frame;
-    if(frame == NULL || frame->co != source || frame->locals == NULL || frame->is_locals_special ||
+    const py_Frame* frame = compile_frame_of(source, r);
+    if(frame == NULL || frame->locals == NULL || frame->is_locals_special ||
        r >= (unsigned)code->nregs || frame->locals[r].type != tp_range_iterator)
         return false;
     const Range* range = &((const RangeIterator*)py_touserdata(&frame->locals[r]))->range;
@@ -11429,6 +11590,371 @@ static int region_prologue_header(const RegCode* code, const CodeObject* source,
     return header;
 }
 
+/*
+ * The callee's instruction `w` as the splice holds it: registers shifted, its
+ * constants and names after the caller's. Only instructions whose operand
+ * fields are known here are taken (false: no splice); jumps and returns are
+ * the caller's to place.
+ */
+static bool splice_callee_word(RegBytecode w, unsigned shift, unsigned consts, unsigned names, RegBytecode* out) {
+    const RegOpcode op = RBC_OP(w);
+    const unsigned a = RBC_A(w) + shift, b = RBC_B(w) + shift, c = RBC_C(w) + shift;
+    if(a > 0xFFu) return false;
+    if(op == RBC_ADD_I8_COMMIT || op == RBC_SUB_I8_COMMIT || op == RBC_MUL_I8_COMMIT) return false;
+    if(is_arith_i8(op) || is_compare_i8(op)) {
+        if(b > 0xFFu) return false;
+        *out = RBC_ABC(op, a, b, RBC_C(w));
+        return true;
+    }
+    if(is_island_op(op) || op == RBC_TRUEDIV || op == RBC_POW || op == RBC_IS || op == RBC_IS_NOT) {
+        if(b > 0xFFu || c > 0xFFu) return false;
+        *out = RBC_ABC(op, a, b, c);
+        return true;
+    }
+    switch(op) {
+        case RBC_NOP: case RBC_JUMP:
+        case RBC_SUPER_DATA: /* a compare-branch's second word: words skipped, and a jump */
+            *out = w;
+            return true;
+        case RBC_CMP_BRANCH: /* registers A and B, the comparison in C */
+            if(b > 0xFFu) return false;
+            *out = RBC_ABC(op, a, b, RBC_C(w));
+            return true;
+        case RBC_CMP_I8_BRANCH: /* register A against the constant B */
+            *out = RBC_ABC(op, a, RBC_B(w), RBC_C(w));
+            return true;
+        case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_GET_ITER:
+            if(b > 0xFFu) return false;
+            *out = RBC_ABC(op, a, b, RBC_C(w));
+            return true;
+        case RBC_LOAD_SUBSCR: case RBC_STORE_SUBSCR:
+        case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: /* fused with the instruction after, which stays */
+            if(b > 0xFFu || c > 0xFFu) return false;
+            *out = RBC_ABC(op, a, b, c);
+            return true;
+        case RBC_LOAD_CONST:
+            if(RBC_BX(w) + consts > 0xFFFFu) return false;
+            *out = RBC_ABX(op, a, RBC_BX(w) + consts);
+            return true;
+        case RBC_LOAD_NONE: case RBC_LOAD_NIL: case RBC_LOAD_I16:
+        case RBC_FOR_ITER: case RBC_FOR_RANGE: case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_FALSE:
+            *out = RBC_ABX(op, a, RBC_BX(w));
+            return true;
+        case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC: case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC:
+        case RBC_LOAD_ATTR: case RBC_LOAD_ATTR_IC: case RBC_STORE_ATTR: case RBC_STORE_ATTR_IC:
+        case RBC_LOAD_ATTR_OP_IC: case RBC_LOAD_ATTR_BRANCH_IC:
+            /* A, and a name in BX (the three-address attribute form is not taken). */
+            if(RBC_ATTR_IS3(w) || RBC_BX(w) + names >= 0x8000u) return false;
+            if((op == RBC_STORE_ATTR || op == RBC_STORE_ATTR_IC) && a + 1u > 0xFFu) return false;
+            *out = RBC_ABX(op, a, RBC_BX(w) + names);
+            return true;
+        case RBC_CALL: case RBC_CALL_IC:
+            if(RBC_C(w) != 0 || a + 2u + RBC_B(w) > 0xFFu) return false;
+            *out = RBC_ABC(op, a, RBC_B(w), 0);
+            return true;
+        default: return false;
+    }
+}
+
+static c11_vector splice_vector(FrontendArena* arena, int count, int elem_size) {
+    c11_vector v = {FrontendArena__calloc(arena, (size_t)(count > 0 ? count : 1), (size_t)elem_size), count, count, elem_size};
+    if(v.data == NULL) v.length = v.capacity = 0;
+    return v;
+}
+
+static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op);
+
+/*
+ * The splice of the call at `call_pc` (TinyInlineSplice), or NULL: a plain
+ * call of a Python function of the caller's kind, known by the site's cache,
+ * whose body has a loop (a loop-free one is the region inliner's) and only
+ * instructions splice_callee_word knows. Everything is in `arena`.
+ */
+static TinyInlineSplice* splice_build(const RegCode* code, const CodeObject* source, const bool* entry, int call_pc,
+                                      FrontendArena* arena) {
+    const int length = code->code.length;
+    const RegBytecode call = c11__getitem(RegBytecode, &code->code, call_pc);
+    const unsigned a = RBC_A(call), argc = RBC_B(call);
+    if((RBC_OP(call) != RBC_CALL && RBC_OP(call) != RBC_CALL_IC) || RBC_C(call) != 0) return NULL;
+    const uint16_t index = site_cache_index(code, call_pc);
+    if(index == REG_IC_NONE || index >= (uint32_t)code->inline_caches.length) return NULL;
+    const RegInlineCache* cache = c11__at(RegInlineCache, &code->inline_caches, index);
+    if(cache->kind != REG_IC_KIND_CALL || cache->variant != REG_CALL_CACHE_PY_SIMPLE || cache->argc != argc ||
+       cache->guard1 == 0)
+        return NULL;
+    FuncDecl* decl = (FuncDecl*)cache->guard1;
+    if(decl->type != FuncType_SIMPLE || decl->args.length != (int)argc || &decl->code == source) return NULL;
+    const RegCode* rc = RegVM__ensure_code(decl);
+    if(rc == NULL || rc->no_jit || rc->nregs == 0 || rc->code.length < 2 || rc->source_ip.length != rc->code.length ||
+       rc->runtime_sites.length != rc->code.length || argc > (unsigned)rc->nregs)
+        return NULL;
+    const unsigned shift = (unsigned)code->nregs + 2u;
+    const int callee_length = rc->code.length;
+    if(shift + (unsigned)rc->nregs > 200u || length + 2 * callee_length + (int)argc + 2 > TINYJIT_MAX_CODE) return NULL;
+    TinyInlineSplice* sp = FrontendArena__calloc(arena, 1, sizeof(*sp));
+    int* callee_at = FrontendArena__calloc(arena, (size_t)callee_length + 1, sizeof(int));
+    if(sp == NULL || callee_at == NULL) return NULL;
+    const int body = call_pc + 1 + (int)argc;
+    int at = body;
+    bool looped = false;
+    for(int pc = 0; pc < callee_length; pc++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &rc->code, pc);
+        const RegOpcode op = RBC_OP(w);
+        callee_at[pc] = at;
+        RegBytecode moved;
+        if(op == RBC_RETURN_NONE || op == RBC_RETURN) {
+            if(op == RBC_RETURN && RBC_A(w) + shift > 0xFFu) return NULL;
+            at += 2;
+            continue;
+        }
+        if(!splice_callee_word(w, shift, (unsigned)source->consts.length, (unsigned)source->names.length, &moved)) {
+            jit_trace(decl, "not spliced into the call at pc=%d: instruction %d (%s)", call_pc, pc, RegOpcode__name(op));
+            return NULL;
+        }
+        int targets[2];
+        const int count = branch_targets(rc, pc, targets);
+        for(int i = 0; i < count; i++) {
+            if(targets[i] < 0 || targets[i] >= callee_length) return NULL;
+            looped |= targets[i] <= pc;
+        }
+        at++;
+    }
+    callee_at[callee_length] = at;
+    if(!looped) return NULL;
+    const int after = at, grown = after - (call_pc + 1), total = length + grown;
+#define SMAP(p) ((p) <= call_pc ? (p) : (p) + grown)
+    sp->caller = code;
+    sp->caller_source = source;
+    sp->callee = rc;
+    sp->decl = decl;
+    sp->call_pc = call_pc;
+    sp->body = body;
+    sp->after = after;
+    sp->shift = shift;
+    sp->result = a;
+    sp->argc = argc;
+    sp->callee_at = callee_at;
+    sp->real = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(int32_t));
+    sp->entry = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(bool));
+    sp->kind = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(uint8_t));
+    RegCode* out = &sp->code;
+    out->code = splice_vector(arena, total, sizeof(RegBytecode));
+    out->source_ip = splice_vector(arena, total, sizeof(int32_t));
+    out->runtime_sites = splice_vector(arena, total, sizeof(RegRuntimeSite));
+    out->inline_caches = splice_vector(arena, code->inline_caches.length + rc->inline_caches.length, sizeof(RegInlineCache));
+    out->profile_sites = splice_vector(arena, code->profile_sites.length + rc->profile_sites.length, sizeof(RegProfileSite));
+    out->loop_profiles = splice_vector(arena, code->loop_profiles.length + rc->loop_profiles.length, sizeof(RegLoopProfile));
+    sp->source = *source;
+    sp->source.consts = splice_vector(arena, source->consts.length + decl->code.consts.length, sizeof(py_TValue));
+    sp->source.names = splice_vector(arena, source->names.length + decl->code.names.length, sizeof(py_Name));
+    if(sp->real == NULL || sp->entry == NULL || sp->kind == NULL || out->code.data == NULL || out->source_ip.data == NULL ||
+       out->runtime_sites.data == NULL || out->inline_caches.data == NULL || out->profile_sites.data == NULL ||
+       out->loop_profiles.data == NULL || sp->source.consts.data == NULL || sp->source.names.data == NULL)
+        return NULL;
+    out->nregs = (uint16_t)(shift + (unsigned)rc->nregs);
+    out->nlocals = code->nlocals;
+    out->temp_base = code->temp_base;
+    out->max_stack = code->max_stack;
+    out->function_entries = code->function_entries;
+    RegBytecode* words = out->code.data;
+    int32_t* ips = out->source_ip.data;
+    RegRuntimeSite* sites = out->runtime_sites.data;
+    const RegRuntimeSite none = {.cache_index = REG_IC_NONE, .feedback_index = REG_PROFILE_NONE, .loop_index = REG_PROFILE_NONE};
+    /* The caller's instructions, their jumps over the splice stretched. */
+    for(int pc = 0; pc < length; pc++) {
+        if(pc == call_pc) continue;
+        const int to = SMAP(pc);
+        RegBytecode w = c11__getitem(RegBytecode, &code->code, pc);
+        const RegOpcode op = RBC_OP(w);
+        if(op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) {
+            int targets[2];
+            if(branch_targets(code, pc, targets) != 2) return NULL;
+            for(int i = 0; i < 2; i++)
+                if(targets[i] < 0 || targets[i] > length || SMAP(targets[i]) - to != targets[i] - pc) return NULL;
+        } else if(op != RBC_SUPER_DATA) {
+            int targets[2];
+            if(branch_targets(code, pc, targets) == 1) {
+                if(targets[0] < 0 || targets[0] > length) return NULL;
+                const int sbx = SMAP(targets[0]) - to;
+                if(sbx < INT16_MIN || sbx > INT16_MAX) return NULL;
+                w = RBC_ASBX(op, RBC_A(w), sbx);
+            }
+        }
+        words[to] = w;
+        ips[to] = c11__getitem(int32_t, &code->source_ip, pc);
+        sites[to] = c11__getitem(RegRuntimeSite, &code->runtime_sites, pc);
+        sp->real[to] = pc;
+        sp->entry[to] = entry[pc];
+    }
+    /* The entry and the arguments into the callee's first registers. */
+    words[call_pc] = RBC_ABC(RBC_NOP, 0, 0, 0);
+    ips[call_pc] = c11__getitem(int32_t, &code->source_ip, call_pc);
+    sites[call_pc] = none;
+    sp->real[call_pc] = call_pc;
+    for(unsigned i = 0; i < argc; i++) {
+        const int to = call_pc + 1 + (int)i;
+        words[to] = RBC_ABC(RBC_MOVE, shift + i, a + 2u + i, 0);
+        ips[to] = ips[call_pc];
+        sites[to] = none;
+        sp->real[to] = call_pc;
+    }
+    /* The callee: a return leaves its value in the call's register and goes on after the splice. */
+    const int caches = code->inline_caches.length, profiles = code->profile_sites.length, loops = code->loop_profiles.length;
+    for(int pc = 0; pc < callee_length; pc++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &rc->code, pc);
+        const RegOpcode op = RBC_OP(w);
+        const int to = callee_at[pc];
+        RegRuntimeSite site = c11__getitem(RegRuntimeSite, &rc->runtime_sites, pc);
+        if(site.cache_index != REG_IC_NONE) site.cache_index = (uint16_t)(site.cache_index + caches);
+        if(site.feedback_index != REG_PROFILE_NONE) site.feedback_index = (uint16_t)(site.feedback_index + profiles);
+        if(site.loop_index != REG_PROFILE_NONE) site.loop_index = (uint16_t)(site.loop_index + loops);
+        for(int k = to; k < callee_at[pc + 1]; k++) {
+            ips[k] = c11__getitem(int32_t, &rc->source_ip, pc);
+            sites[k] = k == to ? site : none;
+            sp->real[k] = length + pc;
+        }
+        if(op == RBC_RETURN_NONE || op == RBC_RETURN) {
+            words[to] = op == RBC_RETURN ? RBC_ABC(RBC_MOVE, a, RBC_A(w) + shift, 0) : RBC_ABX(RBC_LOAD_NONE, a, 0);
+            words[to + 1] = RBC_ASBX(RBC_JUMP, 0, after - (to + 1));
+            sites[to] = none;
+            continue;
+        }
+        RegBytecode moved;
+        if(!splice_callee_word(w, shift, (unsigned)source->consts.length, (unsigned)source->names.length, &moved)) return NULL;
+        int targets[2];
+        if(op == RBC_SUPER_DATA) {
+            /* Relative to this word; what it skips (a NOP) comes right after it as before. */
+            const int target = pc + RBC_SBX(w);
+            if(target < 0 || target > callee_length) return NULL;
+            const int sbx = callee_at[target] - to;
+            if(sbx < INT16_MIN || sbx > INT16_MAX || callee_at[pc + 1] != to + 1) return NULL;
+            moved = RBC_ASBX(op, RBC_A(w), sbx);
+        } else if(branch_targets(rc, pc, targets) == 1) {
+            const int sbx = callee_at[targets[0]] - to;
+            if(sbx < INT16_MIN || sbx > INT16_MAX) return NULL;
+            moved = RBC_ASBX(op, RBC_A(moved), sbx);
+        }
+        words[to] = moved;
+    }
+    sp->real[total] = length;
+    memcpy(out->inline_caches.data, code->inline_caches.data, (size_t)caches * sizeof(RegInlineCache));
+    memcpy((RegInlineCache*)out->inline_caches.data + caches, rc->inline_caches.data,
+           (size_t)rc->inline_caches.length * sizeof(RegInlineCache));
+    for(int i = 0; i < profiles + rc->profile_sites.length; i++) {
+        RegProfileSite* site = c11__at(RegProfileSite, &out->profile_sites, i);
+        *site = i < profiles ? c11__getitem(RegProfileSite, &code->profile_sites, i)
+                             : c11__getitem(RegProfileSite, &rc->profile_sites, i - profiles);
+        if(i < profiles) site->pc = site->pc >= 0 && site->pc < length ? SMAP(site->pc) : site->pc;
+        else site->pc = site->pc >= 0 && site->pc < callee_length ? callee_at[site->pc] : -1;
+    }
+    for(int i = 0; i < loops + rc->loop_profiles.length; i++) {
+        RegLoopProfile* loop = c11__at(RegLoopProfile, &out->loop_profiles, i);
+        *loop = i < loops ? c11__getitem(RegLoopProfile, &code->loop_profiles, i)
+                          : c11__getitem(RegLoopProfile, &rc->loop_profiles, i - loops);
+        if(i < loops) loop->header_pc = loop->header_pc >= 0 && loop->header_pc < length ? SMAP(loop->header_pc) : -1;
+        else loop->header_pc = loop->header_pc >= 0 && loop->header_pc < callee_length ? callee_at[loop->header_pc] : -1;
+    }
+    memcpy(sp->source.consts.data, source->consts.data, (size_t)source->consts.length * sizeof(py_TValue));
+    memcpy((py_TValue*)sp->source.consts.data + source->consts.length, decl->code.consts.data,
+           (size_t)decl->code.consts.length * sizeof(py_TValue));
+    memcpy(sp->source.names.data, source->names.data, (size_t)source->names.length * sizeof(py_Name));
+    memcpy((py_Name*)sp->source.names.data + source->names.length, decl->code.names.data,
+           (size_t)decl->code.names.length * sizeof(py_Name));
+#undef SMAP
+    tinyjit_splice = sp; /* classify_site and the loop targets read the splice as code */
+    for(int pc = 0; pc < total; pc++) {
+        const RegOpcode op = RBC_OP(words[pc]);
+        sp->kind[pc] = (uint8_t)classify_site(out, pc, op);
+        if((op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) && pc + 1 < total) sp->kind[++pc] = TINYJIT_SITE_NATIVE;
+    }
+    sp->loop_targets = region_loop_targets(out, arena);
+    tinyjit_splice = NULL;
+    if(sp->loop_targets == NULL) return NULL;
+    jit_trace(decl, "spliced into the call at pc=%d: %d instructions at %d..%d, registers from %u", call_pc, callee_length,
+              body, after, shift);
+    return sp;
+}
+
+/* The splice of a call in the loop headed at `header` (the first that qualifies), or NULL. */
+static TinyInlineSplice* splice_for_loop(const RegCode* code, const CodeObject* source, const bool* entry, int header,
+                                         FrontendArena* arena) {
+    int end = -1;
+    for(int pc = header; pc < code->code.length; pc += instruction_width(code, pc)) {
+        int targets[2];
+        const int count = branch_targets(code, pc, targets);
+        for(int i = 0; i < count; i++)
+            if(targets[i] == header) end = pc;
+    }
+    for(int pc = header + 1; pc < end; pc += instruction_width(code, pc)) {
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
+        if(op != RBC_CALL && op != RBC_CALL_IC) continue;
+        TinyInlineSplice* sp = splice_build(code, source, entry, pc, arena);
+        if(sp != NULL) return sp;
+    }
+    return NULL;
+}
+
+static bool try_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source,
+                       const bool* entry, const uint8_t* kind, const JitEaResult* ea,
+                       const uint8_t* loop_targets, int first, int* last, int pro_call);
+
+/*
+ * The region of the loop at `first` with a call spliced in (splice_for_loop):
+ * built over the splice's code, then given the caller's PCs. False: no such
+ * region (the island is as it was).
+ */
+static bool try_spliced_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source, const bool* entry,
+                               int first, int* last, int pro_call) {
+    if(getenv("TINYPY_JIT_NOSPLICE") != NULL) return false; /* A/B knob while this is new */
+    if(tinyjit_spliced != NULL) return false; /* one per function: the emitter numbers one callee's PCs */
+    TinyInlineSplice* sp = splice_for_loop(code, source, entry, first, island->arena);
+    if(sp == NULL) return false;
+    FrontendArena* arena = island->arena;
+    JitEaResult none;
+    memset(&none, 0, sizeof(none));
+    bool member[TINYJIT_REGION_MAX_CODE];
+    bool useful = false;
+    tinyjit_splice = sp;
+    region_code_liveness_reset();
+    /* Without holes: the loop whole (the callee's part could not leave the
+     * region for one: the code around it is the caller's), and nothing after it. */
+    int spliced_last = region_form(&sp->code, &sp->source, sp->kind, &none, sp->loop_targets, first, false, member, &useful);
+    bool built = useful && spliced_last > sp->after &&
+                 build_region(island, &sp->code, &sp->source, sp->entry, sp->kind, &none, member, false, first,
+                              &spliced_last, pro_call);
+    tinyjit_splice = NULL;
+    region_code_liveness_reset();
+    const char* why = built ? NULL : "the region was not built";
+    if(built && (spliced_last <= sp->after || sp->real[spliced_last - 1] >= code->code.length)) why = "the region ends inside the callee";
+    if(built && why == NULL && island->region != NULL && island->region->allocates) why = "the region allocates";
+    for(int pc = first; built && why == NULL && island->inline_decls != NULL && pc < spliced_last; pc++)
+        if(island->inline_decls[pc - first] != NULL) why = "another call is inlined in the region";
+    for(uint32_t k = 0; built && why == NULL && k < island->entry_count; k++)
+        if(island->entry_pcs[k] >= sp->call_pc && island->entry_pcs[k] < sp->after) why = "a side entry inside the callee";
+    if(why != NULL) {
+        jit_trace(sp->decl, "spliced region pc=%d..%d dropped: %s", first, spliced_last, why);
+        if(built) jit_lir_destroy(&island->lir);
+        memset(island, 0, sizeof(*island));
+        island->arena = arena;
+        return false;
+    }
+    /* The caller's PCs: its own for its instructions, the callee's after its code's. */
+    c11__foreach(JitLirBlock, &island->lir.blocks, block) {
+        c11__foreach(JitLirInst, &block->insts, inst) {
+            if(inst->source.bytecode_ip >= 0) inst->source.bytecode_ip = sp->real[inst->source.bytecode_ip];
+            if(inst->op == JIT_LIR_RETURN && inst->aux != 0) inst->aux = (uint32_t)sp->real[inst->aux - 1u] + 1u;
+        }
+    }
+    for(uint32_t k = 0; k < island->entry_count; k++) island->entry_pcs[k] = sp->real[island->entry_pcs[k]];
+    island->last_pc = sp->real[spliced_last - 1] + 1;
+    island->member = NULL; /* every PC of the range */
+    *last = island->last_pc;
+    tinyjit_spliced = sp;
+    jit_trace(sp->decl, "spliced region pc=%d..%d built (the callee's PCs are %d..%d)", first, island->last_pc,
+              code->code.length, code->code.length + sp->callee->code.length);
+    return true;
+}
+
 static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                                 const bool* entry, const uint8_t* kind,
                                 const JitEaResult* ea, TinyJitIsland** result,
@@ -11451,7 +11977,8 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         const int pro_header = region_prologue_header(code, source, kind, ea, entry, loop_targets, pc);
         if(pro_header > 0) {
             TinyJitIsland* island = &islands[count];
-            if(try_region(island, code, source, entry, kind, ea, loop_targets, pro_header, &region_last, pc) &&
+            if((try_spliced_region(island, code, source, entry, pro_header, &region_last, pc) ||
+                try_region(island, code, source, entry, kind, ea, loop_targets, pro_header, &region_last, pc)) &&
                island->first_pc == pc) {
                 count++;
                 *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
@@ -11480,7 +12007,8 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                                op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK;
         if(loop_head && entry[pc] &&
            (kind[pc] == TINYJIT_SITE_NATIVE || kind[pc] == TINYJIT_SITE_HELPER) &&
-           try_region(&islands[count], code, source, entry, kind, ea, loop_targets, pc, &region_last, -1)) {
+           (try_spliced_region(&islands[count], code, source, entry, pc, &region_last, -1) ||
+            try_region(&islands[count], code, source, entry, kind, ea, loop_targets, pc, &region_last, -1))) {
             TinyJitIsland* island = &islands[count++];
             *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
             *colored += island->physical_vregs;
@@ -13504,6 +14032,68 @@ static bool emit_region_range_load(TinyJitEmitter* out, const JitLirFunction* li
     return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* The spliced callee's registers at a region entry: room for them on the
+ * value stack (else the entry is left to the interpreter), then nil in each. */
+static bool emit_region_splice_fill(TinyJitEmitter* out, unsigned shift, unsigned nregs, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    /* Room on the value stack for its registers. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(shift + nregs, 0));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(VM, stack.end)), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, 0);
+    if(emit_pair_store_supported()) {
+        /* A pair store reaches 31 registers from its base: the registers'
+         * base itself steps along (no exit in between, and it steps back). */
+        unsigned stepped = 0;
+        for(unsigned r = 0; r < nregs; r++) {
+            if(shift + r - stepped > 30u) {
+                sljit_emit_op2(c, SLJIT_ADD, SLJIT_S0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(shift + r - stepped, 0));
+                stepped = shift + r;
+            }
+            sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(SLJIT_R0, SLJIT_R1), SLJIT_MEM1(SLJIT_S0),
+                           field_offset(shift + r - stepped, 0));
+        }
+        if(stepped != 0) sljit_emit_op2(c, SLJIT_SUB, SLJIT_S0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(stepped, 0));
+    } else {
+        for(unsigned r = 0; r < nregs; r++)
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t))
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(shift + r, w), SLJIT_R0, 0);
+    }
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/*
+ * SPLICE_ENTER (see ir.h): what emit_direct_call checks of the function it is
+ * about to call, less what belongs to a frame (there is none: the callee's
+ * registers are the caller's next ones); then nil in each of them.
+ */
+static bool emit_region_splice_enter(TinyJitEmitter* out, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned function = inst->aux & 0xFFu, shift = (inst->aux >> 8) & 0xFFu, nregs = (inst->aux >> 16) & 0xFFu;
+    const sljit_sw fn = (sljit_sw)offsetof(PyObject, flex);
+    if((inst->aux & TINYJIT_SPLICE_FILL) != 0) return emit_region_splice_fill(out, shift, nregs, pc);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(function, offsetof(py_TValue, type)));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_function), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(function, offsetof(py_TValue, _obj)));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), fn + (sljit_sw)offsetof(Function, decl));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(FuncDecl, serial),
+                                        SLJIT_IMM, (sljit_sw)inst->imm.u64), pc);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(FuncDecl, memo_state));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, MEMO_OFF), pc);
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1),
+                                        fn + (sljit_sw)offsetof(Function, closure), SLJIT_IMM, 0), pc);
+    /* The caller's own module: the spliced code reads globals through this run's. */
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
+                   fn + (sljit_sw)(offsetof(Function, globals) + offsetof(py_TValue, type)));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_module), pc);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1),
+                   fn + (sljit_sw)(offsetof(Function, globals) + offsetof(py_TValue, _obj)));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)offsetof(PyObject, flex));
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals)), pc);
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /*
  * RANGE_BOUND: the range loop heading the region yields only values within
  * 2^k (bit 8: within [0, 2^k)), or the entry is left for the interpreter
@@ -14451,6 +15041,75 @@ static void emit_args_r2_r3(struct sljit_compiler* c, sljit_s32 a, sljit_sw aw, 
 }
 
 /* Exit stubs run with the guard's register assignment still intact. */
+/*
+ * An exit taken inside a spliced callee (TinyInlineSplice): the exit's state
+ * has written the registers of both frames, and the callee's are where a call
+ * would have put them. So the call is made real here, as it stands: a frame
+ * over those registers, which the interpreter runs from `callee_pc` to its
+ * return. 1: the result is in the call's register and the caller goes on
+ * after the call (in the interpreter: its native code left the region); 0: an
+ * exception is set.
+ */
+static sljit_sw SLJIT_FUNC tinyjit_splice_finish(TinyJitRun* run, sljit_sw callee_pc, sljit_sw info) {
+    VM* vm = run->vm;
+    TinyJitContext* context = vm->regjit_userdata;
+    const unsigned result = (unsigned)info & 0xFFu, shift = ((unsigned)info >> 8) & 0xFFu;
+    const int call_pc = (int)((uint64_t)info >> 16);
+    py_TValue* regs = run->frame->locals;
+    py_TValue* p0 = regs + shift - 2u;
+    Function* fn = (Function*)((char*)regs[result]._obj + offsetof(PyObject, flex));
+    FuncDecl* decl = fn->decl;
+    RegCode* rc = RegVM__ensure_code(decl);
+    run->frame->ip = c11__getitem(int32_t, &run->code->source_ip, call_pc);
+    p0[0] = regs[result];
+    py_newnil(&p0[1]);
+    py_Frame frame;
+    Frame__init_native(&frame, &decl->code, p0, fn->module, &fn->globals, p0 + 2);
+    frame.ip = c11__getitem(int32_t, &rc->source_ip, (int)callee_pc);
+    vm->curr_function = p0;
+    vm->stack.sp = p0 + 2 + rc->nregs;
+    VM__push_frame(vm, &frame);
+    if(context != NULL) {
+        context->resumed++;
+        context->resumed_at[RBC_OP(c11__getitem(RegBytecode, &rc->code, (int)callee_pc))]++;
+    }
+    const FrameResult res = RegVM__resume_frame(vm, rc, (int32_t)callee_pc);
+    vm->stack.sp = p0;
+    run->caches = (RegInlineCache*)run->code->inline_caches.data;
+    run->type_version = vm->type_version;
+    run->helper_calls++;
+    if(res != RES_RETURN) return 0;
+    regs[result] = vm->last_retval;
+    return 1;
+}
+
+/* The resume targets of a spliced callee's PCs (after the code's own): finish
+ * the call in the interpreter, then resume the caller after it. */
+static bool emit_splice_resumes(TinyJitEmitter* out) {
+    struct sljit_compiler* c = out->compiler;
+    const TinyInlineSplice* sp = out->splice;
+    const int length = out->code->code.length;
+    if(sp == NULL) return true;
+    for(int pc = length; pc < out->code_length; pc++) {
+        out->resume[pc] = sljit_emit_label(c);
+        if(out->resume[pc] == NULL) return false;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel), TINYJIT_FUEL, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(pc - length));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM,
+                       (sljit_sw)((uint64_t)sp->result | ((uint64_t)sp->shift << 8) | ((uint64_t)sp->call_pc << 16)));
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, W, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_splice_finish));
+        sljit_emit_op1(c, SLJIT_MOV, TINYJIT_FUEL, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(fuel));
+        struct sljit_jump* raised = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+        emit_native_return(c, TINYJIT_RESUME_BASE + sp->call_pc + 1);
+        struct sljit_label* error = sljit_emit_label(c);
+        if(raised == NULL || error == NULL) return false;
+        sljit_set_label(raised, error);
+        emit_native_return(c, TINYJIT_ERROR_BASE + sp->call_pc);
+    }
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
     for(uint32_t i = 0; i < out->stub_count; i++) {
@@ -14931,7 +15590,9 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
          * no source PC; none of them can fail. */
         const bool synthetic = inst->source.bytecode_ip < 0;
         const int pc = synthetic ? island->first_pc : inst->source.bytecode_ip;
-        if(pc < island->first_pc || pc >= island->last_pc) return false;
+        /* A spliced callee's instructions have the PCs after the code's own. */
+        const bool spliced = out->splice != NULL && pc >= out->code->code.length && pc < out->code_length;
+        if(!spliced && (pc < island->first_pc || pc >= island->last_pc)) return false;
         if(!synthetic && out->blocks[pc] == NULL) {
             out->blocks[pc] = sljit_emit_label(c);
             if(out->blocks[pc] == NULL) return false;
@@ -14983,7 +15644,26 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
         out->exit_restore.op = 0;
         out->guard_sink = stubbed ? &out->island_exits : NULL;
         out->stateless_op = !stubbed && inst->op == JIT_LIR_RUNTIME ? inst->aux3 : 0u;
-        if(inst->op == JIT_LIR_POLL) {
+        if(inst->op == JIT_LIR_POLL && spliced && tinyjit_loop_fuel() == TINYJIT_LOOP_FUEL) {
+            /* A backedge of a spliced callee: leaving here costs the rest of
+             * the call in the interpreter and the caller's way back in, every
+             * 32768 backedges. What the fuel is for (tracing or a watchdog
+             * started meanwhile) is asked in place instead; only then it
+             * leaves. With TINYPY_JIT_FUEL set (tests) it leaves as any poll. */
+            sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, TINYJIT_FUEL, 0, TINYJIT_FUEL, 0, SLJIT_IMM, 1);
+            struct sljit_jump* fuelled = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+            emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), offsetof(VM, trace_info.func),
+                                                SLJIT_IMM, 0), pc);
+#if TINYPY_ENABLE_WATCHDOG
+            emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0),
+                                                offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM, 0), pc);
+#endif
+            sljit_emit_op1(c, SLJIT_MOV, TINYJIT_FUEL, 0, SLJIT_IMM, TINYJIT_LOOP_FUEL);
+            struct sljit_label* on = sljit_emit_label(c);
+            if(fuelled == NULL || on == NULL) return false;
+            sljit_set_label(fuelled, on);
+        } else if(inst->op == JIT_LIR_POLL) {
             sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, TINYJIT_FUEL, 0, TINYJIT_FUEL, 0, SLJIT_IMM, 1);
             emit_guard_exit(out, sljit_emit_jump(c, SLJIT_ZERO), pc);
             if(inst->aux == 1u) {
@@ -15094,6 +15774,11 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_item_store(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_FIELD_STORE) {
                 if(!emit_region_field_store(out, island, lir, inst)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_SLOT_CONST) {
+                if(inst->aux >= TINYJIT_MAX_REGS) return false;
+                emit_template(c, inst->aux, inst->imm.u32 != 0 ? py_None() : py_NIL());
+            } else if(inst->aux3 == (uint32_t)JIT_OP_SPLICE_ENTER) {
+                if(!emit_region_splice_enter(out, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_TRUTH) {
                 if(!emit_region_truth(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_DICT_NEXT) {
@@ -22503,6 +23188,7 @@ static bool emit_instructions(TinyJitEmitter* out,
         if(out->materialize[pc]) emit_materialize_call(c);
         emit_native_return(c, TINYJIT_RESUME_BASE + pc);
     }
+    if(!emit_splice_resumes(out)) return false;
     for(int pc = 0; pc < code->code.length; pc++) {
         if(!site_calls_helper(code, out->kind, pc)) continue;
         out->error[pc] = sljit_emit_label(c);
@@ -22591,6 +23277,8 @@ static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
 
 static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* code,
                                          FrontendArena* arena) {
+    tinyjit_spliced = NULL;
+    tinyjit_splice = NULL;
     if(code->nregs == 0 || code->nregs > TINYJIT_MAX_REGS ||
        code->code.length < 2 || code->code.length > TINYJIT_MAX_CODE ||
        code->source_ip.length != code->code.length ||
@@ -22783,7 +23471,8 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     out.target = result;
     out.entry = entry;
     out.covered = covered;
-    out.code_length = code->code.length;
+    out.splice = tinyjit_spliced;
+    out.code_length = code->code.length + (out.splice != NULL ? out.splice->callee->code.length : 0);
     out.fix_capacity = (size_t)out.code_length * 16u;
     out.blocks = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.blocks));
     out.resume = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.resume));

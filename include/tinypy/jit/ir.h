@@ -403,6 +403,18 @@ typedef enum JitOpcode {
      * of the same plan may read the slot written (an object has one shape,
      * and a plan is one slot of one shape). */
     JIT_OP_FIELD_STORE,
+    /* SLOT_CONST: None (imm.u32 1) or nil (0) into register aux. */
+    JIT_OP_SLOT_CONST,
+    /* SPLICE_ENTER: the entry of a callee spliced into its caller's region
+     * (native.c, TinyInlineSplice). Register aux & 0xFF holds the function
+     * called: it must be the one whose declaration has serial imm.u64, with
+     * no closure, of the caller's module, not memoized; the value stack must
+     * have room for its frame. A failed check leaves through the resume
+     * state: the interpreter makes the call. With aux bit 24 it is the
+     * region's entry instead: the value stack must have room for the
+     * callee's (aux >> 16) & 0xFF registers from register (aux >> 8) & 0xFF,
+     * which are set to nil. */
+    JIT_OP_SPLICE_ENTER,
     /* TRUTH: the truth of the value in register aux as a bool, decided
      * without Python code: bool, int, float, None, and a list, tuple, dict
      * or str by its length; imm.u64 holds up to four more types (16 bits

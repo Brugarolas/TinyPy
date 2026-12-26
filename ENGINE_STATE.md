@@ -1,5 +1,96 @@
 # TinyPy lightweight tracing-region JIT
 
+## A callee with loops spliced into its caller's loop (2026-12-26)
+
+After the round below `main`'s loop around `advance(BODIES, nbody, 0.01)` was
+30% of nbody_objects: the direct call, two global loads, the callee's entry
+and its checks, on every one of 500k calls. Both inliners restart the call
+when a check fails inside the callee (the region one takes loop-free callees,
+the baseline one defers the callee's stores until it returns), which a
+function that stores into objects inside loops cannot do. So the call is
+removed another way: **the callee's bytecode is spliced into the caller's**,
+and the ordinary region builder compiles the result as one loop nest.
+
+**The splice** (`TinyInlineSplice`, `splice_build`). A synthetic RegCode: the
+caller's instructions up to the CALL; at the call's PC an entry marker; one
+MOVE per argument; the callee's instructions with their registers shifted by
+`caller nregs + 2`, their constants and names appended to a copy of the
+caller's CodeObject (BX operands offset), jumps relocated, each `RETURN`
+turned into "value into the call's register A, JUMP after"; then the rest of
+the caller. The runtime sites, inline caches, profile sites and loop profiles
+of both are concatenated, so the region builder finds the callee's feedback.
+Only instructions whose operand fields are listed are accepted
+(`splice_callee_word`); anything else, a keyword call, a bound method, a
+closure, a recursive call or a callee without a loop means no splice. The
+shift is not arbitrary: register `shift + r` is where a direct call lays the
+callee's register r (the function and a nil sit in the two before), so
+whatever the region writes to memory is right for a real callee frame.
+
+**Building.** `try_spliced_region` runs `region_form` (without holes) and
+`build_region` on the splice with a thread-local view (`splice_of`) that the
+few frame-dependent questions ask: which registers are temporaries
+(`reg_is_temp`), whose named locals a CALL reads (`instruction_registers`:
+those of the frame it is made from; the entry kills every callee register),
+which registers have a compile-time frame (`compile_frame_of`: the caller's
+only; a callee local moved from a field is typed by its quickened reads
+instead, `region_moved_use_type`), and that profiled loop headers inside the
+callee are not side entries. `main`'s loop becomes the region's loop,
+`advance`'s two loops inner loops: virtual ranges, late locals, LICM and the
+field plans apply unchanged. The region is dropped (and the loop compiled as
+before) when it does not cover the whole loop, allocates, inlines another
+Python call or wants a side entry inside the callee.
+
+**Entering the callee** (`JIT_OP_SPLICE_ENTER`). At each call: the function in
+the call's register is the one spliced (declaration serial), has no closure,
+is of the caller's module and not memoized; else the exit resumes the
+interpreter at the CALL, which makes the call. The callee's registers are not
+set to nil per call (54 words of stores cost 10% of the run): a spliced
+callee has no instruction that tells an unassigned local from an assigned
+one, and what a stale register refers to was alive when written in this
+entry of the region, which does not allocate. They are set to nil, after a
+check that the value stack has room for them, once per region entry
+(`TINYJIT_SPLICE_FILL`).
+
+**Leaving inside the callee.** The LIR's PCs are remapped after the build:
+the caller's instructions get their real PCs, the callee's get
+`caller length + callee pc`, a range the emitter reserves labels for. A
+resume target in that range (`emit_splice_resumes`) calls
+`tinyjit_splice_finish`: the exit's state has already written both frames'
+registers, so the helper only puts a py_Frame over the callee's (as
+`tinyjit_direct_finish` does for a direct call), lets the interpreter finish
+the callee from that PC, stores the result in the call's register, and the
+caller resumes after the call. An exception leaves through the caller's
+error path at the CALL. A backedge poll inside the callee would take that
+road every 32768 backedges (with the caller's way back in, 4% of the run):
+there the fuel is refilled in place unless tracing or a watchdog started
+(with `TINYPY_JIT_FUEL` set, as the tests do, it leaves like any poll).
+
+| ms, min of alternating runs in one session | before | now | LuaJIT |
+|---|---|---|---|
+| competitive/nbody_objects.py (500k steps) | 51.2 | 41.9 | 38.8 |
+| the same, 5M steps | 473 | 356 | 348 |
+
+In steady state the two are within 3%. What separates them on the 500k run
+is fixed: the process starts in 2.8 ms against 2.2, and the three
+compilations take 2.2 ms (a warm compilation of `advance` is 0.5 ms; the
+first of a process costs about 1 ms whatever it compiles, and with a
+threshold of 10 backedges `energy` and `offset_momentum` are compiled to run
+30 iterations).
+
+Not done: the per-call checks of SPLICE_ENTER could move to the region's
+entries (the global's slot cannot change inside a region that runs no Python
+code); one splice per function; callees with `try`, generators, keyword
+arguments or defaults; calls of methods. `TINYPY_JIT_NOSPLICE=1` turns it off
+(an A/B knob while this is new).
+
+Tests: `tests/jit/spliced_calls.py` (results against CPython: stores through
+objects, returned values, a return from inside the callee's loop, a type
+change and an exception in the middle of the callee, the function's name
+rebound while the loop runs, empty loops, a splice inside nested loops, the
+caller's locals and locals() around the call), run also with
+`TINYPY_JIT_FUEL=1`, which leaves through the helper at every backedge.
+About 40 calls in the existing tests are spliced too.
+
 ## nbody_objects: late locals, short ranges in registers, spill slots, the call (2026-12-26)
 
 `competitive/nbody_objects.py` after the round below: 67 ms against LuaJIT's
