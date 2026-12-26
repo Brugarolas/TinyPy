@@ -25,15 +25,66 @@ You need:
 
 + Bun
 + NPM
-+ GCC/Clang/MinGW
++ Clang
 
 ```bash
 npm run build:tinypy:pgo:gcc/clang/win
 ```
 
+(Note: it will work if you compile with GCC, but it is recommended to compile with Clang because TinyPy uses `[[musttail]]` and `preserve_none`, which make alone the interpreter a 45% faster.)
+
 Build outputs go to `build-mimalloc/` or `build-system/`, with a `-jit` suffix
 when JIT is enabled. The `build/` directory contains the build scripts and sources.
 ClankBuilder keeps active build locks in `.clank-lock/` beside the output directories.
+
+### Shared library SDK
+
+Build a shared TinyPy runtime and package it for embedding with:
+
+```sh
+npm run build:tinypy:library:mac    # macOS, Homebrew LLVM
+npm run build:tinypy:library:clang  # Linux or a native Clang installation
+npm run build:tinypy:library:gcc    # Native GCC
+npm run build:tinypy:library:win    # Windows, MinGW
+```
+
+Each command enables `--library --package --release --lto full --jit on --pgo auto`
+with mimalloc. Clank builds the instrumented shared runtime, trains it through
+the CLI on the same Python corpus as executable builds, merges the profiles,
+and recompiles the library with PGO. The allocator, JIT/SLJIT, xxHash and yyjson
+are included in the shared runtime. Shared builds have their own
+`build-mimalloc-jit-shared/` output directory.
+
+The result is `tmp/ci-artifacts/tinypy-sdk-<os>-<cpu>-release-lto-jit-pgo.zip`,
+with a companion SHA-256 checksum. The ZIP contains `tinypy.dll` on Windows,
+`libtinypy.so` on Linux or `libtinypy.dylib` on macOS, Windows import libraries
+and required runtime DLLs where applicable, licenses, build metadata, an embedding
+example, and these five public headers with their include paths preserved:
+
+```text
+include/tinypy.h
+include/tinypy/tinypy.h
+include/tinypy/vmath.h
+include/tinypy/export.h
+include/tinypy/config.h
+```
+
+Before archiving, the packaged headers and library are used to compile and run
+the example as C and C++, including a native JIT execution check. See the
+[SDK embedding instructions](build/EMBEDDING.md) for link commands and memory
+ownership rules. Windows consumers define `TINYPY_USE_SHARED=1` before including
+`tinypy.h`.
+
+For a build without packaging, add `--library` to the ordinary builder command.
+To package again using the existing training data, replace `--pgo auto` with
+`--pgo use`. `--library` supports the allocator and JIT options, while `--package`
+requires release, full LTO, profile-use, JIT and mimalloc. The CLI remains a
+build/training helper and is not included in the SDK ZIP. PGO training runs on
+the native host; run each command on the operating system the SDK targets.
+
+The SDK commands require the updated Clank Builder 0.6.2 or newer in
+`build/package.json`. ZIP creation on GNU-tar hosts uses the `zip` command;
+macOS and Windows can use their bundled BSD tar.
 
 ## Features
 
@@ -87,6 +138,21 @@ Serialized code now uses format major version 2; regenerate older `.pyc` files
 so augmented assignments retain their distinct dispatch semantics.
 
 ## Performance
+
+### LuaJIT (CPU Speed)
+
+| Benchmark            | LuaJIT v2.1     | TinyPy v0.7.0 | TinyPy vs LuaJIT        |
+| -------------------- | --------------- | ------------- | ----------------------- |
+| binarytrees          | 450.8 ms        |  23.8 ms      | -94.7% ( 19.0x faster)  |
+| coro-prime-sieve     |  67.4 ms        |  38.7 ms      | -42.6% (  1.7x faster)  |
+| merkletrees          | 1.545  s        | 0.896  s      | -42.0% (  1.7x faster)  |
+| nbody                |  37.1 ms        |  26.2 ms      | -29.3% (  1.4x faster)  |
+| primes               | 306.2 ms        | 165.1 ms      | -46.1% (  1.9x faster)  |
+| __TOTAL__            |                 |               |  2.7x faster            |
+
+(The large gap in binarytrees comes from automatic memoization, one of TinyPy's optimization passes. Without it, TinyPy is on par with LuaJIT).
+
+Measured in MacOS M3 Max (all benchmarks are measured with `hyperfine --warmup 2`).
 
 ### CPython (CPU Speed)
 

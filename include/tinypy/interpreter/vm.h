@@ -99,6 +99,13 @@ typedef struct VM {
 
     int recursion_depth;
     int max_recursion_depth;
+    /* Generator, coroutine and async generator frames running now, each
+     * resumed by the one before or by what that one calls. They are not
+     * counted as calls (a chain of generators each waiting for the next may
+     * be far deeper than the recursion limit allows calls to be), but a
+     * generator that resumes a new one of itself without end must stop
+     * somewhere: TINYPY_MAX_GENERATOR_DEPTH. */
+    int generator_depth;
     /* The native stack of the thread running this VM: Python calls nest on
      * it, so a recursion ends (RecursionError) when it would go below
      * `c_stack_limit`, whatever the recursion limit says. `c_stack_span` is
@@ -177,7 +184,15 @@ static inline void tinypy__push(py_Ref src) {
     VM* vm = tinypy_current_vm;
     *vm->stack.sp++ = *src;
 }
-static inline py_Ref tinypy__pushtmp(void) { return tinypy_current_vm->stack.sp++; }
+/* The slot is empty until the caller fills it: the collector traces every
+ * slot below the stack pointer, and a caller may run Python code (which may
+ * collect) before it stores there; what an earlier call left in the slot may
+ * be gone by then. */
+static inline py_Ref tinypy__pushtmp(void) {
+    py_Ref slot = tinypy_current_vm->stack.sp++;
+    py_newnil(slot);
+    return slot;
+}
 static inline void tinypy__pushnil(void) { py_newnil(tinypy_current_vm->stack.sp++); }
 static inline void tinypy__pushnone(void) { py_newnone(tinypy_current_vm->stack.sp++); }
 static inline void tinypy__pop(void) { tinypy_current_vm->stack.sp--; }
@@ -219,12 +234,18 @@ static inline void VM__pop_frame(VM* self) {
     assert(self->top_frame);
     py_Frame* frame = self->top_frame;
     if(self->trace_info.func) self->trace_info.func(frame, TRACE_EVENT_POP);
-    // reset stack pointer
-    self->stack.sp = frame->p0;
     self->top_frame = frame->f_back;
-    /* A C-stack frame owns nothing unless a try region allocated its vector. */
-    if(frame->storage_kind != FRAME_STORAGE_NATIVE || frame->exc_stack.data != NULL)
+    if(frame->storage_kind == FRAME_STORAGE_NATIVE) {
+        // reset stack pointer
+        self->stack.sp = frame->p0;
+        /* A C-stack frame owns nothing unless a try region allocated its vector. */
+        if(frame->exc_stack.data != NULL) Frame__delete(frame);
+    } else {
+        /* A generator's registers are not on the stack: whoever resumed it
+         * knows where the stack was (generator_resume, reg_gen_leave). */
+        if(frame->storage_kind != FRAME_STORAGE_DETACHED) self->stack.sp = frame->p0;
         Frame__delete(frame);
+    }
     self->recursion_depth--;
 }
 

@@ -9,6 +9,10 @@
 #include "tinypy/interpreter/vm.h"
 #include <stdlib.h>
 
+#if TINYPY_USE_MIMALLOC
+void tinypy_mimalloc_configure(void); /* build/large_blocks.c */
+#endif
+
 TINYPY_THREAD_LOCAL VM* tinypy_current_vm;
 
 static bool tinypy_initialized;
@@ -30,6 +34,7 @@ static VM* vm_alloc(void) {
 static void vm_free(VM* vm) { py_free(((void**)vm)[-1]); }
 static VM* tinypy_all_vm[16];
 static py_TValue _True, _False, _None, _NIL;
+/* mimalloc's functions in the mimalloc build (build/mimalloc_override.h). */
 static py_AppCallbacks tinypy_app_callbacks = {
     .malloc = malloc,
     .realloc = realloc,
@@ -43,6 +48,10 @@ void py_initialize() {
         // c11__abort("py_initialize() can only be called once!");
         return;
     }
+
+#if TINYPY_USE_MIMALLOC
+    tinypy_mimalloc_configure();
+#endif
 
 #if TINYPY_ENABLE_OS
     py_AppCallbacks* callbacks = py_appcallbacks();

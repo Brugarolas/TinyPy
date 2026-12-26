@@ -42,8 +42,9 @@ int main(void) {
     assert(observed == 1);
     py_Ref generator = py_getglobal(py_name("g"));
     assert(generator && py_istype(generator, tp_generator));
-    py_TValue callable;
-    tinypy_list_read(py_getslot(generator, 0), 0, &callable);
+    /* The frame's registers are the object's slots; the first is the callable. */
+    py_TValue callable = *py_getslot(generator, TINYPY_GENERATOR_SAVED);
+    assert(py_istype(&callable, tp_function));
     Function* fn = py_touserdata(&callable);
     assert(fn->closure && fn->closure->length == 1);
     assert(!NameDict__contains(fn->closure, py_name("unused")));

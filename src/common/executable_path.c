@@ -27,17 +27,17 @@ bool c11_executable_path(char* buffer, size_t size) {
 }
 
 #elif defined(__APPLE__)
+#include <limits.h>
 #include <mach-o/dyld.h>
 
 bool c11_executable_path(char* buffer, size_t size) {
     char raw[4096];
     uint32_t raw_size = sizeof(raw);
     if(_NSGetExecutablePath(raw, &raw_size) != 0) return false;
-    char* resolved = realpath(raw, NULL);
-    const char* path = resolved != NULL ? resolved : raw;
+    char resolved[PATH_MAX]; /* ours: free() may not be the C library's */
+    const char* path = realpath(raw, resolved) != NULL ? resolved : raw;
     bool ok = strlen(path) < size;
     if(ok) strcpy(buffer, path);
-    free(resolved);
     return ok;
 }
 

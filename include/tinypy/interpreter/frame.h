@@ -31,7 +31,14 @@ typedef struct FrameExcInfo {
 } FrameExcInfo;
 
 typedef enum FrameStorageKind {
-    FRAME_STORAGE_POOL = 0,   /* exec/eval and generator frames */
+    FRAME_STORAGE_POOL = 0,   /* exec/eval frames */
+    /* A generator's: the frame is part of the generator object
+     * (Generator::own) and its registers (p0, locals) are that object's
+     * slots for as long as it lives, never the value stack. Resuming it
+     * copies nothing; what it calls is laid out on the value stack above
+     * whoever resumed it (reg_run() takes the stack top for its limit), and
+     * popping it leaves the stack pointer alone. */
+    FRAME_STORAGE_DETACHED = 1,
     FRAME_STORAGE_NATIVE = 2, /* owned by an active C/JIT call, never a generator */
 } FrameStorageKind;
 
@@ -81,6 +88,17 @@ static inline void Frame__init_native(py_Frame* self, const CodeObject* co, py_S
     self->exc_stack.length = 0;
     self->exc_stack.capacity = 0;
     self->exc_stack.elem_size = (int)sizeof(FrameExcInfo);
+}
+
+/* One past the registers of a FRAME_STORAGE_DETACHED frame (generator.h: its
+ * p0 is slot TINYPY_GENERATOR_SAVED of the generator object). */
+const py_TValue* Frame__detached_end(const py_Frame* self);
+
+/* A generator's frame, inside the generator object (FRAME_STORAGE_DETACHED). */
+static inline void Frame__init_detached(py_Frame* self, const CodeObject* co, py_StackRef p0,
+                                        py_GlobalRef module, py_Ref globals, py_Ref locals) {
+    Frame__init_native(self, co, p0, module, globals, locals);
+    self->storage_kind = (uint8_t)FRAME_STORAGE_DETACHED;
 }
 
 int Frame__lineno(const py_Frame* self);

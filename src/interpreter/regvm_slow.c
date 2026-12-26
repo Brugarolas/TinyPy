@@ -484,7 +484,13 @@ TINYPY_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
      * body; it only dies with that frame. An exception that a class body
      * catches from a callee must leave it intact.
      */
-    while(self->curr_class != NULL && self->curr_class >= frame->p0)
+    /* "At or above this frame" on the value stack; a generator's registers
+     * are its object's slots instead, and only what lies among them is its
+     * own (the object's header says how many: Frame__detached_end). */
+    const py_TValue* const end = frame->storage_kind == FRAME_STORAGE_DETACHED
+                                     ? Frame__detached_end(frame)
+                                     : self->stack.end + TINYPY_MAX_CO_VARNAMES;
+    while(self->curr_class != NULL && self->curr_class >= frame->p0 && self->curr_class < end)
         self->curr_class = self->outer_class_count ? self->outer_classes[--self->outer_class_count] : NULL;
     VM__pop_frame(self);
     return RES_ERROR;

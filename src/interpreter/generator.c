@@ -8,6 +8,8 @@
 #include "tinypy/tinypy.h"
 #include <stdbool.h>
 #include <assert.h>
+#include <stddef.h>
+#include <string.h>
 
 typedef struct AwaitDriver {
     int state;
@@ -15,26 +17,62 @@ typedef struct AwaitDriver {
     bool claims; /* native await/asend owns the suspension; explicit wrappers do not */
 } AwaitDriver;
 
-void tinypy_newgenerator(py_Ref out, py_Frame* frame, py_TValue* begin, py_TValue* end) {
-    FuncType kind = ((Function*)py_touserdata(begin))->decl->type;
+void tinypy_newgenerator(py_Ref out, Function* fn, py_TValue* p0, py_TValue* argv, py_TValue* bound,
+                         int frame_slots) {
+    FuncType kind = fn->decl->type;
     py_Type type = kind == FuncType_COROUTINE ? tp_coroutine :
                    kind == FuncType_ASYNC_GENERATOR ? tp_async_generator : tp_generator;
-    Generator* ud = py_newobject(out, type, 2, sizeof(Generator));
+    const int head = (int)(argv - p0);
+    const int count = head + frame_slots;
+    Generator* ud = py_newobject(out, type, TINYPY_GENERATOR_SAVED + count, sizeof(Generator));
     ud->awaited = false;
     ud->yielded = false;
+    ud->run_ready = false;
     ud->resume_pc = 0;
-    py_newnone(py_getslot(out, 1));
-    ud->frame = frame;
+    ud->count = count;
     ud->state = 0;
-    py_Ref tmp = py_getslot(out, 0);
-    py_newlist(tmp);
-    for(py_TValue* p = begin; p != end; p++) {
-        py_list_append(tmp, p);
-    }
+    /* The slots start empty (py_newobject). The frame lives there from now
+     * on (FRAME_STORAGE_DETACHED): the object never moves, and is rescanned
+     * while old, so its slots are written like any register. */
+    py_TValue* slots = PyObject__slots(out->_obj);
+    py_newnone(&slots[0]);
+    py_newnone(&slots[1]);
+    py_TValue* base = slots + TINYPY_GENERATOR_SAVED;
+    assert(bound >= argv && bound - p0 <= count);
+    memcpy(base, p0, (size_t)(bound - p0) * sizeof(py_TValue));
+    Frame__init_detached(&ud->own, &fn->decl->code, base, fn->module, &fn->globals, base + head);
+    ud->frame = &ud->own;
+}
+
+const py_TValue* Frame__detached_end(const py_Frame* self) {
+    const PyObject* object = (const PyObject*)((const char*)(self->p0 - TINYPY_GENERATOR_SAVED) - offsetof(PyObject, flex));
+    return self->p0 + (object->slots - TINYPY_GENERATOR_SAVED);
+}
+
+/* The frame is gone: nothing it referred to is kept. */
+static void generator_drop_saved(py_Ref self, Generator* ud) {
+    memset(PyObject__slots(self->_obj) + TINYPY_GENERATOR_SAVED, 0, (size_t)ud->count * sizeof(py_TValue));
 }
 
 void Generator__dtor(Generator* ud) {
     if(ud->frame) Frame__delete(ud->frame);
+}
+
+void tinypy_generator_stop_escaped(py_Type type, py_StackRef p0) {
+    VM* vm = tinypy_current_vm;
+    if(py_matchexc(tp_StopIteration) || (type == tp_async_generator && py_matchexc(tp_StopAsyncIteration))) {
+        // PEP 479: a `StopIteration` escaping the body must not be mistaken
+        // for the generator finishing normally
+        py_TValue stop_iter = *py_retval();  // stashed there by py_matchexc
+        py_clearexc(p0);
+        // root it on the stack, `RuntimeError` below allocates
+        py_StackRef inner = py_pushtmp();
+        *inner = stop_iter;
+        RuntimeError("%s raised %t", type == tp_coroutine ? "coroutine" : "generator", stop_iter.type);
+        BaseException* exc = py_touserdata(&vm->unhandled_exc);
+        exc->inner_exc = *inner;
+        py_pop();
+    }
 }
 
 static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
@@ -60,76 +98,64 @@ static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
         TypeError("can't send non-None value to a just-started suspended function");
         return -1;
     }
-    py_Ref backup = py_getslot(self, 0);
-    int length = py_list_len(backup);
-    if(vm->stack.end - vm->stack.sp < length + TINYPY_MAX_CO_VARNAMES) {
+    py_TValue* const slots = PyObject__slots(self->_obj); /* generators never move */
+    if(vm->stack.end - vm->stack.sp < TINYPY_MAX_CO_VARNAMES || vm->generator_depth >= TINYPY_MAX_GENERATOR_DEPTH) {
         if(throwing) py_clearexc(NULL);
-        py_exception(tp_RecursionError, "maximum stack depth exceeded");
+        py_exception(tp_RecursionError, vm->generator_depth >= TINYPY_MAX_GENERATOR_DEPTH
+                                            ? "maximum recursion depth exceeded"
+                                            : "maximum stack depth exceeded");
         return -1;
     }
-    py_assign(py_getslot(self, 1), throwing ? py_None() : sent);
+    slots[1] = throwing ? *py_None() : *sent;
     ud->state = 3;
 
-    // reset frame->p0
-    assert(!ud->frame->is_locals_special);
-    int locals_offset = ud->frame->locals - ud->frame->p0;
-    ud->frame->p0 = py_peek(0);
-    ud->frame->locals = ud->frame->p0 + locals_offset;
-    
-    // restore the context
-    py_TValue* p = py_list_data(backup);
-    for(int i = 0; i < length; i++)
-        py_push(&p[i]);
-    py_list_clear(backup);
-
-    // push frame
+    // push frame: its registers are where they always are (the slots)
     VM__push_frame(vm, ud->frame);
-    ud->frame = NULL;
 
     RegResume resume = {
-        .sent = py_getslot(self, 1),
+        .sent = &slots[1],
         .pc = ud->resume_pc,
         .throwing = throwing,
         .yielded = false,
     };
+    /* A resumed frame is not a call: a chain of generators each waiting for
+     * the next (a sieve of filters) may be deeper than the recursion limit
+     * allows calls to be. What bounds it is the native stack, which the run
+     * checks where its bounds are known (elsewhere the frame counts as a
+     * call after all), and VM::generator_depth. */
+    const bool uncounted = vm->c_stack_limit != 0;
+    if(uncounted) vm->recursion_depth--;
+    vm->generator_depth++;
     FrameResult res = RegVM__resume_generator(vm, &resume);
-    py_newnone(py_getslot(self, 1));
+    vm->generator_depth--;
+    py_newnone(&slots[1]);
+    if(res != RES_YIELD) {
+        vm->stack.sp = p0; /* popping a detached frame leaves the stack pointer, */
+        ud->frame = NULL;  /* ends the frame for good */
+        if(uncounted) vm->recursion_depth++; /* and counts one call less */
+    }
 
     if(res == RES_ERROR) {
         ud->state = 2;  // end this generator immediately on error
-        if(py_matchexc(tp_StopIteration) ||
-           (self->type == tp_async_generator && py_matchexc(tp_StopAsyncIteration))) {
-            // PEP 479: a `StopIteration` escaping the body must not be mistaken
-            // for the generator finishing normally
-            py_TValue stop_iter = *py_retval();  // stashed there by py_matchexc
-            py_clearexc(p0);
-            // root it on the stack, `RuntimeError` below allocates
-            py_StackRef inner = py_pushtmp();
-            *inner = stop_iter;
-            RuntimeError("%s raised %t", self->type == tp_coroutine ? "coroutine" : "generator", stop_iter.type);
-            BaseException* exc = py_touserdata(&vm->unhandled_exc);
-            exc->inner_exc = *inner;
-            py_pop();
-        }
+        generator_drop_saved(self, ud);
+        tinypy_generator_stop_escaped(self->type, p0);
         return -1;
     }
 
     if(res == RES_YIELD) {
         // backup the context
-        ud->frame = vm->top_frame;
+        assert(ud->frame == vm->top_frame);
         ud->resume_pc = resume.pc;
         ud->yielded = resume.yielded;
-        for(py_StackRef p = ud->frame->p0; p != vm->stack.sp; p++) {
-            py_list_append(backup, p);
-        }
-        vm->stack.sp = ud->frame->p0;
+        vm->stack.sp = p0;
         vm->top_frame = vm->top_frame->f_back;
-        vm->recursion_depth--;
+        if(!uncounted) vm->recursion_depth--;
         ud->state = 1;
         return 1;
     } else {
         assert(res == RES_RETURN);
         ud->state = 2;
+        generator_drop_saved(self, ud);
         // `py_retval()` already holds the return value, which the caller turns
         // into `StopIteration(<retval>)` if it needs a real exception
         return 0;
@@ -173,7 +199,7 @@ static bool generator_close(int argc, py_Ref argv) {
     if(gen->state == 0 || gen->state == 2) {
         if(gen->frame) { Frame__delete(gen->frame); gen->frame = NULL; }
         gen->state = 2;
-        py_list_clear(py_getslot(argv, 0));
+        generator_drop_saved(argv, gen);
         py_newnone(py_retval());
         return true;
     }
@@ -306,7 +332,58 @@ static bool driver_close(int argc, py_Ref argv) {
     return true;
 }
 
+int tinypy_direct_begin(py_Ref direct, py_Ref sent) {
+    if(direct->extra != 0) return 0;
+    Generator* gen = PyObject__userdata((PyObject*)direct->_obj);
+    if(gen->awaited) {
+        RuntimeError("suspended function is already being awaited");
+        return -1;
+    }
+    if(((const PyObject*)direct->_obj)->type == tp_async_generator && !py_isnone(sent)) {
+        TypeError("can't send non-None value to a just-started await iterator");
+        return -1;
+    }
+    direct->extra = 1;
+    gen->awaited = true;
+    return 0;
+}
+
+int tinypy_direct_await(py_Ref direct, py_Ref sent) {
+    /* driver_resume() for a send, with the state in the value. */
+    py_TValue source = *direct;
+    source.type = ((const PyObject*)direct->_obj)->type;
+    Generator* gen = py_touserdata(&source);
+    const bool asyncgen = source.type == tp_async_generator;
+    if(tinypy_direct_begin(direct, sent) < 0) return -1;
+    const int result = generator_resume(&source, sent, false);
+    if(result == 1 && (!asyncgen || !gen->yielded)) return 1; /* it awaits something itself */
+    gen->awaited = false;
+    if(result < 0) return -1;
+    if(asyncgen && result == 0) {
+        py_exception(tp_StopAsyncIteration, "");
+        return -1;
+    }
+    return 0; /* the value yielded, or the coroutine's result, in py_retval() */
+}
+
+void tinypy_direct_materialize(py_Ref direct) {
+    py_TValue source = *direct;
+    source.type = ((const PyObject*)direct->_obj)->type;
+    const py_Type type = direct->type;
+    const int state = direct->extra;
+    AwaitDriver* driver = py_newobject(direct, type, 2, sizeof(AwaitDriver));
+    driver->state = state;
+    driver->operation = 0;
+    driver->claims = true;
+    py_assign(py_getslot(direct, 0), &source);
+    py_newnone(py_getslot(direct, 1));
+}
+
 bool tinypy_getawaitable(py_Ref value) {
+    if(tinypy_is_direct(value)) { /* its own awaitable, as the driver it stands for is */
+        *py_retval() = *value;
+        return true;
+    }
     if(value->type == tp_coroutine) {
         coroutine_await(1, value);
         ((AwaitDriver*)py_touserdata(py_retval()))->claims = true;
@@ -322,6 +399,10 @@ bool tinypy_getawaitable(py_Ref value) {
 }
 
 int tinypy_resume_iterator(py_Ref iterator, py_Ref sent, bool throwing) {
+    if(tinypy_is_direct(iterator)) {
+        if(!throwing) return tinypy_direct_await(iterator, sent);
+        tinypy_direct_materialize(iterator); /* an exception thrown in goes the driver's way */
+    }
     if(!throwing && py_isnone(sent)) return py_next(iterator);
     py_StackRef base = py_peek(0);
     bool ok;

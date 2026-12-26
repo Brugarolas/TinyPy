@@ -1,5 +1,148 @@
 # TinyPy lightweight tracing-region JIT
 
+## Generators: the frame in the object, resumed inside the activation (2026-12-26)
+
+`competitive/coro-prime-sieve.py` is a chain of async generators, each
+filtering the one before: finding the N-th prime resumes every filter below
+it. The README row compared LuaJIT at N=2000 with TinyPy at N=500; at the
+same N TinyPy took 29 ms where LuaJIT took 7 (N=500), and at N=2000 it
+ended in `RecursionError`. Suspendable code is never compiled, so all of it
+is the interpreter and the generator runtime. What one resume cost: the
+registers copied a value at a time out of a list and back into it, a C call
+of `reg_run` (counted as a Python call: the limit of 1000 is what ended
+N=2000), an `async_generator_asend` object allocated for each `__anext__`,
+two C calls to make it awaitable and resume it, and a real `StopIteration`
+at the end. Thirteen dispatches per value in the filter loop.
+
+| | before | now | LuaJIT |
+|---|---|---|---|
+| coro-prime-sieve, N=500 (132k resumes) | 29 ms | 5.0 ms | 6.9 ms |
+| coro-prime-sieve, N=2000 (2.04M resumes) | RecursionError | 36-38 ms | 63-64 ms |
+| generators feeding generators (`for` over `for`) | 316 ms | 101 ms | |
+| generator expressions into `sum` / `list` | 202 ms | 82 ms | |
+| `await` of short coroutines (1.8M) | 347 ms | 113 ms | |
+| `yield from` through two levels | 281 ms | 79 ms | |
+
+About 16 ns and 255 instructions per resume in the sieve (seven handlers:
+the step that enters, YIELD_RESUME, and on the way back the yield, the
+step's value half, `%`, the compare and YIELD), the same from N=60 to
+N=2000. The
+benchmark files are back at N=2000 (`.py`, `.lua`, `.js`). The rest of the
+suite: geomean 1.0014 over 44 benchmarks against `7e7321f`;
+`dumps_loads_json` is 3% slower with the same number of instructions
+retired (4755.8M both: where the code landed, not what it does).
+
+**The frame lives in the generator object** (`generator.h`, `generator.c`).
+The object has `2 + count` slots: slot 1 roots the value being sent, the rest
+are the frame's register window, from the callable's slot on. `Generator::own`
+is the `py_Frame` itself (`FRAME_STORAGE_DETACHED`): `p0` and `locals` point
+at those slots for the frame's whole life. Suspending and resuming copy
+nothing and allocate nothing. Generator objects never move and their types
+keep `TINYPY_GC_RESCAN`, so the interpreter writes the slots like any
+register. What follows from registers that are not on the value stack:
+
+- `reg_run` takes the stack top for the frame's limit (what the generator
+  calls is laid out above whoever resumed it), and `VM__pop_frame` leaves the
+  stack pointer alone for such a frame: the resumer puts it back.
+- Suspendable code lends no call window (`reg_code_detachable`): a callee
+  cannot be laid over the end of registers that are in the heap. Each call
+  from a generator copies its window to the stack.
+- The two places that compare `curr_class` with a frame's registers use
+  `Frame__detached_end`.
+- A call of a generator function whose parameters are plain and all given
+  binds them where they stand (`VM__vectorcall`): no `prepare_py_call`, no
+  pass over the stack.
+
+**Awaiting without the driver object.** `GET_ANEXT` on an async generator and
+`GET_AWAITABLE` on a coroutine used to create the object that the `AWAIT`
+after them resumes (`async_generator_asend`, `coroutine_wrapper`). The
+register now holds the source object itself under the driver's type, with
+the driver's state in `extra` (`tinypy_is_direct`, `tinypy_direct_new`,
+`tinypy_direct_begin`, `tinypy_direct_await`). No other instruction reads
+that register; the one consumer outside the interpreter, the module-level
+`@await`, goes through `tinypy_getawaitable` / `tinypy_resume_iterator`,
+which know the form. An exception thrown into the await turns it into the
+real driver first (`tinypy_direct_materialize`), so that path is the old one.
+The source finishing sets the result without raising `StopIteration`.
+
+**Resumed inside the activation** (tail-call dispatch; `regvm.c`,
+`RegGenExec`). `FOR_GENERATOR`, the step of an `async for`, an `AWAIT` of the
+direct form and an `AWAIT` of a generator (`yield from`) do not call
+`reg_run`: the handler makes the generator's frame the current one and
+tail-calls its next instruction (`reg_gen_enter`, `reg_gen_switch`), with the
+execution state kept in the generator object (`Generator::run`, filled once
+by `reg_gen_prepare`). Nothing is pushed on the native stack. A plain `YIELD`
+in such a frame tail-calls the resumer's handler for the value (`gen_yield`).
+Everything else (a return, an exception leaving the frame, a suspension that
+passes through) returns a `FrameResult` as it always did; `reg_run` sees that
+the activation has an inner frame (`reg_tc_finish`), settles it as
+`generator_resume` would (`reg_gen_leave`) and calls the resumer's handler
+again with the outcome in `RegExec::gen_back`. Slow mode (tracing, the
+watchdog), a generator that is running or was sent a value before it
+started, and the loop dispatch modes take `generator_resume`.
+
+**One handler for the step of `async for`.** The compiler emits BEGIN_TRY,
+GET_ANEXT, GET_AWAITABLE, AWAIT, END_TRY, MOVE, JUMP and a handler that is
+HANDLE_EXCEPTION, END_ASYNC_FOR. `reg_tc_entries_build` recognizes the shape
+(`reg_async_for_step`) and gives the BEGIN_TRY entry the `async_for` handler,
+which enters the generator directly when the iterator is an async generator
+and neither pushes the try region nor creates anything. The words are
+unchanged: slow mode and every case the handler does not take run the seven
+instructions (a suspension passing through hands over to the unfused AWAIT
+with the try region entered). `YIELD_RESUME` also runs a `JUMP` that follows
+it.
+
+**How deep.** A resumed generator's frame is not counted as a call (on the
+recursive path only where the native stack's bounds are known, which is what
+then stops it). `VM::generator_depth` bounds the nesting instead:
+`TINYPY_MAX_GENERATOR_DEPTH`, 100000, then `RecursionError`. CPython counts
+each as a call; a program that relies on a 1000-deep generator chain failing
+does not exist, one that needs 2000 does.
+
+**A bug this uncovered, older than the change.** `py_pushtmp()` returned a
+slot without writing it. `all()` / `any()` reserve the slot for the item
+before the first `py_next`, which may run Python code and collect: the
+collector then traced whatever an earlier call had left there. Creating a
+generator used to clear that part of the stack as a side effect, which hid
+it for `all(x for ...)`; with the registers in the object nothing cleared it
+and `tests/jit/inline_allocation.py` crashed under
+`TINYPY_GC_STRESS=1 TINYPY_GC_EVACUATE=all` (a dangling reference to an
+evacuated instance). `py_pushtmp()` now returns an empty slot, in both its
+forms (`StackOps.c`, `vm.h`).
+
+**Tests.** `tests/537_generator_chains.py`: sieves 1300 (async) and 1200
+(sync) deep checked against trial division, pipelines 1100 deep, exceptions
+and suspensions through every level, values sent, thrown and closed into a
+suspended chain, loops left half way, `yield from` with send/throw/return,
+trees of coroutines, bad awaits, reentrancy, runaway recursion in `for`,
+`async for` and `await`, classes and closures defined in generators,
+resumption from different stack depths. `tests_c/genexpr_smoke.c` reads the
+callable from the generator's slots instead of the list that was there.
+Under GC stress the runaway cases (100000 levels, a collection per
+allocation) take hours: stress runs want a shallower copy.
+
+**Not covered, in the order they would pay.**
+- The loop dispatch modes (switch, threaded) resume through `reg_run`: N=2000
+  works there too (about 150 ms), no more.
+- A resume from C (`next()`, `sum`, `list`, `send`) or from compiled code
+  (FOR_GENERATOR in a region goes through its helper) is still a call of
+  `reg_run`; only the copies are gone.
+- A short coroutine costs about 63 ns from call to result, most of it the
+  call itself, the allocation of a 300-500 byte object and its finalizer.
+- A call from a generator copies its window (no lent windows).
+- `yield from` chains settle one level at a time through `reg_run`'s loop
+  when a value passes several delegating levels.
+- A generator that is dropped while suspended inside `try`/`finally` does not
+  run the `finally` when it is collected (CPython does, at deallocation).
+
+**Seen on the way, not fixed: threaded dispatch**
+(`-DTINYPY_REGVM_DISPATCH_THREADED=1`, opt-in) fails
+`tests/jit/superinstruction_semantics.py` line 72, on `7e7321f` as well. A
+loop `total += global_target(mark(i))` compiled as a region, then the global
+rebound to a function returning a float: the region leaves at `ADD_INT` and
+the first iteration's calls run twice (`call_global(5)` logs argument 0
+twice; the sum is right). Switch and tail-call dispatch run it once.
+
 ## A field's type after its users were compiled; list items as words; loop details (2026-12-26)
 
 **Four slowdowns the field types brought, found by reading the benchmark

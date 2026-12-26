@@ -1,38 +1,37 @@
 #pragma once
-// clang-format off
 
-#define TINYPY_VERSION				"2.2.1"
-#define TINYPY_VERSION_MAJOR            2
-#define TINYPY_VERSION_MINOR            2
-#define TINYPY_VERSION_PATCH            1
+#define TINYPY_VERSION				"0.7.0"
+#define TINYPY_VERSION_MAJOR            0
+#define TINYPY_VERSION_MINOR            7
+#define TINYPY_VERSION_PATCH            0
 
 /*************** feature settings ***************/
-#ifndef TINYPY_ENABLE_OS                // can be overridden by cmake
+#ifndef TINYPY_ENABLE_OS
 #define TINYPY_ENABLE_OS                1
 #endif
 
-#ifndef TINYPY_ENABLE_THREADS           // must be enabled from cmake
+#ifndef TINYPY_ENABLE_THREADS
 #define TINYPY_ENABLE_THREADS           0
 #endif
 
-#ifndef TINYPY_ENABLE_DLL               // must be enabled from cmake
+#ifndef TINYPY_ENABLE_DLL
 #define TINYPY_ENABLE_DLL               0
 #endif
 
-#ifndef TINYPY_ENABLE_DETERMINISM       // must be enabled from cmake
+#ifndef TINYPY_ENABLE_DETERMINISM
 #define TINYPY_ENABLE_DETERMINISM       0
 #endif
 
-#ifndef TINYPY_ENABLE_WATCHDOG          // can be overridden by cmake
-#define TINYPY_ENABLE_WATCHDOG          0                
+#ifndef TINYPY_ENABLE_WATCHDOG
+#define TINYPY_ENABLE_WATCHDOG          0
 #endif
 
-#ifndef TINYPY_ENABLE_CUSTOM_SNAME      // can be overridden by cmake
-#define TINYPY_ENABLE_CUSTOM_SNAME      0                
+#ifndef TINYPY_ENABLE_CUSTOM_SNAME
+#define TINYPY_ENABLE_CUSTOM_SNAME      0
 #endif
 
 // Bytes allocated between two (minor) collections, at least
-#ifndef TINYPY_GC_YOUNG_BYTES           // can be overridden by cmake
+#ifndef TINYPY_GC_YOUNG_BYTES
     #define TINYPY_GC_YOUNG_BYTES       (2 << 20)
 #endif
 
@@ -41,7 +40,7 @@
 // Where the OS commits memory as it is touched (64-bit, mmap or VirtualAlloc)
 // the stack is reserved large: its size no longer ends a recursion before
 // the recursion limit does. Elsewhere it is allocated whole.
-#ifndef TINYPY_VM_STACK_SIZE            // can be overridden by cmake
+#ifndef TINYPY_VM_STACK_SIZE
     #if (defined(_WIN64) || defined(__LP64__)) && !defined(__EMSCRIPTEN__)
         #define TINYPY_VM_STACK_SIZE    (1 << 18)
     #else
@@ -49,9 +48,14 @@
     #endif
 #endif
 
+// This is how deep generators may resume one another (RecursionError beyond)
+#ifndef TINYPY_MAX_GENERATOR_DEPTH
+#define TINYPY_MAX_GENERATOR_DEPTH      100000
+#endif
+
 // This is the maximum number of local variables in a function
 // (not recommended to change this)
-#ifndef TINYPY_MAX_CO_VARNAMES          // can be overridden by cmake
+#ifndef TINYPY_MAX_CO_VARNAMES
 #define TINYPY_MAX_CO_VARNAMES          64
 #endif
 

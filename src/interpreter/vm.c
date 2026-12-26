@@ -140,6 +140,7 @@ void VM__ctor(VM* self) {
 
     self->recursion_depth = 0;
     self->max_recursion_depth = 1000;
+    self->generator_depth = 0;
 
     memset(self->reg, 0, sizeof(self->reg));
 
@@ -806,19 +807,19 @@ FrameResult VM__vectorcall(VM* self, uint16_t argc, uint16_t kwargc) {
             case FuncType_GENERATOR:
             case FuncType_COROUTINE:
             case FuncType_ASYNC_GENERATOR: {
-                bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, fn->decl, function_defaults(fn));
-                if(!ok) return RES_ERROR;
-                // copy buffer back to stack; the generator saves the whole register window
-                self->stack.sp = argv + frame_slots;
-                memcpy(argv, self->vectorcall_buffer, co->nlocals * sizeof(py_TValue));
-                if(frame_slots > co->nlocals) {
-                    memset(argv + co->nlocals,
-                           0,
-                           (size_t)(frame_slots - co->nlocals) * sizeof(py_TValue));
+                const FuncDecl* decl = fn->decl;
+                /* The frame and its registers are the generator object's. */
+                if(kwargc == 0 && decl->kwargs.length == 0 && decl->starred_arg < 0 && decl->starred_kwarg < 0 &&
+                   p1 - argv == decl->args.length) {
+                    /* Plain parameters, all given: they are bound where they stand. */
+                    tinypy_newgenerator(py_retval(), fn, p0, argv, p1, frame_slots);
+                } else {
+                    bool ok = prepare_py_call(self->vectorcall_buffer, argv, p1, kwargc, decl, function_defaults(fn));
+                    if(!ok) return RES_ERROR;
+                    self->stack.sp = argv + co->nlocals;
+                    memcpy(argv, self->vectorcall_buffer, co->nlocals * sizeof(py_TValue));
+                    tinypy_newgenerator(py_retval(), fn, p0, argv, self->stack.sp, frame_slots);
                 }
-                /* Generator owns this frame after the call returns; it must escape. */
-                py_Frame* frame = Frame__new(co, p0, fn->module, &fn->globals, argv, false);
-                tinypy_newgenerator(py_retval(), frame, p0, self->stack.sp);
                 self->stack.sp = p0;  // reset the stack
                 return RES_RETURN;
             }

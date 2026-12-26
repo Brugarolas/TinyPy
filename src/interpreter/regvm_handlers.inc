@@ -218,7 +218,9 @@ REG_HANDLER_BODY
     Function__ctor(fn, decl, frame->module, frame->globals);
     if(decl->nested && decl->captures.length) reg_capture(self, frame, &R[A], decl);
     /* Defined by the class body running in this frame: a method of that class. */
-    if(self->curr_class != NULL && !selective && self->curr_class >= frame->p0) {
+    if(self->curr_class != NULL && !selective && self->curr_class >= frame->p0 &&
+       self->curr_class < (frame->storage_kind == FRAME_STORAGE_DETACHED ? Frame__detached_end(frame)
+                                                                         : (const py_TValue*)frame_limit)) {
         fn = py_touserdata(&R[A]);
         fn->clazz = self->curr_class->_obj;
     }
@@ -936,6 +938,10 @@ REG_HANDLES(RBC_FOR_STR)
 REG_HANDLER_BODY
     REG_LABEL(for_specialized)
     {
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    /* A generator runs inside this activation (reg_gen_enter). */
+    if(op == RBC_FOR_GENERATOR && R[A].type == tp_generator) REG_GOTO(gen_for);
+#endif
     /* FOR_UNPACK steps any iterator here (reg_specialized_next), then
      * unpacks out of line: the in-place handlers above stay small. */
     if(op == RBC_FOR_GENERATOR || op == RBC_FOR_UNPACK) REG_SYNC_IP();
@@ -1291,7 +1297,40 @@ REG_HANDLER_BODY
     REG_SYNC_IP();
     resume->pc = REG_NEXT_INDEX();
     resume->yielded = true;
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    /* Inside its resumer's activation: straight back to the instruction
+     * that entered it (what reg_gen_leave() does for a suspension, without
+     * the way through reg_run()). */
+    if(ex->gen != NULL) REG_GOTO(gen_yield);
+#endif
     return RES_YIELD;
+REG_HANDLER_END
+
+REG_COLD_BEGIN(gen_yield)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    RegGenExec* const gx = ex->gen;
+    Generator* const suspended = gx->generator;
+    RegExec* const pex = gx->parent_ex;
+    gx->ex.root->inner = pex->gen;
+    self->generator_depth--;
+    suspended->resume_pc = gx->rs.pc;
+    suspended->yielded = true;
+    suspended->state = 1;
+    self->top_frame = gx->parent_frame;
+    self->stack.sp = pex->limit;
+    const RegEntry* const pip = gx->parent_ip;
+    if(gx->value != NULL)
+        TINYPY_REGVM_MUSTTAIL return gx->value(pex, self, gx->parent_frame, gx->parent_R, pip, gx->parent_inst,
+                                               gx->parent_ipbase);
+    pex->gen_back = REG_GEN_SUSPENDED;
+    TINYPY_REGVM_MUSTTAIL return gx->back(pex, self, gx->parent_frame, gx->parent_R, pip, gx->parent_inst,
+                                          gx->parent_ipbase);
+    }
+#else
+    c11__unreachable();
+#endif
 REG_HANDLER_END
 
 REG_HANDLER_BEGIN(YIELD_RESUME)
@@ -1299,12 +1338,34 @@ REG_HANDLES(RBC_YIELD_RESUME)
 REG_HANDLER_BODY
     R[A] = *resume->sent;
     py_newnone(resume->sent);
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    /* A `yield` that ends a loop body is followed by the jump back: taken
+     * here, one dispatch less on every resumption (not when every
+     * instruction is stepped: the jump is one). */
+    if(RBC_OP(nip->inst) == RBC_JUMP && !slow_checks) {
+        ip = nip;
+        inst = ip->inst;
+        here++;
+        REG_BRANCH_REL(RBC_SBX(inst));
+    }
+#endif
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
 REG_HANDLER_BEGIN(GET_AWAITABLE)
 REG_HANDLES(RBC_GET_AWAITABLE)
 REG_HANDLER_BODY
+    /* A coroutine, or the step of an async generator GET_ANEXT left here, is
+     * driven by the AWAIT that follows without a driver object
+     * (tinypy_is_direct). */
+    if(R[B].type == tp_coroutine) {
+        tinypy_direct_new(&R[A], &R[B]);
+        REG_DISPATCH_NEXT();
+    }
+    if(tinypy_is_direct(&R[B])) {
+        R[A] = R[B];
+        REG_DISPATCH_NEXT();
+    }
     REG_SYNC_IP();
     if(!tinypy_getawaitable(&R[B])) REG_FAIL();
     R[A] = self->last_retval;
@@ -1315,6 +1376,13 @@ REG_HANDLER_BEGIN(AWAIT)
 REG_HANDLES(RBC_AWAIT)
 REG_HANDLER_BODY
     {
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    /* A coroutine or an async generator's step, not thrown into: it runs
+     * inside this activation (reg_gen_enter). */
+    if(tinypy_is_direct(&R[A]) && (ex->gen_back != 0 || !resume->throwing)) REG_GOTO(gen_await);
+    /* `yield from` a generator, likewise. */
+    if(R[A].type == tp_generator && (ex->gen_back != 0 || !resume->throwing)) REG_GOTO(gen_delegate);
+#endif
     REG_SYNC_IP();
     bool throwing = resume->throwing;
     resume->throwing = false;
@@ -1333,6 +1401,243 @@ REG_HANDLER_BODY
 }
 REG_HANDLER_END
 
+/*
+ * One step of `async for` over an async generator (reg_async_for_step: this
+ * is the handler of its BEGIN_TRY): the generator runs inside this
+ * activation, its value goes straight to the loop's register and the body
+ * follows; when it ends, so does the loop. No try region is entered, no
+ * awaitable made, no StopAsyncIteration raised. Anything else (another kind
+ * of iterator, one already awaited, tracing) runs the instructions as they
+ * are, and a step that suspends inside the generator or fails is handed to
+ * them at their AWAIT, in the state they would have been in.
+ */
+REG_COLD_BEGIN(async_for)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    /* Nothing here calls: no frame is set up on the way through. */
+    if(TINYPY_REGVM_UNLIKELY(ex->gen_back != 0)) REG_GOTO(async_for_back);
+    py_TValue* const iterator = &R[RBC_B(ip[1].inst)];
+    if(TINYPY_REGVM_UNLIKELY(iterator->type != tp_async_generator)) REG_GOTO(BEGIN_TRY);
+    PyObject* const object = (PyObject*)iterator->_obj;
+    Generator* const stepped = Generator__of(object);
+    if(TINYPY_REGVM_UNLIKELY(stepped->awaited || !stepped->run_ready || !reg_gen_enterable(ex, self, stepped, NULL)))
+        REG_GOTO(async_for_cold);
+    RegGenSwitch to;
+    frame->ip = ip[3].source; /* the AWAIT's */
+    stepped->awaited = true;
+    reg_gen_switch(ex, self, frame, R, ip, inst, ipbase, object, stepped, NULL, REG_HNAME(async_for_back),
+                   REG_HNAME(async_for_value), &to);
+    TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* Not on the way above: a generator never run this way yet is prepared and
+ * the step taken again; anything else runs the instructions as they are. */
+REG_COLD_BEGIN(async_for_cold)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    PyObject* const object = (PyObject*)R[RBC_B(ip[1].inst)]._obj;
+    Generator* const stepped = Generator__of(object);
+    if(!stepped->awaited && !stepped->run_ready && reg_gen_enterable(ex, self, stepped, NULL) &&
+       reg_gen_prepare(stepped, object))
+        REG_GOTO(async_for);
+    REG_GOTO(BEGIN_TRY);
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* What the generator of a step left with, when that was not a plain YIELD. */
+REG_COLD_BEGIN(async_for_back)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    const RegBytecode anext = ip[1].inst;
+    py_TValue* const iterator = &R[RBC_B(anext)];
+    Generator* const stepped = Generator__of((PyObject*)iterator->_obj);
+    const int res = reg_gen_outcome(ex);
+    if(res == 1 && stepped->yielded) REG_GOTO(async_for_value);
+    if(res == 0) {
+        /* Exhausted: where END_ASYNC_FOR goes. */
+        stepped->awaited = false;
+        const RegEntry* const end = ip + RBC_SBX(inst) + 1;
+        nip = end + RBC_SBX(end->inst);
+        REG_DISPATCH_NEXT();
+    }
+    /* Suspended inside, or failed: the unfused instructions take over at
+     * their AWAIT, with the try region entered and the awaitable started. */
+    Frame__begin_try(frame, here + RBC_SBX(inst));
+    tinypy_direct_new(&R[RBC_A(anext)], iterator);
+    R[RBC_A(anext)].extra = 1;
+    R[RBC_A(ip[2].inst)] = R[RBC_A(anext)];
+    here += 3;
+    if(res < 0) {
+        stepped->awaited = false;
+        REG_FAIL();
+    }
+    resume->pc = here;
+    resume->yielded = false;
+    return RES_YIELD;
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* The generator of the step yielded: its value into the loop's register (and
+ * on into the loop variable when the body starts by storing it), then the
+ * body. */
+REG_COLD_BEGIN(async_for_value)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    Generator__of((PyObject*)R[RBC_B(ip[1].inst)]._obj)->awaited = false;
+    py_TValue* const item = &R[RBC_A(ip[5].inst)];
+    *item = self->last_retval;
+    if(TINYPY_REGVM_UNLIKELY(py_isnil(item))) py_newnone(item);
+    nip = ip + 6 + RBC_SBX(ip[6].inst);
+    const RegBytecode first = nip->inst;
+    if(RBC_OP(first) == RBC_MOVE && RBC_B(first) == RBC_A(ip[5].inst)) {
+        R[RBC_A(first)] = *item;
+        nip++;
+    }
+    REG_DISPATCH_NEXT();
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* FOR_GENERATOR over a generator: entered here, and re-entered with what it
+ * left with (RegExec::gen_back). */
+REG_COLD_BEGIN(gen_for)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    int res;
+    if(ex->gen_back != 0) {
+        res = reg_gen_outcome(ex);
+    } else {
+        RegGenSwitch to;
+        REG_SYNC_IP();
+        runtime_sites[here].misses = 0;
+        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, (PyObject*)R[A]._obj, NULL, REG_HNAME(gen_for), NULL,
+                         &to))
+            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
+        res = generator__iternext(&R[A]);
+    }
+    if(res < 0) REG_FAIL();
+    if(REG_PROFILING) RegProfile__record_branch(rc, here, res == 0);
+    if(res) {
+        R[A + 1] = self->last_retval;
+        REG_FOR_UNPACK_ITEM();
+    } else {
+        REG_BRANCH_REL(RBC_SBX(inst));
+    }
+    REG_DISPATCH_NEXT();
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* `yield from` a generator: it runs inside this activation; each value it
+ * yields suspends this frame in turn, at this instruction. */
+REG_COLD_BEGIN(gen_delegate)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    int res;
+    if(ex->gen_back != 0) {
+        res = reg_gen_outcome(ex);
+    } else {
+        RegGenSwitch to;
+        REG_SYNC_IP();
+        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, (PyObject*)R[A]._obj, resume->sent,
+                         REG_HNAME(gen_delegate), NULL, &to)) {
+            py_newnone(resume->sent);
+            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
+        }
+        res = tinypy_resume_iterator(&R[A], resume->sent, false);
+        py_newnone(resume->sent);
+    }
+    if(res < 0) REG_FAIL();
+    if(res) {
+        resume->pc = here;
+        resume->yielded = false;
+        return RES_YIELD;
+    }
+    R[A] = self->last_retval;
+    if(py_isnil(&R[A])) py_newnone(&R[A]);
+    REG_DISPATCH_NEXT();
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
+/* AWAIT of the direct form (tinypy_is_direct): the coroutine or the async
+ * generator's step runs inside this activation; what follows is
+ * tinypy_direct_await() around that. */
+REG_COLD_BEGIN(gen_await)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    PyObject* const source = (PyObject*)R[A]._obj;
+    Generator* const awaited = Generator__of(source);
+    const bool asyncgen = source->type == tp_async_generator;
+    int res;
+    if(ex->gen_back != 0) {
+        res = reg_gen_outcome(ex);
+    } else {
+        RegGenSwitch to;
+        REG_SYNC_IP();
+        if(tinypy_direct_begin(&R[A], resume->sent) < 0) REG_FAIL();
+        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, source, resume->sent, REG_HNAME(gen_await), NULL,
+                         &to)) {
+            py_newnone(resume->sent);
+            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
+        }
+        /* Not here: the ordinary way (the driver's state is in the value). */
+        res = tinypy_resume_iterator(&R[A], resume->sent, false);
+        py_newnone(resume->sent);
+        if(res < 0) REG_FAIL();
+        if(res) {
+            resume->pc = here;
+            resume->yielded = false;
+            return RES_YIELD;
+        }
+        R[A] = self->last_retval;
+        if(py_isnil(&R[A])) py_newnone(&R[A]);
+        REG_DISPATCH_NEXT();
+    }
+    if(res == 1 && (!asyncgen || !awaited->yielded)) {
+        /* It awaits something itself: so does this frame. */
+        resume->pc = here;
+        resume->yielded = false;
+        return RES_YIELD;
+    }
+    awaited->awaited = false;
+    if(res < 0) REG_FAIL();
+    if(asyncgen && res == 0) {
+        py_exception(tp_StopAsyncIteration, "");
+        REG_FAIL();
+    }
+    R[A] = self->last_retval;
+    if(py_isnil(&R[A])) py_newnone(&R[A]);
+    REG_DISPATCH_NEXT();
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+
 REG_HANDLER_BEGIN(GET_AITER)
 REG_HANDLES(RBC_GET_AITER)
 REG_HANDLER_BODY
@@ -1344,6 +1649,10 @@ REG_HANDLER_END
 REG_HANDLER_BEGIN(GET_ANEXT)
 REG_HANDLES(RBC_GET_ANEXT)
 REG_HANDLER_BODY
+    if(R[B].type == tp_async_generator) {
+        tinypy_direct_new(&R[A], &R[B]); /* its __anext__(), not made: see GET_AWAITABLE */
+        REG_DISPATCH_NEXT();
+    }
     REG_SYNC_IP();
     if(!reg_get_anext(self, &R[A], &R[B])) REG_FAIL();
     REG_DISPATCH_NEXT();

@@ -6,6 +6,7 @@
  *   bun run build/tinypy.build.ts --release --compiler mingw --allocator system
  *
  *   bun run build/tinypy.build.ts --release --compiler mingw --jit on --pgo auto --lto full
+ *   bun run build/tinypy.build.ts --library --package --release --jit on --pgo auto --lto full
  *
  * All C sources are compiled directly; CMake and shell scripts are not used.
  */
@@ -22,6 +23,7 @@ interface TinyPyOptions {
   readonly mirTest: boolean;
   readonly hashTest: boolean;
   readonly packageRelease: boolean;
+  readonly library: boolean;
   readonly cliArgs: string[];
 }
 
@@ -33,6 +35,7 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   let hashTest = false;
   let pgoTrain = false;
   let packageRelease = false;
+  let library = false;
   let allocatorSelected = false;
   let jitSelected = false;
   const cliArgs: string[] = [];
@@ -65,6 +68,12 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     if (arg === '--package') {
       if (packageRelease) throw new Error('Specify --package only once.');
       packageRelease = true;
+      continue;
+    }
+
+    if (arg === '--library') {
+      if (library) throw new Error('Specify --library only once.');
+      library = true;
       continue;
     }
 
@@ -113,6 +122,9 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   if (hashTest && mirTest) {
     throw new Error('--hash-test cannot be combined with --mir-test.');
   }
+  if (library && (mirTest || hashTest)) {
+    throw new Error('--library cannot be combined with --mir-test or --hash-test.');
+  }
   // Compatibility alias only: Clank owns the complete PGO pipeline.
   if (pgoTrain) {
     const options = parseCli(cliArgs);
@@ -121,11 +133,11 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     }
     cliArgs.unshift('--pgo', 'auto');
   }
-  return { allocator, jit, mirTest, hashTest, packageRelease, cliArgs };
+  return { allocator, jit, mirTest, hashTest, packageRelease, library, cliArgs };
 }
 
 async function main(): Promise<void> {
-  const { allocator, jit, mirTest, hashTest, packageRelease, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
+  const { allocator, jit, mirTest, hashTest, packageRelease, library, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
   const options = parseCli(cliArgs);
   const inspectionOnly = options === 'help' || options.doctor || options.clean;
   const automaticPgo = options !== 'help' && options.pgo === true;
@@ -151,8 +163,8 @@ async function main(): Promise<void> {
   const useMimalloc = allocator === 'mimalloc';
   const mimallocSource = join(root, 'lib', 'mimalloc', 'src', 'static.c');
   const mimallocHeader = join(root, 'lib', 'mimalloc', 'include', 'mimalloc.h');
-  const mimallocBootstrap = join(root, 'build', 'mimalloc_bootstrap.c');
   const mimallocRealloc = join(root, 'build', 'mimalloc_realloc.c');
+  const mimallocOverride = join(root, 'build', 'mimalloc_override.h');
   const largeBlocks = join(root, 'build', 'large_blocks.c');
   const sljitSource = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.c');
   const sljitHeader = join(root, 'lib', 'sljit', 'sljit_src', 'sljitLir.h');
@@ -173,7 +185,7 @@ async function main(): Promise<void> {
   }
 
   if (useMimalloc && !inspectionOnly) {
-    for (const filename of [mimallocSource, mimallocHeader, mimallocBootstrap, mimallocRealloc, largeBlocks]) {
+    for (const filename of [mimallocSource, mimallocHeader, mimallocRealloc, mimallocOverride, largeBlocks]) {
       if (!existsSync(filename)) {
         throw new Error(`Mimalloc integration requires ${filename}. ` +
           'Check lib/mimalloc and the build/mimalloc_*.c integration files, or pass --allocator system.');
@@ -201,13 +213,14 @@ async function main(): Promise<void> {
   const builder = new ProjectBuilder({
     rootDir: root,
     // Separate allocator/JIT combinations for reproducible benchmarks.
-    buildDir: `build-${allocator}${jit === 'on' ? '-jit' : ''}`,
+    buildDir: `build-${allocator}${jit === 'on' ? '-jit' : ''}${library ? '-shared' : ''}`,
     toolchain: 'auto',
     // Automatic PGO defaults to release; normal builds retain the debug default.
     profile: automaticPgo ? 'release' : 'debug',
     includeDirs: ['include'],
     // TINYPY_EXTRA_CFLAGS (space separated) is for local profiling builds, e.g. -fno-omit-frame-pointer.
-    cFlags: [...determinismFlags, ...(process.env.TINYPY_EXTRA_CFLAGS ?? '').split(' ').filter(Boolean)],
+    cFlags: [...determinismFlags, ...(library ? ['-fvisibility=hidden'] : []),
+      ...(process.env.TINYPY_EXTRA_CFLAGS ?? '').split(' ').filter(Boolean)],
     threads: true,
     // Portable binaries: disable CPU-specific features to ensure compatibility across different machines.
     cpuFeatures: false,
@@ -225,15 +238,22 @@ async function main(): Promise<void> {
     },
     libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
     // TINYPY_EXTRA_LDFLAGS pairs with TINYPY_EXTRA_CFLAGS, e.g. -fsanitize=address.
-    linkFlags: [...(windows ? ['-static'] : []),
+    linkFlags: [...(windows && !library ? ['-static'] : []),
       ...(process.env.TINYPY_EXTRA_LDFLAGS ?? '').split(' ').filter(Boolean)],
   });
+
+  // malloc, calloc, realloc and free become mimalloc's in every library that
+  // gets these flags: all of them but mimalloc itself (build/mimalloc_override.h).
+  const allocatorFlags = useMimalloc ? ['-include', mimallocOverride] : [];
+  const allocatorDependencies = useMimalloc ? ['mimalloc'] : [];
 
   builder.addStaticLibrary('xxhash', {
     sources: xxhashSources,
     // SIMD variants opt in locally; the baseline is scalar.
     defines: { XXH_VECTOR: 0 },
     includeDirs: ['lib/xxhash', 'lib/xxhash/lib'],
+    cFlags: allocatorFlags,
+    dependencies: allocatorDependencies,
     pic: true,
   });
 
@@ -243,6 +263,8 @@ async function main(): Promise<void> {
       sources: ['lib/sljit/sljit_src/sljitLir.c'],
       includeDirs: ['lib/sljit/sljit_src', 'include/tinypy/jit'],
       defines: { SLJIT_HAVE_CONFIG_PRE: 1 },
+      cFlags: allocatorFlags,
+      dependencies: allocatorDependencies,
       pic: true,
     });
   }
@@ -269,6 +291,8 @@ async function main(): Promise<void> {
     sources: ['lib/yyjson/src/yyjson.c'],
     includeDirs: ['lib/yyjson/include'],
     defines: { YYJSON_DISABLE_FILE: 1, YYJSON_DISABLE_INCR_READER: 1, YYJSON_DISABLE_UTILS: 1 },
+    cFlags: allocatorFlags,
+    dependencies: allocatorDependencies,
     pic: true,
   });
 
@@ -313,7 +337,8 @@ async function main(): Promise<void> {
     ],
   });
 
-  builder.addStaticLibrary('tinypy', {
+  const addTinyPyLibrary = library ? builder.addSharedLibrary.bind(builder) : builder.addStaticLibrary.bind(builder);
+  addTinyPyLibrary('tinypy', {
     sources: [
       interpreterSources,
       ...(jit === 'on' ? [
@@ -327,7 +352,6 @@ async function main(): Promise<void> {
         'src/jit/native.c',
         'src/jit/scalar.c',
       ] : []),
-      ...(useMimalloc ? ['build/mimalloc_bootstrap.c'] : []),
     ],
     includeDirs: [
       'include',
@@ -336,9 +360,11 @@ async function main(): Promise<void> {
       ...(jit === 'on' ? ['lib/sljit/sljit_src'] : []),
       'lib/yyjson/include',
     ],
-    cFlags: [...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
+    cFlags: [...allocatorFlags, ...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
     defines: {
       TINYPY_ENABLE_JIT: jit === 'on' ? 1 : 0,
+      // py_initialize() configures mimalloc (src/public/GlobalSetup.c).
+      TINYPY_USE_MIMALLOC: useMimalloc ? 1 : 0,
     },
     dependencies: ['xxhash', 'yyjson', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
     pic: true,
@@ -347,13 +373,12 @@ async function main(): Promise<void> {
   builder.addExecutable('tinypy-cli', {
     sources: ['examples/main.c'],
     includeDirs: ['include'],
+    // The training executable calls the exported API of the shared runtime.
+    defines: library ? { TINYPY_USE_SHARED: 1 } : {},
     // LLVM-MinGW otherwise reserves only 1 MiB: nested JIT/helper frames can
     // exhaust it before Python's default recursion limit raises RecursionError.
     // Reserve address space (not committed RAM), for both Windows x64 and ARM64.
     linkFlags: windows ? ['-Wl,--stack,8388608'] : [],
-    // Redirect only main.c's initialization call to the Mimalloc bootstrap.
-    // The VM/library itself still exports and calls the real py_initialize().
-    defines: useMimalloc ? { py_initialize: 'tinypy_initialize_mimalloc' } : {},
     dependencies: ['tinypy'],
     outputName: 'tinypy',
   });
@@ -407,13 +432,15 @@ async function main(): Promise<void> {
     '  --mir-test               build the standalone RegVM -> MIR C test\n' +
     '  --hash-test              build the xxHash runtime dispatch C test\n' +
     '  --pgo-train              compatibility alias for --pgo auto\n' +
-    '  --package                validate and archive the optimized JIT + mimalloc CLI\n' +
+    '  --package                validate and archive the optimized CLI or library SDK\n' +
+    '  --library                build a shared runtime; --package creates its embedding SDK ZIP\n' +
     '  Automatic PGO defaults to release and trains the TinyPy CLI.\n';
 
   const result = await runBuildCli(builder, hashTest ? 'tinypy-hash-test' : mirTest ? 'tinypy-mir-test' : 'tinypy-cli', cliArgs, tinypyHelp);
   if (packageRelease && result) {
-    const { packageTinyPy } = await import('./tinypy.release.ts');
-    await packageTinyPy(root, result);
+    const { packageTinyPy, packageTinyPyLibrary } = await import('./tinypy.release.ts');
+    if (library) await packageTinyPyLibrary(root, result);
+    else await packageTinyPy(root, result);
   }
 }
 

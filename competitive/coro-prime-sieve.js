@@ -23,7 +23,7 @@ async function findPrimes(n) {
 }
 
 function main() {
-    const n = 500
+    const n = 2000
     findPrimes(n);
 }
 

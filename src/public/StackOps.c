@@ -38,8 +38,12 @@ TINYPY_INLINE void(py_shrink)(int n) {
 }
 
 TINYPY_INLINE py_Ref(py_pushtmp)() {
+    /* Empty until the caller fills it: the collector traces every slot below
+     * the stack pointer, and what an earlier call left there may be gone. */
     VM* vm = tinypy_current_vm;
-    return vm->stack.sp++;
+    py_Ref slot = vm->stack.sp++;
+    py_newnil(slot);
+    return slot;
 }
 
 TINYPY_INLINE bool py_pushmethod(py_Name name) {

@@ -3,7 +3,7 @@
 // clang-format off
 
 #if defined(_WIN32) || defined(_WIN64)
-    #ifdef PY_DYNAMIC_MODULE
+    #if defined(PY_DYNAMIC_MODULE) || defined(TINYPY_USE_SHARED)
         #define TINYPY_API __declspec(dllimport)
     #else
         #define TINYPY_API __declspec(dllexport)

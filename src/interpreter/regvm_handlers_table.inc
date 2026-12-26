@@ -321,6 +321,14 @@
     X(not_slow) \
     X(jump_if_slow) \
     X(shortcut_slow) \
+    X(gen_yield) \
+    X(async_for) \
+    X(async_for_cold) \
+    X(async_for_back) \
+    X(async_for_value) \
+    X(gen_for) \
+    X(gen_delegate) \
+    X(gen_await) \
     X(backedge) \
     /* end */
 

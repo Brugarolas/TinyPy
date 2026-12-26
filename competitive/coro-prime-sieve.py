@@ -1,5 +1,5 @@
 async def main():
-    n = 500
+    n = 2000
     ch = generate()
     print(ch)
     for i in range(0, n):

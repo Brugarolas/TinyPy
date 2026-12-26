@@ -1,13 +1,17 @@
 {
   "name": "tinypy",
-  "version": "0.5.0",
-  "description": "Tiny Python VM with a register-based interpreter, a parallel StickyImmix garbage collector, three optimizing IRs and an optimizing JIT. All in less than 2MB! Small, embeddable, and fast!",
+  "version": "0.7.0",
+  "description": "Tiny Python VM with a register-based interpreter, a parallel generational StickyImmix garbage collector, three optimizing IRs and an optimizing JIT. All in less than 3MB! Small, embeddable, and fast!",
   "main": "build/tinypy.build.ts",
   "scripts": {
     "build:tinypy:pgo:clang": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto",
     "build:tinypy:pgo:gcc": "bun run build/tinypy.build.ts --release --lto full --compiler gcc --jit on --pgo auto",
     "build:tinypy:pgo:win": "bun run build/tinypy.build.ts --release --lto full --compiler mingw --jit on --pgo auto",
     "build:tinypy:pgo:mac": "bun run build/tinypy.build.ts --release --lto full --compiler clang --jit on --pgo auto --toolchain-dir \"$(brew --prefix llvm)/bin\"",
+    "build:tinypy:library:clang": "bun run build/tinypy.build.ts --library --package --release --lto full --compiler clang --jit on --pgo auto",
+    "build:tinypy:library:gcc": "bun run build/tinypy.build.ts --library --package --release --lto full --compiler gcc --jit on --pgo auto",
+    "build:tinypy:library:win": "bun run build/tinypy.build.ts --library --package --release --lto full --compiler mingw --jit on --pgo auto",
+    "build:tinypy:library:mac": "bun run build/tinypy.build.ts --library --package --release --lto full --compiler clang --jit on --pgo auto --toolchain-dir \"$(brew --prefix llvm)/bin\"",
     "upload:npm": "bun run build/tinypy.distribution.ts",
     "doctor": "bun run build/tinypy.build.ts --doctor",
     "typecheck": "tsc --noEmit",
@@ -20,5 +24,5 @@
   "type": "module",
   "keywords": [ "python", "jit", "embedded", "interpreter" ],
   "author": "Andrés Brugarolas",
-  "license": "ISC"
+  "license": "TSAL"
 }

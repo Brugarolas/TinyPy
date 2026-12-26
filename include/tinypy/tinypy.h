@@ -90,7 +90,7 @@ typedef struct py_AppCallbacks {
     PY_MAYBENULL int (*debugger_status)();
     PY_MAYBENULL void (*debugger_exceptionbreakpoint)(py_Ref exc);
     PY_MAYBENULL void (*debugger_exit)(int code);
-    /// Allocators shared by all VMs; default to the C standard library.
+    /// Allocators shared by all VMs; default to mimalloc in the mimalloc build, else to the C standard library.
     /// Set all three before the first allocation and keep them until all memory is freed.
     void* (*malloc)(size_t size);
     void* (*realloc)(void* ptr, size_t size);
