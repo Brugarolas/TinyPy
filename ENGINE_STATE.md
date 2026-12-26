@@ -1,5 +1,110 @@
 # TinyPy lightweight tracing-region JIT
 
+## nbody_objects: late locals, short ranges in registers, spill slots, the call (2026-12-26)
+
+`competitive/nbody_objects.py` after the round below: 67 ms against LuaJIT's
+36.6 (on a quiet machine). Where it went then, by the profile: the inner loop 42%, the outer
+loop's own work and `advance`'s entry 32%, `main`'s call of it 20%, the range
+iterator made on every call 5%. What changed, in the order of the gains:
+
+**Locals of an inner loop are written when the loop ends** (`RegionBuild::late`,
+`region_late_here`, the split backedge in `region_edge`). A local the region's
+loop does not carry through its header was written to the frame at every
+assignment (`region_write`), because the frame must be right wherever a CALL
+could read it, and a CALL is taken to read every named local. In `advance`
+that was `dz`, `dist2`, `mag` and `bm` (the last two twice): 18 of the inner
+loop's 135 instructions, and three more locals carried as raw words (a
+constant header word moved on every backedge). None of them is read by the
+program after the loop; only the outer loop's `range(i + 1, nbody)` call
+counts as a reader. So for a local that an inner range loop writes on every
+iteration before reading it (dead at the loop's first body instruction, live
+at its header only through the exit), the write is kept pending, and the
+backedge asks the range's count whether the loop ends: if values are left
+the pending write is dropped (the poll's exit still carries it), if not it is
+written and the header leaves. While the loop goes on the frame holds an
+older value, which nothing can read: an exit before the next assignment
+resumes the interpreter where the local is dead (`function_liveness`), an
+exit after it has the new value in its state. `break` edges carry the value
+as any forward edge does. The same reasoning needs no new assumption: it is
+the model the eager writes implemented (only a CALL reads locals), applied
+per path. 135 -> 114 instructions, no local carried raw.
+
+**A short loop keeps its range in registers although it has side entries**
+(`region_short_range`). The region's own range was stepped in memory as soon
+as the loop had a side entry, the profiled inner header included: a
+RangeIterator made by the prologue on every call of `advance` (the 5%), 26
+instructions a step, and `i` through the frame. It stays in registers now
+when the side entries are only profiled inner headers, the region is entered
+through its prologue, the region has at most four module globals, and the
+profile says the loop runs at most 16 iterations per entry (its backedges
+over those of the loop around it, or over the function's entries). The old
+rule had a measurement behind it (nb_flat, 0.61 s in memory against 0.85 s in
+registers) and it still holds where it applied: nbody.py's step loop (500k
+iterations, one entry) is 2% slower in registers, nb_flat 5%; both stay in
+memory.
+
+**Spilled values joined by a copy share a stack slot** (`coalesce_spilled` in
+regalloc.c). Conservative coalescing refuses to merge two values when the
+result might not color. When both end up spilled anyway, each such pair was
+a load and a store on that edge: a loop whose phis spilled as a group
+shuffled them from slot to slot on every backedge (nb_flat with its range in
+registers: 93 stack operations in the loop, 53 after; that is where the 0.85 s
+came from, 0.69 s now). Non-interfering spilled pairs are merged after
+coloring and `rewrite_spills` drops the copy.
+
+**The call** (`emit_direct_call`). The callee's registers were set to nil by a
+five-instruction loop per word: 240 instructions for `advance`'s 48 words,
+more than the rest of the call sequence. Now one `stp` per register on
+AArch64, up to 128 words. Copying the callee and the arguments, and
+baseline MOVEs, as `ldp`/`stp` pairs too was measured and is NOT done: the
+run took two speeds 5-10% apart (the callee reads those words one at a
+time).
+
+**Checks once per entry.** `x ** 0.5` checked `type_version` on every
+iteration, as did each inlined `range(...)` call; with no Python code running
+inside the region (`no_python`) both rely on the entries' check
+(`TINYJIT_POW_ENTRY_CHECKED`). RANGE_BOUND folds a constant step or start
+(six instructions to find that 1 is within 2^30), SELECT is a conditional
+move.
+
+Also fixed, found by the new test: `round(x, n)` overflowed an int64 for a
+float too large to have that digit (`round(2e114, 6)` was 9223372036854.775,
+`round(x, 10**9)` did not return).
+
+| ms, min of alternating runs in one session (a loaded machine: about 5% above a quiet one) | before | now |
+|---|---|---|
+| competitive/nbody_objects.py (25 runs) | 70.9 | 52.1 |
+| the same, 5M steps (9 runs) | 637 | 465 |
+| nbody.lua, LuaJIT (11 runs) | 38.1 | |
+| competitive/nbody.py | 51.4 | 51.0 |
+| nb_flat, 5M steps | 608 | 559 |
+| competitive/merkletrees.py | 1190 | 1119 |
+
+The benchmark suite: geometric mean 1.0017 against the build before, every
+benchmark within 3.1%.
+
+What is left, by the profile of the result (5M steps): `main`'s loop 22%
+(the direct call 12%, two global loads, five MOVEs into the call window, the
+iterator in memory), `advance` before its loop 8% (`range` is resolved three
+times per call: the baseline LOAD_NONLOCAL the prologue's frame needs, the
+prologue's own check, none shared), the inner loop about 45% (114
+instructions: 28 for seven typed field loads, 15 for the object check, 7 for
+`bodies[j]` copied through the frame, 9 for three field stores that rewrite a
+header word the load just checked), the outer loop's own work the rest (the
+object check of `bi` twice, the inner range's bounds, `nbody` rechecked).
+Beating LuaJIT here needs the call gone, not cheaper: `advance` inlined into
+`main`'s loop (the region inliner takes loop-free callees only), or `main`'s
+loop as a region around a call it does not have to leave for. The bytecode
+has a part in it too: the HIR lowering evaluates `advance(BODIES, nbody, 0.01)`
+into temporaries and then moves all five into a second window, because the
+local in the middle is not materialized where the window needs it.
+
+Tests: `tests/jit/late_locals.py` (locals() after inner loops, empty loops,
+break, continue before the write, a type change and an exception in the
+middle, three levels, a local written by two loops, a loop entered at its
+inner header), `tests/jit/spilled_phis.py` (24 loop-carried ints, 24 floats,
+six lists at once; round of large floats).
+
 ## Attribute stores in regions, one check per object, inner-loop invariants (2026-12-25)
 
 `competitive/nbody_objects.py` (nbody.lua line by line: one instance per body)

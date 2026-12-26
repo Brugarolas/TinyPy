@@ -747,6 +747,33 @@ static bool coalesce_graph(JitLirFunction* lir,
     return true;
 }
 
+/*
+ * Spilled values joined by a copy share one stack slot when they do not
+ * interfere: the copy then moves nothing and rewrite_spills drops it.
+ * Conservative coalescing refuses pairs that might not color; for pairs that
+ * did not color anyway there is nothing to lose, and each one left apart is a
+ * load and a store on that edge (a loop's phis spilled as a group were a
+ * stack-to-stack shuffle on every backedge).
+ */
+static void coalesce_spilled(JitLirFunction* lir, ColorGraph* graph, JitRegAllocStats* stats) {
+    bool changed;
+    do {
+        changed = false;
+        c11__foreach(MovePair, &graph->moves, move) {
+            const uint32_t a = find_root(graph, move->dst);
+            const uint32_t b = find_root(graph, move->src);
+            if(a == b || !graph->allocatable[a] || !graph->allocatable[b] || !graph->spilled[a] || !graph->spilled[b])
+                continue;
+            if(c11__at(JitVReg, &lir->vregs, a)->reg_class != c11__at(JitVReg, &lir->vregs, b)->reg_class ||
+               groups_interfere(graph, a, b))
+                continue;
+            merge_roots(graph, a, b);
+            stats->coalesced_pairs++;
+            changed = true;
+        }
+    } while(changed);
+}
+
 static int32_t preferred_move_color(ColorGraph* graph, uint32_t root_id, uint64_t available) {
     c11__foreach(MovePair, &graph->moves, move) {
         uint32_t a = find_root(graph, move->dst);
@@ -1040,6 +1067,13 @@ static bool rewrite_spills(JitLirFunction* lir,
             }
             const JitLirOperand* old_defs = jit_lir_inst_defs(lir, old);
             const JitLirOperand* old_uses = jit_lir_inst_uses(lir, old);
+            /* A copy between two values spilled to the same slot (coalesce_spilled). */
+            if(old->op == JIT_LIR_COPY && old->defs.count == 1u && old->uses.count == 1u &&
+               old->state == JIT_INVALID_LIR_STATE && old_defs[0].kind == JIT_LIR_OPERAND_VREG &&
+               old_uses[0].kind == JIT_LIR_OPERAND_VREG && old_defs[0].as.vreg < (JitVRegId)lir->vregs.length &&
+               old_uses[0].as.vreg < (JitVRegId)lir->vregs.length && spilled[old_defs[0].as.vreg] &&
+               spilled[old_uses[0].as.vreg] && slots[old_defs[0].as.vreg] == slots[old_uses[0].as.vreg])
+                continue;
             if(old->defs.count != 0u) memcpy(defs, old_defs, sizeof(JitLirOperand) * old->defs.count);
             if(old->uses.count != 0u) memcpy(uses, old_uses, sizeof(JitLirOperand) * old->uses.count);
             uint32_t replacement_count = 0u;
@@ -1248,6 +1282,7 @@ bool jit_graph_color_allocate(JitLirFunction* lir,
             return failf(error, error_size, "out of memory coloring interference graph");
         }
 
+        if(config->enable_coalescing) coalesce_spilled(lir, &graph, &result->stats);
         bool any_spill = false;
         for(uint32_t i = 0; i < graph.n; i++) {
             if(graph.allocatable[i] && graph.spilled[i]) {

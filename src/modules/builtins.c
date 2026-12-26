@@ -343,8 +343,16 @@ static bool builtins_round(int argc, py_Ref argv) {
         }
         // py_f64 factor = dmath_exp10(ndigits);
         py_f64 factor = 1.0;
-        for(int i = 0; i < ndigits; i++) factor *= 10.0;
-        py_newfloat(py_retval(), (py_i64)(x * factor + offset) / factor);
+        for(int i = 0; i < ndigits && i < 400; i++) factor *= 10.0;
+        /* Scaled past 2^53 the value has no digit after that position left to
+         * round (and the conversion below would overflow: round(2e114, 6) was
+         * 9223372036854.775); so are inf and nan, and a scale that overflowed. */
+        const py_f64 scaled = x * factor;
+        if(!(scaled > -9007199254740992.0 && scaled < 9007199254740992.0)) {
+            py_newfloat(py_retval(), x);
+            return true;
+        }
+        py_newfloat(py_retval(), (py_i64)(scaled + offset) / factor);
         return true;
     }
 

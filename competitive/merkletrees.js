@@ -47,7 +47,7 @@ class TreeNode {
 }
 
 function main() {
-    const maxDepth = Math.max(6, +process.argv[2] || 6);
+    const maxDepth = 16;
     const stretchDepth = maxDepth + 1;
     const stretchTree = TreeNode.create(stretchDepth)
     stretchTree.calHash()

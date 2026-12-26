@@ -149,7 +149,7 @@ function energy() {
     return e;
 }
 
-const n = +process.argv[2];
+const n = 500000;
 
 offsetMomentum();
 
