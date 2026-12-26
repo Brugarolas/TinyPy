@@ -83,7 +83,8 @@ jobs:
             | sudo gpg --dearmor --yes \
                 -o /usr/share/keyrings/llvm-archive-keyring.gpg
 
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-${LLVM_VERSION} main" \
+          codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_VERSION} main" \
             | sudo tee /etc/apt/sources.list.d/llvm.list
 
           sudo apt-get update
@@ -105,6 +106,10 @@ jobs:
           "$llvm_bin/clang" --version
           "$llvm_bin/llvm-profdata" --version
           "$llvm_bin/ld.lld" --version
+
+      - name: Check required glibc
+        if: runner.os == 'Linux'
+        run: objdump -T ruta/al/tinypy | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
 
       - name: Select a matching Clang / llvm-profdata on macOS
         if: runner.os == 'macOS'
