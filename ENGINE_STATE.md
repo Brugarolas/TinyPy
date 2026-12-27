@@ -1,5 +1,132 @@
 # TinyPy lightweight tracing-region JIT
 
+## Generators: closed when dropped; resumed from C; the loop modes (2026-12-27)
+
+Three things the round below left, and a bug in threaded dispatch.
+
+| | before | now |
+|---|---|---|
+| generator expressions into `sum` / `list` | 78 ms | 57 ms |
+| `next(g)` three million times | 86 ms | 72 ms |
+| `for` over a generator in compiled code | 123 ms | 93 ms |
+| generators feeding generators | 101 ms | 91 ms |
+| `yield from` through two levels | 86 ms | 75 ms |
+| switch dispatch: coro-prime-sieve N=2000 | 141 ms | 78 ms |
+| switch dispatch: generators feeding generators | 203 ms | 142 ms |
+| switch dispatch: `yield from` | 141 ms | 95 ms |
+| threaded dispatch: coro-prime-sieve N=2000 | (a test failed) | 63 ms |
+
+The default build's sieve is where it was (37 ms; LuaJIT 63). Suite geomean
+0.9993 over 44 benchmarks against `ef63532` (the rows that moved have the
+same instruction counts); in switch dispatch 0.9950.
+
+**A generator dropped while suspended inside `try` or `with` is closed.**
+The reference implementation closes a generator when it is deallocated:
+GeneratorExit at the suspension point runs its `finally` blocks and exits
+its context managers. Here nothing ran, ever. Now the collection that finds
+such a generator unreachable closes it, through the registry `__del__` uses
+(`python_finalizers`, heap.c):
+
+- A generator registers the first time it is suspended inside a try region
+  (`tinypy_generator_suspended`, called by the four places that suspend one:
+  `generator_resume`, `reg_gen_leave`, the loop modes' `reg_leave` and the
+  `gen_yield` handler, whose registration is out of line in `gen_yield_try`;
+  `Generator::finalizable`). The test is one load of the frame's
+  `exc_stack.length`.
+  One that never suspends inside a try region is never registered: a
+  coroutine that runs through `try`/`with` blocks without awaiting anything
+  that suspends pays nothing (registering at BEGIN_TRY cost 4% on such a
+  workload, 104 -> 108 ms, and was dropped).
+- A registered generator that died is kept only if it has something to run:
+  suspended, with an entry on its frame's `exc_stack`
+  (`tinypy_generator_finalizable`, asked by `python_finalizer_due`). A
+  finished or closed one is reclaimed by the same collection, as before.
+- After the sweep, `tinypy_generator_finalize` throws GeneratorExit into it,
+  as `close()` does, for generators, coroutines and async generators alike.
+  One that answers with another value ("generator ignored GeneratorExit";
+  the message now names the kind, as CPython's does) or whose cleanup raises
+  has nobody to tell: `Exception ignored while closing generator <...>:` and
+  the traceback are printed.
+- Several found dead together are closed last suspended first
+  (`Generator::stamp` from `VM::suspend_clock`, written at each suspension
+  inside a try region; `call_python_finalizers` sorts them, before the
+  `__del__` instances). A generator suspends after the ones it consumes
+  have, so the consumer is closed before its sources and its cleanup finds
+  them as it left them (`finally: rest = list(source)` works).
+- VM shutdown closes the ones still suspended, in the same order, with the
+  `__del__` snapshot.
+
+What remains different is what reference counting decides and a tracing
+collector cannot know:
+
+- It happens at a collection, not at the `del` or the `break`: `for x in
+  g(): break` leaves the generator suspended until one. PyPy has the same
+  rule.
+- A source that is only a temporary of a loop inside the consumer's `try`
+  (`try: for v in source(): yield v` ... `finally:`) is released by CPython
+  while the exception unwinds, so its cleanup runs before the consumer's
+  `finally`; here after it. With the source in a variable or a parameter the
+  order is the same in both.
+- A frame's dead registers are roots like its live ones, and a callee that
+  was laid over them may have left the generator there: it then lives until
+  that register is written again. The tests collect through a helper called
+  with sixteen arguments, which overwrites the caller's dead registers
+  first.
+
+`tests/538_generator_finalization.py` (expectations taken from CPython after
+a collection): plain `finally`, nested `try`/`with` order, `except
+GeneratorExit` that re-raises or returns, `yield from` (inner before outer),
+a generator suspended inside a handler, coroutines awaiting coroutines, an
+`async for` consumer and its source, a consumer suspended before its source
+existed whose cleanup reads the source, 300 at once, one held only by
+garbage, cleanup that allocates, collections inside six nested generators, a
+cleanup that revives its own referents. The cases that print are in
+`tests/717_python_finalizer_errors.py` (already kept out of PGO training).
+
+**Resumed from C without a run of the interpreter.** `next()`, `sum()`,
+`list()`, `all()`, the JIT's FOR_GENERATOR helper and everything else that
+steps a generator from C went through `generator_resume` ->
+`RegVM__resume_generator` -> `reg_run`: 70% of the samples of
+`sum(x * x for x in range(n))` were that set-up, not the generator's body.
+`RegVM__resume_generator_direct` (tail-call dispatch) enters the frame the
+way an instruction of an interpreted frame does (`reg_gen_enter`), with a
+six-field `RegExec` on the C stack for the activation and two handlers
+(`reg_h_resumed_value`, `reg_h_resumed_back`) standing for the resumer's:
+they end the handler chain, which returns to C. Not taken (the ordinary path
+runs) when a value is thrown in, the generator is running or finished,
+tracing is on, or the native stack's bounds are unknown: there the ordinary
+path's call count is what bounds C code that resumes generators that call C
+code. What is left per value is the price of calling `preserve_none` code
+from C: all twenty callee-saved registers saved and restored.
+
+**The loop modes run generators inside the activation too.** Switch and
+threaded dispatch entered `reg_run` again for every resume. Now the loop
+goes on with the generator's frame, code and registers in place of the
+resumer's, which wait in the generator object (`RegGenLoop` in
+`Generator::run`): `REG_GEN_ENTER` in FOR_GENERATOR, an AWAIT of the direct
+form and an AWAIT of a generator. A frame leaves through `REG_LEAVE` (YIELD,
+RETURN, the two AWAITs, the unwinder, and `REG_FAIL` without a handler); at
+`reg_leave`, while a generator frame is the innermost, it is settled as
+`generator_resume` would, the resumer's state is put back and its instruction
+runs again with the outcome in `gen_back`, by the kind that entered
+(`REG_GEN_KIND_*`: the opcode at that pc may have been rewritten meanwhile).
+`gen_for`, `gen_await` and `gen_delegate` are one text for both families of
+modes (`REG_GEN_BACK`, `REG_GEN_OUTCOME`, `REG_GEN_ENTER`); `rc`, `resume` and
+`code_length` are no longer constants of `reg_run`'s loop. The tail-call
+build is byte for byte what it was. Not there: the fused `async for` step
+and the direct yield (`gen_yield`), which need per-instruction handlers.
+
+**Threaded dispatch restarted a function that native code had left.**
+`reg_slow_entry: pc = here;` sat on the way into the loop, so every entry
+ran it; `here` is the start pc, and `pc` is where compiled code entered at
+the function's start left the frame (a range prologue that exits at an
+`ADD_INT` whose operand turned float): the function ran again from pc 0.
+The normal entry now jumps over the label. `tests/jit/superinstruction_
+semantics.py` had been failing in that mode; the whole suite passes in it.
+
+Also: `RegVM__resume_generator` takes a ready function's code without
+`RegVM__can_run_frame` (the throwing path and the loop modes).
+
 ## Generators: the frame in the object, resumed inside the activation (2026-12-26)
 
 `competitive/coro-prime-sieve.py` is a chain of async generators, each
@@ -121,7 +248,9 @@ callable from the generator's slots instead of the list that was there.
 Under GC stress the runaway cases (100000 levels, a collection per
 allocation) take hours: stress runs want a shallower copy.
 
-**Not covered, in the order they would pay.**
+**Not covered, in the order they would pay.** (The first two, the last one
+and the threaded failure after them were done the next day: the section
+above.)
 - The loop dispatch modes (switch, threaded) resume through `reg_run`: N=2000
   works there too (about 150 ms), no more.
 - A resume from C (`next()`, `sum`, `list`, `send`) or from compiled code

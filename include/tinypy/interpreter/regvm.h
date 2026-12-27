@@ -70,6 +70,19 @@ typedef struct RegResume {
 FrameResult RegVM__resume_generator(VM* self, RegResume* resume);
 
 /*
+ * Resume generator `object` (not throwing) from C without the set-up of a
+ * run of its own: the frame is entered as an instruction of an interpreted
+ * frame would enter it, with this call standing for that instruction. 1: it
+ * suspended (a yielded value is in the return slot), 0: it returned, -1: it
+ * failed; everything is settled as the generator's own resume leaves it.
+ * REG_RESUME_NOT_TAKEN: nothing was done and the caller resumes it the
+ * ordinary way (it is running or finished, tracing is on, the native stack
+ * is low or unknown, or this build has no tail-call dispatch).
+ */
+#define REG_RESUME_NOT_TAKEN (-2)
+int RegVM__resume_generator_direct(VM* self, PyObject* object, py_Ref sent);
+
+/*
  * Native-code helpers. A helper executes the instruction at `pc` of `frame`
  * (the top frame, registers in place) with the interpreter's own
  * implementation and inline caches. It returns false with an exception set;

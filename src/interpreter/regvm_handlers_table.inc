@@ -322,6 +322,7 @@
     X(jump_if_slow) \
     X(shortcut_slow) \
     X(gen_yield) \
+    X(gen_yield_try) \
     X(async_for) \
     X(async_for_cold) \
     X(async_for_back) \

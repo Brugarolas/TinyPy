@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/generator.h"
 #include "tinypy/interpreter/heap.h"
 #include "tinypy/config.h"
 #include "tinypy/interpreter/shape.h"
@@ -698,15 +699,28 @@ void ManagedHeap__refresh_python_finalizers(ManagedHeap* self) {
     self->gc_collecting = collecting;
 }
 
+void ManagedHeap__register_python_finalizer(ManagedHeap* self, PyObject* obj) {
+    register_python_finalizer(self, obj);
+}
+
+/* A registered object that died: is there anything to run for it? A
+ * generator only while it is suspended inside a try region. */
+static bool python_finalizer_due(const PyObject* obj) {
+    return !tinypy_generator_type(obj->type) || tinypy_generator_finalizable(obj);
+}
+
 static void call_python_finalizer(PyObject* obj) {
     VM* vm = tinypy_current_vm;
-    py_Ref method = py_tpfindmagic(obj->type, __del__);
-    if(method == NULL) return;
+    const bool generator = tinypy_generator_type(obj->type);
+    py_Ref method = generator ? NULL : py_tpfindmagic(obj->type, __del__);
+    if(method == NULL && !generator) return;
     py_TValue receiver = {.type = obj->type, .is_ptr = true, ._obj = obj};
     py_push(&vm->last_retval);
     py_push(&vm->unhandled_exc);
     py_newnil(&vm->unhandled_exc);
-    if(!tinypy_call_descriptor(method, &receiver, NULL, NULL)) {
+    if(generator) {
+        tinypy_generator_finalize(&receiver);
+    } else if(!tinypy_call_descriptor(method, &receiver, NULL, NULL)) {
         fprintf(stderr, "Exception ignored in __del__ of %s:\n", py_tpname(obj->type));
         py_printexc();
         py_clearexc(NULL);
@@ -716,17 +730,51 @@ static void call_python_finalizer(PyObject* obj) {
     py_shrink(2);
 }
 
+static int later_suspended_first(const void* a, const void* b) {
+    const uint64_t x = tinypy_generator_stamp(*(PyObject* const*)a);
+    const uint64_t y = tinypy_generator_stamp(*(PyObject* const*)b);
+    return x > y ? -1 : x < y ? 1 : 0;
+}
+
+/* Finalize `objects` (PyObject*, in registration order): generators first,
+ * the last suspended first, so that a consumer is closed before its sources
+ * (generator.h); then the instances with __del__, in their order. */
+static void call_python_finalizers(c11_vector* objects) {
+    PyObject** items = (PyObject**)objects->data;
+    const int count = objects->length;
+    /* Generators to the front, the rest keeping their order behind them. */
+    int generators = 0;
+    for(int i = 0; i < count; i++) generators += tinypy_generator_type(items[i]->type);
+    if(generators > 0 && generators < count) {
+        PyObject** others = py_malloc((size_t)(count - generators) * sizeof(PyObject*));
+        if(others == NULL) c11__abort("out of memory");
+        int g = 0, o = 0;
+        for(int i = 0; i < count; i++) {
+            if(tinypy_generator_type(items[i]->type)) items[g++] = items[i];
+            else others[o++] = items[i];
+        }
+        memcpy(items + g, others, (size_t)o * sizeof(PyObject*));
+        py_free(others);
+    }
+    if(generators > 1) qsort(items, (size_t)generators, sizeof(PyObject*), later_suspended_first);
+    for(int i = 0; i < count; i++) call_python_finalizer(items[i]);
+}
+
 void ManagedHeap__finalize_python(ManagedHeap* self) {
     /* Shutdown runs while modules, types, JIT code and shape arenas still
      * exist. A destructor may allocate, so process a bounded snapshot. */
     self->gc_collecting = true;
+    c11_vector pending;
+    c11_vector__ctor(&pending, sizeof(PyObject*));
     int count = self->python_finalizers.length;
     for(int i = 0; i < count; i++) {
         PythonFinalizer* entry = c11__at(PythonFinalizer, &self->python_finalizers, i);
         if(entry->finalized) continue;
         entry->finalized = true;
-        call_python_finalizer(entry->object);
+        c11_vector__push(PyObject*, &pending, entry->object);
     }
+    call_python_finalizers(&pending);
+    c11_vector__dtor(&pending);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1315,7 +1363,8 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
     const int python_count = self->python_finalizers.length;
     for(int i = 0; i < python_count; i++) {
         PythonFinalizer* entry = c11__at(PythonFinalizer, &self->python_finalizers, i);
-        if(!entry->finalized && !PyObject__gc_is_marked(entry->object, marker->mark_state)) {
+        if(!entry->finalized && !PyObject__gc_is_marked(entry->object, marker->mark_state) &&
+           python_finalizer_due(entry->object)) {
             entry->finalized = true;
             c11_vector__push(PyObject*, &pending_python, entry->object);
         }
@@ -1486,7 +1535,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         ManagedHeap__fire_debug_callback_stop(self, out_info);
         ManagedHeapSwpetInfo__delete(out_info);
     }
-    c11__foreach(PyObject*, &pending_python, object) call_python_finalizer(*object);
+    call_python_finalizers(&pending_python);
     c11_vector__dtor(&pending_python);
     self->gc_collecting = false;
     return freed;

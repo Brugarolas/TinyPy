@@ -171,6 +171,8 @@ typedef struct VM {
      * (py_newfunction); made with the first, released with the VM. Cold
      * fields go here, after the stack: the hot ones above keep their places. */
     void* bind_source;
+    /* Counts suspensions of generators inside try regions (Generator::stamp). */
+    uint64_t suspend_clock;
 } VM;
 
 /*

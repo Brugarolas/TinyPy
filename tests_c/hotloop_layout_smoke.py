@@ -12,7 +12,9 @@ assert "RegVM__slow_error" in regvm
 # only validate the frame and enter it.
 assert "static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(" in regvm
 assert "FrameResult VM__run_top_frame(VM* self)" in regvm
-assert "const int32_t code_length = rc->code.length;" in regvm
+# A local of the loop, not a constant: the loop goes on in a generator's frame
+# and comes back (RegGenLoop).
+assert "    int32_t code_length = rc->code.length;" in regvm and "} RegGenLoop;" in regvm
 assert "RegRuntimeSite* runtime_sites = reg_code_sites(rc);" in regvm
 assert "TINYPY_REGVM_ASSUME((unsigned)op < RBC__COUNT);" in regvm
 # The handlers are written once (regvm_handlers.inc) for the switch, threaded

@@ -1824,9 +1824,23 @@ FrameResult RegVM__resume_frame(VM* self, RegCode* code, int32_t pc) {
     return reg_run(self, code, pc, NULL);
 }
 
+#if !TINYPY_REGVM_DISPATCH_TAILCALL
+int RegVM__resume_generator_direct(VM* self, PyObject* object, py_Ref sent) {
+    (void)self; (void)object; (void)sent;
+    return REG_RESUME_NOT_TAKEN;
+}
+#endif
+
 FrameResult RegVM__resume_generator(VM* self, RegResume* resume) {
     RegCode* code;
-    if(!RegVM__can_run_frame(self->top_frame, &code)) return reg_cannot_run(self, self->top_frame);
+    py_Frame* const frame = self->top_frame;
+    /* A function's frame whose code is ready, as a suspended one is: what
+     * RegVM__can_run_frame() would find, without the calls. */
+    const Function* fn = !frame->is_locals_special && frame->p0->type == tp_function
+                             ? (const Function*)PyObject__userdata(frame->p0->_obj) : NULL;
+    if(fn != NULL && fn->cfunc == NULL && fn->decl->regcode_state == REGCODE_READY && &fn->decl->code == frame->co)
+        code = fn->decl->regcode;
+    else if(!RegVM__can_run_frame(frame, &code)) return reg_cannot_run(self, frame);
     c11__rtassert(resume->pc >= 0 && resume->pc < code->code.length);
     return reg_run(self, code, resume->pc, resume);
 }
@@ -3354,6 +3368,32 @@ static TINYPY_INLINE RegRuntimeSite* reg_code_sites(RegCode* body) {
     return (RegRuntimeSite*)body->runtime_sites.data;
 }
 
+/*
+ * A generator, coroutine or async generator resumed by an instruction of an
+ * interpreted frame runs inside that frame's activation (RegGenExec for
+ * tail-call dispatch, RegGenLoop for the loop modes). What the instruction is
+ * entered again with, once the frame it entered has left:
+ */
+enum { REG_GEN_SUSPENDED = 1, REG_GEN_RETURNED = 2, REG_GEN_FAILED = 3 };
+/* Which instruction entered it (the loop modes; tail-call dispatch keeps the handler). */
+enum { REG_GEN_KIND_FOR, REG_GEN_KIND_AWAIT, REG_GEN_KIND_DELEGATE };
+
+/* The code of a generator's frame, when that is a frame the interpreter runs
+ * and the object holds its whole register window; NULL otherwise. */
+static RegCode* reg_gen_runnable(const Generator* gen, const PyObject* obj) {
+    const py_Frame* gframe = gen->frame;
+    const py_TValue* const saved = (const py_TValue*)obj->flex + TINYPY_GENERATOR_SAVED;
+    if(gframe == NULL || saved[0].type != tp_function) return NULL;
+    const Function* fn = PyObject__userdata((PyObject*)saved[0]._obj);
+    FuncDecl* decl = fn->decl;
+    if(fn->cfunc != NULL || decl->regcode_state != REGCODE_READY || &decl->code != gframe->co) return NULL;
+    /* The code lives as long as its declaration, which the function in the
+     * frame's first slot holds; a READY one is never replaced. */
+    RegCode* code = decl->regcode;
+    if((gframe->locals - saved) + code->nregs != gen->count) return NULL;
+    return code;
+}
+
 #if TINYPY_REGVM_DISPATCH_TAILCALL
 /* State a handler reads rarely; the hot values are arguments. */
 struct RegExec {
@@ -3395,7 +3435,6 @@ struct RegExec {
  * as generator_resume() would (reg_gen_leave) and calls the resumer's
  * instruction again with the outcome in RegExec::gen_back.
  */
-enum { REG_GEN_SUSPENDED = 1, REG_GEN_RETURNED = 2, REG_GEN_FAILED = 3 };
 typedef struct RegGenExec {
     RegExec ex;
     RegExec* parent_ex;
@@ -3632,6 +3671,22 @@ typedef struct RegGenSwitch {
 #define REG_LABEL(label)
 #define REG_HANDLER_END }
 #define REG_GOTO(label) TINYPY_REGVM_MUSTTAIL return REG_HNAME(label)(REG_HANDLER_ARGS)
+/* The frame leaves the handler chain with a FrameResult. */
+#define REG_LEAVE(res) return (res)
+/* Entering a generator from the instruction being run (reg_gen_enter) and
+ * what it left with when the instruction is run again. Control only comes
+ * back from REG_GEN_ENTER() when the generator cannot run here. */
+#define REG_GEN_BACK (ex->gen_back)
+#define REG_GEN_OUTCOME() reg_gen_outcome(ex)
+#define REG_GEN_ENTER(OBJECT, SENT, NAME, KIND, ON_ENTERED)                                        \
+    do {                                                                                           \
+        RegGenSwitch _to;                                                                          \
+        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, (OBJECT), (SENT), REG_HNAME(NAME), NULL, &_to)) { \
+            ON_ENTERED;                                                                            \
+            TINYPY_REGVM_MUSTTAIL return _to.ip->fn(_to.ex, self, _to.frame, _to.R, _to.ip, _to.ip->inst,       \
+                                                    _to.ipbase);                                   \
+        }                                                                                          \
+    } while(0)
 /* Shared entry points (REG_LABEL) are the handlers that contain them. */
 #define reg_h_generic_binary reg_h_ADD
 #define reg_h_for_specialized reg_h_FOR_GENERATOR
@@ -3781,17 +3836,10 @@ static TINYPY_INLINE const RegEntry* reg_tc_prof_entries_for(RegCode* body) {
 /* What never changes for a generator: is its frame one the interpreter runs,
  * and with what. Once per generator. */
 static TINYPY_REGVM_NOINLINE bool reg_gen_prepare(Generator* gen, PyObject* obj) {
+    RegCode* code = reg_gen_runnable(gen, obj);
+    if(code == NULL) return false;
     py_Frame* gframe = gen->frame;
     py_TValue* const slots = (py_TValue*)obj->flex;
-    const py_TValue* const saved = slots + TINYPY_GENERATOR_SAVED;
-    if(gframe == NULL || saved[0].type != tp_function) return false;
-    const Function* fn = PyObject__userdata((PyObject*)saved[0]._obj);
-    FuncDecl* decl = fn->decl;
-    if(fn->cfunc != NULL || decl->regcode_state != REGCODE_READY || &decl->code != gframe->co) return false;
-    /* The code lives as long as its declaration, which the function in the
-     * frame's first slot holds; a READY one is never replaced. */
-    RegCode* code = decl->regcode;
-    if((gframe->locals - saved) + code->nregs != gen->count) return false;
     RegGenExec* gx = (RegGenExec*)gen->run;
     gx->ex.regcode = code;
     gx->ex.ips = reg_code_ips(code);
@@ -3893,6 +3941,7 @@ static TINYPY_REGVM_NOINLINE FrameResult reg_gen_leave(VM* self, RegExec* root, 
         gen->resume_pc = gx->rs.pc;
         gen->yielded = gx->rs.yielded;
         gen->state = 1;
+        tinypy_generator_suspended(gen, &self->suspend_clock);
         self->top_frame = gx->parent_frame;
         pex->gen_back = REG_GEN_SUSPENDED;
     } else {
@@ -3926,11 +3975,155 @@ static TINYPY_INLINE int reg_gen_outcome(RegExec* ex) {
     ex->gen_back = 0;
     return back == REG_GEN_SUSPENDED ? 1 : back == REG_GEN_RETURNED ? 0 : -1;
 }
+
+/*
+ * A generator resumed from C (next(), sum(), a `for` in compiled code...):
+ * the caller is not an instruction, but the frame can be entered as if it
+ * were. These two stand for the resumer's handlers: they end the handler
+ * chain, which returns to RegVM__resume_generator_direct().
+ */
+static TINYPY_REGVM_PRESERVE_NONE FrameResult reg_h_resumed_value(REG_HANDLER_PARAMS) {
+    (void)ex; (void)self; (void)frame; (void)R; (void)ip; (void)inst; (void)ipbase;
+    return RES_YIELD;
+}
+static TINYPY_REGVM_PRESERVE_NONE FrameResult reg_h_resumed_back(REG_HANDLER_PARAMS) {
+    (void)self; (void)frame; (void)R; (void)ip; (void)inst; (void)ipbase;
+    const int outcome = reg_gen_outcome(ex);
+    return outcome > 0 ? RES_YIELD : outcome == 0 ? RES_RETURN : RES_ERROR;
+}
+
+int RegVM__resume_generator_direct(VM* self, PyObject* object, py_Ref sent) {
+    /* Where the native stack ends is what bounds C code that resumes
+     * generators that call C code that resumes generators: unknown, the
+     * ordinary resume counts each as a call instead. */
+    if(TINYPY_REGVM_UNLIKELY(self->c_stack_limit == 0 || VM__c_stack_low(self) ||
+                         self->stack.end - self->stack.sp < TINYPY_MAX_CO_VARNAMES))
+        return REG_RESUME_NOT_TAKEN;
+    /* The activation's own state: what the frames inside it read of it. */
+    RegExec rex;
+    rex.limit = self->stack.sp;
+    rex.slow = false;
+    rex.gen_back = 0;
+    rex.gen = NULL;
+    rex.root = &rex;
+    rex.inner = NULL;
+    RegGenSwitch to;
+    if(!reg_gen_enter(&rex, self, self->top_frame, NULL, NULL, 0, NULL, object, sent, reg_h_resumed_back,
+                      reg_h_resumed_value, &to))
+        return REG_RESUME_NOT_TAKEN;
+    const FrameResult res = reg_tc_finish(self, &rex, to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase));
+    return res == RES_YIELD ? 1 : res == RES_RETURN ? 0 : -1;
+}
 #else /* switch / threaded */
+/*
+ * The loop modes run a generator inside the activation too: reg_run()'s
+ * loop goes on with the generator's frame, code and registers in place of
+ * the resumer's, which wait here, in the generator object (Generator::run).
+ * A frame that leaves (REG_LEAVE: a yield, a return, an exception no handler
+ * of its own takes) goes through `reg_leave`, which, while a generator frame
+ * is the innermost, settles it as generator_resume() would, puts the
+ * resumer's state back and runs its instruction again with the outcome in
+ * `gen_back`.
+ */
+typedef struct RegGenLoop {
+    struct RegGenLoop* outer;  /* the generator frame around this one, in the same activation */
+    py_Frame* parent_frame;
+    py_TValue* parent_R;
+    RegCode* parent_rc;
+    RegResume* parent_resume;
+    int32_t parent_here;
+    RegBytecode parent_inst;
+    bool parent_jit, parent_profile;
+    uint8_t kind;              /* REG_GEN_KIND_* */
+    /* What never changes (reg_loop_gen_prepare). */
+    RegCode* code;
+    PyObject* object;
+    Generator* generator;
+    py_TValue* R;
+    RegResume rs;
+} RegGenLoop;
+_Static_assert(sizeof(RegGenLoop) <= sizeof(((Generator*)0)->run), "Generator::run holds a RegGenLoop");
+
+static TINYPY_REGVM_NOINLINE bool reg_loop_gen_prepare(Generator* gen, PyObject* obj) {
+    RegCode* code = reg_gen_runnable(gen, obj);
+    if(code == NULL) return false;
+    RegGenLoop* gl = (RegGenLoop*)gen->run;
+    gl->code = code;
+    gl->object = obj;
+    gl->generator = gen;
+    gl->R = gen->frame->locals;
+    gl->rs.sent = &((py_TValue*)obj->flex)[1];
+    gl->rs.pc = 0;
+    gl->rs.throwing = false;
+    gl->rs.yielded = false;
+    gen->run_ready = true;
+    return true;
+}
+
+/* May `gen` run inside this activation now (reg_gen_enterable() of the other mode)? */
+static TINYPY_INLINE bool reg_loop_gen_enterable(const VM* self, bool slow, Generator* gen, PyObject* obj,
+                                                 py_Ref sent) {
+    return !slow && (unsigned)gen->state <= 1u && (gen->state != 0 || sent == NULL || py_isnone(sent)) &&
+           !reg_slow_checks(self) && self->generator_depth < TINYPY_MAX_GENERATOR_DEPTH &&
+           (gen->run_ready || reg_loop_gen_prepare(gen, obj));
+}
+
+static TINYPY_INLINE int reg_loop_gen_outcome(int8_t* gen_back) {
+    const int8_t back = *gen_back;
+    *gen_back = 0;
+    return back == REG_GEN_SUSPENDED ? 1 : back == REG_GEN_RETURNED ? 0 : -1;
+}
+
+#define REG_LEAVE(res)                                                                             \
+    do {                                                                                           \
+        leave_result = (res);                                                                      \
+        goto reg_leave;                                                                            \
+    } while(0)
+#define REG_GEN_BACK gen_back
+#define REG_GEN_OUTCOME() reg_loop_gen_outcome(&gen_back)
+#define REG_GEN_ENTER(OBJECT, SENT, NAME, KIND, ON_ENTERED)                                        \
+    do {                                                                                           \
+        PyObject* const _obj = (OBJECT);                                                           \
+        Generator* const _gen = Generator__of(_obj);                                               \
+        py_Ref const _sent = (SENT);                                                               \
+        if(reg_loop_gen_enterable(self, slow_checks, _gen, _obj, _sent)) {                         \
+            RegGenLoop* const _gl = (RegGenLoop*)_gen->run;                                        \
+            py_Frame* const _gframe = _gen->frame;                                                 \
+            if(_sent != NULL) ((py_TValue*)_obj->flex)[1] = *_sent;                                \
+            ON_ENTERED;                                                                            \
+            _gen->state = 3;                                                                       \
+            _gframe->f_back = frame;                                                               \
+            self->top_frame = _gframe;                                                             \
+            self->generator_depth++;                                                               \
+            _gl->outer = inner;                                                                    \
+            _gl->parent_frame = frame;                                                             \
+            _gl->parent_R = R;                                                                     \
+            _gl->parent_rc = rc;                                                                   \
+            _gl->parent_resume = resume;                                                           \
+            _gl->parent_here = here;                                                               \
+            _gl->parent_inst = inst;                                                               \
+            _gl->parent_jit = jit_enabled;                                                         \
+            _gl->parent_profile = profile_enabled;                                                 \
+            _gl->kind = (uint8_t)(KIND);                                                           \
+            inner = _gl;                                                                           \
+            frame = _gframe;                                                                       \
+            R = _gl->R;                                                                            \
+            rc = _gl->code;                                                                        \
+            resume = &_gl->rs;                                                                     \
+            code = (RegBytecode*)rc->code.data;                                                    \
+            runtime_sites = reg_code_sites(rc);                                                    \
+            source_ip = reg_code_ips(rc);                                                          \
+            code_length = rc->code.length;                                                         \
+            jit_enabled = profile_enabled = false; /* suspendable code is never compiled */        \
+            pc_limit = code_length;                                                                \
+            pc = _gen->resume_pc;                                                                  \
+            goto reg_loop;                                                                         \
+        }                                                                                          \
+    } while(0)
 #define REG_FAIL()                                                                                 \
     do {                                                                                           \
         if(TINYPY_REGVM_LIKELY(frame->exc_stack.length == 0))                                          \
-            return RegVM__slow_error(self, frame, source_ip[here]);                                \
+            REG_LEAVE(RegVM__slow_error(self, frame, source_ip[here]));                            \
         goto reg_fail;                                                                             \
     } while(0)
 #define REG_UNWIND() goto reg_unwind
@@ -4147,12 +4340,16 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
     ex->root = ex;
     ex->inner = NULL;
 #else
-    RegCode* const rc = rc_in;
-    RegResume* const resume = resume_in;
+    /* Not constants: the loop goes on in a generator's frame and comes back (RegGenLoop). */
+    RegCode* rc = rc_in;
+    RegResume* resume = resume_in;
     py_TValue* const frame_limit = frame_limit_in;
     RegRuntimeSite* runtime_sites = reg_code_sites(rc);
     const int32_t* source_ip = reg_code_ips(rc);
-    const int32_t code_length = rc->code.length;
+    int32_t code_length = rc->code.length;
+    RegGenLoop* inner = NULL; /* the innermost generator frame running in this activation */
+    int8_t gen_back = 0;      /* REG_GEN_*: what it left with, for the instruction that entered it */
+    FrameResult leave_result;
     (void)runtime_sites;
 #endif
     /*
@@ -4265,6 +4462,9 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
     }
 #else
 #if TINYPY_REGVM_DISPATCH_THREADED
+    /* Not through the label below: `pc` may be where native code left this
+     * frame (entered above at the function's start), and `here` is not. */
+    goto reg_loop;
 reg_slow_entry:
     /* REG_DISPATCH_NEXT() already consumed the instruction: the slow path runs it. */
     pc = here;
@@ -4313,7 +4513,63 @@ reg_unwind:
             goto reg_loop;
         }
     }
-    return RegVM__unwind_frame(self, frame);
+    leave_result = RegVM__unwind_frame(self, frame);
+reg_leave:
+    if(TINYPY_REGVM_LIKELY(inner == NULL)) return leave_result;
+    {
+        /* The innermost generator frame left: what generator_resume() does
+         * after its run, then the instruction that entered it, again. */
+        RegGenLoop* const gl = inner;
+        Generator* const left = gl->generator;
+        py_TValue* const slots = (py_TValue*)gl->object->flex;
+        inner = gl->outer;
+        self->generator_depth--;
+        py_newnone(&slots[1]);
+        self->stack.sp = frame_limit;
+        if(leave_result == RES_YIELD) {
+            left->resume_pc = gl->rs.pc;
+            left->yielded = gl->rs.yielded;
+            left->state = 1;
+            tinypy_generator_suspended(left, &self->suspend_clock);
+            self->top_frame = gl->parent_frame;
+            gen_back = REG_GEN_SUSPENDED;
+        } else {
+            /* RETURN or the unwinder popped the frame, ended it and counted
+             * one call less: it was not counted as one. */
+            self->recursion_depth++;
+            left->frame = NULL;
+            left->state = 2;
+            memset(slots + TINYPY_GENERATOR_SAVED, 0, (size_t)left->count * sizeof(py_TValue));
+            if(leave_result == RES_ERROR) {
+                tinypy_generator_stop_escaped(gl->object->type, self->stack.sp);
+                gen_back = REG_GEN_FAILED;
+            } else {
+                gen_back = REG_GEN_RETURNED;
+            }
+        }
+        frame = gl->parent_frame;
+        R = gl->parent_R;
+        rc = gl->parent_rc;
+        resume = gl->parent_resume;
+        code = (RegBytecode*)rc->code.data;
+        runtime_sites = reg_code_sites(rc);
+        source_ip = reg_code_ips(rc);
+        code_length = rc->code.length;
+        /* Slow mode, once on, is the whole activation's. */
+        jit_enabled = gl->parent_jit && !slow_checks;
+        profile_enabled = gl->parent_profile && !slow_checks;
+        pc_limit = slow_checks ? 0 : code_length;
+        here = gl->parent_here;
+        pc = here + 1;
+        inst = gl->parent_inst;
+        op = RBC_OP(inst);
+        REG_DECODE_OPERANDS();
+        switch(gl->kind) {
+            case REG_GEN_KIND_FOR: goto reg_gen_for;
+            case REG_GEN_KIND_AWAIT: goto reg_gen_await;
+            default: goto reg_gen_delegate;
+        }
+    }
 #if TINYPY_REGVM_LAZY_DECODE
 #undef A
 #undef B

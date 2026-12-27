@@ -86,6 +86,17 @@ The SDK commands require the updated Clank Builder 0.6.2 or newer in
 `build/package.json`. ZIP creation on GNU-tar hosts uses the `zip` command;
 macOS and Windows can use their bundled BSD tar.
 
+The [optimized library workflow](.github/workflows/optimized-libraries.yml) builds
+these SDKs with native Clang and matching `llvm-profdata` on Linux x64/ARM64,
+Windows x64/ARM64 (LLVM-MinGW) and macOS ARM64. Every job uses full LTO, PGO,
+JIT and mimalloc, validates the embedding example as C and C++, then uploads a
+ZIP and checksum as `tinypy-sdk-<platform>-<arch>-release-lto-jit-pgo`. The ZIP
+includes the five public headers listed above, the shared library (`.so`, `.dll`
+or `.dylib`), Windows import libraries/runtime DLLs where applicable, the example
+and licenses. Validation logs are uploaded even when a build fails. The workflow
+runs for relevant pull requests, pushes to `main`/`master`, `v*` tags, and manually
+through GitHub Actions' **Run workflow** button.
+
 ## Features
 
 | Name            | Example                         | Supported |

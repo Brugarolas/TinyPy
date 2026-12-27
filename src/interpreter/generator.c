@@ -7,6 +7,7 @@
 #include "tinypy/objects/exception.h"
 #include "tinypy/tinypy.h"
 #include <stdbool.h>
+#include <stdio.h>
 #include <assert.h>
 #include <stddef.h>
 #include <string.h>
@@ -28,6 +29,8 @@ void tinypy_newgenerator(py_Ref out, Function* fn, py_TValue* p0, py_TValue* arg
     ud->awaited = false;
     ud->yielded = false;
     ud->run_ready = false;
+    ud->finalizable = false;
+    ud->stamp = 0;
     ud->resume_pc = 0;
     ud->count = count;
     ud->state = 0;
@@ -77,8 +80,13 @@ void tinypy_generator_stop_escaped(py_Type type, py_StackRef p0) {
 
 static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
     Generator* ud = py_touserdata(self);
-    py_StackRef p0 = py_peek(0);
     VM* vm = tinypy_current_vm;
+    if(!throwing) {
+        /* The usual case, without a run of the interpreter set up for it. */
+        const int direct = RegVM__resume_generator_direct(vm, self->_obj, sent);
+        if(direct != REG_RESUME_NOT_TAKEN) return direct;
+    }
+    py_StackRef p0 = py_peek(0);
     if(ud->state == 3) {
         if(throwing) py_clearexc(NULL);
         py_exception(self->type == tp_generator ? tp_ValueError : tp_RuntimeError,
@@ -151,6 +159,7 @@ static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
         vm->top_frame = vm->top_frame->f_back;
         if(!uncounted) vm->recursion_depth--;
         ud->state = 1;
+        tinypy_generator_suspended(ud, &vm->suspend_clock);
         return 1;
     } else {
         assert(res == RES_RETURN);
@@ -173,6 +182,10 @@ static bool resume_result(int result) {
 static bool generator_send(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     return resume_result(generator_resume(argv, argv + 1, false));
+}
+
+static const char* generator_kind(py_Type type) {
+    return type == tp_coroutine ? "coroutine" : type == tp_async_generator ? "async generator" : "generator";
 }
 
 /* Normalize an exception before injecting it into a suspended frame. */
@@ -205,11 +218,50 @@ static bool generator_close(int argc, py_Ref argv) {
     }
     py_exception(tp_GeneratorExit, "");
     int result = generator_resume(argv, py_None(), true);
-    if(result == 1) return RuntimeError("suspended function ignored GeneratorExit");
+    if(result == 1) return RuntimeError("%s ignored GeneratorExit", generator_kind(argv->type));
     if(result < 0 && !py_matchexc(tp_GeneratorExit)) return false;
     if(result < 0) py_clearexc(NULL);
     py_newnone(py_retval());
     return true;
+}
+
+void tinypy_generator_register(Generator* gen) {
+    VM* vm = tinypy_current_vm;
+    PyObject* object = (PyObject*)((char*)(gen->own.p0 - TINYPY_GENERATOR_SAVED) - offsetof(PyObject, flex));
+    assert(Generator__of(object) == gen);
+    gen->finalizable = true;
+    ManagedHeap__register_python_finalizer(&vm->heap, object);
+}
+
+uint64_t tinypy_generator_stamp(const PyObject* object) { return Generator__of((PyObject*)object)->stamp; }
+
+bool tinypy_generator_finalizable(const PyObject* object) {
+    const Generator* gen = Generator__of((PyObject*)object);
+    return gen->state == 1 && gen->frame != NULL && gen->frame->exc_stack.length > 0;
+}
+
+/* Close a generator nothing refers to any more. Nobody is there to receive
+ * what goes wrong: it is reported and dropped, as for __del__. */
+void tinypy_generator_finalize(py_Ref self) {
+    if(!tinypy_generator_finalizable(self->_obj)) return; /* finished or closed since */
+    Generator* gen = Generator__of(self->_obj);
+    py_push(self);
+    py_StackRef root = py_peek(-1);
+    py_exception(tp_GeneratorExit, "");
+    int result = generator_resume(root, py_None(), true);
+    gen->awaited = false;
+    if(result == 1) RuntimeError("%s ignored GeneratorExit", generator_kind(root->type));
+    if(result != 0 && py_checkexc()) {
+        if(result < 0 && py_matchexc(tp_GeneratorExit)) {
+            py_clearexc(NULL);
+        } else {
+            fprintf(stderr, "Exception ignored while closing generator <%s object at %p>:\n",
+                    py_tpname(root->type), (void*)root->_obj);
+            py_printexc();
+            py_clearexc(NULL);
+        }
+    }
+    py_pop();
 }
 
 static void new_driver(py_Ref source, py_Type type, int operation, py_Ref value) {

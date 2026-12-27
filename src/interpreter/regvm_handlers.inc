@@ -938,10 +938,8 @@ REG_HANDLES(RBC_FOR_STR)
 REG_HANDLER_BODY
     REG_LABEL(for_specialized)
     {
-#if TINYPY_REGVM_DISPATCH_TAILCALL
-    /* A generator runs inside this activation (reg_gen_enter). */
+    /* A generator runs inside this activation (REG_GEN_ENTER). */
     if(op == RBC_FOR_GENERATOR && R[A].type == tp_generator) REG_GOTO(gen_for);
-#endif
     /* FOR_UNPACK steps any iterator here (reg_specialized_next), then
      * unpacks out of line: the in-place handlers above stay small. */
     if(op == RBC_FOR_GENERATOR || op == RBC_FOR_UNPACK) REG_SYNC_IP();
@@ -1174,7 +1172,7 @@ REG_HANDLES(RBC_RETURN)                                                         
 REG_HANDLER_BODY                                                                            \
     self->last_retval = R[A];                                                               \
     VM__pop_frame(self);                                                                    \
-    return RES_RETURN;                                                                      \
+    REG_LEAVE(RES_RETURN);                                                                  \
 REG_HANDLER_END
 REG_RETURN_HANDLER(RETURN)
 
@@ -1183,7 +1181,7 @@ REG_HANDLES(RBC_RETURN_NONE)
 REG_HANDLER_BODY
     py_newnone(&self->last_retval);
     VM__pop_frame(self);
-    return RES_RETURN;
+    REG_LEAVE(RES_RETURN);
 REG_HANDLER_END
 
 REG_HANDLER_BEGIN(RAISE)
@@ -1303,8 +1301,27 @@ REG_HANDLER_BODY
      * the way through reg_run()). */
     if(ex->gen != NULL) REG_GOTO(gen_yield);
 #endif
-    return RES_YIELD;
+    REG_LEAVE(RES_YIELD);
 REG_HANDLER_END
+
+#define REG_GEN_YIELD_BACK(gx, suspended)                                                          \
+    do {                                                                                           \
+        RegExec* const pex = (gx)->parent_ex;                                                      \
+        (gx)->ex.root->inner = pex->gen;                                                           \
+        self->generator_depth--;                                                                   \
+        (suspended)->resume_pc = (gx)->rs.pc;                                                      \
+        (suspended)->yielded = true;                                                               \
+        (suspended)->state = 1;                                                                    \
+        self->top_frame = (gx)->parent_frame;                                                      \
+        self->stack.sp = pex->limit;                                                               \
+        const RegEntry* const pip = (gx)->parent_ip;                                               \
+        if((gx)->value != NULL)                                                                    \
+            TINYPY_REGVM_MUSTTAIL return (gx)->value(pex, self, (gx)->parent_frame, (gx)->parent_R, pip,        \
+                                                     (gx)->parent_inst, (gx)->parent_ipbase);     \
+        pex->gen_back = REG_GEN_SUSPENDED;                                                         \
+        TINYPY_REGVM_MUSTTAIL return (gx)->back(pex, self, (gx)->parent_frame, (gx)->parent_R, pip,             \
+                                                (gx)->parent_inst, (gx)->parent_ipbase);          \
+    } while(0)
 
 REG_COLD_BEGIN(gen_yield)
 REG_HANDLER_BODY
@@ -1312,26 +1329,33 @@ REG_HANDLER_BODY
     {
     RegGenExec* const gx = ex->gen;
     Generator* const suspended = gx->generator;
-    RegExec* const pex = gx->parent_ex;
-    gx->ex.root->inner = pex->gen;
-    self->generator_depth--;
-    suspended->resume_pc = gx->rs.pc;
-    suspended->yielded = true;
-    suspended->state = 1;
-    self->top_frame = gx->parent_frame;
-    self->stack.sp = pex->limit;
-    const RegEntry* const pip = gx->parent_ip;
-    if(gx->value != NULL)
-        TINYPY_REGVM_MUSTTAIL return gx->value(pex, self, gx->parent_frame, gx->parent_R, pip, gx->parent_inst,
-                                               gx->parent_ipbase);
-    pex->gen_back = REG_GEN_SUSPENDED;
-    TINYPY_REGVM_MUSTTAIL return gx->back(pex, self, gx->parent_frame, gx->parent_R, pip, gx->parent_inst,
-                                          gx->parent_ipbase);
+    /* Inside a try region (tinypy_generator_suspended): the collector has
+     * to know of it, the first time out of line. */
+    if(TINYPY_REGVM_UNLIKELY(suspended->own.exc_stack.length != 0)) {
+        suspended->stamp = ++self->suspend_clock;
+        if(TINYPY_REGVM_UNLIKELY(!suspended->finalizable)) REG_GOTO(gen_yield_try);
+    }
+    REG_GEN_YIELD_BACK(gx, suspended);
     }
 #else
     c11__unreachable();
 #endif
 REG_HANDLER_END
+
+REG_COLD_BEGIN(gen_yield_try)
+REG_HANDLER_BODY
+#if TINYPY_REGVM_DISPATCH_TAILCALL
+    {
+    RegGenExec* const gx = ex->gen;
+    Generator* const suspended = gx->generator;
+    tinypy_generator_register(suspended);
+    REG_GEN_YIELD_BACK(gx, suspended);
+    }
+#else
+    c11__unreachable();
+#endif
+REG_HANDLER_END
+#undef REG_GEN_YIELD_BACK
 
 REG_HANDLER_BEGIN(YIELD_RESUME)
 REG_HANDLES(RBC_YIELD_RESUME)
@@ -1376,13 +1400,11 @@ REG_HANDLER_BEGIN(AWAIT)
 REG_HANDLES(RBC_AWAIT)
 REG_HANDLER_BODY
     {
-#if TINYPY_REGVM_DISPATCH_TAILCALL
     /* A coroutine or an async generator's step, not thrown into: it runs
-     * inside this activation (reg_gen_enter). */
-    if(tinypy_is_direct(&R[A]) && (ex->gen_back != 0 || !resume->throwing)) REG_GOTO(gen_await);
+     * inside this activation (REG_GEN_ENTER). */
+    if(tinypy_is_direct(&R[A]) && (REG_GEN_BACK != 0 || !resume->throwing)) REG_GOTO(gen_await);
     /* `yield from` a generator, likewise. */
-    if(R[A].type == tp_generator && (ex->gen_back != 0 || !resume->throwing)) REG_GOTO(gen_delegate);
-#endif
+    if(R[A].type == tp_generator && (REG_GEN_BACK != 0 || !resume->throwing)) REG_GOTO(gen_delegate);
     REG_SYNC_IP();
     bool throwing = resume->throwing;
     resume->throwing = false;
@@ -1393,7 +1415,7 @@ REG_HANDLER_BODY
         /* The delegate suspended: resume by re-entering this AWAIT. */
         resume->pc = here;
         resume->yielded = false;
-        return RES_YIELD;
+        REG_LEAVE(RES_YIELD);
     }
     R[A] = self->last_retval;
     if(py_isnil(&R[A])) py_newnone(&R[A]);
@@ -1518,18 +1540,14 @@ REG_HANDLER_END
  * left with (RegExec::gen_back). */
 REG_COLD_BEGIN(gen_for)
 REG_HANDLER_BODY
-#if TINYPY_REGVM_DISPATCH_TAILCALL
     {
     int res;
-    if(ex->gen_back != 0) {
-        res = reg_gen_outcome(ex);
+    if(REG_GEN_BACK != 0) {
+        res = REG_GEN_OUTCOME();
     } else {
-        RegGenSwitch to;
         REG_SYNC_IP();
         runtime_sites[here].misses = 0;
-        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, (PyObject*)R[A]._obj, NULL, REG_HNAME(gen_for), NULL,
-                         &to))
-            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
+        REG_GEN_ENTER((PyObject*)R[A]._obj, NULL, gen_for, REG_GEN_KIND_FOR, (void)0);
         res = generator__iternext(&R[A]);
     }
     if(res < 0) REG_FAIL();
@@ -1542,28 +1560,20 @@ REG_HANDLER_BODY
     }
     REG_DISPATCH_NEXT();
     }
-#else
-    c11__unreachable();
-#endif
 REG_HANDLER_END
 
 /* `yield from` a generator: it runs inside this activation; each value it
  * yields suspends this frame in turn, at this instruction. */
 REG_COLD_BEGIN(gen_delegate)
 REG_HANDLER_BODY
-#if TINYPY_REGVM_DISPATCH_TAILCALL
     {
     int res;
-    if(ex->gen_back != 0) {
-        res = reg_gen_outcome(ex);
+    if(REG_GEN_BACK != 0) {
+        res = REG_GEN_OUTCOME();
     } else {
-        RegGenSwitch to;
         REG_SYNC_IP();
-        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, (PyObject*)R[A]._obj, resume->sent,
-                         REG_HNAME(gen_delegate), NULL, &to)) {
-            py_newnone(resume->sent);
-            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
-        }
+        REG_GEN_ENTER((PyObject*)R[A]._obj, resume->sent, gen_delegate, REG_GEN_KIND_DELEGATE,
+                      py_newnone(resume->sent));
         res = tinypy_resume_iterator(&R[A], resume->sent, false);
         py_newnone(resume->sent);
     }
@@ -1571,15 +1581,12 @@ REG_HANDLER_BODY
     if(res) {
         resume->pc = here;
         resume->yielded = false;
-        return RES_YIELD;
+        REG_LEAVE(RES_YIELD);
     }
     R[A] = self->last_retval;
     if(py_isnil(&R[A])) py_newnone(&R[A]);
     REG_DISPATCH_NEXT();
     }
-#else
-    c11__unreachable();
-#endif
 REG_HANDLER_END
 
 /* AWAIT of the direct form (tinypy_is_direct): the coroutine or the async
@@ -1587,23 +1594,17 @@ REG_HANDLER_END
  * tinypy_direct_await() around that. */
 REG_COLD_BEGIN(gen_await)
 REG_HANDLER_BODY
-#if TINYPY_REGVM_DISPATCH_TAILCALL
     {
     PyObject* const source = (PyObject*)R[A]._obj;
     Generator* const awaited = Generator__of(source);
     const bool asyncgen = source->type == tp_async_generator;
     int res;
-    if(ex->gen_back != 0) {
-        res = reg_gen_outcome(ex);
+    if(REG_GEN_BACK != 0) {
+        res = REG_GEN_OUTCOME();
     } else {
-        RegGenSwitch to;
         REG_SYNC_IP();
         if(tinypy_direct_begin(&R[A], resume->sent) < 0) REG_FAIL();
-        if(reg_gen_enter(ex, self, frame, R, ip, inst, ipbase, source, resume->sent, REG_HNAME(gen_await), NULL,
-                         &to)) {
-            py_newnone(resume->sent);
-            TINYPY_REGVM_MUSTTAIL return to.ip->fn(to.ex, self, to.frame, to.R, to.ip, to.ip->inst, to.ipbase);
-        }
+        REG_GEN_ENTER(source, resume->sent, gen_await, REG_GEN_KIND_AWAIT, py_newnone(resume->sent));
         /* Not here: the ordinary way (the driver's state is in the value). */
         res = tinypy_resume_iterator(&R[A], resume->sent, false);
         py_newnone(resume->sent);
@@ -1611,7 +1612,7 @@ REG_HANDLER_BODY
         if(res) {
             resume->pc = here;
             resume->yielded = false;
-            return RES_YIELD;
+            REG_LEAVE(RES_YIELD);
         }
         R[A] = self->last_retval;
         if(py_isnil(&R[A])) py_newnone(&R[A]);
@@ -1621,7 +1622,7 @@ REG_HANDLER_BODY
         /* It awaits something itself: so does this frame. */
         resume->pc = here;
         resume->yielded = false;
-        return RES_YIELD;
+        REG_LEAVE(RES_YIELD);
     }
     awaited->awaited = false;
     if(res < 0) REG_FAIL();
@@ -1633,9 +1634,6 @@ REG_HANDLER_BODY
     if(py_isnil(&R[A])) py_newnone(&R[A]);
     REG_DISPATCH_NEXT();
     }
-#else
-    c11__unreachable();
-#endif
 REG_HANDLER_END
 
 REG_HANDLER_BEGIN(GET_AITER)

@@ -148,6 +148,10 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback);
  * of its inline block): run PyObject__dtor when it dies. */
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj);
 void ManagedHeap__refresh_python_finalizers(ManagedHeap* self);
+/* `obj` has Python code to run when it is found unreachable: __del__, or a
+ * generator to close (generator.h). It is pinned, kept through the collection
+ * that finds it dead, and finalized once, after that collection's sweep. */
+void ManagedHeap__register_python_finalizer(ManagedHeap* self, PyObject* obj);
 void ManagedHeap__finalize_python(ManagedHeap* self);
 
 /* Trace from the roots and whatever is already on the mark stack. */

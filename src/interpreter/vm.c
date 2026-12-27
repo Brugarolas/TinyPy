@@ -131,6 +131,7 @@ void VM__ctor(VM* self) {
     self->last_retval = *py_NIL();
     self->unhandled_exc = *py_NIL();
     self->bind_source = NULL;
+    self->suspend_clock = 0;
     self->handled_exceptions = 0;
     self->type_version = 1;  // 0 means "never resolved" in py_TypeInfo
     self->reg_builtin_version = 0;  // never equal: computed on first use

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include "tinypy/interpreter/frame.h"
 #include "tinypy/tinypy.h"
 #include "tinypy/objects/object.h"
@@ -21,8 +22,10 @@ typedef struct Generator{
     bool awaited;  /* a native await/asend currently drives it */
     bool yielded;  /* last suspension was a YIELD (not an AWAIT inside the body) */
     bool run_ready; /* `run` holds what never changes (regvm.c, reg_gen_prepare) */
+    bool finalizable; /* registered with the collector (tinypy_generator_suspended) */
     int32_t resume_pc; /* register-bytecode pc to resume at */
     int32_t count;     /* values of the saved window (its slots hold as many) */
+    uint64_t stamp;    /* VM::suspend_clock when it last suspended inside a try region */
     /* The interpreter's state while it runs this frame inside the activation
      * that resumed it (regvm.c, RegGenExec): written at each entry. */
     void* run[TINYPY_GENERATOR_RUN_WORDS];
@@ -36,6 +39,38 @@ void tinypy_newgenerator(py_Ref out, Function* fn, py_TValue* p0, py_TValue* arg
                          int frame_slots);
 
 void Generator__dtor(Generator* ud);
+
+/*
+ * A generator dropped while it is suspended inside a `try` or `with` still
+ * has code to run: closing it (GeneratorExit at the suspension point) runs
+ * its `finally` blocks and exits its context managers, which the reference
+ * implementation does when the object is deallocated. Here that is when a
+ * collection finds it unreachable: a generator registers with the collector
+ * (heap.h, python finalizers) the first time it is suspended inside a try
+ * region (every place that suspends one calls tinypy_generator_suspended()),
+ * and the collector asks tinypy_generator_finalizable() before keeping a
+ * dead one for tinypy_generator_finalize(), which runs after the sweep. One
+ * that never suspends inside a try region is never registered.
+ *
+ * Several found dead together are closed last suspended first
+ * (Generator::stamp, tinypy_generator_stamp()): a generator suspends after
+ * the ones it is consuming have, so the consumer is closed before its
+ * sources and its cleanup finds them as it left them.
+ */
+void tinypy_generator_register(Generator* gen);
+/* `clock`: the VM's suspend_clock. */
+static inline void tinypy_generator_suspended(Generator* gen, uint64_t* clock) {
+    if(gen->own.exc_stack.length != 0) {
+        gen->stamp = ++*clock;
+        if(!gen->finalizable) tinypy_generator_register(gen);
+    }
+}
+uint64_t tinypy_generator_stamp(const PyObject* object);
+static inline bool tinypy_generator_type(py_Type type) {
+    return type == tp_generator || type == tp_coroutine || type == tp_async_generator;
+}
+bool tinypy_generator_finalizable(const PyObject* object);
+void tinypy_generator_finalize(py_Ref self);
 py_Type tinypy_coroutine__register(void);
 py_Type tinypy_coroutine_wrapper__register(void);
 py_Type tinypy_async_generator__register(void);
