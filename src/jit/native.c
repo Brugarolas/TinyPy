@@ -481,6 +481,13 @@ typedef struct TinyJitCode {
      * allocated with the first). */
     TinyVirtualPlan* vplans;
     uint32_t vplan_count;
+    /* The function's body as a frameless routine (compile_fast_body), while
+     * callers may use it: read by machine code. `fast_resumes` counts the
+     * activations it left to the interpreter; too many withdraw it. */
+    void* fast_entry;
+    void* fast_executable;
+    uint32_t fast_bytes;
+    uint32_t fast_resumes;
     struct TinyJitCode* next;
 } TinyJitCode;
 
@@ -13704,7 +13711,7 @@ typedef struct InlineConstruct {
 } InlineConstruct;
 static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned argc, InlineConstruct* ic);
 static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
-                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow);
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator);
 
 /*
  * The code of the __init__ that `type` is constructed from without running it
@@ -13890,7 +13897,7 @@ static bool emit_region_construct(TinyJitEmitter* out, const TinyJitIsland* isla
     TinyJumpList slow = {.arena = out->arena};
     struct sljit_jump* done = NULL;
     if(inline_construct_plan(out, plan->type, plan->argc, &ic)) {
-        if(!emit_inline_construct_body(out, &ic, SLJIT_S1, RUN_FIELD(construct_args), plan->dst, &slow)) return false;
+        if(!emit_inline_construct_body(out, &ic, SLJIT_S1, RUN_FIELD(construct_args), plan->dst, &slow, false)) return false;
         done = sljit_emit_jump(c, SLJIT_JUMP);
         if(done == NULL || !jump_list_bind(&slow, sljit_emit_label(c))) return false;
         jit_trace(NULL, "constructed in line in the region at pc=%d (%d fields, %u slots)", pc,
@@ -17788,6 +17795,9 @@ static bool emit_identity(struct sljit_compiler* c, sljit_s32 lm, sljit_sw lw, s
 #define TINYJIT_INLINE_IDS 192
 #define TINYJIT_INLINE_DEPTH 6
 #define TINYJIT_INLINE_VISITS 384
+/* A fast body (compile_fast_body) is emitted once, not at every call site. */
+#define TINYJIT_FAST_DEPTH 14
+#define TINYJIT_FAST_VISITS 1536
 #define TINYJIT_INLINE_GPRS (TINYJIT_LIR_GPRS - 2)
 #define TINYJIT_INLINE_FPRS (TINYJIT_LIR_FPRS - TINYJIT_LIR_RESERVED_FPRS)
 #define TINYJIT_INLINE_STACK 1024
@@ -17921,6 +17931,10 @@ typedef struct TinyInlineEnv {
     /* Heap writes were performed: the original call can no longer run, so
      * failed checks resume the callee in the interpreter instead. */
     bool effects;
+    /* A fast body: a callee nested in the outermost frame did something that
+     * cannot be done twice, so its call can no longer be run again from its
+     * start (inline_resume_guard). */
+    bool nested_effects;
 } TinyInlineEnv;
 
 /* A failed check that continues the callee in the interpreter at `pc`, with
@@ -17934,7 +17948,7 @@ typedef struct TinyInlineResume {
 
 typedef struct TinyInlineCtx {
     FrontendArena env_arena;
-    TinyInlineEnv* envs[TINYJIT_INLINE_DEPTH + 1];
+    TinyInlineEnv* envs[TINYJIT_FAST_DEPTH + 1];
     TinyJitEmitter* out; /* NULL during the dry run */
     FuncDecl* decl;
     RegCode* rc;
@@ -17964,7 +17978,35 @@ typedef struct TinyInlineCtx {
     const char* reason;
     TinyJumpList fails; /* -> the original call */
     TinyJumpList dones; /* -> after the call */
+    uint32_t depth_limit, visit_limit;
+    /*
+     * A fast body (compile_fast_body): the function's own code expanded once,
+     * out of line, as a routine its callers call without building a frame.
+     * S0 is the register window the caller laid out (arguments in place: an
+     * IV_ARG's slot is a register index there), a call of the function
+     * itself is a call of this routine, and a check that fails after
+     * something was written continues the body in the interpreter on a frame
+     * built over the window (tinyjit_fast_resume).
+     */
+    bool fast;
+    bool always_none;   /* every return of the body is None (known after the dry run) */
+    bool returns_value; /* dry run: some path returns something else */
+    bool self_calls;    /* the body calls itself */
+    bool allocates;     /* the body constructs instances: its entry is a place to collect */
+    struct sljit_label* fast_entry; /* the routine's first instruction */
+    uint32_t fast_scratch;          /* bytes of scratch area the body uses (the dry run measured them) */
+    TinyJumpList leaves;            /* -> the epilogue, the status in R0 */
+    struct TinyFastError* errors;   /* calls of itself that failed */
+    uint32_t error_count, error_capacity;
 } TinyInlineCtx;
+
+/* What a fast body returns. A value is in the first register of its window. */
+enum { TINYJIT_FAST_ERROR = 0, TINYJIT_FAST_DECLINED = 1, TINYJIT_FAST_VALUE = 2, TINYJIT_FAST_NONE = 3 };
+
+typedef struct TinyFastError {
+    struct sljit_jump* jump;
+    int pc;
+} TinyFastError;
 
 #define IEMIT(x) ((x)->out != NULL)
 
@@ -18005,17 +18047,39 @@ static bool inline_object_owners(const TinyIv* regs, const RegCode* rc, int owne
     return true;
 }
 
+static bool inline_push_resume(TinyInlineCtx* x, int pc, const TinyIv* regs, unsigned nregs,
+                               const TinyInlineObject* objects, struct sljit_jump* jump);
+
 static bool inline_resume_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct sljit_jump* jump) {
-    if(env->depth != 0) return inline_reject(x, "check after heap writes in a nested frame");
-    const unsigned nregs = (unsigned)env->rc->nregs;
+    const TinyIv* regs = env->regs;
+    RegCode* rc = env->rc;
+    int pc = x->pc;
+    if(env->depth != 0) {
+        /* A fast body: while the nested callees have done nothing that
+         * cannot be done twice, the outermost frame's call runs again from
+         * its start, in the interpreter. */
+        if(!x->fast || env->nested_effects) return inline_reject(x, "check after heap writes in a nested frame");
+        regs = env->frames[0].regs;
+        rc = env->frames[0].rc;
+        pc = env->frames[0].return_pc - 1;
+    }
     int owner[TINYJIT_INLINE_OBJECTS];
-    if(!inline_object_owners(env->regs, env->rc, owner))
+    if(!inline_object_owners(regs, rc, owner))
         return inline_reject(x, "a range or iterator in two live registers");
+    if(x->fast)
+        for(int k = 0; k < TINYJIT_INLINE_OBJECTS; k++)
+            if(owner[k] >= 0) return inline_reject(x, "a range or iterator live where a fast body may stop");
     if(!IEMIT(x)) return true;
+    return inline_push_resume(x, pc, regs, (unsigned)rc->nregs, env->objects, jump);
+}
+
+/* A resume stub for `jump`: the frame's registers are `regs` there. */
+static bool inline_push_resume(TinyInlineCtx* x, int pc, const TinyIv* regs, unsigned nregs,
+                               const TinyInlineObject* objects, struct sljit_jump* jump) {
     if(x->resume_count > 0) {
         TinyInlineResume* last = &x->resumes[x->resume_count - 1];
-        if(last->pc == x->pc && memcmp(last->regs, env->regs, nregs * sizeof(TinyIv)) == 0 &&
-           memcmp(last->objects, env->objects, sizeof(last->objects)) == 0)
+        if(last->pc == pc && memcmp(last->regs, regs, nregs * sizeof(TinyIv)) == 0 &&
+           memcmp(last->objects, objects, sizeof(last->objects)) == 0)
             return jump_list_push(&last->jumps, jump) || inline_emit_failed(x);
     }
     if(x->resume_count == x->resume_capacity) {
@@ -18030,9 +18094,10 @@ static bool inline_resume_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct slj
     TinyInlineResume* resume = &x->resumes[x->resume_count++];
     memset(&resume->jumps, 0, sizeof(resume->jumps));
     resume->jumps.arena = x->out->arena;
-    resume->pc = x->pc;
-    memcpy(resume->regs, env->regs, sizeof(resume->regs));
-    memcpy(resume->objects, env->objects, sizeof(resume->objects));
+    resume->pc = pc;
+    memset(resume->regs, 0, sizeof(resume->regs));
+    memcpy(resume->regs, regs, nregs * sizeof(TinyIv));
+    memcpy(resume->objects, objects, sizeof(resume->objects));
     return jump_list_push(&resume->jumps, jump) || inline_emit_failed(x);
 }
 
@@ -18112,6 +18177,40 @@ static void iv_mem(const TinyInlineCtx* x, const TinyIv* v, size_t field, sljit_
         *m = SLJIT_MEM1(SLJIT_SP);
         *mw = v->locw + (sljit_sw)field;
     }
+}
+
+/*
+ * The write barrier before `value` is stored into the object in `obj`: only
+ * for a reference. A boxed value of no proven type says which it is when it
+ * runs, as emit_write_barrier_for: an int logged like a reference fills the
+ * remembered set of a tree whose nodes each get one (and a full set makes
+ * the next collection a major one). Uses `tmp`.
+ */
+static void inline_write_barrier(TinyInlineCtx* x, const TinyInlineEnv* env, const TinyIv* value, sljit_s32 obj,
+                                 sljit_s32 tmp) {
+    struct sljit_compiler* c = x->out->compiler;
+    switch(value->kind) {
+        case IV_FUNC: break;
+        case IV_CONST_VALUE:
+            if(!value->k.value->is_ptr) return;
+            break;
+        case IV_ARG:
+        case IV_TVAL: {
+            const py_Type known = env->known[value->id];
+            if(known == tp_int || known == tp_float || known == tp_bool || known == tp_NoneType) return;
+            sljit_s32 m;
+            sljit_sw mw;
+            iv_mem(x, value, offsetof(py_TValue, is_ptr), &m, &mw);
+            sljit_emit_op1(c, SLJIT_MOV_U8, tmp, 0, m, mw);
+            struct sljit_jump* scalar = sljit_emit_cmp(c, SLJIT_EQUAL, tmp, 0, SLJIT_IMM, 0);
+            emit_write_barrier(c, obj, tmp);
+            struct sljit_label* done = sljit_emit_label(c);
+            if(scalar != NULL && done != NULL) sljit_set_label(scalar, done);
+            return;
+        }
+        default: return;
+    }
+    emit_write_barrier(c, obj, tmp);
 }
 
 static bool iv_guard_type(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* v, py_Type type) {
@@ -18457,16 +18556,29 @@ static bool inline_truth_value(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
         return true;
     }
     if(known != 0) return inline_reject(x, "truthiness of an unsupported type");
-    struct sljit_jump *is_int = NULL, *is_bool = NULL, *other = NULL, *done_none = NULL, *done_int = NULL;
-    if(c != NULL) {
-        iv_mem(x, v, offsetof(py_TValue, type), &m, &mw);
-        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, m, mw);
-        is_int = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_int);
-        is_bool = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_bool);
-        other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_NoneType);
+    struct sljit_jump *is_int = NULL, *is_bool = NULL, *is_none = NULL, *done_none = NULL, *done_int = NULL,
+                      *done_true = NULL;
+    if(c == NULL) return inline_guard(x, env, NULL);
+    iv_mem(x, v, offsetof(py_TValue, type), &m, &mw);
+    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, m, mw);
+    is_int = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int);
+    is_bool = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_bool);
+    is_none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_NoneType);
+    {
+        /* An instance of a class with neither __bool__ nor __len__ is true
+         * (py_TypeInfo::always_true, as emit_truthy_input); any other type,
+         * or the fact not resolved at this type version, fails the check. */
+        TinyJumpList ask = {.arena = x->out->arena};
+        bool ok = jump_list_push(&ask, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil));
+        ok = emit_type_fact(x->out, SLJIT_R0, offsetof(py_TypeInfo, truth_version),
+                            offsetof(py_TypeInfo, always_true), &ask) && ok;
+        for(uint32_t i = 0; ok && i < ask.count; i++) ok = inline_guard(x, env, ask.items[i]);
+        jump_list_free(&ask);
+        if(!ok) return false;
     }
-    if(!inline_guard(x, env, other)) return false;
-    if(c == NULL) return true;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 1);
+    done_true = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* none_label = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
     done_none = sljit_emit_jump(c, SLJIT_JUMP);
     struct sljit_label* int_label = sljit_emit_label(c);
@@ -18477,13 +18589,15 @@ static bool inline_truth_value(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
     iv_mem(x, v, offsetof(py_TValue, _bool), &m, &mw);
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, m, mw);
     struct sljit_label* done = sljit_emit_label(c);
-    if(is_int == NULL || is_bool == NULL || done_none == NULL || done_int == NULL ||
-       int_label == NULL || bool_label == NULL || done == NULL)
+    if(is_int == NULL || is_bool == NULL || is_none == NULL || done_none == NULL || done_int == NULL ||
+       done_true == NULL || none_label == NULL || int_label == NULL || bool_label == NULL || done == NULL)
         return inline_emit_failed(x);
     sljit_set_label(is_int, int_label);
     sljit_set_label(is_bool, bool_label);
+    sljit_set_label(is_none, none_label);
     sljit_set_label(done_none, done);
     sljit_set_label(done_int, done);
+    sljit_set_label(done_true, done);
     return true;
 }
 
@@ -18545,7 +18659,7 @@ static TinyInlineEnv* inline_temp_env(TinyInlineCtx* x, unsigned depth) {
 static bool inline_fork_with(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, struct sljit_jump* jump,
                              int from, int target, int next, int truth_id, int8_t taken_truth,
                              unsigned taken_reg, const TinyIv* taken_value) {
-    if(depth >= TINYJIT_INLINE_DEPTH) return inline_reject(x, "branches nested too deeply");
+    if(depth >= x->depth_limit) return inline_reject(x, "branches nested too deeply");
     if(IEMIT(x) && jump == NULL) return inline_emit_failed(x);
     TinyInlineEnv* fallthrough = inline_temp_env(x, depth + 1);
     if(fallthrough == NULL) return inline_emit_failed(x) || inline_reject(x, "out of memory");
@@ -18578,7 +18692,7 @@ static bool inline_fork(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, st
  */
 static bool inline_split_type(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, const TinyIv* v, int pc,
                               py_Type first, py_Type second) {
-    if(depth >= TINYJIT_INLINE_DEPTH) return inline_reject(x, "branches nested too deeply");
+    if(depth >= x->depth_limit) return inline_reject(x, "branches nested too deeply");
     if(!iv_is_boxed(v) || env->known[v->id] != 0) return inline_reject(x, "type split of a known value");
     struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
     struct sljit_jump *is_second = NULL, *other = NULL;
@@ -18948,6 +19062,7 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
     }
     if(!inline_guard_shape(x, env, &object, type, shape)) return false;
     if(env->effects) {
+        if(env->depth != 0) env->nested_effects = true;
         /* R0 = the instance's ShapeStorage. */
         if(IEMIT(x) && iv_may_reference(&value)) {
             struct sljit_compiler* c = x->out->compiler;
@@ -18955,7 +19070,7 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
             sljit_sw mw;
             iv_mem(x, &object, offsetof(py_TValue, _obj), &m, &mw);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, m, mw);
-            emit_write_barrier(c, SLJIT_R1, SLJIT_R0);
+            inline_write_barrier(x, env, &value, SLJIT_R1, SLJIT_R0);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(PyObject, flex));
         }
         if(IEMIT(x))
@@ -19017,6 +19132,11 @@ static bool inline_load_method(TinyInlineCtx* x, TinyInlineEnv* env, int pc, Reg
     return true;
 }
 
+/* Where a fast body finds its own function's object: [window - 2]. */
+static sljit_sw fast_function_offset(void) {
+    return -2 * (sljit_sw)sizeof(py_TValue) + (sljit_sw)offsetof(py_TValue, _obj);
+}
+
 /* The current frame's function must have no closure (LOAD_NONLOCAL is then a
  * global lookup) and the caller's module (its globals are read through the
  * caller's run state). Checked once per frame and path. */
@@ -19027,6 +19147,11 @@ static bool inline_module_guard(TinyInlineCtx* x, TinyInlineEnv* env) {
     if(env->module.kind == MODULE_CONST) {
         if(env->module.fn == NULL || env->module.fn->closure != NULL)
             return inline_reject(x, "nested callee has a closure");
+        if(x->fast) {
+            /* Its namespace is a constant: inline_globals_guard has nothing to read. */
+            env->module.checked = true;
+            return true;
+        }
         if(c != NULL)
             module = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals),
                                     SLJIT_IMM, (sljit_sw)(uintptr_t)env->module.dict);
@@ -19036,7 +19161,10 @@ static bool inline_module_guard(TinyInlineCtx* x, TinyInlineEnv* env) {
     }
     const sljit_sw globals = (sljit_sw)(offsetof(PyObject, flex) + offsetof(Function, globals));
     if(c != NULL) {
-        if(env->module.kind == MODULE_OUTER) {
+        if(env->module.kind == MODULE_OUTER && x->fast) {
+            /* A fast body's own function: two slots below its window. */
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), fast_function_offset());
+        } else if(env->module.kind == MODULE_OUTER) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(x->dst, offsetof(py_TValue, _obj)));
         } else {
             sljit_s32 m;
@@ -19053,6 +19181,11 @@ static bool inline_module_guard(TinyInlineCtx* x, TinyInlineEnv* env) {
         type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, tp_module);
     }
     if(!inline_guard(x, env, type)) return false;
+    if(x->fast) {
+        /* Which module: inline_globals_guard reads it from the function. */
+        env->module.checked = true;
+        return true;
+    }
     if(c != NULL) {
         /* A module's namespace is the NameDict inside the module object. */
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), globals + (sljit_sw)offsetof(py_TValue, _obj));
@@ -19116,6 +19249,31 @@ static bool inline_cell(TinyInlineCtx* x, NameDict* dict, py_Name name, bool bui
 /* R1 = run->globals, checked to be `dict`. */
 static bool inline_globals_guard(TinyInlineCtx* x, TinyInlineEnv* env, const NameDict* dict) {
     struct sljit_jump* jump = NULL;
+    if(x->fast) {
+        /* A fast body has no run of its own to read the namespace from: the
+         * frame's function says it (inline_module_guard checked it has one). */
+        struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+        if(env->module.kind == MODULE_CONST) {
+            if(env->module.dict != dict) return inline_reject(x, "a global of another module");
+            if(c != NULL) sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)dict);
+            return true;
+        }
+        if(c != NULL) {
+            if(env->module.kind == MODULE_OUTER) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), fast_function_offset());
+            } else {
+                sljit_s32 m;
+                sljit_sw mw;
+                iv_mem(x, &env->module.function, offsetof(py_TValue, _obj), &m, &mw);
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, m, mw);
+            }
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
+                           (sljit_sw)(offsetof(PyObject, flex) + offsetof(Function, globals) + offsetof(py_TValue, _obj)));
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)offsetof(PyObject, flex));
+            jump = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)dict);
+        }
+        return inline_guard(x, env, jump);
+    }
     if(IEMIT(x)) {
         struct sljit_compiler* c = x->out->compiler;
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(globals));
@@ -19803,10 +19961,346 @@ static bool inline_for(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth, int
 }
 
 /* A call inside the body: the callee is expanded in place (a nested frame). */
-static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env);
+
+/* TINYPY_JIT_FAST_STRESS=<n> (a test knob): every n-th return of a fast
+ * body's call of itself leaves the rest of the body to the interpreter, and
+ * every (n+1)-th entry declines, so the paths a real program takes once in a
+ * long while are taken all the time. */
+static sljit_sw tinyjit_fast_stress_returns, tinyjit_fast_stress_entries;
+static int fast_stress(void) {
+    static int period = -1;
+    if(period < 0) {
+        const char* env = getenv("TINYPY_JIT_FAST_STRESS");
+        period = env != NULL ? atoi(env) : 0;
+        if(period < 0) period = 0;
+        tinyjit_fast_stress_returns = period;
+        tinyjit_fast_stress_entries = period + 1;
+    }
+    return period;
+}
+
+/* Count `counter` down; the jump is taken (and the counter refilled) when it reaches zero. Uses R1. */
+static struct sljit_jump* fast_stress_jump(struct sljit_compiler* c, sljit_sw* counter, sljit_sw period) {
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)counter);
+    sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM0(), (sljit_sw)(uintptr_t)counter, SLJIT_R1, 0);
+    struct sljit_jump* more = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM0(), (sljit_sw)(uintptr_t)counter, SLJIT_IMM, period);
+    struct sljit_jump* taken = sljit_emit_jump(c, SLJIT_JUMP);
+    struct sljit_label* skip = sljit_emit_label(c);
+    if(more != NULL && skip != NULL) sljit_set_label(more, skip);
+    return taken;
+}
+
+/* Where a register value waits while the registers it is read from are
+ * overwritten (inline_fast_homes, the resume stubs of a fast body): above the
+ * scratch area, one slot a register. */
+static sljit_sw fast_spare(const TinyInlineCtx* x, unsigned reg) {
+    return x->stack_base + (sljit_sw)x->fast_scratch + (sljit_sw)reg * (sljit_sw)sizeof(py_TValue);
+}
+
+/* Does register `reg`'s own slot of the window already hold its value? */
+static bool fast_in_place(const TinyIv* v, unsigned reg) { return v->kind == IV_ARG && v->slot == reg; }
+
+/*
+ * Store the frame's registers in their own slots of the window: all of them
+ * (`all`: a resume stub, where an unbound one is a nil and a constant is
+ * written out) or the ones a call would lose. A value read from a slot that
+ * is written here too is copied aside first.
+ */
+static void fast_store_registers(TinyInlineCtx* x, const TinyIv* regs, unsigned nregs, unsigned skip_lo,
+                                 unsigned skip_hi, bool all, bool* moved) {
+    struct sljit_compiler* c = x->out->compiler;
+    for(unsigned r = 0; r < nregs; r++) {
+        const TinyIv* v = &regs[r];
+        moved[r] = false;
+        if(r >= skip_lo && r < skip_hi) continue;
+        if(fast_in_place(v, r)) continue;
+        switch(v->kind) {
+            case IV_UNKNOWN: case IV_CONST_INT: case IV_CONST_FLOAT: case IV_CONST_BOOL: case IV_CONST_VALUE:
+            case IV_BUILTIN:
+                moved[r] = all;
+                break;
+            default: moved[r] = true; break;
+        }
+    }
+    for(unsigned r = 0; r < nregs; r++) {
+        const TinyIv* v = &regs[r];
+        if(!moved[r] || v->kind != IV_ARG || v->slot >= nregs || !moved[v->slot]) continue;
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(v->slot, w));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), fast_spare(x, r) + (sljit_sw)w, SLJIT_R1, 0);
+        }
+    }
+    for(unsigned r = 0; r < nregs; r++) {
+        const TinyIv* v = &regs[r];
+        if(!moved[r]) continue;
+        const sljit_sw at = field_offset(r, 0);
+        if(v->kind == IV_ARG && v->slot < nregs && moved[v->slot]) {
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP), fast_spare(x, r) + (sljit_sw)w);
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), at + (sljit_sw)w, SLJIT_R1, 0);
+            }
+        } else if(v->kind == IV_UNKNOWN) {
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t))
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), at + (sljit_sw)w, SLJIT_IMM, 0);
+        } else if(v->kind == IV_BUILTIN) {
+            TinyIv constant = *v;
+            constant.kind = IV_CONST_VALUE;
+            constant.k.value = &x->builtin_values[v->k.i];
+            inline_store_value(x, &constant, SLJIT_S0, at);
+        } else {
+            inline_store_value(x, v, SLJIT_S0, at);
+        }
+    }
+}
+
+/*
+ * A fast body is about to call: what the frame holds in scratch registers,
+ * in the scratch area or in other registers' slots goes to each register's
+ * own slot, where the collector finds it (and moves it), the callee leaves
+ * it alone and a resumed frame expects it. From here the register is that
+ * boxed value; what was known of its type stays known. Constants need no
+ * slot. Registers [skip_lo, skip_hi) are the call's own window.
+ */
+static bool inline_fast_homes(TinyInlineCtx* x, TinyInlineEnv* env, unsigned skip_lo, unsigned skip_hi) {
+    const unsigned nregs = (unsigned)env->rc->nregs;
+    bool moved[TINYJIT_INLINE_REGS];
+    if(IEMIT(x)) {
+        fast_store_registers(x, env->regs, nregs, skip_lo, skip_hi, false, moved);
+    } else {
+        for(unsigned r = 0; r < nregs; r++) {
+            const TinyIv* v = &env->regs[r];
+            moved[r] = !(r >= skip_lo && r < skip_hi) && !fast_in_place(v, r) &&
+                       (v->kind == IV_ARG || v->kind == IV_TVAL || v->kind == IV_I64 || v->kind == IV_F64 ||
+                        v->kind == IV_BOOL || v->kind == IV_FUNC);
+        }
+    }
+    for(unsigned r = 0; r < nregs; r++) {
+        if(!moved[r]) continue;
+        const TinyIv old = env->regs[r];
+        TinyIv home;
+        if(!iv_new(x, env, IV_ARG, &home)) return false;
+        home.slot = (uint16_t)r;
+        switch(old.kind) {
+            case IV_I64: env->known[home.id] = tp_int; break;
+            case IV_F64: env->known[home.id] = tp_float; break;
+            case IV_BOOL: env->known[home.id] = tp_bool; break;
+            case IV_FUNC: env->known[home.id] = tp_function; break;
+            default:
+                env->known[home.id] = env->known[old.id];
+                env->truth[home.id] = env->truth[old.id];
+                break;
+        }
+        env->regs[r] = home;
+    }
+    return true;
+}
+
+/*
+ * A fast body calls its own function: a call of the routine being emitted.
+ * The callee's window goes right above this frame's registers, laid out as
+ * for any call (the function, a nil, the arguments, the receiver first);
+ * pending writes are performed and the frame's registers put in their slots
+ * first, since the callee may read the one and collect over the other.
+ * The outcome: a value or None, and the body goes on with nothing it knew
+ * about the heap; an exception, which leaves this frame too (after its line
+ * of the traceback, tinyjit_fast_error); or the callee declined before doing
+ * anything, and the interpreter makes this call instead, on a frame built
+ * over the window (a resume stub at this instruction, its call registers
+ * read back from the callee's window).
+ */
+static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsigned a, unsigned argc, bool bound) {
+    const unsigned nregs = (unsigned)env->rc->nregs;
+    if(env->loop_count != 0) return inline_reject(x, "a call of itself inside a loop");
+    for(unsigned r = 0; r < nregs; r++)
+        if(env->regs[r].kind == IV_RANGE || env->regs[r].kind == IV_ITER)
+            return inline_reject(x, "a range or iterator live across a call of itself");
+    for(unsigned k = 0; k < 2u + argc; k++)
+        if(iv_is_object(&env->regs[a + k])) return inline_reject(x, "a builtin, range or iterator as an argument");
+    if(!inline_commit(x, env)) return false;
+    env->store_count = 0;
+    x->self_calls = true;
+    struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+    /* [nregs]: the function, [nregs + 1]: a nil, [nregs + 2...]: the arguments. */
+    if(c != NULL) {
+        inline_store_value(x, &env->regs[a], SLJIT_S0, field_offset(nregs, 0));
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t))
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(nregs + 1u, w), SLJIT_IMM, 0);
+        for(unsigned k = bound ? 0u : 1u, to = nregs + 2u; k < 1u + argc; k++, to++)
+            inline_store_value(x, &env->regs[a + 1u + k], SLJIT_S0, field_offset(to, 0));
+    }
+    if(!inline_fast_homes(x, env, a, a + 2u + argc)) return false;
+    if(c != NULL) {
+        /* The call again, from the interpreter: its registers as they were. */
+        TinyIv before[TINYJIT_INLINE_REGS];
+        memcpy(before, env->regs, sizeof(before));
+        memset(&before[a], 0, sizeof(TinyIv) * (2u + argc));
+        before[a].kind = IV_ARG;
+        before[a].slot = (uint16_t)nregs;
+        before[a + 1u].kind = IV_CONST_VALUE;
+        before[a + 1u].k.value = py_NIL();
+        for(unsigned k = bound ? 0u : 1u, from = nregs + 2u; k < 1u + argc; k++, from++) {
+            before[a + 1u + k].kind = IV_ARG;
+            before[a + 1u + k].slot = (uint16_t)from;
+            before[a + 1u + k].k.value = NULL;
+        }
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(nregs + 2u, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
+        struct sljit_jump* call = sljit_emit_call(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P));
+        struct sljit_jump* returned = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
+        struct sljit_jump* failed = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_ERROR);
+        struct sljit_jump* declined = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* after = sljit_emit_label(c);
+        if(call == NULL || returned == NULL || failed == NULL || declined == NULL || after == NULL ||
+           x->fast_entry == NULL)
+            return inline_emit_failed(x);
+        sljit_set_label(call, x->fast_entry);
+        sljit_set_label(returned, after);
+        if(x->error_count == x->error_capacity) {
+            const uint32_t capacity = x->error_capacity == 0 ? 8u : x->error_capacity * 2u;
+            TinyFastError* grown = grow_scratch(x->out->arena, x->errors, x->error_count, capacity, sizeof(*grown));
+            if(grown == NULL) return inline_emit_failed(x);
+            x->errors = grown;
+            x->error_capacity = capacity;
+        }
+        x->errors[x->error_count].jump = failed;
+        x->errors[x->error_count++].pc = pc;
+        if(!inline_push_resume(x, pc, before, nregs, env->objects, declined)) return false;
+        if(!x->always_none) {
+            /* The value, into this frame at once: the callee's window is the next call's. */
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(nregs + 2u, w));
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R1, 0);
+            }
+        }
+    }
+    TinyIv result;
+    if(x->always_none) {
+        if(!iv_new(x, env, IV_CONST_VALUE, &result)) return false;
+        result.k.value = py_None();
+    } else {
+        if(!iv_new(x, env, IV_ARG, &result)) return false;
+        result.slot = (uint16_t)a;
+    }
+    memset(&env->regs[a], 0, sizeof(TinyIv) * (2u + argc));
+    env->regs[a] = result;
+    /* The callee ran: nothing read from the heap, no shape and no class
+     * layout is known any more, and no check can run the original call. */
+    env->effects = true;
+    env->version_checked = false;
+    env->field_count = 0;
+    memset(env->shape, 0, sizeof(env->shape));
+    env->stack = 0;
+    env->fprs = 0;
+    if(c != NULL && fast_stress() > 0 &&
+       !inline_push_resume(x, pc + 1, env->regs, nregs, env->objects,
+                           fast_stress_jump(c, &tinyjit_fast_stress_returns, fast_stress())))
+        return false;
+    return true;
+}
+
+/*
+ * `Class(args)` in a fast body, where the site's cache says the class is
+ * built from the plan of its __init__ (emit_inline_construct): the instance
+ * is allocated and filled in line. The construction reads its arguments from
+ * memory and uses the scratch registers, so every register goes to its own
+ * slot of the window first, constants of the call included. Nothing is
+ * observable until the instance is stored somewhere: a check that fails here
+ * is like any other (the body declines, or the interpreter makes the call).
+ * INLINE_WALKED: not such a site (nothing done).
+ */
+static int inline_fast_construct(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst) {
+    const unsigned a = RBC_A(inst), argc = RBC_B(inst), nregs = (unsigned)env->rc->nregs;
+    const RegInlineCache* cache = inline_site(env, pc);
+    VM* vm = tinypy_current_vm;
+    if(RBC_C(inst) != 0 || a + 2u + argc > nregs || cache == NULL || cache->kind != REG_IC_KIND_CALL ||
+       cache->variant != REG_CALL_CACHE_CONSTRUCT || cache->argc != argc || cache->guard0 == 0)
+        return INLINE_WALKED;
+    const py_Type type = cache->type;
+    if(type <= 0 || type >= vm->types.length || tinypy_typeinfo(type)->self._obj != (PyObject*)cache->guard0)
+        return INLINE_WALKED;
+    if(!iv_is_boxed(&env->regs[a])) return INLINE_WALKED;
+    const TinyIv* receiver = &env->regs[a + 1u];
+    if(receiver->kind != IV_CONST_VALUE || receiver->k.value->type != tp_nil) return INLINE_WALKED;
+    if(env->loop_count != 0) return inline_reject(x, "a construction inside a loop of a fast body"), INLINE_FAIL;
+    for(unsigned r = 0; r < nregs; r++)
+        if(env->regs[r].kind == IV_RANGE || env->regs[r].kind == IV_ITER)
+            return inline_reject(x, "a range or iterator live across a construction"), INLINE_FAIL;
+    for(unsigned i = 0; i < argc; i++) {
+        const TinyIv* arg = &env->regs[a + 2u + i];
+        if(arg->kind == IV_UNKNOWN || iv_is_object(arg))
+            return inline_reject(x, "an argument the construction cannot store"), INLINE_FAIL;
+    }
+    TinyJitEmitter probe = {0};
+    probe.target = x->code;
+    probe.code = env->rc;
+    InlineConstruct ic;
+    if(!inline_construct_plan(IEMIT(x) ? x->out : &probe, type, argc, &ic))
+        return inline_reject(x, "a class that is not constructed in line"), INLINE_FAIL;
+    /* A parameter that was assigned to gets its new value in its slot here:
+     * the caller's ordinary call could no longer be made with the arguments
+     * it passed, so from this point the body does not decline (the pending
+     * writes happen now, as before a call of itself). */
+    for(unsigned r = 0; r < (unsigned)env->decl->args.length && !env->effects; r++) {
+        const TinyIv* v = &env->regs[r];
+        if(fast_in_place(v, r) || v->kind == IV_UNKNOWN) continue;
+        if(!inline_commit(x, env)) return INLINE_FAIL;
+        env->store_count = 0;
+        env->effects = true;
+    }
+    if(!inline_fast_homes(x, env, nregs, nregs)) return INLINE_FAIL;
+    /* Constant arguments have no slot of their own until now. */
+    for(unsigned i = 0; i < argc; i++) {
+        const unsigned r = a + 2u + i;
+        const TinyIv old = env->regs[r];
+        if(fast_in_place(&old, r)) continue;
+        TinyIv home;
+        if(!iv_new(x, env, IV_ARG, &home)) return INLINE_FAIL;
+        home.slot = (uint16_t)r;
+        env->known[home.id] = iv_static_type(env, &old);
+        if(IEMIT(x)) inline_store_value(x, &old, SLJIT_S0, field_offset(r, 0));
+        env->regs[r] = home;
+    }
+    struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
+    struct sljit_jump *not_type = NULL, *other = NULL;
+    if(c != NULL) {
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, type)));
+        not_type = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_type);
+    }
+    if(!inline_guard(x, env, not_type)) return INLINE_FAIL;
+    if(c != NULL)
+        other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)),
+                               SLJIT_IMM, (sljit_sw)cache->guard0);
+    if(!inline_guard(x, env, other)) return INLINE_FAIL;
+    if(c != NULL) {
+        TinyJumpList slow = {.arena = x->out->arena};
+        bool ok = emit_inline_construct_body(x->out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, &slow, true);
+        for(uint32_t i = 0; ok && i < slow.count; i++) ok = inline_guard(x, env, slow.items[i]);
+        jump_list_free(&slow);
+        if(!ok) return inline_emit_failed(x), INLINE_FAIL;
+    } else if(!inline_guard(x, env, NULL)) {
+        return INLINE_FAIL;
+    }
+    TinyIv result;
+    if(!iv_new(x, env, IV_ARG, &result)) return INLINE_FAIL;
+    result.slot = (uint16_t)a;
+    env->known[result.id] = type;
+    env->shape[result.id] = (uintptr_t)ic.init_code->constructor_shape;
+    memset(&env->regs[a], 0, sizeof(TinyIv) * (2u + argc));
+    env->regs[a] = result;
+    x->allocates = true;
+    return INLINE_NEXT;
+}
+
+/* *nested: the callee's frame was entered (its body follows from pc 0);
+ * otherwise the call was made (a fast body calling itself) and the caller
+ * goes on after it. */
+static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecode inst, bool* nested) {
     const unsigned a = RBC_A(inst), argc = RBC_B(inst);
+    *nested = true;
     if(RBC_C(inst) != 0 || a + 2u + argc > (unsigned)env->rc->nregs) return inline_reject(x, "call shape");
-    if(env->depth == TINYJIT_INLINE_FRAMES) return inline_reject(x, "calls nested too deeply");
     const TinyIv callee = env->regs[a], self = env->regs[a + 1u];
     const bool bound = !(self.kind == IV_CONST_VALUE && self.k.value->type == tp_nil);
     if(bound && self.kind == IV_UNKNOWN) return inline_reject(x, "unknown receiver");
@@ -19853,6 +20347,11 @@ static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecod
     if(decl->type != FuncType_SIMPLE || decl->args.length != (int)(argc + (bound ? 1u : 0u)))
         return inline_reject(x, "nested callee signature");
     if(Memo__guards_calls(decl)) return inline_reject(x, "memoized callee");
+    if(x->fast && decl == x->decl && env->depth == 0) {
+        *nested = false;
+        return inline_fast_call(x, env, pc, a, argc, bound);
+    }
+    if(env->depth == TINYJIT_INLINE_FRAMES) return inline_reject(x, "calls nested too deeply");
     if(decl == x->decl || decl == env->decl) return inline_reject(x, "recursive call");
     for(unsigned i = 0; i < env->depth; i++)
         if(env->frames[i].decl == decl) return inline_reject(x, "recursive call");
@@ -19865,6 +20364,7 @@ static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecod
         if(x->nested_count == TINYJIT_MAX_INLINED) return inline_reject(x, "too many nested callees");
         x->nested[x->nested_count++] = decl;
     }
+    if(env->depth == 0) env->nested_effects = false;
     TinyInlineFrame* frame = &env->frames[env->depth++];
     frame->decl = env->decl;
     frame->rc = env->rc;
@@ -20126,7 +20626,7 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
         sljit_sw mw;
         iv_mem(x, &store->target, offsetof(py_TValue, _obj), &m, &mw);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
-        if(iv_may_reference(&store->value)) emit_write_barrier(c, SLJIT_R0, SLJIT_R1);
+        if(iv_may_reference(&store->value)) inline_write_barrier(x, env, &store->value, SLJIT_R0, SLJIT_R1);
         if(store->kind == STORE_ATTR) {
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
             inline_store_value(x, &store->value, SLJIT_R0,
@@ -20161,6 +20661,17 @@ static bool inline_finish(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* v)
     if(v->kind == IV_UNKNOWN) return inline_reject(x, "returns an unknown value");
     if(iv_is_object(v)) return inline_reject(x, "returns a builtin, range or iterator");
     if(!inline_commit(x, env)) return false;
+    if(x->fast) {
+        /* The status in R0; a value in the window's first register. */
+        const bool none = v->kind == IV_CONST_VALUE && v->k.value->type == tp_NoneType;
+        if(!none) x->returns_value = true;
+        if(!IEMIT(x)) return true;
+        struct sljit_compiler* fc = x->out->compiler;
+        if(!x->always_none) inline_store_value(x, v, SLJIT_S0, field_offset(0, 0));
+        else if(!none) return inline_emit_failed(x);
+        sljit_emit_op1(fc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, x->always_none ? TINYJIT_FAST_NONE : TINYJIT_FAST_VALUE);
+        return jump_list_push(&x->leaves, sljit_emit_jump(fc, SLJIT_JUMP)) || inline_emit_failed(x);
+    }
     if(!IEMIT(x)) return true;
     struct sljit_compiler* c = x->out->compiler;
     inline_store_value(x, v, SLJIT_S0, field_offset(x->dst, 0));
@@ -20380,7 +20891,7 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
         inline_reclaim_gprs(env);
         RegCode* rc = env->rc;
         if(pc < 0 || pc >= rc->code.length) return inline_reject(x, "falls off the end of the body");
-        if(++x->visits > TINYJIT_INLINE_VISITS) return inline_reject(x, "body too large");
+        if(++x->visits > x->visit_limit) return inline_reject(x, "body too large");
         if(IEMIT(x) && (x->out->failed || sljit_get_compiler_error(x->out->compiler) != SLJIT_SUCCESS))
             return false;
         while(env->loop_count != 0) {
@@ -20589,10 +21100,22 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                     if(result == INLINE_WALKED) return true;
                     break;
                 }
-                if(env->effects) return inline_reject(x, "call after heap writes");
-                if(!inline_call(x, env, pc, inst)) return false;
-                pc = 0;
-                continue;
+                if(x->fast && env->depth == 0) {
+                    const int built = inline_fast_construct(x, env, pc, inst);
+                    if(built == INLINE_FAIL) return false;
+                    if(built == INLINE_NEXT) break;
+                }
+                {
+                    /* A nested callee's checks run the original call again:
+                     * not after a write, unless the body can be continued
+                     * in the interpreter instead (a fast body). */
+                    if(env->effects && !x->fast) return inline_reject(x, "call after heap writes");
+                    bool nested;
+                    if(!inline_call(x, env, pc, inst, &nested)) return false;
+                    if(!nested) break;
+                    pc = 0;
+                    continue;
+                }
             case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH: {
                 if(!inline_reg(x, env, a) || !inline_reg(x, env, b) || !inline_reg(x, env, d)) return false;
                 const TinyIv list = env->regs[b], index = env->regs[d];
@@ -20649,6 +21172,7 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 const TinyIv value = env->regs[a], list = env->regs[b], index = env->regs[d];
                 if(!inline_can_store(x, env, &value) || !inline_list_item(x, env, &list, &index, true)) return false;
                 if(env->effects) {
+                    if(env->depth != 0) env->nested_effects = true;
                     if(iv_may_reference(&value)) {
                         /* R0 = &list[index]: keep it while logging the list. */
                         TinyIv saved;
@@ -20660,7 +21184,7 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                             sljit_emit_op1(c, SLJIT_MOV, saved.loc, saved.locw, SLJIT_R0, 0);
                             iv_mem(x, &list, offsetof(py_TValue, _obj), &m, &mw);
                             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
-                            emit_write_barrier(c, SLJIT_R0, SLJIT_R1);
+                            inline_write_barrier(x, env, &value, SLJIT_R0, SLJIT_R1);
                             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, saved.loc, saved.locw);
                         }
                     }
@@ -20889,6 +21413,8 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     const bool constant = trivial_callee_result(decl, &result);
     TinyInlineCtx x;
     memset(&x, 0, sizeof(x));
+    x.depth_limit = TINYJIT_INLINE_DEPTH;
+    x.visit_limit = TINYJIT_INLINE_VISITS;
     x.fails.arena = out->arena;
     x.dones.arena = out->arena;
     x.decl = decl;
@@ -21005,6 +21531,333 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
     jit_trace(decl, "inlined at caller pc=%d (%u instructions expanded, %u nested callees)", pc,
               constant ? 0u : x.visits, x.nested_count);
     return true;
+}
+
+static void jit_perfmap_fast(const FuncDecl* decl, void* executable, size_t size);
+
+/*
+ * Fast bodies.
+ *
+ * A call between compiled functions lays the callee's registers on the value
+ * stack, builds its py_Frame and its TinyJitRun and checks what an entry has
+ * to check (emit_direct_call): about 170 instructions before the callee's
+ * first. A fast body is the function's code expanded by the inliner once, out
+ * of line, as a routine of its own that needs none of that:
+ *
+ *     status = fast(window, run)
+ *
+ * `window` is where the callee's registers would be: the caller writes the
+ * function, a nil and the arguments at [-2], [-1] and [0...] as for any call
+ * and nothing else. There is no frame and no run of its own (`run` is the
+ * caller's, read for the VM and the type version only); the body keeps its
+ * values in machine registers and a scratch area like an inlined callee.
+ *
+ * What makes it more than an inlined callee is that it may call itself and
+ * go on (inline_fast_call), which an expansion at the call site cannot, and
+ * so that it writes the heap as it goes. Three consequences:
+ *
+ *   - Before anything was written or called, a failed check declines
+ *     (TINYJIT_FAST_DECLINED): the caller makes the ordinary call, as it
+ *     does when an inlined callee's check fails.
+ *   - After that, a failed check continues the body in the interpreter: its
+ *     stub stores the registers in the window and tinyjit_fast_resume builds
+ *     the frame over it, runs the rest and hands back the result. The
+ *     callers stay as they are, frameless ones included.
+ *   - Around a call of itself every register is in its own slot of the
+ *     window (inline_fast_homes): the window is on the value stack, all of
+ *     it valid (the routine sets the registers that are not arguments to nil
+ *     first), so a collection during the callee marks and moves what this
+ *     frame holds.
+ *
+ * Frameless activations are counted as calls (recursion_depth), check the
+ * native and the value stack, and add their line to a traceback passing
+ * through (tinyjit_fast_error); what they do not do is appear in the frame
+ * chain while they run natively. Only functions that call themselves get one
+ * (others are inlined at their call sites, or would gain little).
+ */
+#define TINYJIT_FAST_RESUMES 64 /* activations finished by the interpreter before the routine is withdrawn */
+
+static void fast_count_resume(VM* vm, RegCode* code) {
+    TinyJitCode* compiled = (TinyJitCode*)code->jit_code;
+    TinyJitContext* context = vm->regjit_userdata;
+    if(context != NULL) context->resumed++;
+    if(compiled != NULL && compiled->fast_entry != NULL && ++compiled->fast_resumes > TINYJIT_FAST_RESUMES &&
+       fast_stress() == 0) {
+        compiled->fast_entry = NULL;
+        jit_trace(NULL, "a fast body withdrawn: the interpreter finished %u of its activations",
+                  (unsigned)compiled->fast_resumes);
+    }
+}
+
+/* The frame of a frameless activation, over its window: the function is two
+ * slots below the registers (emit_direct_call's layout). */
+static void fast_frame(VM* vm, py_TValue* window, py_Frame* frame, RegCode** code) {
+    py_TValue* p0 = window - 2;
+    Function* fn = py_touserdata(p0);
+    *code = fn->decl->regcode;
+    Frame__init_native(frame, &fn->decl->code, p0, fn->module, &fn->globals, window);
+    vm->curr_function = p0;
+    vm->stack.sp = window + (*code)->nregs;
+    /* The routine counted this activation as a call already. */
+    vm->recursion_depth--;
+    VM__push_frame(vm, frame);
+}
+
+/* A resume stub stopped a fast body at `pc` with its registers stored in the
+ * window: the interpreter finishes the activation. The status the routine
+ * returns: a value (in the window's first register) or an error. */
+static sljit_sw SLJIT_FUNC tinyjit_fast_resume(TinyJitRun* run, py_TValue* window, sljit_sw pc) {
+    VM* vm = run->vm;
+    py_TValue* const sp = vm->stack.sp;
+    py_Frame frame;
+    RegCode* code;
+    fast_frame(vm, window, &frame, &code);
+    frame.ip = c11__getitem(int32_t, &code->source_ip, (int)pc);
+    jit_trace(NULL, "a fast body resumes in the interpreter at pc=%d", (int)pc);
+    if(code->jit_code != NULL) tinyjit_refresh_cells((TinyJitCode*)code->jit_code);
+    /* A collection that is due is why a body that allocates declines: that
+     * is the plan, not a body that keeps failing. */
+    if(!(vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)) fast_count_resume(vm, code);
+    const FrameResult result = RegVM__resume_frame(vm, code, (int)pc);
+    vm->recursion_depth++; /* the pop counted one call less; the routine's epilogue does that */
+    vm->stack.sp = sp;
+    run->type_version = vm->type_version;
+    if(result != RES_RETURN) return TINYJIT_FAST_ERROR;
+    window[0] = vm->last_retval;
+    return TINYJIT_FAST_VALUE;
+}
+
+/* A call a fast body made at `pc` raised: this activation's line of the
+ * traceback, as the interpreter's unwinding of its frame would add it. */
+static sljit_sw SLJIT_FUNC tinyjit_fast_error(TinyJitRun* run, py_TValue* window, sljit_sw pc) {
+    VM* vm = run->vm;
+    py_TValue* const sp = vm->stack.sp;
+    py_Frame frame;
+    RegCode* code;
+    fast_frame(vm, window, &frame, &code);
+    frame.ip = c11__getitem(int32_t, &code->source_ip, (int)pc);
+    (void)RegVM__slow_error(vm, &frame, frame.ip);
+    vm->recursion_depth++;
+    vm->stack.sp = sp;
+    run->type_version = vm->type_version;
+    return TINYJIT_FAST_ERROR;
+}
+
+/* Out of line: each resume stub stores the frame's registers in the window
+ * and calls tinyjit_fast_resume(); the routine returns what that returns. */
+static bool inline_emit_fast_resumes(TinyInlineCtx* x) {
+    struct sljit_compiler* c = x->out->compiler;
+    const unsigned nregs = (unsigned)x->rc->nregs;
+    for(uint32_t i = 0; i < x->error_count; i++) {
+        struct sljit_label* label = sljit_emit_label(c);
+        if(label == NULL) return false;
+        sljit_set_label(x->errors[i].jump, label);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S0, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)x->errors[i].pc);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_error));
+        if(!jump_list_push(&x->leaves, sljit_emit_jump(c, SLJIT_JUMP))) return false;
+    }
+    for(uint32_t s = 0; s < x->resume_count; s++) {
+        TinyInlineResume* resume = &x->resumes[s];
+        if(!jump_list_bind(&resume->jumps, sljit_emit_label(c))) return false;
+        bool moved[TINYJIT_INLINE_REGS];
+        fast_store_registers(x, resume->regs, nregs, 0, 0, true, moved);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S0, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)resume->pc);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_resume));
+        if(!jump_list_push(&x->leaves, sljit_emit_jump(c, SLJIT_JUMP))) return false;
+    }
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS && !x->out->failed;
+}
+
+static bool fast_bodies_enabled(void) {
+    static int enabled = -1;
+    if(enabled < 0) {
+        const char* off = getenv("TINYPY_JIT_NOFAST");
+        enabled = off == NULL || off[0] == '\0' || off[0] == '0';
+    }
+    return enabled != 0;
+}
+
+/* Give `result`, the code just compiled for `decl`, a fast body when the
+ * function calls itself and all of it can be expanded. */
+static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, const RegCode* const_code) {
+    FuncDecl* decl = (FuncDecl*)const_decl;
+    RegCode* rc = (RegCode*)const_code;
+    if(!fast_bodies_enabled() || decl->type != FuncType_SIMPLE || decl->memo_state != MEMO_OFF ||
+       rc->code.length > TINYJIT_INLINE_CODE || rc->nregs > TINYJIT_INLINE_REGS || rc->nregs == 0 ||
+       decl->args.length > rc->nregs || rc->source_ip.length != rc->code.length)
+        return;
+    bool calls = false;
+    for(int pc = 0; pc < rc->code.length && !calls; pc++) {
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &rc->code, pc));
+        calls = op == RBC_CALL || op == RBC_CALL_IC;
+    }
+    if(!calls) return;
+    const unsigned nregs = (unsigned)rc->nregs, argc = (unsigned)decl->args.length;
+    FrontendArena arena = {0};
+    TinyInlineCtx x;
+    memset(&x, 0, sizeof(x));
+    x.fast = true;
+    x.depth_limit = TINYJIT_FAST_DEPTH;
+    x.visit_limit = TINYJIT_FAST_VISITS;
+    x.fails.arena = &arena;
+    x.dones.arena = &arena;
+    x.leaves.arena = &arena;
+    x.decl = decl;
+    x.rc = rc;
+    x.version = (uint64_t)jit_bake_type_version();
+    x.code = result;
+    TinyJitEmitter out = {0};
+    void* executable = NULL;
+    TinyInlineEnv* env = inline_temp_env(&x, 0);
+    if(env == NULL) goto done;
+    /* The dry run, twice when every return turns out to be None: a call of
+     * itself is then that constant, which the second run folds. */
+    for(int pass = 0; pass < 2; pass++) {
+        x.visits = 0;
+        x.max_stack = 0;
+        x.nested_count = 0;
+        x.cells_wanted = 0;
+        x.returns_value = false;
+        x.self_calls = false;
+        x.allocates = false;
+        inline_env_init(env, decl, rc);
+        if(!inline_walk(&x, 0, env, 0)) {
+            jit_trace(decl, "no fast body: %s (pc=%d)", x.reason != NULL ? x.reason : "not expandable", x.pc);
+            goto done;
+        }
+        if(!x.self_calls) goto done; /* nothing a call site's inlining would not do */
+        if(x.returns_value || x.always_none) break;
+        x.always_none = true;
+    }
+    if(result->inlined_count + x.nested_count > TINYJIT_MAX_INLINED) goto done;
+    /* The native frame is as big as the body needs: a deep recursion has one a level. */
+    x.fast_scratch = (x.max_stack + 15u) & ~15u;
+
+    out.arena = &arena;
+    out.compiler = sljit_create_compiler(&arena);
+    out.target = result;
+    out.code = rc;
+    out.guard_sink = &x.fails;
+    struct sljit_compiler* c = out.compiler;
+    if(c == NULL) goto done;
+    x.out = &out;
+    x.fast_entry = sljit_emit_label(c);
+    const sljit_s32 locals =
+        (sljit_s32)((x.fast_scratch + (size_t)nregs * sizeof(py_TValue) + 15u) & ~(size_t)15u);
+    sljit_emit_enter(c, 0, SLJIT_ARGS2(W, P, P), TINYJIT_LIR_GPRS | SLJIT_ENTER_FLOAT(TINYJIT_LIR_FPRS),
+                     2 | SLJIT_ENTER_FLOAT(0), locals);
+    /* What an entry checks, before anything is counted or written: the
+     * caller makes the ordinary call, which raises what there is to raise. */
+    TinyJumpList unentered = {.arena = &arena};
+    bool ok = true;
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, recursion_depth));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, max_recursion_depth));
+    ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0)) && ok;
+    sljit_get_local_base(c, SLJIT_R1, 0, 0);
+    ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2),
+                                                   (sljit_sw)offsetof(VM, c_stack_limit))) && ok;
+    /* Room for its registers, a callee's window above them and what a resume stub stores. */
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
+                   (sljit_sw)((nregs + 2u + TINYJIT_INLINE_REGS) * sizeof(py_TValue)));
+    ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2),
+                                                   (sljit_sw)offsetof(VM, stack.end))) && ok;
+    /* Tracing is on: every call is the interpreter's, which reports it. */
+    ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2),
+                                                   (sljit_sw)offsetof(VM, trace_info.func), SLJIT_IMM, 0)) && ok;
+#if TINYPY_ENABLE_WATCHDOG
+    ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2),
+                                                   (sljit_sw)offsetof(VM, watchdog_info.max_reset_time), SLJIT_IMM,
+                                                   0)) && ok;
+#endif
+    if(x.allocates) {
+        /* A body that allocates: its entry is where a collection that is
+         * due gets its chance (the ordinary call has the safepoint). */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, heap.gc_counter));
+        struct sljit_jump* no_gc = sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2),
+                                                  (sljit_sw)offsetof(VM, heap.gc_threshold));
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, heap.gc_enabled));
+        ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0)) && ok;
+        struct sljit_label* gc_checked = sljit_emit_label(c);
+        if(no_gc == NULL || gc_checked == NULL) ok = false;
+        else sljit_set_label(no_gc, gc_checked);
+    }
+    if(fast_stress() > 0) {
+        /* (R1 is free here; R0 and R2 are not.) */
+        ok = jump_list_push(&unentered, fast_stress_jump(c, &tinyjit_fast_stress_entries, fast_stress() + 1)) && ok;
+    }
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, recursion_depth), SLJIT_R0, 0);
+    /* Every register a value: the window is scanned by the collector whole. */
+    if(argc < nregs) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, 0);
+        for(unsigned r = argc; r < nregs; r++) {
+            if(emit_pair_store_supported()) {
+                sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(SLJIT_R0, SLJIT_R1), SLJIT_MEM1(SLJIT_S0),
+                               field_offset(r, 0));
+            } else {
+                for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t))
+                    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(r, w), SLJIT_R0, 0);
+            }
+        }
+    }
+
+    x.visits = 0;
+    x.max_stack = 0;
+    x.nested_count = 0;
+    inline_env_init(env, decl, rc);
+    ok = ok && inline_walk(&x, 0, env, 0) && x.max_stack <= x.fast_scratch && inline_emit_fast_resumes(&x);
+    for(uint32_t i = 0; i < x.resume_count; i++) jump_list_free(&x.resumes[i].jumps);
+    if(ok) {
+        /* A check failed before anything was done (a changed module
+         * namespace, perhaps: the global reads follow it from here on). */
+        ok = jump_list_bind(&x.fails, sljit_emit_label(c));
+        if(x.uses_cells) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)result);
+            sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_refresh_cells));
+        }
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_DECLINED);
+        ok = ok && jump_list_bind(&x.leaves, sljit_emit_label(c));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, recursion_depth));
+        sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, recursion_depth), SLJIT_R1, 0);
+        sljit_emit_return(c, SLJIT_MOV, SLJIT_R0, 0);
+        ok = ok && jump_list_bind(&unentered, sljit_emit_label(c));
+        sljit_emit_return(c, SLJIT_MOV, SLJIT_IMM, TINYJIT_FAST_DECLINED);
+    }
+    jump_list_free(&unentered);
+    if(!ok || out.failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) {
+        jit_trace(decl, "no fast body: emission failed (%s, sljit error %d)",
+                  x.reason != NULL ? x.reason : "no reason", (int)sljit_get_compiler_error(c));
+        goto done;
+    }
+    executable = sljit_generate_code(c, 0, NULL);
+    if(executable == NULL) goto done;
+    for(uint32_t i = 0; i < x.nested_count; i++) {
+        TINYPY_INCREF(x.nested[i]);
+        result->inlined[result->inlined_count++] = x.nested[i];
+    }
+    result->fast_executable = executable;
+    result->fast_bytes = (uint32_t)sljit_get_generated_code_size(c);
+    result->fast_entry = (void*)(uintptr_t)sljit_get_label_addr(x.fast_entry);
+    result->executable_bytes += result->fast_bytes;
+    jit_perfmap_fast(decl, executable, result->fast_bytes);
+    jit_trace(decl, "fast body: %u bytes, %u instructions expanded, %u resume points, %u nested callees%s",
+              (unsigned)result->fast_bytes, x.visits, x.resume_count, x.nested_count,
+              x.always_none ? ", returns None" : "");
+done:
+    jump_list_free(&x.fails);
+    jump_list_free(&x.dones);
+    jump_list_free(&x.leaves);
+    if(out.compiler != NULL) sljit_free_compiler(out.compiler);
+    FrontendArena__destroy(&x.env_arena);
+    FrontendArena__destroy(&arena);
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_iter_step(TinyJitRun* run, sljit_sw pc) {
@@ -21798,6 +22651,51 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)(2u + i) * value + (sljit_sw)w, SLJIT_R0, 0);
         }
     }
+    /*
+     * The callee's fast body, when it has one (compile_fast_body): it needs
+     * the window as it is now and nothing else. R2 (its code) is kept where
+     * its run would have it. A value comes back in the window's first
+     * register; a body that declined did nothing, and the call below is made.
+     */
+    struct sljit_jump *fast_none = NULL, *fast_value = NULL;
+    {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, fast_entry));
+        struct sljit_jump* no_fast = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R7, 0, SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV, RUN(compiled), SLJIT_R2, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R0, 0);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R4, 0, SLJIT_IMM, 2 * value);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P), SLJIT_R7, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, RUN(compiled));
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+        sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, VMF(stack.sp)); /* p0 again */
+        fast_none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_NONE);
+        struct sljit_jump* not_value = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), 2 * value + (sljit_sw)w);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
+        }
+        fast_value = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* unfinished_fast = sljit_emit_label(c);
+        remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_ERROR), pc,
+                        TINYJIT_TARGET_ERROR);
+        /* Declined: the ordinary call, its registers as the checks above left them. */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(py_TValue, _obj));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, direct_entry));
+        if(!jump_list_push(slow, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0))) return out->failed = true, true;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, 0);
+        struct sljit_label* ordinary = sljit_emit_label(c);
+        if(no_fast == NULL || fast_none == NULL || not_value == NULL || fast_value == NULL ||
+           unfinished_fast == NULL || ordinary == NULL)
+            return out->failed = true, true;
+        sljit_set_label(no_fast, ordinary);
+        sljit_set_label(not_value, unfinished_fast);
+    }
     const unsigned rest_words = (nregs - total) * (unsigned)(sizeof(py_TValue) / sizeof(uint64_t));
     if(emit_pair_store_supported() && rest_words <= 128u) {
         /* Two words a store (stp): 48 words of nils were a 5-instruction loop
@@ -21927,6 +22825,14 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(helper_calls), SLJIT_R0, 0);
     *done = sljit_emit_jump(c, SLJIT_JUMP);
+    /* The fast body returned None, or its value is in R[A] already. */
+    struct sljit_label* fast_none_label = sljit_emit_label(c);
+    emit_template(c, a, py_None());
+    struct sljit_jump* fast_joined = sljit_emit_jump(c, SLJIT_JUMP);
+    if(fast_none_label == NULL || fast_joined == NULL || tail == NULL) return out->failed = true, true;
+    sljit_set_label(fast_none, fast_none_label);
+    sljit_set_label(fast_value, tail);
+    sljit_set_label(fast_joined, tail);
     /* tinyjit_direct_finish(callee run, result): it pops the frame. */
     struct sljit_label* finish = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_R0, 0);
@@ -21962,18 +22868,50 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
  * `slow`: the helper allocates then.
  */
 #define HEAPF(field) SLJIT_MEM1(SLJIT_R6), (sljit_sw)(offsetof(VM, heap) + offsetof(ManagedHeap, field))
-static bool emit_bump_alloc(TinyJitEmitter* out, size_t size, uint64_t header, TinyJumpList* slow) {
+/* The allocator itself, for a shaped instance of `type`: what a full block
+ * leaves to do where there is no slow path to take (a fast body). */
+static void* SLJIT_FUNC tinyjit_new_instance(VM* vm, sljit_sw type) {
+    return ManagedHeap__gcnew(&vm->heap, (py_Type)type, TINYPY_OBJ_SHAPED_SLOTS, 0);
+}
+
+/* `instance`: 0, or the type of the shaped instance being allocated, for
+ * which a full block calls the allocator in place and goes on (every
+ * scratch register but R0 is lost then; R6 is the VM again). */
+static bool emit_bump_alloc_at(TinyJitEmitter* out, size_t size, uint64_t header, TinyJumpList* slow,
+                               py_Type instance) {
     struct sljit_compiler* c = out->compiler;
     bool ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEAPF(census_alloc), SLJIT_IMM, 0));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, HEAPF(immix.small.cursor));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)size);
-    ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, HEAPF(immix.small.limit))) && ok;
+    struct sljit_jump* allocated = NULL;
+    if(instance == 0) {
+        ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, HEAPF(immix.small.limit))) && ok;
+    } else {
+        struct sljit_jump* fits = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, SLJIT_R1, 0, HEAPF(immix.small.limit));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_R6, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)instance);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_new_instance));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        allocated = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* bump = sljit_emit_label(c);
+        if(fits == NULL || allocated == NULL || bump == NULL) return false;
+        sljit_set_label(fits, bump);
+    }
     sljit_emit_op1(c, SLJIT_MOV, HEAPF(immix.small.cursor), SLJIT_R1, 0);
     sljit_emit_op2(c, SLJIT_ADD, HEAPF(immix_bytes_since_gc), HEAPF(immix_bytes_since_gc), SLJIT_IMM, (sljit_sw)size);
     sljit_emit_op2(c, SLJIT_ADD, HEAPF(gc_counter), HEAPF(gc_counter), SLJIT_IMM, (sljit_sw)size);
     sljit_emit_op2(c, SLJIT_ADD, HEAPF(objects_since_gc), HEAPF(objects_since_gc), SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, (sljit_sw)header);
+    if(allocated != NULL) {
+        struct sljit_label* ready = sljit_emit_label(c);
+        if(ready == NULL) return false;
+        sljit_set_label(allocated, ready);
+    }
     return ok;
+}
+
+static bool emit_bump_alloc(TinyJitEmitter* out, size_t size, uint64_t header, TinyJumpList* slow) {
+    return emit_bump_alloc_at(out, size, header, slow, 0);
 }
 
 static uint64_t object_header(py_Type type, size_t size, int slots) {
@@ -22071,7 +23009,7 @@ static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned ar
 /* The checks and the construction: arguments at [args + args_at], the
  * instance into register `dst`. Uses R0-R3 and R6. False: out of memory. */
 static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
-                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow) {
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator) {
     struct sljit_compiler* c = out->compiler;
     const JitEaVirtual* plan = ic->plan;
     const ShapeArena* arena = ic->arena;
@@ -22144,8 +23082,12 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
         sljit_set_label(same, typed);
     }
 #undef SLOW
-    if(!ok || !emit_bump_alloc(out, ic->size, object_header(ic->type, ic->size, TINYPY_OBJ_SHAPED_SLOTS), slow))
+    if(!ok || !emit_bump_alloc_at(out, ic->size, object_header(ic->type, ic->size, TINYPY_OBJ_SHAPED_SLOTS), slow,
+                                  call_allocator ? ic->type : 0))
         return false;
+    /* (The allocator, when it was called, kept nothing but the object.) */
+    if(call_allocator)
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->init_code->constructor_shape);
     /* The object (R0): the pointer to its storage, the storage's header, the fields, nils. */
     const sljit_sw storage = (sljit_sw)(sizeof(PyObject) + sizeof(void*));
     const sljit_sw values = storage + (sljit_sw)sizeof(ShapeStorage);
@@ -22203,7 +23145,7 @@ static bool emit_inline_construct(TinyJitEmitter* out, RegBytecode inst, int pc,
                                              field_offset(a, offsetof(py_TValue, _obj)), SLJIT_R1, 0)) && ok;
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1u, offsetof(py_TValue, type)));
     ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil)) && ok;
-    if(!ok || !emit_inline_construct_body(out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, slow))
+    if(!ok || !emit_inline_construct_body(out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, slow, false))
         return out->failed = true, true;
     *done = sljit_emit_jump(c, SLJIT_JUMP);
     if(*done == NULL) return out->failed = true, true;
@@ -23740,8 +24682,7 @@ static void jit_trace_dump(const FuncDecl* decl, const RegCode* code, const uint
  * native bytecode block, so an external sampling profiler can attribute native
  * samples to bytecode (diagnostics only).
  */
-static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
-                              struct sljit_label** blocks, void* executable, size_t size) {
+static FILE* jit_perfmap_file(void) {
     static int enabled = -1;
     static FILE* file = NULL;
     if(enabled < 0) {
@@ -23749,7 +24690,32 @@ static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
         file = path != NULL && path[0] != '\0' ? fopen(path, "w") : NULL;
         enabled = file != NULL;
     }
-    if(!enabled) return;
+    return file;
+}
+
+/* A fast body (compile_fast_body): one entry, under the function's name and a mark. */
+static void jit_perfmap_fast(const FuncDecl* decl, void* executable, size_t size) {
+    FILE* file = jit_perfmap_file();
+    if(file == NULL) return;
+    fprintf(file, "%llx %s~fast -1 <entry> %zu\n", (unsigned long long)(uintptr_t)executable,
+            decl->code.name->data, size);
+    fflush(file);
+    const char* dump = getenv("TINYPY_JIT_CODEDUMP");
+    if(dump != NULL) {
+        char name[512];
+        snprintf(name, sizeof(name), "%s.%llx.bin", dump, (unsigned long long)(uintptr_t)executable);
+        FILE* out = fopen(name, "wb");
+        if(out != NULL) {
+            fwrite(executable, 1, size, out);
+            fclose(out);
+        }
+    }
+}
+
+static void jit_perfmap_write(const FuncDecl* decl, const RegCode* code,
+                              struct sljit_label** blocks, void* executable, size_t size) {
+    FILE* file = jit_perfmap_file();
+    if(file == NULL) return;
     fprintf(file, "%llx %s -1 <entry> %zu\n", (unsigned long long)(uintptr_t)executable,
             decl->code.name->data, size);
     for(int pc = 0; pc < code->code.length; pc++) {
@@ -24114,6 +25080,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     tinyjit_baked_epoch_count = 0;
     TinyJitCode* result = compile_function_impl(decl, code, &arena);
     FrontendArena__destroy(&arena);
+    if(result != NULL && result->direct_entry != NULL) compile_fast_body(result, decl, code);
     if(result != NULL) {
         static uint64_t next_serial = 1;
         result->serial = next_serial++;
@@ -24137,6 +25104,7 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
     RegCode* regcode = (RegCode*)code->regcode;
     if(regcode != NULL && regcode->jit_code == code) regcode->jit_code = NULL;
     if(code->executable != NULL) sljit_free_code(code->executable, NULL);
+    if(code->fast_executable != NULL) sljit_free_code(code->fast_executable, NULL);
     JitScalar__delete(code->scalar);
     free(code->constructor);
     free(code->factory);

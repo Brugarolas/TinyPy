@@ -1,5 +1,144 @@
 # TinyPy lightweight tracing-region JIT
 
+## Fast bodies: calls without a frame for functions that call themselves (2026-12-27)
+
+`competitive/merkletrees.py` took 890 ms against V8's 160. `cal_hash` was 55%
+of it and `make` 33%, and what they do is call themselves: 15 million calls
+each. A call between compiled functions (`emit_direct_call`) is about 170
+instructions before the callee's first: the checks an entry makes, the
+callee's registers written and set to nil on the value stack, a `py_Frame`
+(22 stores) and a `TinyJitRun` (20) built in the caller's native frame, and
+the way back. The callee's own code is the baseline's, 30 instructions an
+attribute read through the shared caches. The inliner makes much better code
+for a small callee, in registers and without a frame, but only at the call
+site and never for a function that calls itself.
+
+**A fast body** (`compile_fast_body`, jit/native.c) is the function's code
+expanded by the inliner once, out of line, as a routine:
+
+    status = fast(window, run)
+
+`window` is where the callee's registers would be. The caller writes the
+function, a nil and the arguments at `[-2]`, `[-1]`, `[0...]`, as any call
+lays them out, and nothing else: no frame, no run of its own (`run` is the
+caller's, read for the VM and the type version), none of the checks. The
+routine counts the call (`recursion_depth`), checks the native and the value
+stack, sets the registers that are not arguments to nil and runs the body
+as the inliner emits it: values in scratch registers and a scratch area,
+attributes through shape guards with the constants in the code, methods
+resolved through the class at compile time. The status is a value (in the
+window's first register), None, an error, or "declined".
+
+What the inliner had to learn for it:
+
+- **A call of the function itself is a call of the routine**
+  (`inline_fast_call`): the callee's window goes right above this frame's
+  registers. Pending heap writes are performed first, and every register
+  goes to its own slot of the window (`inline_fast_homes`): the window is on
+  the value stack and valid as a whole, so a collection during the callee
+  marks and moves what this frame holds, and from there each register is
+  that boxed value (what was known of its type stays known; shapes, cached
+  field reads and the type-version check do not).
+- **A failed check after something was written or called** cannot run the
+  original call again. Its stub stores the frame's registers in the window
+  (`fast_store_registers`, a parallel move: a register may be read from a
+  slot that is written) and `tinyjit_fast_resume` builds the frame over the
+  window and lets the interpreter finish the activation; the routine returns
+  what that returns. The callers are not touched, frameless ones included.
+  Before any effect a failed check declines (`TINYJIT_FAST_DECLINED`): a
+  compiled caller makes the ordinary call below the attempt, a fast caller
+  resumes itself at the CALL (its call registers read back from the callee's
+  window).
+- **Checks inside a nested inlined callee** (`get_hash` inside `cal_hash`)
+  used to be refused after a write; in a fast body they resume the outermost
+  frame at its CALL, while the nested callee has done nothing that cannot be
+  done twice (`TinyInlineEnv::nested_effects`).
+- **An exception coming back from a call of itself** leaves the frame after
+  adding its line to the traceback (`tinyjit_fast_error`, a frame on the C
+  stack for `RegVM__slow_error`).
+- **Module globals** are read through the code's cells as in any inlined
+  callee, the namespace checked against the frame's own function (two slots
+  below the window) instead of the caller's run (`inline_globals_guard`).
+- **`Class(args)`** from the plan of its `__init__` (`inline_fast_construct`,
+  the baseline's `emit_inline_construct_body` on the window). A full
+  allocation block calls the allocator in place (`tinyjit_new_instance`)
+  where the baseline takes its slow path: one in 300 constructions would
+  otherwise leave the body. A body that allocates declines at its entry when
+  a collection is due: its caller resumes in the interpreter, whose call has
+  the safepoint (one activation a collection; not counted against the body).
+- **Truth of an instance** by its type's `always_true` fact (it was a failed
+  check for anything but int, bool and None), and **the write barrier only
+  for references** (`inline_write_barrier`): an int stored into an old node
+  was logged like a reference, the remembered set overflowed and every next
+  collection was a major one (76 majors instead of 5 in merkletrees, +30%
+  on a deeper tree, before this was found). Both are for every inlined
+  callee, not only fast bodies.
+
+`emit_direct_call` tries the callee's `TinyJitCode::fast_entry` after its
+own checks and after writing the window, before the nils, the frame and the
+run. `active` is held around it as around any direct call. A call site of a
+function without a fast body pays the test: a load and a branch (0.15% of
+the instructions of a loop that does nothing but call; no time on any row).
+The routine's native frame is what the dry run says the body needs (176
+bytes a level for `cal_hash`, 208 for `make`), not the inliner's fixed
+scratch area: a deep recursion has one a level.
+
+A function gets a fast body when it calls itself and all of it can be
+expanded (`TINYJIT_FAST_VISITS` instructions over `TINYJIT_FAST_DEPTH`
+branches); others are inlined at their call sites or would gain little. Not
+in one: loops around a call of itself or a construction, ranges and
+iterators live across them, `try`, generators, closures, keyword
+arguments, memoized functions. A body the interpreter keeps finishing (64 activations)
+is withdrawn. `TINYPY_JIT_NOFAST=1` turns them off; `TINYPY_JIT_FAST_STRESS=n`
+makes every n-th return of a call of itself leave the body and every
+(n+1)-th entry decline (a test knob: the suite runs with it).
+
+What a frameless activation still is: a call for the recursion limit and
+the native stack, a line in tracebacks, a place where tracing stops the
+natively running code from going deeper (entries decline while a trace
+function is set). What it is not, while it runs natively: a frame in the
+frame chain.
+
+| | before | now |
+|---|---|---|
+| competitive/merkletrees.py | 890 ms | 430 ms |
+| the same, depth 18 | 4.19 s | 2.07 s |
+| `cal_hash`, per call | 33 ns | 9.7 ns |
+| `make`, per call | 19 ns | 9.7 ns |
+
+V8 runs it in 160 ms, LuaJIT in 1.57 s. The suite is unchanged (geomean
+0.9986 over 44; equal instruction counts on the rows that moved).
+
+The arguments are in memory, not in machine registers: a slot of the window
+each, written by the caller and read by the callee, where the collector and
+a resumed frame find them. Registers would save those two stores and loads
+an argument and ask for a callee compiled by the register allocator with
+maps of what lives where at each call; the frame, the run and the checks
+were nine tenths of the call.
+
+What is left in merkletrees (430 ms): the two fast bodies a third each,
+the collector a third. In the bodies: the checks at each entry (23
+instructions), shapes checked again after every call, three global reads
+and the constructor's plan checks in `make`, field values copied through
+the scratch area. No instruction of either body has more
+than 6% of its samples: what is
+left there is the inliner's code shape, values through memory, and wants
+the register allocator. In the collector, the main thread waits on the
+mark queue's mutex (`tinypy__gc_share`) for about a tenth of the run.
+Next: calls of itself inside loops (`for c in
+self.children: c.visit()`, which needs the loop's registers kept across
+the call), tuples built and unpacked (binarytrees with the memoizer off
+gets no fast body), calls between two fast bodies.
+
+Tests: `tests/jit/fast_bodies.py`, expectations from loops with explicit
+stacks (nothing in a reference calls itself): results and writes, a value of
+another kind or another class half way down, exceptions from the bottom with
+every line of the traceback, the recursion limit, the class or the global
+changed while the recursion runs, an attribute added or deleted, sums that
+leave the machine word, collections under suspended frames, constructions
+across allocator blocks, a parameter assigned before a check fails, tracing
+switched on half way.
+
 ## Generators: closed when dropped; resumed from C; the loop modes (2026-12-27)
 
 Three things the round below left, and a bug in threaded dispatch.
