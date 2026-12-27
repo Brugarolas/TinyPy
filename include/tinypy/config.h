@@ -1,9 +1,9 @@
 #pragma once
 
-#define TINYPY_VERSION				"0.7.0"
+#define TINYPY_VERSION				"0.7.1"
 #define TINYPY_VERSION_MAJOR            0
 #define TINYPY_VERSION_MINOR            7
-#define TINYPY_VERSION_PATCH            0
+#define TINYPY_VERSION_PATCH            1
 
 /*************** feature settings ***************/
 #ifndef TINYPY_ENABLE_OS

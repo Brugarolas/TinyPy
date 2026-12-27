@@ -152,16 +152,29 @@ so augmented assignments retain their distinct dispatch semantics.
 
 ### LuaJIT (CPU Speed)
 
-| Benchmark            | LuaJIT v2.1     | TinyPy v0.7.0 | TinyPy vs LuaJIT        |
+| Benchmark            | LuaJIT v2.1     | TinyPy v0.7.1 | TinyPy vs LuaJIT        |
 | -------------------- | --------------- | ------------- | ----------------------- |
 | binarytrees          | 450.8 ms        |  23.8 ms      | -94.7% ( 19.0x faster)  |
 | coro-prime-sieve     |  67.4 ms        |  38.7 ms      | -42.6% (  1.7x faster)  |
-| merkletrees          | 1.545  s        | 0.896  s      | -42.0% (  1.7x faster)  |
+| merkletrees          | 1.592  s        | 0.434  s      | -72.7% (  3.7x faster)  |
 | nbody                |  37.1 ms        |  26.2 ms      | -29.3% (  1.4x faster)  |
 | primes               | 306.2 ms        | 165.1 ms      | -46.1% (  1.9x faster)  |
-| __TOTAL__            |                 |               |  2.7x faster            |
+| __TOTAL__            |                 |               |  3.2x faster            |
 
-(The large gap in binarytrees comes from automatic memoization, one of TinyPy's optimization passes. Without it, TinyPy is on par with LuaJIT).
+(The large gap in binarytrees comes from automatic memoization, one of TinyPy's optimization passes. Without it, TinyPy is still faster than LuaJIT).
+
+Measured in MacOS M3 Max (all benchmarks are measured with `hyperfine --warmup 2`).
+
+### Node (CPU Speed)
+
+| Benchmark            | Node v26.15.1   | TinyPy v0.7.1 | TinyPy vs Node.         |
+| -------------------- | --------------- | ------------- | ----------------------- |
+| binarytrees          | 164.4 ms        |  24.2 ms      | -85.3% (  6.8x faster)  |
+| coro-prime-sieve     | 240.8 ms        |  36.4 ms      | -84.9% (  6.6x faster)  |
+| merkletrees          | 158.6 ms        | 424.2 ms      |+167.4% (  2.7x slower)  |
+| nbody                |  68.5 ms        |  26.4 ms      | -61.4% (  2.6x faster)  |
+| primes               | 191.8 ms        | 166.5 ms      | -13.2% (  1.2x faster)  |
+| __TOTAL__            |                 |               |  2.2x faster            |
 
 Measured in MacOS M3 Max (all benchmarks are measured with `hyperfine --warmup 2`).
 
