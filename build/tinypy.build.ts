@@ -238,7 +238,7 @@ async function main(): Promise<void> {
     },
     libraries: windows ? ['ws2_32'] : linux ? ['dl', 'm'] : ['m'],
     // TINYPY_EXTRA_LDFLAGS pairs with TINYPY_EXTRA_CFLAGS, e.g. -fsanitize=address.
-    linkFlags: [...(windows && !library ? ['-static'] : []),
+    linkFlags: [...(windows ? ['-static'] : []),
       ...(process.env.TINYPY_EXTRA_LDFLAGS ?? '').split(' ').filter(Boolean)],
   });
 
