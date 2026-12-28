@@ -13,10 +13,18 @@ static bool staticmethod__new__(int argc, py_Ref argv) {
     return true;
 }
 
+/* `__func__` of a staticmethod or classmethod: the function it wraps. */
+static bool wrapper__func__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_assign(py_retval(), py_getslot(argv, 0));
+    return true;
+}
+
 py_Type tinypy_staticmethod__register() {
     py_Type type = tinypy_newtype("staticmethod", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, staticmethod__new__);
+    py_bindproperty(type, "__func__", wrapper__func__, NULL);
     return type;
 }
 
@@ -32,6 +40,7 @@ py_Type tinypy_classmethod__register() {
     py_Type type = tinypy_newtype("classmethod", tp_object, NULL, NULL, false, true);
 
     py_bindmagic(type, __new__, classmethod__new__);
+    py_bindproperty(type, "__func__", wrapper__func__, NULL);
     return type;
 }
 
@@ -46,6 +55,27 @@ static bool boundmethod__func__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_assign(py_retval(), py_getslot(argv, 1));
     return true;
+}
+
+/* What a bound method says of its name and documentation is its function's. */
+static bool boundmethod_forward(py_Ref argv, const char* name) {
+    py_TValue func = *py_getslot(argv, 1);
+    return py_getattr(&func, py_name(name));
+}
+
+static bool boundmethod__name__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    return boundmethod_forward(argv, "__name__");
+}
+
+static bool boundmethod__qualname__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    return boundmethod_forward(argv, "__qualname__");
+}
+
+static bool boundmethod__doc__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    return boundmethod_forward(argv, "__doc__");
 }
 
 static bool boundmethod__eq__(int argc, py_Ref argv) {
@@ -78,6 +108,9 @@ py_Type tinypy_boundmethod__register() {
     py_Type type = tinypy_newtype("boundmethod", tp_object, NULL, NULL, false, true);
     py_bindproperty(type, "__self__", boundmethod__self__, NULL);
     py_bindproperty(type, "__func__", boundmethod__func__, NULL);
+    py_bindproperty(type, "__name__", boundmethod__name__, NULL);
+    py_bindproperty(type, "__qualname__", boundmethod__qualname__, NULL);
+    py_bindproperty(type, "__doc__", boundmethod__doc__, NULL);
     py_bindmagic(type, __eq__, boundmethod__eq__);
     py_bindmagic(type, __ne__, boundmethod__ne__);
     return type;

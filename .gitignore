@@ -15,6 +15,7 @@ web/lib
 *.so
 *.dll
 *.dylib
+*.dill
 
 plugins/unity/
 plugins/macos/tinypy/tinypy.*

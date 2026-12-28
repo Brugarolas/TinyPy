@@ -1125,8 +1125,16 @@ static bool super__new__(int argc, py_Ref argv) {
         PY_CHECK_ARG_TYPE(1, tp_type);
         class_arg = py_totype(py_arg(1));
         self_arg = py_arg(2);
-        if(!py_isinstance(self_arg, class_arg)) {
-            return TypeError("super(type, obj): obj must be an instance of type");
+        /* An instance of the class, or a class derived from it (`super(C, cls)`
+         * in a __new__ or a classmethod: a proxy bound to that class). */
+        const bool subtype = self_arg->type == tp_type &&
+                             tinypy_mro_index(tinypy_typeinfo(py_totype(self_arg)), class_arg) >= 0;
+        if(!subtype && !py_isinstance(self_arg, class_arg)) {
+            if(self_arg->type == tp_type)
+                return TypeError("super(type, obj): obj (type %t) is not an instance or subtype of type (%t).",
+                                 py_totype(self_arg), class_arg);
+            return TypeError("super(type, obj): obj (instance of %t) is not an instance or subtype of type (%t).",
+                             self_arg->type, class_arg);
         }
     } else {
         return TypeError("super() takes 0 or 2 arguments");

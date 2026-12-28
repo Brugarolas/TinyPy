@@ -20,6 +20,10 @@ void tinypy_tpresolvemagics(py_TypeInfo* ti) {
     assert(!ti->building);
     py_Ref f = tinypy_tpfindname(ti, __new__);
     assert(f != NULL);  // `object.__new__` is always reachable
+    /* `__new__` is a static method whether it says so or not: written as
+     * one (`@staticmethod`, or `cls.__new__ = staticmethod(f)` after the
+     * class was made) it is called as the function it wraps. */
+    if(f->type == tp_staticmethod) f = py_getslot(f, 0);
     ti->cached_new = *f;
     py_Ref g = tinypy_tpfindname(ti, __init__);
     /* list and set are filled by their __new__; their __init__ exists for subclasses. */

@@ -13733,10 +13733,34 @@ typedef struct InlineConstruct {
     const TinyJitCode* init_code;
     const JitEaVirtual* plan;
     const ShapeArena* arena;
+    /* The shape the plan's stores lead to for this class, and the type
+     * version the plan was validated at for it (construct_plan), as they were
+     * when this was planned: two classes that inherit one __init__ share its
+     * plan, which construct_plan revalidates for each in turn. */
+    Shape* shape;
+    uint64_t version;
 } InlineConstruct;
+
+/*
+ * What a fast body knows where it constructs (inline_fast_construct); the
+ * baseline and the regions pass none and check everything.
+ */
+typedef struct InlineConstructFacts {
+    /* The body checks the type version itself, and it is the one the plan
+     * was validated at: the plan needs no check of its own (see
+     * inline_fast_construct for why that is enough). */
+    bool plan_by_version;
+    /* Tracing, the recursion depth and the watchdog were checked with no
+     * call since (the body's entry, or an earlier construction). */
+    bool vm_checked;
+    /* The type each argument is known to have on this path, or 0. */
+    py_Type arg_type[JIT_EA_MAX_COMPONENTS];
+} InlineConstructFacts;
+
 static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned argc, InlineConstruct* ic);
 static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
-                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator);
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator,
+                                       const InlineConstructFacts* facts);
 
 /*
  * The code of the __init__ that `type` is constructed from without running it
@@ -13922,7 +13946,8 @@ static bool emit_region_construct(TinyJitEmitter* out, const TinyJitIsland* isla
     TinyJumpList slow = {.arena = out->arena};
     struct sljit_jump* done = NULL;
     if(inline_construct_plan(out, plan->type, plan->argc, &ic)) {
-        if(!emit_inline_construct_body(out, &ic, SLJIT_S1, RUN_FIELD(construct_args), plan->dst, &slow, false)) return false;
+        if(!emit_inline_construct_body(out, &ic, SLJIT_S1, RUN_FIELD(construct_args), plan->dst, &slow, false, NULL))
+            return false;
         done = sljit_emit_jump(c, SLJIT_JUMP);
         if(done == NULL || !jump_list_bind(&slow, sljit_emit_label(c))) return false;
         jit_trace(NULL, "constructed in line in the region at pc=%d (%d fields, %u slots)", pc,
@@ -18006,6 +18031,11 @@ typedef struct TinyInlineEnv {
     uint16_t stack;
     uint16_t frame_regs;  /* registers of the nested frames being expanded */
     bool version_checked; /* the type_version guard dominates this point */
+    /* A fast body: tracing, the recursion depth and the watchdog are as its
+     * entry (or a construction since) checked them, and the depth that the
+     * entry asked for still holds: no call was made since. A call may set a
+     * trace function, change the limit or start the watchdog. */
+    bool vm_checked;
     /* Heap writes were performed: the original call can no longer run, so
      * failed checks resume the callee in the interpreter instead. */
     bool effects;
@@ -20558,6 +20588,7 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
      * layout is known any more, and no check can run the original call. */
     env->effects = true;
     env->version_checked = false;
+    env->vm_checked = false;
     env->field_count = 0;
     memset(env->shape, 0, sizeof(env->shape));
     env->stack = inline_stack_floor(x, env);
@@ -20642,20 +20673,53 @@ static int inline_fast_construct(TinyInlineCtx* x, TinyInlineEnv* env, int pc, R
         other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_S0), field_offset(a, offsetof(py_TValue, _obj)),
                                SLJIT_IMM, (sljit_sw)cache->guard0);
     if(!inline_guard(x, env, other)) return INLINE_FAIL;
+    /*
+     * The plan is what __init__ does whenever the type version is the one it
+     * was validated at, which the body checks as it checks its other class
+     * facts (once a path). Everything the plan was validated against moves
+     * that version: the class's __init__ and __new__ as the MRO resolves them
+     * (tinypy_tpresolvemagics), attribute hooks and __del__, a data
+     * descriptor of a field's name anywhere in the MRO, whether a class
+     * variable is one (its type's namespace); every write to a class's
+     * namespace goes through py_setdict / py_deldict, which move it
+     * (tinypy_type_namespace_changed), the bases cannot be assigned, and an
+     * object's type cannot change. The plan itself is read from __init__'s
+     * register code, its constants and its names (JitEa__analyze_init), and
+     * the register code is made once and lives with its FuncDecl, which this
+     * code holds (inline_construct_plan): compiling __init__ again gives the
+     * same plan, or none when quickening has rewritten an instruction into
+     * a form the analysis does not read, which means the same. Nothing here
+     * reads __init__'s compiled code when it runs: the shape and the field
+     * nodes belong to the class's arena (freed with the VM), the constants
+     * are scalars written as immediates. So the checks that this is still
+     * the code of __init__ that was planned, that its plan is valid at the
+     * current version, for this class and with this shape, are the version
+     * check. Not the class's sizing (max_slot_count moves without the
+     * version), nor the field nodes: those are below.
+     */
+    InlineConstructFacts facts;
+    memset(&facts, 0, sizeof(facts));
+    facts.plan_by_version = ic.version == x->version;
+    if(facts.plan_by_version && !inline_version_guard(x, env)) return INLINE_FAIL;
+    facts.vm_checked = env->vm_checked;
+    for(unsigned i = 0; i < argc && i < JIT_EA_MAX_COMPONENTS; i++)
+        facts.arg_type[i] = iv_static_type(env, &env->regs[a + 2u + i]);
     if(c != NULL) {
         TinyJumpList slow = {.arena = x->out->arena};
-        bool ok = emit_inline_construct_body(x->out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, &slow, true);
+        bool ok = emit_inline_construct_body(x->out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, &slow, true, &facts);
         for(uint32_t i = 0; ok && i < slow.count; i++) ok = inline_guard(x, env, slow.items[i]);
         jump_list_free(&slow);
         if(!ok) return inline_emit_failed(x), INLINE_FAIL;
     } else if(!inline_guard(x, env, NULL)) {
         return INLINE_FAIL;
     }
+    /* What it checked holds until the next call. */
+    env->vm_checked = true;
     TinyIv result;
     if(!iv_new(x, env, IV_ARG, &result)) return INLINE_FAIL;
     result.slot = (uint16_t)a;
     env->known[result.id] = type;
-    env->shape[result.id] = (uintptr_t)ic.init_code->constructor_shape;
+    env->shape[result.id] = (uintptr_t)ic.shape;
     memset(&env->regs[a], 0, sizeof(TinyIv) * (2u + argc));
     env->regs[a] = result;
     x->allocates = true;
@@ -20920,6 +20984,7 @@ static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, 
             env->truth[v->id] = -1;
         }
         env->version_checked = false;
+        env->vm_checked = false; /* the loop comes round after its calls */
         env->field_count = 0;
         memset(env->shape, 0, sizeof(env->shape));
         memcpy(loop->regs, env->regs, sizeof(loop->regs));
@@ -22286,6 +22351,7 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
         x.loop_request = -1;
         x.walk_env = NULL;
         inline_env_init(env, decl, rc);
+        env->vm_checked = true; /* by the entry */
         if(!inline_walk(&x, 0, env, 0)) {
             bool loop = x.loop_request >= 0 && x.call_loop_count < TINYJIT_FAST_CALL_LOOPS;
             for(uint32_t i = 0; i < x.call_loop_count; i++) loop = loop && x.call_loops[i] != x.loop_request;
@@ -22357,6 +22423,11 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, recursion_depth));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(VM, max_recursion_depth));
+    /* A body that constructs asks for one level more: a construction is a
+     * call of __init__, and one made before any call of the body's own does
+     * not look at the depth again (TinyInlineEnv::vm_checked). At the last
+     * level the call is declined, and the ordinary one raises where it must. */
+    if(x.allocates) sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
     ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0)) && ok;
     sljit_get_local_base(c, SLJIT_R1, 0, 0);
     ok = jump_list_push(&unentered, sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2),
@@ -22410,6 +22481,7 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
     x.max_stack = 0;
     x.nested_count = 0;
     inline_env_init(env, decl, rc);
+    env->vm_checked = true; /* by the entry */
     ok = ok && inline_walk(&x, 0, env, 0) && x.max_stack <= x.fast_scratch && inline_emit_fast_resumes(&x);
     for(uint32_t i = 0; i < x.resume_count; i++) jump_list_free(&x.resumes[i].jumps);
     if(ok) {
@@ -23640,14 +23712,17 @@ static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned ar
     RegCode* rc = init->decl->regcode;
     /* The code reads __init__'s RegCode: its declaration stays alive with it. */
     if(rc != out->code && !direct_hold_decl(target, init->decl)) return false;
-    *ic = (InlineConstruct){type, argc, capacity, size, rc, init_code, plan, arena};
+    *ic = (InlineConstruct){type, argc, capacity, size, rc, init_code, plan, arena, init_code->constructor_shape,
+                            init_code->constructor_version};
     return true;
 }
 
 /* The checks and the construction: arguments at [args + args_at], the
- * instance into register `dst`. Uses R0-R3 and R6. False: out of memory. */
+ * instance into register `dst`. Uses R0-R3 and R6. False: out of memory.
+ * `facts`: what a fast body knows there, which spares checks; NULL: none. */
 static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
-                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator) {
+                                       sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator,
+                                       const InlineConstructFacts* facts) {
     struct sljit_compiler* c = out->compiler;
     const JitEaVirtual* plan = ic->plan;
     const ShapeArena* arena = ic->arena;
@@ -23658,45 +23733,60 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
                        offsetof(ShapeStorage, is_inline) == 10,
                    "the inline storage header is written as two words");
     bool ok = true;
+    const bool plan_checked = facts != NULL && facts->plan_by_version;
 #define SLOW(jump) (ok = jump_list_push(slow, (jump)) && ok)
-    /* The plan: still this code of __init__, valid for this class right now. */
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->rc);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(RegCode, jit_code));
-    SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)ic->init_code->serial);
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, serial), SLJIT_R1, 0));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_version));
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version)));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->init_code->constructor_shape);
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_shape),
-                        SLJIT_R3, 0));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor));
-    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(JitEaVirtual, type));
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, ic->type));
+    if(!plan_checked) {
+        /* The plan: still this code of __init__, valid for this class right now. */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->rc);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(RegCode, jit_code));
+        SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)ic->init_code->serial);
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, serial), SLJIT_R1, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_version));
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(type_version)));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->shape);
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor_shape),
+                            SLJIT_R3, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, constructor));
+        sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(JitEaVirtual, type));
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, ic->type));
+    }
     /* The class sizes its instances as when this was compiled. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)arena);
     sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(ShapeArena, max_slot_count));
     SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM,
                         (sljit_sw)(arena->max_slot_count | ((uint32_t)TINYPY_SHAPE_WARMUP_INSTANCES << 16))));
-    /* What native_construct declines on. */
+    /* What native_construct declines on: a construction is a call of __init__
+     * (it needs one level of recursion more than the code making it). */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, trace_info.func), SLJIT_IMM, 0));
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, recursion_depth));
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, max_recursion_depth));
-    SLOW(sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0));
+    if(facts == NULL || !facts->vm_checked) {
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, trace_info.func), SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, recursion_depth));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, max_recursion_depth));
+        SLOW(sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_R1, 0));
 #if TINYPY_ENABLE_WATCHDOG
-    SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, watchdog_info.max_reset_time),
-                        SLJIT_IMM, 0));
+        SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R6), (sljit_sw)offsetof(VM, watchdog_info.max_reset_time),
+                            SLJIT_IMM, 0));
 #endif
+    }
     /* Each field's node knows what is stored in its slot (Shape::field_type):
      * an argument must be of the type the node knows (three instructions
      * run; none once the node knows no type, which is for good). What cannot be
      * checked against a type (nothing stored yet, a constant of another
-     * type) makes the node give up now. */
+     * type) makes the node give up now.
+     *
+     * An argument whose type the fast body knows is settled here. The same
+     * type as the node's: nothing to check, ever, since a node only goes
+     * from a type to TINYPY_FIELD_ANY (Shape__retype), and a value of that
+     * type is right for both. Another type: right only once the node has
+     * given up, which is checked when the construction runs; until then the
+     * slow path stores it, so the node gives up and the arena's field_epoch
+     * moves as for any other store, and the code that read the field as
+     * typed learns it. */
     for(unsigned i = 0; i < (unsigned)plan->field_count && i < ic->capacity; i++) {
         const JitEaField* field = &plan->fields[i];
-        Shape* node = Shape__slot_node(ic->init_code->constructor_shape, i);
+        Shape* node = Shape__slot_node(ic->shape, i);
         if(node == NULL) return false;
         if(node->field_type == TINYPY_FIELD_ANY) continue;
         if(node->field_type == TINYPY_FIELD_EMPTY ||
@@ -23705,6 +23795,14 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
             continue;
         }
         if(field->component < 0) continue;
+        const py_Type known = facts != NULL && field->component < JIT_EA_MAX_COMPONENTS
+                                  ? facts->arg_type[field->component] : 0;
+        if(known != 0 && (int)known == (int)node->field_type) continue;
+        if(known != 0) {
+            sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&node->field_type);
+            SLOW(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_FIELD_ANY));
+            continue;
+        }
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(args),
                        args_at + (sljit_sw)((size_t)field->component * sizeof(py_TValue) + offsetof(py_TValue, type)));
         /* Another type than the node knew when this was compiled: fine when
@@ -23723,9 +23821,10 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
     if(!ok || !emit_bump_alloc_at(out, ic->size, object_header(ic->type, ic->size, TINYPY_OBJ_SHAPED_SLOTS), slow,
                                   call_allocator ? ic->type : 0))
         return false;
-    /* (The allocator, when it was called, kept nothing but the object.) */
-    if(call_allocator)
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->init_code->constructor_shape);
+    /* (The allocator, when it was called, kept nothing but the object; the
+     * plan's checks, when there were any, left the shape in R3.) */
+    if(call_allocator || plan_checked)
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->shape);
     /* The object (R0): the pointer to its storage, the storage's header, the fields, nils. */
     const sljit_sw storage = (sljit_sw)(sizeof(PyObject) + sizeof(void*));
     const sljit_sw values = storage + (sljit_sw)sizeof(ShapeStorage);
@@ -23783,7 +23882,7 @@ static bool emit_inline_construct(TinyJitEmitter* out, RegBytecode inst, int pc,
                                              field_offset(a, offsetof(py_TValue, _obj)), SLJIT_R1, 0)) && ok;
     sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + 1u, offsetof(py_TValue, type)));
     ok = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_nil)) && ok;
-    if(!ok || !emit_inline_construct_body(out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, slow, false))
+    if(!ok || !emit_inline_construct_body(out, &ic, SLJIT_S0, field_offset(a + 2u, 0), a, slow, false, NULL))
         return out->failed = true, true;
     *done = sljit_emit_jump(c, SLJIT_JUMP);
     if(*done == NULL) return out->failed = true, true;

@@ -1,5 +1,125 @@
 # TinyPy lightweight tracing-region JIT
 
+## Constructions in fast bodies: the version for the plan, the entry for the VM (2026-12-29)
+
+`emit_inline_construct_body` checked, at every object a fast body made,
+everything the baseline checks: that `__init__`'s RegCode still had code,
+its serial, `constructor_version == run->type_version`, the shape, the
+plan's type, the arena's sizing, tracing, the recursion depth, the watchdog,
+and the type of each argument stored into a typed field. A fast body knows
+most of that already. It now passes what it knows
+(`InlineConstructFacts`), and the baseline and the regions pass nothing and
+keep every check, so nothing of theirs depends on the version as an
+immediate.
+
+| | before | now |
+|---|---|---|
+| competitive/merkletrees.py | 418 ms | 404 ms |
+| the same, instructions | 9310 M | 8925 M |
+| two subclasses of one `__init__`, built in turn (`amake`) | 349 ms | 234 ms |
+
+Elsewhere nothing moves: the benchmark suite's geomean is 0.998 and the
+competitive rows other than merkletrees are level. `dumps_loads_json`
+came out 3.8 % slower in one build with equal instructions (4749.6 M);
+over eight link orders of both builds the
+bands are 733-767 M cycles before and 725-754 M now, a layout effect of
+the C code the parity fixes below moved.
+
+**The plan, by the version.** In a fast body the five plan checks are
+`inline_version_guard()`, which emits nothing where the version was checked
+on the path already. That is enough because:
+
+- everything the plan was validated against (`JitEa__object_valid`) moves
+  `type_version`: `__init__` and `__new__` as the MRO resolves them, attribute
+  hooks, `__del__`, a data descriptor of a field's name, whether a class
+  variable is one. Every write to a class namespace goes through
+  `py_setdict` / `py_deldict` (`tinypy_type_namespace_changed`); `__bases__`
+  cannot be assigned; an object's type cannot change (`__class__ =` only
+  records the value);
+- the plan is a function of `__init__`'s register code, constants and names
+  (`JitEa__analyze_init`, no profile), and that RegCode is built once and
+  lives with its FuncDecl (freed in `FuncDecl__dtor` only), which the code
+  holds. Compiling `__init__` again gives the same plan, or none if
+  quickening rewrote an instruction into a form the analysis does not read,
+  which means the same;
+- nothing reads `__init__`'s TinyJitCode when the construction runs: the
+  shape and the field nodes belong to the class's arena (freed with the VM;
+  transitions are memoized, so one path gives one Shape), and the constants
+  are scalars (`scalar_constant`: `!is_ptr`) written as immediates.
+
+When the plan was validated at another version than the body's (it would
+have moved during the compilation), the old checks are emitted. The arena's
+sizing stays (`max_slot_count` moves without the version), and so do the
+field nodes. `InlineConstruct` now carries the shape and the version it was
+planned with: classes that inherit one `__init__` share its plan, which
+`construct_plan` revalidates for each in turn, so the shape read from the
+plan's code could be another class's by the time it was used. That sharing
+is also why alternating subclasses were slow: each validation for one class
+made the other's in-line construction fail, the body resumed in the
+interpreter and was withdrawn after 64 activations. Now each site has its
+own baked shape and the version check (349 to 234 ms).
+
+**The VM, by the entry.** Tracing, the recursion depth and the watchdog are
+what the body's entry checked until the body makes a call
+(`TinyInlineEnv::vm_checked`: set at the entry and after a construction's
+own checks, cleared where `version_checked` is, after a call and at the
+header of a loop that calls). A construction is a call of `__init__` and
+needs one level more than the body: a body that allocates asks for it at
+its entry (`max_recursion_depth - 1`), so at the last level the call is
+declined and the ordinary one raises the RecursionError where an `__init__`
+that is called would. In `make`, the leaf (`Node(1, None, None)`) has no
+VM checks; the inner node, after two calls, keeps them.
+
+**The arguments, by their known type.** Where the body knows an argument's
+type (`iv_static_type`), it is settled when compiling: the same type as the
+field's node needs nothing, ever, since a node only goes from a type to
+`TINYPY_FIELD_ANY` and a value of that type is right for both; another type
+is right only once the node has given up, so the body reads the node and
+takes the slow path otherwise, which stores the value, makes the node give
+up and moves the arena's `field_epoch` as any store does. The case is
+reachable: `abs(x)` of an `x` of unknown type expands an int path and a
+float path, and on the second the body knows a float while the node, after
+ints only, says int.
+
+What `make` still does per object, besides the allocation: the class's
+identity (the global read through its cell, then stored to the window and
+compared), the version (3 instructions), the arena's sizing (5), the
+arguments copied to their window slots and from there into the object (the
+constants of `Node(1, None, None)` too: 12 instructions that could be
+immediates), and the bump allocation's counters.
+
+Parity fixes found writing the tests (CPython's behaviour; none was the
+JIT's):
+
+- `__new__` written as a static method, in the class body (`@staticmethod`)
+  or given to the class later (`C.__new__ = staticmethod(f)`): the class
+  could not be called (`'staticmethod' object is not callable`), nor
+  `C.__new__(C)`. `tinypy_tpresolvemagics` and `tinypy_loadmethod` unwrap it.
+- `super(C, cls)` with a class as second argument (in a `__new__` or a
+  classmethod) was a TypeError; it binds to the class, with CPython's error
+  message when it is neither an instance nor a subtype.
+- A bound method's `__name__`, `__qualname__` and `__doc__` are its
+  function's; `staticmethod` and `classmethod` have `__func__`. (A method's
+  `__qualname__` is still its bare name: functions do not record their
+  class yet.)
+
+Tests: `tests/jit/fast_constructs.py` (sections 1 to 4 are CPython's results,
+the body run there once): `__init__` replaced by one that is not a plan and
+by another plan, a property given to a field's name, `__new__` given to the
+class, each at the first, a middle and the last leaf of the recursion, with
+one class and one recursion per case (a function whose classes change is
+compiled again only `TINYJIT_STALE_RECOMPILES` times, so cases that shared
+one would stop testing the body); the recursion limit met at a construction
+before any call and after one, at two limits, against an `__init__` that is
+called; a field that gets a float or a str half way, read by a loop that
+reads it as typed, and the `abs()` case; two and three classes that inherit
+one `__init__`, one of them made elsewhere in between, the base's `__init__`
+replaced and restored; tracing switched on half way (the line profiler counts
+every `__init__` from then on). Each was checked against a build without the
+check it covers (no version guard, no extra level at the entry, the VM
+state kept across calls, every known type taken as the node's): all four
+fail. `tests/410_class_ex.py` has the parity cases.
+
 ## Calls without a frame, from every caller (2026-12-28)
 
 The round below gave a function that calls itself a fast body: its code

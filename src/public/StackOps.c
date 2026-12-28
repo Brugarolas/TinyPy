@@ -140,6 +140,7 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
             const int at = tinypy_mro_index(owner, start);
             py_Ref cls_var = at < 0 ? NULL : tinypy_tpfindname_from(owner, at + 1, name);
             if(cls_var == NULL) return false;
+            if(cls_var->type == tp_staticmethod) cls_var = py_getslot(cls_var, 0);
             self[0] = *cls_var;
             self[1] = *py_NIL();
             return true;
@@ -149,6 +150,8 @@ bool tinypy_loadmethod(py_StackRef self, py_Name name) {
         }
         py_Ref cls_var = py_tpfindmagic(type, name);
         if(cls_var) {
+            /* (written as a static method, it is the function it wraps) */
+            if(cls_var->type == tp_staticmethod) cls_var = py_getslot(cls_var, 0);
             self[0] = *cls_var;
             self[1] = *py_NIL();
             return true;
