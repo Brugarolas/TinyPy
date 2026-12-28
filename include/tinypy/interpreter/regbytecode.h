@@ -529,7 +529,9 @@ typedef struct RegCode {
     uint32_t function_entries;
     uint16_t function_hotness;
     uint8_t function_jit_state;
-    uint8_t reserved_profile;
+    /* The native JIT: some compiled call site calls this function without
+     * inlining it, so its frameless body is worth building (compile_fast_body). */
+    uint8_t jit_fast_wanted;
     /*
      * Native code installed by the JIT backend for this body (opaque, owned by
      * the backend), or NULL. The backend is told through RegJit__release_code()

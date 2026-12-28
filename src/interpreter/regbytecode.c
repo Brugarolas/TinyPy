@@ -117,7 +117,7 @@ void RegCode__ctor(RegCode* self) {
     self->function_entries = 0;
     self->function_hotness = 0;
     self->function_jit_state = (uint8_t)REG_JIT_COLD;
-    self->reserved_profile = 0;
+    self->jit_fast_wanted = 0;
     self->jit_code = NULL;
     self->trace_stores = NULL;
     self->frame_state = NULL;

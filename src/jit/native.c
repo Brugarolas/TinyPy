@@ -425,6 +425,9 @@ typedef struct TinyJitCode {
      * memory that an outer activation will return into must stay alive.
      */
     uint32_t active;
+    /* Calls of its fast body from other code (not its calls of itself): the
+     * word after `active`, so the store that ends such a call counts it. */
+    uint32_t fast_calls;
     /*
      * Helper steps run by this code. Native code does not profile, so a loop
      * compiled before its sites saw types keeps calling helpers; the helpers
@@ -486,10 +489,29 @@ typedef struct TinyJitCode {
      * activations it left to the interpreter; too many withdraw it. */
     void* fast_entry;
     void* fast_executable;
+    void* fast_retired; /* the body it had before it was built again (fast_withdraw): may still be running */
     uint32_t fast_bytes;
     uint32_t fast_resumes;
+    /* Calls it declined at a check of its own (not at its entry), and the
+     * calls counted when they were last weighed (tinyjit_fast_review). */
+    uint32_t fast_declines;
+    uint32_t fast_resume_mark;
+    uint32_t fast_decline_mark;
+    uint8_t fast_tried; /* compile_fast_body ran for this code */
+    uint8_t fast_asked; /* calls from C that found no fast body (native_call_from) */
+    uint8_t fast_rebuilt; /* withdrawn once and built again: the next withdrawal is final */
     struct TinyJitCode* next;
 } TinyJitCode;
+
+_Static_assert(offsetof(TinyJitCode, active) % 8 == 0 &&
+                   offsetof(TinyJitCode, fast_calls) == offsetof(TinyJitCode, active) + 4,
+               "a call of a fast body ends with one store to both counters");
+
+/* Added to that word when a call of the fast body returns: active--, fast_calls++. */
+#define TINYJIT_FAST_CALL_DONE ((sljit_sw)(((uint64_t)1 << 32) - 1u))
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "TinyJitCode::active and ::fast_calls are updated as one little-endian word"
+#endif
 
 #define TINYJIT_STALE_WARMUP 16     /* entries declined before stale code is compiled again */
 #define TINYJIT_STALE_RECOMPILES 4  /* per function: a class that keeps changing is not chased */
@@ -620,6 +642,9 @@ typedef struct TinyJitContext {
     uint64_t materialized;    /* virtual objects created for real (deopt/force) */
     uint64_t resumed_at[RBC__COUNT]; /* resumes by the opcode resumed at (TINYPY_JIT_STATS) */
     py_TValue scratch[TINYJIT_REGION_SCRATCH]; /* TinyJitRun::scratch */
+    /* What a fast body reads of its caller's run (the VM, the type version),
+     * for callers that have none: C code calling a function (native_call). */
+    TinyJitRun c_run;
 } TinyJitContext;
 
 typedef enum TinyJitTarget {
@@ -17588,11 +17613,17 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
     return true;
 }
 
+/* What a fast body returns. A value is in the first register of its window. */
+enum { TINYJIT_FAST_ERROR = 0, TINYJIT_FAST_DECLINED = 1, TINYJIT_FAST_VALUE = 2, TINYJIT_FAST_NONE = 3 };
+
 /* Shared direct entry for JIT calls and C-side py_call (including operators).
  * Skip vectorcall/RegVM dispatch setup; retain a complete rooted Python frame
  * for arbitrary bodies, exceptions and deopts. Pure numeric factories can
  * finish before creating that frame because their guarded prefix has no effects. */
-static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref args) {
+#define TINYJIT_FAST_ASKED 32
+static void fast_body_on_demand(FuncDecl* decl, RegCode* rc);
+
+static TINYPY_INLINE int native_call_from(VM* vm, py_Ref callable, int argc, py_Ref args, TinyJitRun* run) {
     /* py_call may receive C locals: let its normal path root them before a GC
      * safepoint. Declining here must neither allocate nor execute Python. */
     if(callable->type != tp_function || argc < 0 || vm->trace_info.func != NULL ||
@@ -17626,8 +17657,41 @@ static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref a
     if(argc != 0) memmove(argv, args, (size_t)argc * sizeof(py_TValue));
     p0[0] = function;
     py_newnil(p0 + 1);
-    memset(argv + argc, 0, (size_t)(code->nregs - argc) * sizeof(py_TValue));
     vm->curr_function = p0;
+    TinyJitCode* const compiled = (TinyJitCode*)code->jit_code;
+    if(compiled->fast_entry == NULL && !compiled->fast_tried && ++compiled->fast_asked == TINYJIT_FAST_ASKED) {
+        /* Called from here again and again (a call site that sees several
+         * callees, C code calling back): nobody else would ask for its body. */
+        code->jit_fast_wanted = 1;
+        fast_body_on_demand(decl, code);
+    }
+    if(compiled->fast_entry != NULL && fn->closure == NULL && fn->globals.type == tp_module) {
+        /* Its fast body: the window as it is now and no frame (what a call
+         * site in native code does, emit_direct_call). `run` is the calling
+         * code's, or the one C callers share: the body reads the VM and the
+         * type version from it, and a body it calls writes that back. */
+        if(run == NULL) {
+            run = &((TinyJitContext*)vm->regjit_userdata)->c_run;
+            run->vm = vm;
+        }
+        run->type_version = vm->type_version;
+        compiled->active++;
+        const sljit_sw status =
+            ((sljit_sw(SLJIT_FUNC *)(py_TValue*, TinyJitRun*))compiled->fast_entry)(argv, run);
+        compiled->active--;
+        compiled->fast_calls++;
+        if(status == TINYJIT_FAST_VALUE) {
+            vm->last_retval = argv[0];
+            return 1;
+        }
+        if(status == TINYJIT_FAST_NONE) {
+            py_newnone(&vm->last_retval);
+            return 1;
+        }
+        if(status == TINYJIT_FAST_ERROR) return 0;
+        /* Declined, before doing anything: the call below. */
+    }
+    memset(argv + argc, 0, (size_t)(code->nregs - argc) * sizeof(py_TValue));
     vm->stack.sp = argv + code->nregs;
     py_Frame frame;
     frame.f_back = vm->top_frame;
@@ -17664,6 +17728,10 @@ static TINYPY_INLINE int native_call(VM* vm, py_Ref callable, int argc, py_Ref a
     return result == RES_RETURN;
 }
 
+static int native_call(VM* vm, py_Ref callable, int argc, py_Ref args) {
+    return native_call_from(vm, callable, argc, args, NULL);
+}
+
 #define TINYJIT_RELINK_CALLS 512
 
 static TINYPY_INLINE sljit_sw tinyjit_call_impl(TinyJitRun* run, sljit_sw pc, RegJitStepFn step, bool count_slow) {
@@ -17678,7 +17746,7 @@ static TINYPY_INLINE sljit_sw tinyjit_call_impl(TinyJitRun* run, sljit_sw pc, Re
     int result = -1;
     if(callbase->type == tp_function) {
         const bool bound = !py_isnil(callbase + 1);
-        result = native_call(vm, callbase, RBC_B(inst) + bound, callbase + (bound ? 1 : 2));
+        result = native_call_from(vm, callbase, RBC_B(inst) + bound, callbase + (bound ? 1 : 2), run);
     } else if(callbase->type == tp_type && py_isnil(callbase + 1) &&
               native_construct(vm, py_totype(callbase), RBC_B(inst), callbase + 2)) {
         result = 1;
@@ -17889,6 +17957,10 @@ typedef struct TinyInlineFrame {
     TinyIv regs[TINYJIT_INLINE_REGS];
 } TinyInlineFrame;
 
+#define TINYJIT_FAST_CALLED 8
+#define TINYJIT_FAST_CALL_LOOPS 4
+#define TINYJIT_FAST_LEAVES 24
+
 /* A loop being expanded (innermost last): its header state and backedge target.
  * One level only: nested loops multiply the work per call (the call costs
  * nothing next to it) and the registers expanded code needs, so the callee's
@@ -17902,6 +17974,12 @@ typedef struct TinyInlineLoop {
     TinyIv counter;
     bool carried[TINYJIT_INLINE_REGS];
     TinyIv regs[TINYJIT_INLINE_REGS]; /* header locations of the carried registers */
+    /* A loop of a fast body that calls fast bodies: at its header and at
+     * every jump back to it each register is in its own slot of the window
+     * (the calls leave nothing anywhere else), an iterator as its sequence
+     * there and its position in the native frame; `regs` is the header's
+     * state, all of it. */
+    bool calls;
 } TinyInlineLoop;
 
 typedef struct TinyInlineEnv {
@@ -17992,7 +18070,29 @@ typedef struct TinyInlineCtx {
     bool always_none;   /* every return of the body is None (known after the dry run) */
     bool returns_value; /* dry run: some path returns something else */
     bool self_calls;    /* the body calls itself */
+    bool calls_out;     /* ...or the fast body of another function (inline_fast_call) */
     bool allocates;     /* the body constructs instances: its entry is a place to collect */
+    /* Calls of the outermost frame made as calls of the callee's fast body
+     * instead of being expanded here: the ones whose expansion failed in an
+     * earlier dry run (`blame_pc`: the call the failure was inside of). */
+    int called[TINYJIT_FAST_CALLED];
+    uint32_t called_count;
+    int blame_pc;
+    const struct TinyInlineEnv* walk_env; /* the frame inline_walk is in */
+    int walk_pc;                          /* ...and the instruction it is at */
+    /* Instructions of the outermost frame the body leaves at, to the
+     * interpreter: the ones an earlier dry run could not expand (`fail_pc`).
+     * What a body cannot do it does not have to refuse the function for. */
+    bool leaves_at[TINYJIT_INLINE_CODE];
+    bool leaves_any;
+    uint32_t leave_count;
+    int fail_pc;
+    /* Headers of the loops found to call fast bodies (TinyInlineLoop::calls),
+     * and the one a dry run asks to be added. */
+    int call_loops[TINYJIT_FAST_CALL_LOOPS];
+    uint32_t call_loop_count;
+    int loop_request;
+    uint32_t finishes; /* dry run: returns reached */
     struct sljit_label* fast_entry; /* the routine's first instruction */
     uint32_t fast_scratch;          /* bytes of scratch area the body uses (the dry run measured them) */
     TinyJumpList leaves;            /* -> the epilogue, the status in R0 */
@@ -18000,8 +18100,6 @@ typedef struct TinyInlineCtx {
     uint32_t error_count, error_capacity;
 } TinyInlineCtx;
 
-/* What a fast body returns. A value is in the first register of its window. */
-enum { TINYJIT_FAST_ERROR = 0, TINYJIT_FAST_DECLINED = 1, TINYJIT_FAST_VALUE = 2, TINYJIT_FAST_NONE = 3 };
 
 typedef struct TinyFastError {
     struct sljit_jump* jump;
@@ -18011,7 +18109,13 @@ typedef struct TinyFastError {
 #define IEMIT(x) ((x)->out != NULL)
 
 static bool inline_reject(TinyInlineCtx* x, const char* reason) {
-    if(x->reason == NULL) x->reason = reason;
+    if(x->reason == NULL) {
+        x->reason = reason;
+        /* Inside a callee expanded in a fast body: that call can be a call. */
+        x->blame_pc = x->fast && x->walk_env != NULL && x->walk_env->depth != 0
+                          ? x->walk_env->frames[0].return_pc - 1 : -1;
+        x->fail_pc = x->fast && x->walk_env != NULL && x->walk_env->depth == 0 ? x->walk_pc : -1;
+    }
     return false;
 }
 
@@ -18049,6 +18153,8 @@ static bool inline_object_owners(const TinyIv* regs, const RegCode* rc, int owne
 
 static bool inline_push_resume(TinyInlineCtx* x, int pc, const TinyIv* regs, unsigned nregs,
                                const TinyInlineObject* objects, struct sljit_jump* jump);
+static bool fast_home_view(TinyInlineCtx* x, const TinyIv* regs, const TinyInlineObject* objects, const RegCode* rc,
+                           bool stopping, TinyIv* view);
 
 static bool inline_resume_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct sljit_jump* jump) {
     const TinyIv* regs = env->regs;
@@ -18066,9 +18172,10 @@ static bool inline_resume_guard(TinyInlineCtx* x, TinyInlineEnv* env, struct slj
     int owner[TINYJIT_INLINE_OBJECTS];
     if(!inline_object_owners(regs, rc, owner))
         return inline_reject(x, "a range or iterator in two live registers");
-    if(x->fast)
-        for(int k = 0; k < TINYJIT_INLINE_OBJECTS; k++)
-            if(owner[k] >= 0) return inline_reject(x, "a range or iterator live where a fast body may stop");
+    if(x->fast) {
+        TinyIv view[TINYJIT_INLINE_REGS];
+        if(!fast_home_view(x, regs, env->objects, rc, true, view)) return false;
+    }
     if(!IEMIT(x)) return true;
     return inline_push_resume(x, pc, regs, (unsigned)rc->nregs, env->objects, jump);
 }
@@ -18909,6 +19016,21 @@ static bool inline_guard_shape(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
     return true;
 }
 
+/*
+ * The outermost frame of a fast body stops deferring its heap writes: the
+ * pending ones are performed now and every later one at once. From here a
+ * failed check cannot decline the call: it continues the body in the
+ * interpreter (inline_guard). What a read needs when a pending write might
+ * be to the same place under another name: after this it reads the heap.
+ */
+static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env);
+static bool inline_begin_effects(TinyInlineCtx* x, TinyInlineEnv* env) {
+    if(!inline_commit(x, env)) return false;
+    env->store_count = 0;
+    env->effects = true;
+    return true;
+}
+
 static bool inline_name(TinyInlineCtx* x, const TinyInlineEnv* env, RegBytecode inst, py_Name* name) {
     if(RBC_BX(inst) >= env->decl->code.names.length) return inline_reject(x, "name out of range");
     *name = c11__getitem(py_Name, &env->decl->code.names, RBC_BX(inst));
@@ -18950,8 +19072,12 @@ static bool inline_load_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBy
     if(!inline_name(x, env, inst, &name)) return false;
     for(unsigned i = 0; i < env->store_count; i++) {
         const TinyInlineStore* store = &env->stores[i];
-        if(store->kind == STORE_ATTR && store->name == name && store->target.id != object.id)
-            return inline_reject(x, "attribute read may alias a pending write");
+        if(store->kind == STORE_ATTR && store->name == name && store->target.id != object.id) {
+            /* The outermost frame of a fast body can stop deferring instead. */
+            if(!x->fast || env->depth != 0) return inline_reject(x, "attribute read may alias a pending write");
+            if(!inline_begin_effects(x, env)) return false;
+            break;
+        }
     }
     for(unsigned i = 0; i < env->field_count; i++) {
         if(env->fields[i].object == object.id && env->fields[i].name == name) {
@@ -19763,6 +19889,25 @@ static bool inline_int_snapshot(TinyInlineCtx* x, TinyInlineEnv* env, const Tiny
     return true;
 }
 
+/* A raw integer that lives in the native frame, not in a scratch register:
+ * the state of an iterator or the count of a loop that calls survive there. */
+static bool iv_new_word(TinyInlineCtx* x, TinyInlineEnv* env, TinyIv* v) {
+    if(env->next_id >= TINYJIT_INLINE_IDS) return inline_reject(x, "too many values");
+    memset(v, 0, sizeof(*v));
+    v->kind = IV_I64;
+    v->id = env->next_id++;
+    env->known[v->id] = 0;
+    env->truth[v->id] = -1;
+    env->shape[v->id] = 0;
+    return iv_stack(x, env, 8, v);
+}
+
+/* The outermost frame of a fast body one of whose loops calls fast bodies:
+ * its iterators keep their state where a call leaves it alone. */
+static bool fast_words(const TinyInlineCtx* x, const TinyInlineEnv* env) {
+    return x->fast && env->depth == 0 && x->call_loop_count != 0;
+}
+
 static bool inline_add_object(TinyInlineCtx* x, TinyInlineEnv* env, const TinyInlineObject* object,
                               TinyIvKind kind, unsigned a) {
     if(env->object_count == TINYJIT_INLINE_OBJECTS) return inline_reject(x, "too many ranges and iterators");
@@ -19851,14 +19996,24 @@ static int inline_get_iter(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth,
     if(src->kind == IV_RANGE) {
         const TinyInlineObject* range = &env->objects[src->slot];
         object.kind = OBJ_RANGE_ITER;
-        if(!iv_new(x, env, IV_I64, &object.a)) return INLINE_FAIL;
+        const bool words = fast_words(x, env);
+        if(words ? !iv_new_word(x, env, &object.a) : !iv_new(x, env, IV_I64, &object.a)) return INLINE_FAIL;
         if(c != NULL) {
-            if(range->a.kind == IV_CONST_INT)
+            if(range->a.kind == IV_CONST_INT) {
                 sljit_emit_op1(c, SLJIT_MOV, object.a.loc, object.a.locw, SLJIT_IMM, (sljit_sw)range->a.k.i);
-            else
-                sljit_emit_op1(c, SLJIT_MOV, object.a.loc, object.a.locw, range->a.loc, range->a.locw);
+            } else {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, range->a.loc, range->a.locw);
+                sljit_emit_op1(c, SLJIT_MOV, object.a.loc, object.a.locw, SLJIT_R0, 0);
+            }
         }
         object.b = range->b;
+        if(words && range->b.kind != IV_CONST_INT) {
+            if(!iv_new_word(x, env, &object.b)) return INLINE_FAIL;
+            if(c != NULL) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, range->b.loc, range->b.locw);
+                sljit_emit_op1(c, SLJIT_MOV, object.b.loc, object.b.locw, SLJIT_R0, 0);
+            }
+        }
         object.c = range->c;
         return inline_add_object(x, env, &object, IV_ITER, a) ? INLINE_NEXT : INLINE_FAIL;
     }
@@ -19869,12 +20024,16 @@ static int inline_get_iter(TinyInlineCtx* x, TinyInlineEnv* env, unsigned depth,
     if(type != tp_list && type != tp_tuple) return inline_reject(x, "iteration over an unsupported type");
     if(!inline_canonical(type, __iter__, type == tp_list ? tinypy_list__iter__ : tinypy_tuple__iter__))
         return inline_reject(x, "__iter__ was replaced");
-    for(unsigned i = 0; i < env->store_count; i++)
-        if(env->stores[i].kind == STORE_LIST) return inline_reject(x, "iteration may see a pending list write");
+    for(unsigned i = 0; i < env->store_count; i++) {
+        if(env->stores[i].kind != STORE_LIST) continue;
+        if(!x->fast || env->depth != 0) return inline_reject(x, "iteration may see a pending list write");
+        if(!inline_begin_effects(x, env)) return INLINE_FAIL;
+        break;
+    }
     if(!inline_version_guard(x, env)) return INLINE_FAIL;
     object.kind = type == tp_list ? OBJ_LIST_ITER : OBJ_TUPLE_ITER;
     object.a = *src;
-    if(!iv_new(x, env, IV_I64, &object.b)) return INLINE_FAIL;
+    if(fast_words(x, env) ? !iv_new_word(x, env, &object.b) : !iv_new(x, env, IV_I64, &object.b)) return INLINE_FAIL;
     if(c != NULL) sljit_emit_op1(c, SLJIT_MOV, object.b.loc, object.b.locw, SLJIT_IMM, 0);
     return inline_add_object(x, env, &object, IV_ITER, a) ? INLINE_NEXT : INLINE_FAIL;
 }
@@ -19968,6 +20127,19 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env);
  * every (n+1)-th entry declines, so the paths a real program takes once in a
  * long while are taken all the time. */
 static sljit_sw tinyjit_fast_stress_returns, tinyjit_fast_stress_entries;
+/* TINYPY_JIT_FAST_LEAVE=n (a test knob): every fast body leaves at each
+ * instruction whose pc is n - 1 modulo n, as if it could not expand it: the
+ * interpreter takes over from every state a body can be in. */
+static int fast_leave_stress(void) {
+    static int period = -1;
+    if(period < 0) {
+        const char* env = getenv("TINYPY_JIT_FAST_LEAVE");
+        period = env != NULL ? atoi(env) : 0;
+        if(period < 2) period = 0;
+    }
+    return period;
+}
+
 static int fast_stress(void) {
     static int period = -1;
     if(period < 0) {
@@ -20056,6 +20228,42 @@ static void fast_store_registers(TinyInlineCtx* x, const TinyIv* regs, unsigned 
     }
 }
 
+/* A raw word of an iterator that a call leaves alone: a constant, or in the native frame. */
+static bool fast_word_kept(const TinyIv* v) { return v->kind == IV_CONST_INT || (v->loc & SLJIT_MEM) != 0; }
+
+/*
+ * The registers of a fast body's frame as they go to their own slots of the
+ * window: an iterator over a list or a tuple as the sequence (the rest of
+ * it is raw words, kept apart), a range iterator and a name of an object
+ * that another register owns as nothing. `stopping`: for a resume stub,
+ * which reads the raw words where they are; otherwise (a call is about to be
+ * made) they must be where the callee leaves them alone.
+ */
+static bool fast_home_view(TinyInlineCtx* x, const TinyIv* regs, const TinyInlineObject* objects, const RegCode* rc,
+                           bool stopping, TinyIv* view) {
+    int owner[TINYJIT_INLINE_OBJECTS];
+    if(!inline_object_owners(regs, rc, owner)) return inline_reject(x, "a range or iterator in two live registers");
+    const unsigned nregs = (unsigned)rc->nregs;
+    for(unsigned r = 0; r < nregs; r++) {
+        const TinyIv* v = &regs[r];
+        view[r] = *v;
+        if(v->kind != IV_RANGE && v->kind != IV_ITER) continue;
+        memset(&view[r], 0, sizeof(TinyIv)); /* IV_UNKNOWN */
+        if(owner[v->slot] != (int)r) continue;
+        const TinyInlineObject* o = &objects[v->slot];
+        if(o->kind == OBJ_RANGE) return inline_reject(x, "a range live where a fast body calls or stops");
+        if(o->kind == OBJ_RANGE_ITER) {
+            if(!stopping && (!fast_word_kept(&o->a) || !fast_word_kept(&o->b)))
+                return inline_reject(x, "an iterator's state in a scratch register across a call");
+        } else {
+            if(!stopping && !fast_word_kept(&o->b))
+                return inline_reject(x, "an iterator's state in a scratch register across a call");
+            view[r] = o->a;
+        }
+    }
+    return true;
+}
+
 /*
  * A fast body is about to call: what the frame holds in scratch registers,
  * in the scratch area or in other registers' slots goes to each register's
@@ -20063,43 +20271,134 @@ static void fast_store_registers(TinyInlineCtx* x, const TinyIv* regs, unsigned 
  * it alone and a resumed frame expects it. From here the register is that
  * boxed value; what was known of its type stays known. Constants need no
  * slot. Registers [skip_lo, skip_hi) are the call's own window.
+ * `loop`: the header of a loop that calls, or a jump back to it: constants
+ * go to their slots too (the next round may find another value there), and
+ * no register is skipped.
  */
-static bool inline_fast_homes(TinyInlineCtx* x, TinyInlineEnv* env, unsigned skip_lo, unsigned skip_hi) {
+static bool inline_fast_homes(TinyInlineCtx* x, TinyInlineEnv* env, unsigned skip_lo, unsigned skip_hi, bool loop) {
     const unsigned nregs = (unsigned)env->rc->nregs;
     bool moved[TINYJIT_INLINE_REGS];
+    TinyIv view[TINYJIT_INLINE_REGS];
+    if(!fast_home_view(x, env->regs, env->objects, env->rc, false, view)) return false;
     if(IEMIT(x)) {
-        fast_store_registers(x, env->regs, nregs, skip_lo, skip_hi, false, moved);
+        fast_store_registers(x, view, nregs, skip_lo, skip_hi, loop, moved);
     } else {
         for(unsigned r = 0; r < nregs; r++) {
-            const TinyIv* v = &env->regs[r];
+            const TinyIv* v = &view[r];
             moved[r] = !(r >= skip_lo && r < skip_hi) && !fast_in_place(v, r) &&
                        (v->kind == IV_ARG || v->kind == IV_TVAL || v->kind == IV_I64 || v->kind == IV_F64 ||
-                        v->kind == IV_BOOL || v->kind == IV_FUNC);
+                        v->kind == IV_BOOL || v->kind == IV_FUNC ||
+                        (loop && (v->kind == IV_CONST_INT || v->kind == IV_CONST_FLOAT || v->kind == IV_CONST_BOOL ||
+                                  v->kind == IV_CONST_VALUE || v->kind == IV_BUILTIN)));
         }
     }
     for(unsigned r = 0; r < nregs; r++) {
-        if(!moved[r]) continue;
-        const TinyIv old = env->regs[r];
+        if(!moved[r] || view[r].kind == IV_UNKNOWN) continue;
+        const TinyIv old = view[r];
         TinyIv home;
         if(!iv_new(x, env, IV_ARG, &home)) return false;
         home.slot = (uint16_t)r;
         switch(old.kind) {
-            case IV_I64: env->known[home.id] = tp_int; break;
-            case IV_F64: env->known[home.id] = tp_float; break;
-            case IV_BOOL: env->known[home.id] = tp_bool; break;
+            case IV_I64: case IV_CONST_INT: env->known[home.id] = tp_int; break;
+            case IV_F64: case IV_CONST_FLOAT: env->known[home.id] = tp_float; break;
+            case IV_BOOL: case IV_CONST_BOOL: env->known[home.id] = tp_bool; break;
             case IV_FUNC: env->known[home.id] = tp_function; break;
+            case IV_CONST_VALUE: env->known[home.id] = old.k.value->type; break;
+            case IV_BUILTIN: break;
             default:
                 env->known[home.id] = env->known[old.id];
                 env->truth[home.id] = env->truth[old.id];
                 break;
         }
-        env->regs[r] = home;
+        /* An iterator stays one: its sequence is what moved. */
+        if(env->regs[r].kind == IV_ITER) env->objects[env->regs[r].slot].a = home;
+        else env->regs[r] = home;
     }
     return true;
 }
 
+/* What the scratch area still holds after a call of a fast body: the raw
+ * words of the iterators and the counts of the loops (everything else is in
+ * the window by then). The area is reused from there. */
+static uint16_t inline_stack_floor(const TinyInlineCtx* x, const TinyInlineEnv* env) {
+    sljit_sw top = 0;
+    const TinyIv* kept[3 * TINYJIT_INLINE_OBJECTS + TINYJIT_INLINE_LOOPS];
+    unsigned count = 0;
+    for(unsigned i = 0; i < env->object_count; i++) {
+        kept[count++] = &env->objects[i].a;
+        kept[count++] = &env->objects[i].b;
+        kept[count++] = &env->objects[i].c;
+    }
+    for(unsigned i = 0; i < env->loop_count; i++) kept[count++] = &env->loops[i].counter;
+    for(unsigned i = 0; i < count; i++) {
+        const TinyIv* v = kept[i];
+        if(v->kind == IV_ARG || v->loc != SLJIT_MEM1(SLJIT_SP)) continue;
+        const sljit_sw end = v->locw - x->stack_base + (sljit_sw)sizeof(py_TValue);
+        if(end > top) top = end;
+    }
+    return (uint16_t)top;
+}
+
+/* A callee whose declaration the expanded code names (an address in a
+ * check, or the function a fast body calls): referenced while that code lives. */
+static bool inline_retain(TinyInlineCtx* x, FuncDecl* decl) {
+    for(uint32_t i = 0; i < x->nested_count; i++)
+        if(x->nested[i] == decl) return true;
+    if(x->nested_count == TINYJIT_MAX_INLINED) return false;
+    x->nested[x->nested_count++] = decl;
+    return true;
+}
+
 /*
- * A fast body calls its own function: a call of the routine being emitted.
+ * Fast bodies being compiled, outermost first: one asks for its callee's
+ * (fast_callee_want), whose own dry run may find a call back.
+ */
+#define TINYJIT_FAST_NESTING 4
+static const RegCode* tinyjit_fast_building[TINYJIT_FAST_NESTING];
+static uint32_t tinyjit_fast_building_count;
+static void fast_body_on_demand(FuncDecl* decl, RegCode* rc);
+
+/* The dry run of a body met a call it makes as a call of `callee`'s fast
+ * body: asked for, and built now when the callee is compiled and has none
+ * (one of those being built is on its way: functions that call each other).
+ * The call finds it when it is made; until there is one it is an ordinary
+ * call (tinyjit_fast_callout). */
+static void fast_callee_want(FuncDecl* callee) {
+    RegCode* rc = RegVM__ensure_code(callee);
+    if(rc == NULL) return;
+    rc->jit_fast_wanted = 1;
+    for(uint32_t i = 0; i < tinyjit_fast_building_count; i++)
+        if(tinyjit_fast_building[i] == rc) return;
+    fast_body_on_demand(callee, rc);
+}
+
+/*
+ * A call a fast body could not make as a call of a fast body (the callee has
+ * none now, or it declined): the ordinary call, from C, on the window the
+ * body laid out. The callee gets its frame; this activation stays without
+ * one. The value comes back where a fast callee leaves it. Declined (a
+ * collection is due, the callee is not compiled, tracing...): the body
+ * resumes in the interpreter at the call.
+ */
+static uint32_t tinyjit_fast_stress_callouts;
+static sljit_sw SLJIT_FUNC tinyjit_fast_callout(TinyJitRun* run, py_TValue* argv, sljit_sw argc) {
+    VM* vm = run->vm;
+    if(fast_stress() > 0 && ++tinyjit_fast_stress_callouts % 3u == 0) return TINYJIT_FAST_DECLINED;
+    py_TValue* const sp = vm->stack.sp;
+    /* Below the callee's window: this activation's registers and its callers', all valid. */
+    vm->stack.sp = argv - 2;
+    const int result = native_call_from(vm, argv - 2, (int)argc, argv, run);
+    vm->stack.sp = sp;
+    run->type_version = vm->type_version;
+    if(result < 0) return TINYJIT_FAST_DECLINED;
+    if(result == 0) return TINYJIT_FAST_ERROR;
+    argv[0] = vm->last_retval;
+    return TINYJIT_FAST_VALUE;
+}
+
+/*
+ * A fast body calls a fast body: its own function's (a call of the routine
+ * being emitted) or another's (`callee`), found when the call is made.
  * The callee's window goes right above this frame's registers, laid out as
  * for any call (the function, a nil, the arguments, the receiver first);
  * pending writes are performed and the frame's registers put in their slots
@@ -20111,17 +20410,28 @@ static bool inline_fast_homes(TinyInlineCtx* x, TinyInlineEnv* env, unsigned ski
  * over the window (a resume stub at this instruction, its call registers
  * read back from the callee's window).
  */
-static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsigned a, unsigned argc, bool bound) {
+static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsigned a, unsigned argc, bool bound,
+                             FuncDecl* callee) {
     const unsigned nregs = (unsigned)env->rc->nregs;
-    if(env->loop_count != 0) return inline_reject(x, "a call of itself inside a loop");
-    for(unsigned r = 0; r < nregs; r++)
-        if(env->regs[r].kind == IV_RANGE || env->regs[r].kind == IV_ITER)
-            return inline_reject(x, "a range or iterator live across a call of itself");
+    const bool self = callee == x->decl;
+    if(env->loop_count != 0 && !env->loops[env->loop_count - 1u].calls) {
+        /* The loop has to be entered knowing it (inline_enter_loop): the dry run starts again. */
+        if(x->reason == NULL) x->loop_request = env->loops[env->loop_count - 1u].header;
+        return inline_reject(x, "a call of a fast body inside a loop");
+    }
     for(unsigned k = 0; k < 2u + argc; k++)
         if(iv_is_object(&env->regs[a + k])) return inline_reject(x, "a builtin, range or iterator as an argument");
+    if(!self) {
+        /* Its declaration is named by the code below, and its body has to
+         * be there (or on its way) for this one to be worth having. */
+        if(!IEMIT(x)) fast_callee_want(callee);
+        if(!inline_retain(x, callee)) return inline_reject(x, "too many nested callees");
+        x->calls_out = true;
+    } else {
+        x->self_calls = true;
+    }
     if(!inline_commit(x, env)) return false;
     env->store_count = 0;
-    x->self_calls = true;
     struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
     /* [nregs]: the function, [nregs + 1]: a nil, [nregs + 2...]: the arguments. */
     if(c != NULL) {
@@ -20131,7 +20441,7 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
         for(unsigned k = bound ? 0u : 1u, to = nregs + 2u; k < 1u + argc; k++, to++)
             inline_store_value(x, &env->regs[a + 1u + k], SLJIT_S0, field_offset(to, 0));
     }
-    if(!inline_fast_homes(x, env, a, a + 2u + argc)) return false;
+    if(!inline_fast_homes(x, env, a, a + 2u + argc, false)) return false;
     if(c != NULL) {
         /* The call again, from the interpreter: its registers as they were. */
         TinyIv before[TINYJIT_INLINE_REGS];
@@ -20146,17 +20456,59 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
             before[a + 1u + k].slot = (uint16_t)from;
             before[a + 1u + k].k.value = NULL;
         }
-        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(nregs + 2u, 0));
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
-        struct sljit_jump* call = sljit_emit_call(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P));
+        struct sljit_jump* absent[3] = {NULL, NULL, NULL};
+        if(self) {
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(nregs + 2u, 0));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
+            struct sljit_jump* call = sljit_emit_call(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P));
+            if(call == NULL || x->fast_entry == NULL) return inline_emit_failed(x);
+            sljit_set_label(call, x->fast_entry);
+        } else {
+            /*
+             * Another function's: whatever code it has now, found through
+             * its declaration (it may be compiled again while this code
+             * lives), and held while it runs (`active`, as a call site of
+             * compiled code holds it; the same store counts the call).
+             */
+            const sljit_sw held = fast_spare(x, nregs);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)callee);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(FuncDecl, regcode));
+            absent[0] = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(RegCode, jit_code));
+            absent[1] = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, fast_entry));
+            absent[2] = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), held, SLJIT_R2, 0);
+            sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+            sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R0, 0);
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(nregs + 2u, 0));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
+            sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P), SLJIT_R3, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP), held);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+            sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, TINYJIT_FAST_CALL_DONE);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R1, 0);
+            if(absent[0] == NULL || absent[1] == NULL || absent[2] == NULL) return inline_emit_failed(x);
+        }
+        /* Declined, or no fast body to call: the ordinary call (tinyjit_fast_callout). */
+        struct sljit_jump* answered = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_DECLINED);
+        struct sljit_label* ordinary = sljit_emit_label(c);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM, field_offset(nregs + 2u, 0));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(argc + (bound ? 1u : 0u)));
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_callout));
+        struct sljit_label* answer = sljit_emit_label(c);
         struct sljit_jump* returned = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
         struct sljit_jump* failed = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_ERROR);
         struct sljit_jump* declined = sljit_emit_jump(c, SLJIT_JUMP);
         struct sljit_label* after = sljit_emit_label(c);
-        if(call == NULL || returned == NULL || failed == NULL || declined == NULL || after == NULL ||
-           x->fast_entry == NULL)
+        if(answered == NULL || ordinary == NULL || answer == NULL || returned == NULL || failed == NULL ||
+           declined == NULL || after == NULL)
             return inline_emit_failed(x);
-        sljit_set_label(call, x->fast_entry);
+        sljit_set_label(answered, answer);
+        for(unsigned k = 0; k < 3u; k++)
+            if(absent[k] != NULL) sljit_set_label(absent[k], ordinary);
         sljit_set_label(returned, after);
         if(x->error_count == x->error_capacity) {
             const uint32_t capacity = x->error_capacity == 0 ? 8u : x->error_capacity * 2u;
@@ -20168,7 +20520,23 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
         x->errors[x->error_count].jump = failed;
         x->errors[x->error_count++].pc = pc;
         if(!inline_push_resume(x, pc, before, nregs, env->objects, declined)) return false;
-        if(!x->always_none) {
+        if(!self) {
+            /* Its value, or the None its status stands for (a body whose every return is None). */
+            struct sljit_jump* value = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
+            TinyIv none = {.kind = IV_CONST_VALUE};
+            none.k.value = py_None();
+            inline_store_value(x, &none, SLJIT_S0, field_offset(a, 0));
+            struct sljit_jump* stored = sljit_emit_jump(c, SLJIT_JUMP);
+            struct sljit_label* copy = sljit_emit_label(c);
+            for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(nregs + 2u, w));
+                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R1, 0);
+            }
+            struct sljit_label* have = sljit_emit_label(c);
+            if(value == NULL || stored == NULL || copy == NULL || have == NULL) return inline_emit_failed(x);
+            sljit_set_label(value, copy);
+            sljit_set_label(stored, have);
+        } else if(!x->always_none) {
             /* The value, into this frame at once: the callee's window is the next call's. */
             for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
                 sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), field_offset(nregs + 2u, w));
@@ -20177,7 +20545,7 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
         }
     }
     TinyIv result;
-    if(x->always_none) {
+    if(self && x->always_none) {
         if(!iv_new(x, env, IV_CONST_VALUE, &result)) return false;
         result.k.value = py_None();
     } else {
@@ -20192,7 +20560,7 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
     env->version_checked = false;
     env->field_count = 0;
     memset(env->shape, 0, sizeof(env->shape));
-    env->stack = 0;
+    env->stack = inline_stack_floor(x, env);
     env->fprs = 0;
     if(c != NULL && fast_stress() > 0 &&
        !inline_push_resume(x, pc + 1, env->regs, nregs, env->objects,
@@ -20250,7 +20618,7 @@ static int inline_fast_construct(TinyInlineCtx* x, TinyInlineEnv* env, int pc, R
         env->store_count = 0;
         env->effects = true;
     }
-    if(!inline_fast_homes(x, env, nregs, nregs)) return INLINE_FAIL;
+    if(!inline_fast_homes(x, env, nregs, nregs, false)) return INLINE_FAIL;
     /* Constant arguments have no slot of their own until now. */
     for(unsigned i = 0; i < argc; i++) {
         const unsigned r = a + 2u + i;
@@ -20347,9 +20715,13 @@ static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecod
     if(decl->type != FuncType_SIMPLE || decl->args.length != (int)(argc + (bound ? 1u : 0u)))
         return inline_reject(x, "nested callee signature");
     if(Memo__guards_calls(decl)) return inline_reject(x, "memoized callee");
-    if(x->fast && decl == x->decl && env->depth == 0) {
-        *nested = false;
-        return inline_fast_call(x, env, pc, a, argc, bound);
+    if(x->fast && env->depth == 0) {
+        bool called = decl == x->decl;
+        for(uint32_t i = 0; i < x->called_count; i++) called |= x->called[i] == pc;
+        if(called) {
+            *nested = false;
+            return inline_fast_call(x, env, pc, a, argc, bound, decl);
+        }
     }
     if(env->depth == TINYJIT_INLINE_FRAMES) return inline_reject(x, "calls nested too deeply");
     if(decl == x->decl || decl == env->decl) return inline_reject(x, "recursive call");
@@ -20358,12 +20730,7 @@ static bool inline_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegBytecod
     RegCode* rc = RegVM__ensure_code(decl);
     if(rc == NULL || rc->code.length > TINYJIT_INLINE_CODE || rc->nregs > TINYJIT_INLINE_REGS)
         return inline_reject(x, "nested callee too large");
-    bool known = false;
-    for(uint32_t i = 0; i < x->nested_count; i++) known |= x->nested[i] == decl;
-    if(!known) {
-        if(x->nested_count == TINYJIT_MAX_INLINED) return inline_reject(x, "too many nested callees");
-        x->nested[x->nested_count++] = decl;
-    }
+    if(!inline_retain(x, decl)) return inline_reject(x, "too many nested callees");
     if(env->depth == 0) env->nested_effects = false;
     TinyInlineFrame* frame = &env->frames[env->depth++];
     frame->decl = env->decl;
@@ -20496,7 +20863,11 @@ static int64_t inline_loop_trips(const RegCode* rc, int header, int end) {
  * backedge refills. Values it never writes stay where they are. */
 static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, int end) {
     if(env->loop_count == TINYJIT_INLINE_LOOPS) return inline_reject(x, "loops nested too deeply");
-    if(inline_loop_trips(env->rc, header, end) > TINYJIT_INLINE_MAX_TRIPS)
+    bool calls = false;
+    if(x->fast && env->depth == 0)
+        for(uint32_t i = 0; i < x->call_loop_count; i++) calls |= x->call_loops[i] == header;
+    /* (A loop that calls is not one a region would run better, however long.) */
+    if(!calls && inline_loop_trips(env->rc, header, end) > TINYJIT_INLINE_MAX_TRIPS)
         return inline_reject(x, "long loop (the compiled callee runs it better)");
     bool written[TINYJIT_INLINE_REGS] = {false};
     bool heap_writes = false;
@@ -20516,7 +20887,7 @@ static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, 
            RBC_A(inst) + 1u < nregs)
             written[RBC_A(inst) + 1u] = true;
     }
-    if(heap_writes) {
+    if(heap_writes || calls) {
         /* Writes in a loop cannot wait for the return: perform the pending ones
          * now and every later one immediately; from here on a failed check
          * resumes the callee where it stopped. Field values remembered before
@@ -20531,7 +20902,30 @@ static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, 
     }
     TinyInlineLoop* loop = &env->loops[env->loop_count];
     memset(loop->carried, 0, sizeof(loop->carried));
-    for(unsigned reg = 0; reg < nregs; reg++) {
+    loop->calls = calls;
+    if(calls) {
+        /*
+         * The body is emitted once and runs after its own calls: at the
+         * header every register is in its slot of the window (temporaries
+         * are block-local: none is live here), and nothing is known that a
+         * call could have changed. The registers the loop writes may come
+         * round as another type.
+         */
+        for(unsigned reg = (unsigned)env->rc->temp_base; reg < nregs; reg++) memset(&env->regs[reg], 0, sizeof(TinyIv));
+        if(!inline_fast_homes(x, env, nregs, nregs, true)) return false;
+        for(unsigned reg = 0; reg < nregs; reg++) {
+            const TinyIv* v = &env->regs[reg];
+            if(!written[reg] || v->kind != IV_ARG) continue;
+            env->known[v->id] = 0;
+            env->truth[v->id] = -1;
+        }
+        env->version_checked = false;
+        env->field_count = 0;
+        memset(env->shape, 0, sizeof(env->shape));
+        memcpy(loop->regs, env->regs, sizeof(loop->regs));
+        if(!iv_new_word(x, env, &loop->counter)) return false;
+    }
+    for(unsigned reg = 0; reg < nregs && !calls; reg++) {
         /* Temporaries are block-local: none is live at the header. */
         if(reg >= (unsigned)env->rc->temp_base) {
             memset(&env->regs[reg], 0, sizeof(TinyIv));
@@ -20551,7 +20945,7 @@ static bool inline_enter_loop(TinyInlineCtx* x, TinyInlineEnv* env, int header, 
         env->regs[reg] = header_value;
         loop->regs[reg] = header_value;
     }
-    if(!iv_new(x, env, IV_I64, &loop->counter)) return false;
+    if(!calls && !iv_new(x, env, IV_I64, &loop->counter)) return false;
     loop->label = NULL;
     if(IEMIT(x)) {
         struct sljit_compiler* c = x->out->compiler;
@@ -20586,6 +20980,22 @@ static bool inline_backedge(TinyInlineCtx* x, TinyInlineEnv* env, int target) {
     if(env->depth == 0 && env->store_count == 0 ? !inline_resume_guard(x, env, exhausted)
                                                  : !inline_guard(x, env, exhausted))
         return false;
+    if(loop->calls) {
+        /* Every register back in its slot, as the header has it; an
+         * iterator must be the one the header knows, a value still a value. */
+        for(unsigned reg = 0; reg < nregs; reg++) {
+            const TinyIv* now = &env->regs[reg];
+            const TinyIv* head = &loop->regs[reg];
+            if(head->kind == IV_UNKNOWN) continue;
+            if(head->kind == IV_ITER || head->kind == IV_RANGE) {
+                if(now->kind != head->kind || now->slot != head->slot)
+                    return inline_reject(x, "loop changes an iterator");
+            } else if(now->kind == IV_UNKNOWN || now->kind == IV_ITER || now->kind == IV_RANGE) {
+                return inline_reject(x, "loop changes a value's representation");
+            }
+        }
+        if(!inline_fast_homes(x, env, nregs, nregs, true)) return false;
+    }
     TinyIv temps[TINYJIT_INLINE_REGS];
     for(unsigned reg = 0; reg < nregs; reg++) {
         if(!loop->carried[reg]) continue;
@@ -20665,6 +21075,7 @@ static bool inline_finish(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* v)
         /* The status in R0; a value in the window's first register. */
         const bool none = v->kind == IV_CONST_VALUE && v->k.value->type == tp_NoneType;
         if(!none) x->returns_value = true;
+        x->finishes++;
         if(!IEMIT(x)) return true;
         struct sljit_compiler* fc = x->out->compiler;
         if(!x->always_none) inline_store_value(x, v, SLJIT_S0, field_offset(0, 0));
@@ -20676,6 +21087,55 @@ static bool inline_finish(TinyInlineCtx* x, TinyInlineEnv* env, const TinyIv* v)
     struct sljit_compiler* c = x->out->compiler;
     inline_store_value(x, v, SLJIT_S0, field_offset(x->dst, 0));
     if(!jump_list_push(&x->dones, sljit_emit_jump(c, SLJIT_JUMP))) return inline_emit_failed(x);
+    return true;
+}
+
+/* The ranges and iterators a resume stub left as raw words (`objects`: 16
+ * bits each, kind + 1, register and place among the words at `state`). */
+typedef struct TinyPendingObject {
+    unsigned kind, reg;
+    py_i64 words[3];
+} TinyPendingObject;
+
+static int resume_objects_read(sljit_sw objects, const py_TValue* state, TinyPendingObject* pending) {
+    int count = 0;
+    for(int k = 0; k < TINYJIT_INLINE_OBJECTS; k++) {
+        const unsigned entry = (unsigned)(((uint64_t)objects >> (16 * k)) & 0xFFFFu);
+        if(entry == 0) break;
+        pending[count].kind = (entry & 0xFu) - 1u;
+        pending[count].reg = (entry >> 4) & 0xFFu;
+        memcpy(pending[count].words, state + (entry >> 12) * TINYJIT_INLINE_OBJECT_SLOTS, sizeof(pending[count].words));
+        count++;
+    }
+    return count;
+}
+
+/* ...made into the objects the interpreter expects in the frame's registers
+ * (`argv`; the stack pointer is past them: this allocates). */
+static bool resume_objects_make(py_TValue* argv, const TinyPendingObject* pending, int count) {
+    for(int k = 0; k < count; k++) {
+        py_Ref slot = argv + pending[k].reg;
+        const py_i64* w = pending[k].words;
+        if(pending[k].kind == OBJ_RANGE) {
+            Range* range = py_newobject(slot, tp_range, 0, sizeof(Range));
+            range->start = w[0];
+            range->stop = w[1];
+            range->step = w[2];
+        } else if(pending[k].kind == OBJ_RANGE_ITER) {
+            RangeIterator* it = py_newobject(slot, tp_range_iterator, 0, sizeof(RangeIterator));
+            it->range.start = w[0];
+            it->range.stop = w[1];
+            it->range.step = w[2];
+            it->current = w[0];
+        } else {
+            /* The slot holds the sequence: iterate it like GET_ITER, then skip ahead. */
+            const bool list = pending[k].kind == OBJ_LIST_ITER;
+            if(!(list ? tinypy_list__iter__ : tinypy_tuple__iter__)(1, slot)) return false;
+            *slot = *py_retval();
+            if(list) ((list_iterator*)py_touserdata(slot))->index = (int)w[0];
+            else ((tuple_iterator*)py_touserdata(slot))->index = (int)w[0];
+        }
+    }
     return true;
 }
 
@@ -20702,49 +21162,15 @@ static sljit_sw SLJIT_FUNC tinyjit_resume_inlined(TinyJitRun* run, py_TValue* va
     tinyjit_refresh_cells((TinyJitCode*)run->compiled);
     py_TValue* p0 = values + code->nregs;
     py_TValue* argv = p0 + (bound ? 1 : 2);
-    struct {
-        unsigned kind, reg;
-        py_i64 words[3];
-    } pending[TINYJIT_INLINE_OBJECTS];
-    int count = 0;
+    TinyPendingObject pending[TINYJIT_INLINE_OBJECTS];
     /* Raw iterator state lies beyond the frame: read it before anything allocates. */
-    for(int k = 0; k < TINYJIT_INLINE_OBJECTS; k++) {
-        const unsigned entry = (unsigned)(((uint64_t)objects >> (16 * k)) & 0xFFFFu);
-        if(entry == 0) break;
-        pending[count].kind = (entry & 0xFu) - 1u;
-        pending[count].reg = (entry >> 4) & 0xFFu;
-        memcpy(pending[count].words, argv + callee->nregs + (entry >> 12) * TINYJIT_INLINE_OBJECT_SLOTS,
-               sizeof(pending[count].words));
-        count++;
-    }
+    const int count = resume_objects_read(objects, argv + callee->nregs, pending);
     p0[0] = *callbase;
     if(!bound) py_newnil(p0 + 1);
     vm->stack.sp = argv + callee->nregs;
-    for(int k = 0; k < count; k++) {
-        py_Ref slot = argv + pending[k].reg;
-        const py_i64* w = pending[k].words;
-        if(pending[k].kind == OBJ_RANGE) {
-            Range* range = py_newobject(slot, tp_range, 0, sizeof(Range));
-            range->start = w[0];
-            range->stop = w[1];
-            range->step = w[2];
-        } else if(pending[k].kind == OBJ_RANGE_ITER) {
-            RangeIterator* it = py_newobject(slot, tp_range_iterator, 0, sizeof(RangeIterator));
-            it->range.start = w[0];
-            it->range.stop = w[1];
-            it->range.step = w[2];
-            it->current = w[0];
-        } else {
-            /* The slot holds the sequence: iterate it like GET_ITER, then skip ahead. */
-            const bool list = pending[k].kind == OBJ_LIST_ITER;
-            if(!(list ? tinypy_list__iter__ : tinypy_tuple__iter__)(1, slot)) {
-                vm->stack.sp = p0;
-                return 0;
-            }
-            *slot = *py_retval();
-            if(list) ((list_iterator*)py_touserdata(slot))->index = (int)w[0];
-            else ((tuple_iterator*)py_touserdata(slot))->index = (int)w[0];
-        }
+    if(!resume_objects_make(argv, pending, count)) {
+        vm->stack.sp = p0;
+        return 0;
     }
     vm->curr_function = p0;
     py_Frame frame;
@@ -20889,8 +21315,16 @@ static void inline_reclaim_gprs(TinyInlineEnv* env) {
 static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned depth) {
     for(;;) {
         inline_reclaim_gprs(env);
+        x->walk_env = env;
+        x->walk_pc = pc;
         RegCode* rc = env->rc;
         if(pc < 0 || pc >= rc->code.length) return inline_reject(x, "falls off the end of the body");
+        if(x->leaves_any && env->depth == 0 && x->leaves_at[pc]) {
+            /* Not expanded: the body stops here, as at a check that always
+             * fails (the call is declined, or the interpreter goes on). */
+            x->pc = pc;
+            return inline_guard(x, env, IEMIT(x) ? sljit_emit_jump(x->out->compiler, SLJIT_JUMP) : NULL);
+        }
         if(++x->visits > x->visit_limit) return inline_reject(x, "body too large");
         if(IEMIT(x) && (x->out->failed || sljit_get_compiler_error(x->out->compiler) != SLJIT_SUCCESS))
             return false;
@@ -21123,8 +21557,12 @@ static bool inline_walk(TinyInlineCtx* x, int pc, TinyInlineEnv* env, unsigned d
                 for(unsigned i = env->store_count; i-- > 0 && !forwarded;) {
                     const TinyInlineStore* store = &env->stores[i];
                     if(store->kind != STORE_LIST) continue;
-                    if(store->target.id != list.id || store->index.id != index.id)
-                        return inline_reject(x, "list read may alias a pending write");
+                    if(store->target.id != list.id || store->index.id != index.id) {
+                        if(!x->fast || env->depth != 0)
+                            return inline_reject(x, "list read may alias a pending write");
+                        if(!inline_begin_effects(x, env)) return false;
+                        break;
+                    }
                     env->regs[a] = store->value;
                     forwarded = true;
                 }
@@ -21552,9 +21990,12 @@ static void jit_perfmap_fast(const FuncDecl* decl, void* executable, size_t size
  * caller's, read for the VM and the type version only); the body keeps its
  * values in machine registers and a scratch area like an inlined callee.
  *
- * What makes it more than an inlined callee is that it may call itself and
- * go on (inline_fast_call), which an expansion at the call site cannot, and
- * so that it writes the heap as it goes. Three consequences:
+ * What makes it more than an inlined callee is that it may call and go on:
+ * itself, or another function's fast body, found through the callee's
+ * declaration when the call is made (inline_fast_call; a callee without one
+ * at that moment, or one that declines, is called the ordinary way from C,
+ * tinyjit_fast_callout). An expansion at a call site cannot do that, and so
+ * a fast body writes the heap as it goes. Three consequences:
  *
  *   - Before anything was written or called, a failed check declines
  *     (TINYJIT_FAST_DECLINED): the caller makes the ordinary call, as it
@@ -21563,29 +22004,95 @@ static void jit_perfmap_fast(const FuncDecl* decl, void* executable, size_t size
  *     stub stores the registers in the window and tinyjit_fast_resume builds
  *     the frame over it, runs the rest and hands back the result. The
  *     callers stay as they are, frameless ones included.
- *   - Around a call of itself every register is in its own slot of the
- *     window (inline_fast_homes): the window is on the value stack, all of
- *     it valid (the routine sets the registers that are not arguments to nil
+ *   - Around a call every register is in its own slot of the window
+ *     (inline_fast_homes): the window is on the value stack, all of it
+ *     valid (the routine sets the registers that are not arguments to nil
  *     first), so a collection during the callee marks and moves what this
- *     frame holds.
+ *     frame holds. An iterator is its sequence there and raw words in the
+ *     native frame; a loop that calls has every register in its slot at its
+ *     header and at each jump back (TinyInlineLoop::calls).
+ *
+ * Which functions: one that calls itself, or one some call site calls
+ * without inlining it (RegCode::jit_fast_wanted: a call site of compiled
+ * code, another fast body, C code calling it again and again), built with
+ * the function or when it is first asked for (fast_body_on_demand). What the
+ * inliner cannot expand does not refuse the function: a callee it could not
+ * expand in place is called as above, and at an instruction it cannot expand
+ * at all the body leaves (a check that always fails: TinyInlineCtx::leaves_at),
+ * so a branch that had never run when the function was compiled, or a
+ * `raise`, costs the body nothing until it is taken. A body that leaves or
+ * declines too often is withdrawn, and once built again with what the
+ * interpreter has learned meanwhile (fast_withdraw).
+ *
+ * Who calls one: a call site of compiled code (emit_direct_call, before it
+ * builds anything), a fast body, and C (native_call_from: call sites that
+ * see several callees, sort keys, comparisons and hashes called by the
+ * runtime).
  *
  * Frameless activations are counted as calls (recursion_depth), check the
  * native and the value stack, and add their line to a traceback passing
  * through (tinyjit_fast_error); what they do not do is appear in the frame
- * chain while they run natively. Only functions that call themselves get one
- * (others are inlined at their call sites, or would gain little).
+ * chain while they run natively.
  */
 #define TINYJIT_FAST_RESUMES 64 /* activations finished by the interpreter before the routine is withdrawn */
+#define TINYJIT_FAST_RESUME_CALLS 128u   /* ...each forgiven by this many calls from other code */
+#define TINYJIT_FAST_DECLINE_WINDOW 256u /* declines between two looks at how many calls they were of */
 
+/*
+ * A body that does not pay is withdrawn (callers make the ordinary call),
+ * and the first time built again at once: what it left at ran in the
+ * interpreter meanwhile, so the caches of those sites say now what they see
+ * (a branch that had never run when the function was compiled is the usual
+ * reason). The old code stays until the function's code is released: the
+ * activation asking is running it.
+ */
+static void fast_withdraw(TinyJitCode* compiled) {
+    compiled->fast_entry = NULL;
+    RegCode* code = (RegCode*)compiled->regcode;
+    if(compiled->fast_rebuilt || code == NULL || code->jit_code != compiled || compiled->fast_retired != NULL) return;
+    compiled->fast_rebuilt = 1;
+    compiled->fast_retired = compiled->fast_executable;
+    compiled->fast_executable = NULL;
+    compiled->fast_tried = 0;
+    compiled->fast_resumes = 0;
+    compiled->fast_declines = 0;
+    compiled->fast_resume_mark = compiled->fast_decline_mark = compiled->fast_calls;
+    fast_body_on_demand((FuncDecl*)((char*)compiled->source - offsetof(FuncDecl, code)), code);
+}
+
+/*
+ * A body the interpreter keeps finishing: TINYJIT_FAST_RESUMES activations,
+ * less one for every TINYJIT_FAST_RESUME_CALLS calls other code made of it
+ * meanwhile (TinyJitCode::fast_calls; a function's calls of itself are not
+ * counted, so a recursion that keeps leaving goes after that many, whatever
+ * the number of calls).
+ */
 static void fast_count_resume(VM* vm, RegCode* code) {
     TinyJitCode* compiled = (TinyJitCode*)code->jit_code;
     TinyJitContext* context = vm->regjit_userdata;
     if(context != NULL) context->resumed++;
-    if(compiled != NULL && compiled->fast_entry != NULL && ++compiled->fast_resumes > TINYJIT_FAST_RESUMES &&
-       fast_stress() == 0) {
-        compiled->fast_entry = NULL;
+    if(compiled == NULL || compiled->fast_entry == NULL) return;
+    const uint32_t forgiven = (compiled->fast_calls - compiled->fast_resume_mark) / TINYJIT_FAST_RESUME_CALLS;
+    compiled->fast_resume_mark += forgiven * TINYJIT_FAST_RESUME_CALLS;
+    compiled->fast_resumes = compiled->fast_resumes > forgiven ? compiled->fast_resumes - forgiven : 0;
+    if(++compiled->fast_resumes > TINYJIT_FAST_RESUMES && fast_stress() == 0 && fast_leave_stress() == 0) {
         jit_trace(NULL, "a fast body withdrawn: the interpreter finished %u of its activations",
                   (unsigned)compiled->fast_resumes);
+        fast_withdraw(compiled);
+    }
+}
+
+/* A body declined TINYJIT_FAST_DECLINE_WINDOW calls at checks of its own
+ * since this was last asked: withdrawn when that was most of the calls made
+ * of it (each one cost the attempt and then the ordinary call). */
+static void SLJIT_FUNC tinyjit_fast_review(TinyJitCode* compiled) {
+    const uint32_t calls = compiled->fast_calls - compiled->fast_decline_mark;
+    compiled->fast_decline_mark = compiled->fast_calls;
+    if(calls < 2u * TINYJIT_FAST_DECLINE_WINDOW && compiled->fast_entry != NULL && fast_stress() == 0 &&
+       fast_leave_stress() == 0) {
+        jit_trace(NULL, "a fast body withdrawn: it declined %u of %u calls", TINYJIT_FAST_DECLINE_WINDOW,
+                  (unsigned)calls);
+        fast_withdraw(compiled);
     }
 }
 
@@ -21606,13 +22113,25 @@ static void fast_frame(VM* vm, py_TValue* window, py_Frame* frame, RegCode** cod
 /* A resume stub stopped a fast body at `pc` with its registers stored in the
  * window: the interpreter finishes the activation. The status the routine
  * returns: a value (in the window's first register) or an error. */
-static sljit_sw SLJIT_FUNC tinyjit_fast_resume(TinyJitRun* run, py_TValue* window, sljit_sw pc) {
+static sljit_sw SLJIT_FUNC tinyjit_fast_resume(TinyJitRun* run, py_TValue* window, sljit_sw pc, sljit_sw objects) {
     VM* vm = run->vm;
     py_TValue* const sp = vm->stack.sp;
     py_Frame frame;
-    RegCode* code;
+    RegCode* code = ((Function*)py_touserdata(window - 2))->decl->regcode;
+    /* Its iterators: raw words above the registers, read before the frame
+     * is there and made into objects once it is (the stub left each
+     * sequence in the iterator's register). */
+    TinyPendingObject pending[TINYJIT_INLINE_OBJECTS];
+    const int count = objects != 0 ? resume_objects_read(objects, window + code->nregs, pending) : 0;
     fast_frame(vm, window, &frame, &code);
     frame.ip = c11__getitem(int32_t, &code->source_ip, (int)pc);
+    if(count != 0 && !resume_objects_make(window, pending, count)) {
+        (void)RegVM__slow_error(vm, &frame, frame.ip);
+        vm->recursion_depth++;
+        vm->stack.sp = sp;
+        run->type_version = vm->type_version;
+        return TINYJIT_FAST_ERROR;
+    }
     jit_trace(NULL, "a fast body resumes in the interpreter at pc=%d", (int)pc);
     if(code->jit_code != NULL) tinyjit_refresh_cells((TinyJitCode*)code->jit_code);
     /* A collection that is due is why a body that allocates declines: that
@@ -21662,11 +22181,35 @@ static bool inline_emit_fast_resumes(TinyInlineCtx* x) {
         TinyInlineResume* resume = &x->resumes[s];
         if(!jump_list_bind(&resume->jumps, sljit_emit_label(c))) return false;
         bool moved[TINYJIT_INLINE_REGS];
-        fast_store_registers(x, resume->regs, nregs, 0, 0, true, moved);
+        TinyIv view[TINYJIT_INLINE_REGS];
+        int owner[TINYJIT_INLINE_OBJECTS];
+        if(!fast_home_view(x, resume->regs, resume->objects, x->rc, true, view) ||
+           !inline_object_owners(resume->regs, x->rc, owner))
+            return false;
+        fast_store_registers(x, view, nregs, 0, 0, true, moved);
+        /* The raw words of its iterators, above the registers (after the
+         * stores: they may read the window of a call that was not made). */
+        uint64_t objects = 0;
+        unsigned extra = 0;
+        for(unsigned k = 0; k < TINYJIT_INLINE_OBJECTS; k++) {
+            if(owner[k] < 0) continue;
+            const TinyInlineObject* o = &resume->objects[k];
+            const sljit_sw state = field_offset(nregs + extra * TINYJIT_INLINE_OBJECT_SLOTS, 0);
+            if(o->kind == OBJ_LIST_ITER || o->kind == OBJ_TUPLE_ITER) {
+                inline_store_word(x, &o->b, state);
+            } else {
+                inline_store_word(x, &o->a, state);
+                inline_store_word(x, &o->b, state + 8);
+                inline_store_word(x, &o->c, state + 16);
+            }
+            objects |= (uint64_t)((o->kind + 1u) | ((unsigned)owner[k] << 4) | (extra << 12)) << (16u * extra);
+            extra++;
+        }
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S0, 0);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)resume->pc);
-        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, P, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_resume));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)objects);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS4(W, P, P, W, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_resume));
         if(!jump_list_push(&x->leaves, sljit_emit_jump(c, SLJIT_JUMP))) return false;
     }
     return sljit_get_compiler_error(c) == SLJIT_SUCCESS && !x->out->failed;
@@ -21681,8 +22224,10 @@ static bool fast_bodies_enabled(void) {
     return enabled != 0;
 }
 
-/* Give `result`, the code just compiled for `decl`, a fast body when the
- * function calls itself and all of it can be expanded. */
+/* Give `result`, the code compiled for `decl`, a fast body when all of the
+ * function can be expanded and someone would call it: the function itself,
+ * or a call site that could not inline it (RegCode::jit_fast_wanted; a
+ * function inlined wherever it is called needs none). */
 static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, const RegCode* const_code) {
     FuncDecl* decl = (FuncDecl*)const_decl;
     RegCode* rc = (RegCode*)const_code;
@@ -21695,7 +22240,10 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
         const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &rc->code, pc));
         calls = op == RBC_CALL || op == RBC_CALL_IC;
     }
-    if(!calls) return;
+    if(!calls && !rc->jit_fast_wanted) return;
+    if(tinyjit_fast_building_count == TINYJIT_FAST_NESTING) return; /* asked for again by a later compilation */
+    result->fast_tried = 1;
+    tinyjit_fast_building[tinyjit_fast_building_count++] = rc;
     const unsigned nregs = (unsigned)rc->nregs, argc = (unsigned)decl->args.length;
     FrontendArena arena = {0};
     TinyInlineCtx x;
@@ -21714,24 +22262,73 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
     void* executable = NULL;
     TinyInlineEnv* env = inline_temp_env(&x, 0);
     if(env == NULL) goto done;
+    if(fast_leave_stress() > 0) {
+        for(int pc = 1; pc < rc->code.length; pc++)
+            if(pc % fast_leave_stress() == fast_leave_stress() - 1) x.leaves_at[pc] = x.leaves_any = true;
+    }
     /* The dry run, twice when every return turns out to be None: a call of
-     * itself is then that constant, which the second run folds. */
-    for(int pass = 0; pass < 2; pass++) {
+     * itself is then that constant, which the second run folds. And again
+     * from the start when it failed inside a callee it was expanding: that
+     * call is then made as a call of the callee's own fast body. */
+    for(int pass = 0; pass < 2;) {
         x.visits = 0;
         x.max_stack = 0;
         x.nested_count = 0;
         x.cells_wanted = 0;
         x.returns_value = false;
         x.self_calls = false;
+        x.calls_out = false;
         x.allocates = false;
+        x.finishes = 0;
+        x.reason = NULL;
+        x.blame_pc = -1;
+        x.fail_pc = -1;
+        x.loop_request = -1;
+        x.walk_env = NULL;
         inline_env_init(env, decl, rc);
         if(!inline_walk(&x, 0, env, 0)) {
-            jit_trace(decl, "no fast body: %s (pc=%d)", x.reason != NULL ? x.reason : "not expandable", x.pc);
+            bool loop = x.loop_request >= 0 && x.call_loop_count < TINYJIT_FAST_CALL_LOOPS;
+            for(uint32_t i = 0; i < x.call_loop_count; i++) loop = loop && x.call_loops[i] != x.loop_request;
+            if(loop) {
+                /* A loop that calls a fast body: entered again as one (inline_enter_loop). */
+                x.call_loops[x.call_loop_count++] = x.loop_request;
+                x.always_none = false;
+                pass = 0;
+                continue;
+            }
+            bool call = x.blame_pc >= 0 && x.called_count < TINYJIT_FAST_CALLED;
+            for(uint32_t i = 0; i < x.called_count; i++) call = call && x.called[i] != x.blame_pc;
+            /* ...or it could not expand an instruction of the function's own:
+             * the body leaves there. (No reason: out of memory.) */
+            const bool leave = !call && x.reason != NULL && x.fail_pc > 0 && x.fail_pc < rc->code.length &&
+                               !x.leaves_at[x.fail_pc] && x.leave_count < TINYJIT_FAST_LEAVES;
+            if(call) {
+                jit_trace(decl, "fast body: the call at pc=%d is not expanded (%s)", x.blame_pc, x.reason);
+                x.called[x.called_count++] = x.blame_pc;
+            } else if(leave) {
+                jit_trace(decl, "fast body: it leaves at pc=%d (%s)", x.fail_pc, x.reason);
+                x.leaves_at[x.fail_pc] = true;
+                x.leaves_any = true;
+                x.leave_count++;
+            } else {
+                jit_trace(decl, "no fast body: %s (pc=%d)", x.reason != NULL ? x.reason : "not expandable", x.pc);
+                goto done;
+            }
+            x.always_none = false;
+            pass = 0;
+            continue;
+        }
+        if(!x.self_calls && !rc->jit_fast_wanted) {
+            result->fast_tried = 0; /* every call site inlines it so far: asked for later, it is tried again */
             goto done;
         }
-        if(!x.self_calls) goto done; /* nothing a call site's inlining would not do */
+        if(x.finishes == 0) {
+            jit_trace(decl, "no fast body: no path of it reaches a return");
+            goto done;
+        }
         if(x.returns_value || x.always_none) break;
         x.always_none = true;
+        pass++;
     }
     if(result->inlined_count + x.nested_count > TINYJIT_MAX_INLINED) goto done;
     /* The native frame is as big as the body needs: a deep recursion has one a level. */
@@ -21746,8 +22343,10 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
     if(c == NULL) goto done;
     x.out = &out;
     x.fast_entry = sljit_emit_label(c);
+    /* The scratch area, a spare slot a register, and the code of the callee a call holds. */
     const sljit_s32 locals =
-        (sljit_s32)((x.fast_scratch + (size_t)nregs * sizeof(py_TValue) + 15u) & ~(size_t)15u);
+        (sljit_s32)((x.fast_scratch + ((size_t)nregs + (x.calls_out ? 1u : 0u)) * sizeof(py_TValue) + 15u) &
+                    ~(size_t)15u);
     sljit_emit_enter(c, 0, SLJIT_ARGS2(W, P, P), TINYJIT_LIR_GPRS | SLJIT_ENTER_FLOAT(TINYJIT_LIR_FPRS),
                      2 | SLJIT_ENTER_FLOAT(0), locals);
     /* What an entry checks, before anything is counted or written: the
@@ -21821,6 +22420,17 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)result);
             sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_refresh_cells));
         }
+        /* Counted: a body that declines most of its calls is withdrawn (tinyjit_fast_review). */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)result);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, fast_declines));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, fast_declines), SLJIT_R1, 0);
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(TINYJIT_FAST_DECLINE_WINDOW - 1u));
+        struct sljit_jump* few = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_fast_review));
+        struct sljit_label* reviewed = sljit_emit_label(c);
+        if(few == NULL || reviewed == NULL) ok = false;
+        else sljit_set_label(few, reviewed);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_DECLINED);
         ok = ok && jump_list_bind(&x.leaves, sljit_emit_label(c));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
@@ -21858,6 +22468,7 @@ done:
     if(out.compiler != NULL) sljit_free_compiler(out.compiler);
     FrontendArena__destroy(&x.env_arena);
     FrontendArena__destroy(&arena);
+    tinyjit_fast_building_count--;
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_iter_step(TinyJitRun* run, sljit_sw pc) {
@@ -22527,6 +23138,28 @@ static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw re
     return res == RES_RETURN;
 }
 
+static void fast_body_want(FuncDecl* decl, RegCode* rc);
+
+/* The callee's registers at p0 (R4): the function, a nil, the arguments
+ * (the rest are set to nil by whoever runs it). Leaves zero in R5.
+ * Word by word: copied as pairs (ldp/stp) the run took two speeds on an
+ * Apple core, 5% to 10% apart (the callee reads these words one at a time). */
+static void emit_direct_window(struct sljit_compiler* c, unsigned a, unsigned total, bool bound) {
+    const sljit_sw value = (sljit_sw)sizeof(py_TValue);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, 0);
+    for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, w));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)w, SLJIT_R0, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), value + (sljit_sw)w, SLJIT_R5, 0);
+    }
+    for(unsigned i = 0; i < total; i++) {
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + (bound ? 1u : 2u) + i, w));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)(2u + i) * value + (sljit_sw)w, SLJIT_R0, 0);
+        }
+    }
+}
+
 /* Emits the guards and the direct call of the CALL at `pc`; false when the
  * site has no native-callable callee in its cache (nothing emitted). The
  * guards' failures are pushed on `slow`; the call ends with a jump (`done`).
@@ -22609,6 +23242,15 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
     SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, direct_entry));
     SLOW(sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0));
+    /* This site calls the function without inlining it: its fast body is wanted. */
+    fast_body_want(decl, rc);
+    /* The callee's fast body, when it has one (compile_fast_body): tried
+     * first, out of line (below). A callee without one falls through into
+     * the ordinary call, whose sequence is what it always was. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, fast_entry));
+    struct sljit_jump* to_fast = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R7, 0, SLJIT_IMM, 0);
+    struct sljit_label* ordinary = sljit_emit_label(c);
+    if(to_fast == NULL || ordinary == NULL) return out->failed = true, true;
     /* What native_call declines on: recursion depth, stack space, a pending
      * collection (the helper path runs it), tracing. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
@@ -22635,67 +23277,7 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
 #endif
 #undef SLOW
     if(!ok) return out->failed = true, true;
-
-    /* The callee's registers at p0 (R4): the function, a nil, the arguments, nils.
-     * Word by word: copied as pairs (ldp/stp) the run took two speeds on an
-     * Apple core, 5% to 10% apart (the callee reads these words one at a time). */
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, 0);
-    for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a, w));
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)w, SLJIT_R0, 0);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), value + (sljit_sw)w, SLJIT_R5, 0);
-    }
-    for(unsigned i = 0; i < total; i++) {
-        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), field_offset(a + (bound ? 1u : 2u) + i, w));
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R4), (sljit_sw)(2u + i) * value + (sljit_sw)w, SLJIT_R0, 0);
-        }
-    }
-    /*
-     * The callee's fast body, when it has one (compile_fast_body): it needs
-     * the window as it is now and nothing else. R2 (its code) is kept where
-     * its run would have it. A value comes back in the window's first
-     * register; a body that declined did nothing, and the call below is made.
-     */
-    struct sljit_jump *fast_none = NULL, *fast_value = NULL;
-    {
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, fast_entry));
-        struct sljit_jump* no_fast = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R7, 0, SLJIT_IMM, 0);
-        sljit_emit_op1(c, SLJIT_MOV, RUN(compiled), SLJIT_R2, 0);
-        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
-        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
-        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R0, 0);
-        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R4, 0, SLJIT_IMM, 2 * value);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
-        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P), SLJIT_R7, 0);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, RUN(compiled));
-        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
-        sljit_emit_op2(c, SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
-        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R1, 0);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, VMF(stack.sp)); /* p0 again */
-        fast_none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_NONE);
-        struct sljit_jump* not_value = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
-        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), 2 * value + (sljit_sw)w);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
-        }
-        fast_value = sljit_emit_jump(c, SLJIT_JUMP);
-        struct sljit_label* unfinished_fast = sljit_emit_label(c);
-        remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_ERROR), pc,
-                        TINYJIT_TARGET_ERROR);
-        /* Declined: the ordinary call, its registers as the checks above left them. */
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(py_TValue, _obj));
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, direct_entry));
-        if(!jump_list_push(slow, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0))) return out->failed = true, true;
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R5, 0, SLJIT_IMM, 0);
-        struct sljit_label* ordinary = sljit_emit_label(c);
-        if(no_fast == NULL || fast_none == NULL || not_value == NULL || fast_value == NULL ||
-           unfinished_fast == NULL || ordinary == NULL)
-            return out->failed = true, true;
-        sljit_set_label(no_fast, ordinary);
-        sljit_set_label(not_value, unfinished_fast);
-    }
+    emit_direct_window(c, a, total, bound);
     const unsigned rest_words = (nregs - total) * (unsigned)(sizeof(py_TValue) / sizeof(uint64_t));
     if(emit_pair_store_supported() && rest_words <= 128u) {
         /* Two words a store (stp): 48 words of nils were a 5-instruction loop
@@ -22825,14 +23407,6 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(helper_calls), SLJIT_R0, 0);
     *done = sljit_emit_jump(c, SLJIT_JUMP);
-    /* The fast body returned None, or its value is in R[A] already. */
-    struct sljit_label* fast_none_label = sljit_emit_label(c);
-    emit_template(c, a, py_None());
-    struct sljit_jump* fast_joined = sljit_emit_jump(c, SLJIT_JUMP);
-    if(fast_none_label == NULL || fast_joined == NULL || tail == NULL) return out->failed = true, true;
-    sljit_set_label(fast_none, fast_none_label);
-    sljit_set_label(fast_value, tail);
-    sljit_set_label(fast_joined, tail);
     /* tinyjit_direct_finish(callee run, result): it pops the frame. */
     struct sljit_label* finish = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_R0, 0);
@@ -22845,6 +23419,70 @@ static bool emit_direct_call(TinyJitEmitter* out, RegBytecode inst, int pc, Tiny
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
     }
     struct sljit_jump* finished = sljit_emit_jump(c, SLJIT_JUMP);
+    /*
+     * The call of the fast body (R7), out of line. It needs the window (room
+     * for it, and no collection pending: the helper path runs that) and
+     * nothing else; the rest it checks itself. R2 (its code) is kept where
+     * its run would have it. A value comes back in the window's first
+     * register; a body that declined did nothing, and the ordinary call is
+     * made (R1: the function again, R3: its entry, if it still has one).
+     */
+    {
+        struct sljit_label* fast = sljit_emit_label(c);
+        bool pushed = true;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, VMF(stack.sp)); /* p0 */
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R4, 0, SLJIT_IMM, (sljit_sw)(nregs + 2u) * value);
+        pushed = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R5, 0, VMF(stack.end))) && pushed;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, VMF(heap.gc_counter));
+        struct sljit_jump* fast_no_gc = sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R0, 0, VMF(heap.gc_threshold));
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, VMF(heap.gc_enabled));
+        pushed = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0)) && pushed;
+        struct sljit_label* fast_gc_checked = sljit_emit_label(c);
+        if(fast == NULL || fast_no_gc == NULL || fast_gc_checked == NULL || !pushed) return out->failed = true, true;
+        sljit_set_label(to_fast, fast);
+        sljit_set_label(fast_no_gc, fast_gc_checked);
+        emit_direct_window(c, a, total, bound);
+        sljit_emit_op1(c, SLJIT_MOV, RUN(compiled), SLJIT_R2, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R0, 0);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R4, 0, SLJIT_IMM, 2 * value);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_S1, 0);
+        sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, P), SLJIT_R7, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R6, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(vm));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, RUN(compiled));
+        /* active--, fast_calls++: the two halves of one word. */
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, TINYJIT_FAST_CALL_DONE);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, active), SLJIT_R1, 0);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R4, 0, VMF(stack.sp)); /* p0 again */
+        struct sljit_jump* not_none = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_NONE);
+        emit_template(c, a, py_None());
+        struct sljit_jump* fast_none = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* check_value = sljit_emit_label(c);
+        struct sljit_jump* not_value = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_VALUE);
+        for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), 2 * value + (sljit_sw)w);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(a, w), SLJIT_R0, 0);
+        }
+        struct sljit_jump* fast_value = sljit_emit_jump(c, SLJIT_JUMP);
+        struct sljit_label* unfinished_fast = sljit_emit_label(c);
+        remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, TINYJIT_FAST_ERROR), pc,
+                        TINYJIT_TARGET_ERROR);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R4), (sljit_sw)offsetof(py_TValue, _obj));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), (sljit_sw)offsetof(TinyJitCode, direct_entry));
+        pushed = jump_list_push(slow, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, 0));
+        struct sljit_jump* declined = sljit_emit_jump(c, SLJIT_JUMP);
+        if(not_none == NULL || fast_none == NULL || check_value == NULL || not_value == NULL || fast_value == NULL ||
+           unfinished_fast == NULL || declined == NULL || tail == NULL || !pushed)
+            return out->failed = true, true;
+        sljit_set_label(not_none, check_value);
+        sljit_set_label(fast_none, tail);
+        sljit_set_label(not_value, unfinished_fast);
+        sljit_set_label(fast_value, tail);
+        sljit_set_label(declined, ordinary);
+    }
 #undef FRAME
 #undef RUN
 #undef VMF
@@ -25073,6 +25711,58 @@ failure:
     return NULL;
 }
 
+/*
+ * Callees a call site could not inline (emit_direct_call), compiled already
+ * but without their fast body: nobody had asked for one. Built once the
+ * compilation that found them is done.
+ */
+#define TINYJIT_FAST_PENDING 8
+static struct {
+    FuncDecl* decl;
+    RegCode* rc;
+} tinyjit_fast_pending[TINYJIT_FAST_PENDING];
+static uint32_t tinyjit_fast_pending_count;
+
+static void fast_body_want(FuncDecl* decl, RegCode* rc) {
+    rc->jit_fast_wanted = 1;
+    const TinyJitCode* compiled = (const TinyJitCode*)rc->jit_code;
+    if(compiled == NULL || compiled->fast_tried || compiled->fast_entry != NULL || !fast_bodies_enabled()) return;
+    for(uint32_t i = 0; i < tinyjit_fast_pending_count; i++)
+        if(tinyjit_fast_pending[i].rc == rc) return;
+    if(tinyjit_fast_pending_count == TINYJIT_FAST_PENDING) return;
+    tinyjit_fast_pending[tinyjit_fast_pending_count].decl = decl;
+    tinyjit_fast_pending[tinyjit_fast_pending_count++].rc = rc;
+}
+
+/* The fast body of a function compiled earlier. What its checks bake (the
+ * type version, the builtins' version) is that code's to answer for, not
+ * the code whose compilation asked. */
+static void fast_body_on_demand(FuncDecl* decl, RegCode* rc) {
+    TinyJitCode* compiled = (TinyJitCode*)rc->jit_code;
+    VM* vm = tinypy_current_vm;
+    if(compiled == NULL || compiled->fast_tried || compiled->fast_entry != NULL || compiled->direct_entry == NULL ||
+       compiled->regcode != rc || code_is_stale(compiled, vm))
+        return;
+    const bool outer_version = tinyjit_baked_version;
+    const uint64_t outer_builtins = tinyjit_baked_builtins;
+    tinyjit_baked_version = false;
+    tinyjit_baked_builtins = 0;
+    const size_t bytes_before = compiled->executable_bytes;
+    compile_fast_body(compiled, decl, rc);
+    /* (The code is installed: its bytes were counted when it was.) */
+    if(vm->regjit_userdata != NULL)
+        ((TinyJitContext*)vm->regjit_userdata)->generated_bytes += compiled->executable_bytes - bytes_before;
+    if(compiled->fast_entry != NULL) {
+        if(tinyjit_baked_version) compiled->baked_version = vm->type_version;
+        if(tinyjit_baked_builtins != 0) {
+            if(compiled->baked_builtins == 0) compiled->baked_builtins = tinyjit_baked_builtins;
+            else if(compiled->baked_builtins != tinyjit_baked_builtins) compiled->fast_entry = NULL;
+        }
+    }
+    tinyjit_baked_version = outer_version;
+    tinyjit_baked_builtins = outer_builtins;
+}
+
 static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) {
     FrontendArena arena = {0};
     tinyjit_baked_version = false;
@@ -25092,6 +25782,10 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
             result->epoch_value[i] = tinyjit_baked_epoch[i];
         }
     }
+    while(tinyjit_fast_pending_count != 0) {
+        const uint32_t i = --tinyjit_fast_pending_count;
+        fast_body_on_demand(tinyjit_fast_pending[i].decl, tinyjit_fast_pending[i].rc);
+    }
     return result;
 }
 
@@ -25105,6 +25799,7 @@ static void release_code(TinyJitContext* context, TinyJitCode* code) {
     if(regcode != NULL && regcode->jit_code == code) regcode->jit_code = NULL;
     if(code->executable != NULL) sljit_free_code(code->executable, NULL);
     if(code->fast_executable != NULL) sljit_free_code(code->fast_executable, NULL);
+    if(code->fast_retired != NULL) sljit_free_code(code->fast_retired, NULL);
     JitScalar__delete(code->scalar);
     free(code->constructor);
     free(code->factory);

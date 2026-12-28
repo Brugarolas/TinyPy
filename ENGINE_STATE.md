@@ -1,5 +1,139 @@
 # TinyPy lightweight tracing-region JIT
 
+## Calls without a frame, from every caller (2026-12-28)
+
+The round below gave a function that calls itself a fast body: its code
+expanded once as a frameless routine. This one takes the restriction away.
+A call builds a `py_Frame` now only when the callee has no fast body, and a
+function has none only when its hot path does something the inliner cannot
+expand.
+
+| | before | now |
+|---|---|---|
+| a function no site inlines, called in a loop (per call) | 10.9 ns | 7.9 ns |
+| an evaluator of three methods that call each other | 22.3 ms | 11.4 ms |
+| a tree walk over lists of children (`for k in self.kids: n += k.size()`) | 45.2 ms | 22.7 ms |
+| queues of linked packets (methods that write, then call) | 404 ms | 178 ms |
+| a call site that sees three classes | 138 ms | 105 ms |
+| small functions, one with too many branches to inline | 244 ms | 222 ms |
+| competitive/merkletrees.py | 426 ms | 421 ms |
+
+The suite: geomean 1.0013 over 44 (the rows that moved have the same
+instruction counts); the competitive scripts unchanged (binarytrees, whose
+time is ordinary direct calls, is the one to watch: see the last paragraph).
+
+**Which functions get one** (`compile_fast_body`). One that calls itself, as
+before, and one that somebody calls without inlining it
+(`RegCode::jit_fast_wanted`): a call site of compiled code
+(`emit_direct_call` asks while it is compiled), another fast body, C code
+that has called it 32 times (`native_call_from`). The body is built with the
+function or, when the function was compiled first, the moment it is asked for
+(`fast_body_on_demand`; what its checks bake is recorded on that code, not on
+the one being compiled). A function inlined wherever it is called still gets
+none.
+
+**What the inliner cannot expand no longer refuses the function.** The dry
+run is repeated with what it learned:
+
+- *A callee it could not expand in place* (it calls back, it is too large, a
+  check of its own would come after a write) becomes a call of that callee's
+  own fast body (`TinyInlineCtx::called`, `inline_fast_call` with a callee).
+  The code finds the body through the callee's declaration when the call is
+  made (`decl->regcode->jit_code->fast_entry`: the callee may be compiled
+  again, or not yet), holds it while it runs (`active`) and falls back to the
+  ordinary call from C on the same window (`tinyjit_fast_callout`) when there
+  is none or it declines. Functions that call each other get their bodies in
+  one go (`tinyjit_fast_building`: a body being built counts as on its way).
+- *An instruction it cannot expand at all* (an opcode without an inline form,
+  a site whose cache was never filled, a branch too deep) becomes a place
+  where the body leaves (`leaves_at`): a check that always fails. Before
+  anything was written the call is declined; after, the interpreter goes on
+  from there on a frame built over the window. A `raise` on an error path, or
+  a branch that had never run when the function was compiled, costs nothing
+  until it is taken.
+- *A loop that calls a fast body* is entered as one
+  (`TinyInlineLoop::calls`): at its header and at every jump back each
+  register is in its own slot of the window, where a call leaves it and the
+  collector finds it; registers the loop writes may come round as another
+  type, so nothing is assumed of them. An iterator over a list or a tuple is
+  its sequence in the iterator's slot and its position in the native frame;
+  a range iterator is three words there. A resume stub hands those words to
+  `tinyjit_fast_resume`, which makes the iterator objects the interpreter
+  expects (the code inlined calls already had: `resume_objects_make`).
+- *A read that a pending write might alias* (`p.link` after `self.link = x`)
+  used to refuse the body; the outermost frame performs its pending writes
+  and reads the heap (`inline_begin_effects`).
+
+**Who calls one.** A call site of compiled code, before it builds anything
+(the attempt is out of line: a callee without a fast body falls straight
+into the sequence it always had); a fast body; and C: `native_call_from`,
+the entry of calls from sites that see several callees and of `py_call`
+(sort keys, `__lt__`, `__eq__`, `__hash__`, `map`). C callers that have no
+run share one (`TinyJitContext::c_run`: a body reads the VM and the type
+version from it).
+
+**When it does not pay.** A body that the interpreter keeps finishing is
+withdrawn after 64 such activations, each forgiven by 128 calls from other
+code (the store that ends a call counts it: `active` and `fast_calls` are the
+two halves of one word); one that declines more than half of its calls,
+looked at every 256 declines, likewise. The first withdrawal builds it again
+at once: the sites it left at have run in the interpreter meanwhile and
+their caches say what they see (`fast_withdraw`; the old code stays until
+the function's code is released, since the activation asking is running it).
+`<function>: a fast body withdrawn` in the trace says which.
+
+**What a frameless activation is not** is unchanged: a frame in the chain
+while it runs natively. It can now be under any Python function, not only
+under itself. Tracebacks get its line as before (`tinyjit_fast_error`);
+tracing makes every entry decline; `super()`, `locals()`, star arguments,
+`try` and generators are instructions a body leaves at, so the interpreter
+runs them on a real frame. The debugger's frame list is the one thing that
+walks the chain and would miss such a caller.
+
+Test knobs, both used over the whole suite: `TINYPY_JIT_FAST_STRESS=n`
+(every n-th return of a call a body made leaves it, every (n+1)-th entry and
+every third ordinary call from a body declines) and `TINYPY_JIT_FAST_LEAVE=n`
+(every body leaves at each instruction whose pc is n-1 modulo n: the
+interpreter takes over from every state a body can be in, loops and
+iterators included). `TINYPY_JIT_NOFAST=1` turns fast bodies off.
+
+**What still builds a frame**, and what it would take:
+
+- A callee whose hot path the inliner cannot expand: tuples built or
+  unpacked (`return a, b`, `lo, hi = f()`; `check_tree` of binarytrees), a
+  receiver that is one of several classes at a `LOAD_METHOD` (the visitor of
+  the corpus is 1.7x CPython and no more: its time is method lookups in C,
+  not frames), a construction inside a loop, nested loops, more than 128
+  instructions. Each is a piece of the inliner.
+- Everything else, generally: the baseline's direct call. Measured by taking
+  the frame's stores out of that sequence (not a thing to ship: nothing may
+  then look at the frame): 26 of its 185 instructions and 12% of the time of
+  a loop that does nothing but call. A frame built only when something looks
+  at it would have to be asked for wherever C reads `vm->top_frame`; the run
+  (`TinyJitRun`, 20 stores) and the checks stay either way.
+
+One measurement to keep: where the attempt sits in a direct call site is
+worth 2% of binarytrees with the same instruction count. With the attempt
+in line, between the window and the frame, twelve layouts of dead padding
+put the run between 93.0 and 96.1 million cycles, against 92.2 to 95.0
+before; out of line (the ordinary call falls straight through, as it did
+before fast bodies existed) it is 92.4 to 95.2 against 91.5 to 95.1.
+Instruction counts do not settle such a row, and neither does one build: two
+builds of the same sources differ by 1% on a script of this kind, and a pure
+C row (dumps_loads_pkl) moved between 468 and 488 million cycles over
+fourteen builds of this round. A sweep of paddings, or several builds, does.
+
+Tests: `tests/jit/fast_calls.py` (the body run on CPython once, its results
+in the file): a function no site inlines, with integers that leave the word,
+floats and a TypeError; methods that call each other, one replaced half way;
+plain functions that call each other, the global rebound, the recursion
+limit; loops over a list, a tuple, a range and a `while` that call, the list
+changed by the callee, a total that changes type, a child of another class;
+an exception through activations of three functions; functions called from
+C; a site that sees three classes; a branch that had never run; `super()`,
+`locals()`, star arguments, a generator; collections under suspended
+activations with iterators.
+
 ## Fast bodies: calls without a frame for functions that call themselves (2026-12-27)
 
 `competitive/merkletrees.py` took 890 ms against V8's 160. `cal_hash` was 55%
