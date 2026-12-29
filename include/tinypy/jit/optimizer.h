@@ -38,6 +38,8 @@ bool jit_opt_conditional_constants(JitRegion* region);
 bool jit_opt_phi_simplify(JitRegion* region);
 bool jit_opt_gvn(JitRegion* region);
 bool jit_opt_licm(JitRegion* region);
+bool jit_opt_loop_bounds(JitRegion* region);
+bool jit_opt_thread_headers(JitRegion* region);
 bool jit_opt_redundant_guards(JitRegion* region);
 bool jit_opt_load_forwarding(JitRegion* region);
 bool jit_opt_sink(JitRegion* region);

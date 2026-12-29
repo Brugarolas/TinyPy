@@ -18,6 +18,7 @@
 #include "tinypy/common/_generated.h"
 #include "tinypy/objects/exception.h"
 #include "tinypy/objects/iterator.h"
+#include "tinypy/interpreter/intops.h"
 #include "tinypy/tinypy.h"
 #include <stdbool.h>
 #include <assert.h>
@@ -326,10 +327,12 @@ void VM__ctor(VM* self) {
     py_setdict(self->builtins, py_name("frozenset"), py_tpobject(tp_frozenset));
     tinypy_builtins_native__register_types(tp_enumerate);
     tinypy_ExceptionGroup__register(self->builtins);
-    /* The types without a fixed id come last (bytearray's iterator, iter(f, sentinel)'s). */
+    /* The types without a fixed id come last (bytearray's iterator, iter(f, sentinel)'s,
+     * a long range's). */
     validate(tp_bytearray, tinypy_bytearray__register());
     py_setdict(self->builtins, py_name("bytearray"), py_tpobject(tp_bytearray));
     tinypy_builtins_native__register(self->builtins);
+    tinypy_longrange_iterator__register();
 
 #undef INJECT_BUILTIN_EXC
 #undef validate
@@ -491,9 +494,24 @@ bool VM__c_stack_exhausted(VM* self, uintptr_t sp) {
     return self->c_stack_limit != 0 && sp - self->c_stack_limit > self->c_stack_span;
 }
 
-static void _clip_int(int* value, int min, int max) {
-    if(*value < min) *value = min;
-    if(*value > max) *value = max;
+/* A slice's start, stop or step as an int64: a bigint is beyond every
+ * length, so its sign is all that counts (CPython clamps it the same way). */
+static bool slice_index(py_Ref value, py_i64* out) {
+    if(value->type == tp_int) {
+        *out = value->_i64;
+        return true;
+    }
+    if(value->type == tp_bigint) {
+        *out = tinypy_int_is_negative(value) ? INT64_MIN : INT64_MAX;
+        return true;
+    }
+    return TypeError("slice indices must be integers or None or have an __index__ method");
+}
+
+/* A start or stop: negative ones count from the end, then into [min, max]. */
+static int slice_clip(py_i64 value, int length, int min, int max) {
+    if(value < 0) value += length; /* INT64_MIN + length: no overflow */
+    return value < min ? min : value > max ? max : (int)value;
 }
 
 bool tinypy__parse_int_slice(py_Ref slice,
@@ -502,11 +520,11 @@ bool tinypy__parse_int_slice(py_Ref slice,
                          int* restrict stop,
                          int* restrict step) {
     if(py_isint(slice)) {
-        int index = py_toint(slice);
+        py_i64 index = py_toint(slice);
         bool ok = tinypy__normalize_index(&index, length);
         if(!ok) return false;
-        *start = index;
-        *stop = index + 1;
+        *start = (int)index;
+        *stop = (int)index + 1;
         *step = 1;
         return true;
     }
@@ -517,58 +535,46 @@ bool tinypy__parse_int_slice(py_Ref slice,
     py_Ref s_stop = py_getslot(slice, 1);
     py_Ref s_step = py_getslot(slice, 2);
 
-    if(py_isnone(s_step))
-        *step = 1;
-    else {
-        if(!py_checkint(s_step)) return false;
-        *step = py_toint(s_step);
-    }
-    if(*step == 0) return ValueError("slice step cannot be zero");
+    py_i64 value = 1;
+    if(!py_isnone(s_step) && !slice_index(s_step, &value)) return false;
+    if(value == 0) return ValueError("slice step cannot be zero");
+    /* A step as long as the sequence selects one item, as any longer one
+     * does: the loops that add it to an index stay within int. */
+    const int most = length > 0 ? length : 1;
+    *step = value > most ? most : value < -most ? -most : (int)value;
 
     if(*step > 0) {
-        if(py_isnone(s_start))
-            *start = 0;
-        else {
-            if(!py_checkint(s_start)) return false;
-            *start = py_toint(s_start);
-            if(*start < 0) *start += length;
-            _clip_int(start, 0, length);
+        *start = 0;
+        *stop = length;
+        if(!py_isnone(s_start)) {
+            if(!slice_index(s_start, &value)) return false;
+            *start = slice_clip(value, length, 0, length);
         }
-        if(py_isnone(s_stop))
-            *stop = length;
-        else {
-            if(!py_checkint(s_stop)) return false;
-            *stop = py_toint(s_stop);
-            if(*stop < 0) *stop += length;
-            _clip_int(stop, 0, length);
+        if(!py_isnone(s_stop)) {
+            if(!slice_index(s_stop, &value)) return false;
+            *stop = slice_clip(value, length, 0, length);
         }
     } else {
-        if(py_isnone(s_start))
-            *start = length - 1;
-        else {
-            if(!py_checkint(s_start)) return false;
-            *start = py_toint(s_start);
-            if(*start < 0) *start += length;
-            _clip_int(start, -1, length - 1);
+        *start = length - 1;
+        *stop = -1;
+        if(!py_isnone(s_start)) {
+            if(!slice_index(s_start, &value)) return false;
+            *start = slice_clip(value, length, -1, length - 1);
         }
-        if(py_isnone(s_stop))
-            *stop = -1;
-        else {
-            if(!py_checkint(s_stop)) return false;
-            *stop = py_toint(s_stop);
-            if(*stop < 0) *stop += length;
-            _clip_int(stop, -1, length - 1);
+        if(!py_isnone(s_stop)) {
+            if(!slice_index(s_stop, &value)) return false;
+            *stop = slice_clip(value, length, -1, length - 1);
         }
     }
     return true;
 }
 
-bool tinypy__normalize_index(int* index, int length) {
+bool tinypy__normalize_index(py_i64* index, int length) {
     return tinypy__normalize_index_of(index, length, "index");
 }
 
 /* `what`: "list index", "tuple index", "list assignment index"... */
-bool tinypy__normalize_index_of(int* index, int length, const char* what) {
+bool tinypy__normalize_index_of(py_i64* index, int length, const char* what) {
     if(*index < 0) *index += length;
     if(*index < 0 || *index >= length) return IndexError("%s out of range", what);
     return true;

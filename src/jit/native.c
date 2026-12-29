@@ -100,6 +100,7 @@ static ShapeArena* tinyjit_baked_arena[TINYJIT_CODE_EPOCHS];
 static uint32_t tinyjit_baked_epoch[TINYJIT_CODE_EPOCHS];
 static uint32_t tinyjit_baked_epoch_count;
 static bool tinyjit_typed_fields_off; /* this compilation reads no field as typed */
+static bool tinyjit_loop_bounds_off;  /* this compilation checks item indexes on every trip */
 /* False: no room to watch this class too (its fields are read with their checks). */
 static bool jit_bake_field_epoch(ShapeArena* arena) {
     for(uint32_t i = 0; i < tinyjit_baked_epoch_count; i++)
@@ -438,6 +439,11 @@ typedef struct TinyJitCode {
     uint32_t typed_sites;  /* sites the profile typed at compile time (typed_site_count) */
     uint8_t reprofiled;    /* this code is already the recompilation */
     uint8_t reprofile_due; /* recompile before the next entry */
+    /* An entry check of a loop's item indexes (ITEM_BOUNDS) failed: compile
+     * again (with reprofile_due) without them, as their code does from then
+     * on (bounds_off). Written by machine code. */
+    uint8_t bounds_due;
+    uint8_t bounds_off;
     /* VM::type_version its guards carry as an immediate (0: none does). When
      * the version has moved the code is stale: entries are declined
      * (stale_entries of them, while the interpreter refills the caches) and
@@ -574,6 +580,7 @@ static void mir_dump_write(const char* text, void* ctx) {
 /* TINYPY_JIT_TRACE=1 TINYPY_JIT_TRACE_MIR=1 prints each region's MIR once optimized. */
 static bool optimize_mir(JitRegion* region, char* reason, uint32_t reason_size) {
     const int64_t t0 = time_monotonic_ns();
+    region->loop_bounds_off = tinyjit_loop_bounds_off;
     bool ok = jit_optimizer_run_default(region, reason, reason_size);
     if(ok && region_divmod_magic(region)) {
         /* The multipliers are plain constants: hoisted like any other, then
@@ -10324,16 +10331,48 @@ static bool region_enter_inner(RegionBuild* rb, int h) {
     const int extra = 3 * (rb->inner_end[h] - h + 1); /* a backedge may come in two blocks (late locals) */
     region_merge(rb, h, extra, rb->inner_excluded);
     const uint32_t capacity = (uint32_t)(2 * h + rb->side_count + extra);
+    /* A side entry inside this loop, below its header (an inner loop's
+     * header), comes round to the header without what came before it: a
+     * value the header has from the way in (a register the loop does not
+     * write, read before the loop) was never computed on that path. Such a
+     * value gets a phi as the loop's own registers do (the side entry's
+     * value comes round the loop); one that cannot (a copy, an object) is
+     * read from memory instead, or, pending, keeps the register in memory
+     * across inner loops (inner_conflict: built again). */
+    bool side_inside = false;
+    for(int k = 0; k < rb->side_count && !side_inside; k++) {
+        const int t = region_block_of(rb, rb->side_pc[k]);
+        side_inside = t > h && t <= rb->inner_end[h];
+    }
     for(unsigned reg = 0; reg < nstate; reg++) {
-        if(!region_survives(rb, reg) || !rset_test(rb->inner_written[h], reg) || rb->inner_excluded[reg]) continue;
+        if(!region_survives(rb, reg) || rb->inner_excluded[reg]) continue;
+        const bool written = rset_test(rb->inner_written[h], reg);
         RegionReg* m = &rb->st[reg];
+        if(!written) {
+            if(!side_inside || m->type == RT_NONE || rb->phi_here[reg]) continue;
+            const bool number = (m->type == RT_INT || m->type == RT_BOOL || m->type == RT_FLOAT) &&
+                                region_value(m) != JIT_INVALID_VALUE;
+            if(!number && m->type != RT_RAW) {
+                if(m->pending) {
+                    rb->inner_conflict = (int)reg;
+                    return false;
+                }
+                *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE, false};
+                continue;
+            }
+            if(!m->pending && reg < (unsigned)rb->code->nregs && !region_live_at(rb, rb->blocks[h].start, reg)) {
+                *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE, false};
+                continue; /* read again if ever: memory has it */
+            }
+        }
+        const bool pending = written || m->pending; /* an unwritten one is as it was */
         if(m->type == RT_RAW) {
             if(!rb->phi_here[reg]) { /* else region_merge made the phis */
                 const JitValueId header = region_phi(rb, h, reg, PHI_RAW_HEADER, RT_INT, capacity);
                 const JitValueId payload = region_phi(rb, h, reg, PHI_RAW_PAYLOAD, m->raw, capacity);
                 *m = (RegionReg){header, payload, RT_RAW, true, m->raw, false};
             }
-            m->pending = true;
+            m->pending = pending;
         } else if((m->type == RT_INT || m->type == RT_BOOL || m->type == RT_FLOAT) &&
                   region_value(m) != JIT_INVALID_VALUE) {
             if(!rb->phi_here[reg]) {
@@ -10342,7 +10381,7 @@ static bool region_enter_inner(RegionBuild* rb, int h) {
                 else m->ival = phi;
             }
             if(m->type != RT_FLOAT) m->fval = JIT_INVALID_VALUE;
-            m->pending = true;
+            m->pending = pending;
         } else {
             *m = (RegionReg){JIT_INVALID_VALUE, JIT_INVALID_VALUE, RT_NONE, false, RT_NONE, false};
         }
@@ -10633,7 +10672,14 @@ static JitBlockId region_edge(RegionBuild* rb, int b, int slot) {
 
 /* The value a predecessor state contributes to one part of a phi. */
 static JitValueId region_phi_input(const RegionBuild* rb, const RegionPhi* phi, const RegionReg* r) {
-    if(phi->part == PHI_VALUE) return phi->floating ? r->fval : r->ival;
+    if(phi->part == PHI_VALUE) {
+        /* A number of the phi's own type: an int phi given a raw state would
+         * take its header word (a conflict instead: built again in memory). */
+        const JitType want = jit_region_inst_const(rb->region, phi->inst)->type.representation;
+        const uint8_t type = want == JIT_TYPE_F64 ? RT_FLOAT : want == JIT_TYPE_BOOL ? RT_BOOL : RT_INT;
+        if(r->type != type) return JIT_INVALID_VALUE;
+        return phi->floating ? r->fval : r->ival;
+    }
     if(phi->part >= PHI_FRESH) {
         /* A carried virtual object: the same class, with its fields' types. */
         if(r->type != RT_VOBJ || rb->vcarry[phi->reg] == 0) return JIT_INVALID_VALUE;
@@ -14557,6 +14603,72 @@ static bool emit_region_int_bound(TinyJitEmitter* out, const JitLirFunction* lir
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* ITEM_BOUNDS: see JIT_OP_ITEM_BOUNDS. The first and the last index in
+ * [0, length) as unsigned compares (a negative one fails too). On failure the
+ * running code is marked to be compiled again without these checks, then
+ * leaves as any guard (the interpreter takes the loop from its header). */
+static bool emit_region_item_bounds(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const uint32_t sign = inst->aux & 3u, form = inst->aux & (JIT_ITEM_BOUNDS_UP | JIT_ITEM_BOUNDS_DOWN);
+    if(inst->defs.count != 0 || inst->uses.count != (sign != 0 ? 5u : 4u) || sign > 2u ||
+       form == (JIT_ITEM_BOUNDS_UP | JIT_ITEM_BOUNDS_DOWN))
+        return false;
+    const JitLirOperand* uses = jit_lir_inst_uses(lir, inst);
+    sljit_s32 cur, step, count, length, added = SLJIT_IMM;
+    sljit_sw curw, stepw, countw, lengthw, addedw = 0;
+    if(!lir_source(lir, uses[0], &cur, &curw) || !lir_source(lir, uses[1], &step, &stepw) ||
+       !lir_source(lir, uses[2], &count, &countw) || !lir_source(lir, uses[3], &length, &lengthw) ||
+       (sign != 0 && !lir_source(lir, uses[4], &added, &addedw)))
+        return false;
+    const sljit_sw offset = (sljit_sw)inst->imm.i64;
+    /* first = current + c (wrapping: a sum beyond the ints lands far from
+     * every length, and fails) */
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, cur, curw, SLJIT_IMM, offset);
+    if(sign != 0) sljit_emit_op2(c, sign == 1 ? SLJIT_ADD : SLJIT_SUB, SLJIT_R1, 0, SLJIT_R1, 0, added, addedw);
+    struct sljit_jump* empty = NULL;
+    struct sljit_jump* first;
+    struct sljit_jump* last;
+    if(form == JIT_ITEM_BOUNDS_UP) {
+        /* first .. first + count - 1: first <= length, count <= length - first */
+        first = sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, length, lengthw);
+        sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, length, lengthw, SLJIT_R1, 0);
+        last = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, count, countw, SLJIT_R0, 0);
+    } else if(form == JIT_ITEM_BOUNDS_DOWN) {
+        /* first - count + 1 .. first: first < length, count <= first + 1 */
+        first = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, length, lengthw);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
+        last = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, count, countw, SLJIT_R0, 0);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, count, countw);
+        empty = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+        first = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, length, lengthw);
+        /* last = first + (count - 1) * step, modulo 2^64: the range's last
+         * value is an int64 itself (a count may be above INT64_MAX) */
+        sljit_emit_op2(c, SLJIT_SUB, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        sljit_emit_op2(c, SLJIT_MUL, SLJIT_R0, 0, SLJIT_R0, 0, step, stepw);
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+        last = sljit_emit_cmp(c, SLJIT_LESS, SLJIT_R0, 0, length, lengthw);
+        if(empty == NULL) return false;
+    }
+    struct sljit_label* fail = sljit_emit_label(c);
+    if(first == NULL || last == NULL || fail == NULL) return false;
+    sljit_set_label(first, fail);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(compiled));
+    struct sljit_jump* none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, bounds_due), SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, reprofile_due), SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, direct_entry), SLJIT_IMM, 0);
+    struct sljit_label* leave = sljit_emit_label(c);
+    if(none == NULL || leave == NULL) return false;
+    sljit_set_label(none, leave);
+    emit_guard_exit(out, sljit_emit_jump(c, SLJIT_JUMP), pc);
+    struct sljit_label* done = sljit_emit_label(c);
+    if(done == NULL) return false;
+    if(empty != NULL) sljit_set_label(empty, done);
+    sljit_set_label(last, done);
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* RANGE_VAR_SYNC: see JIT_OP_RANGE_VAR_SYNC. */
 static bool emit_region_range_var_sync(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
     struct sljit_compiler* c = out->compiler;
@@ -14741,6 +14853,14 @@ static bool emit_region_item_addr_split(TinyJitEmitter* out, const JitLirFunctio
         len = SLJIT_R1;
     }
     const py_Type storage = item_storage_type(inst->imm.u32);
+    if(inst->imm.u32 & JIT_IMM_ITEM_INDEX_PROVEN) {
+        /* Every index the loop gives was checked on the way in (ITEM_BOUNDS). */
+        if(storage)
+            sljit_emit_op2_shift(c, SLJIT_ADD | SLJIT_SHL_IMM, dst, 0, data, dataw, idx, 0, storage == tp_bool ? 0 : 3);
+        else
+            emit_value_index(c, dst, data, dataw, idx, 0);
+        return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
     if(inst->imm.u32 & JIT_IMM_ITEM_INDEX_NONNEG) {
         /* The index is known to be >= 0: in range or an IndexError (the
          * interpreter raises it). */
@@ -16240,6 +16360,8 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_range_bound(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_INT_BOUND) {
                 if(!emit_region_int_bound(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_BOUNDS) {
+                if(!emit_region_item_bounds(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_VAR_SYNC) {
                 if(!emit_region_range_var_sync(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_ADDR) {
@@ -26031,6 +26153,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
 
     /* A recycled RegCode address must never retain stale executable code. */
     TinyJitCode** node = &context->code;
+    uint8_t bounds_off = 0; /* the old code's entry checks of item indexes failed */
     while(*node != NULL) {
         if((*node)->regcode == request->code) {
             TinyJitCode* old = *node;
@@ -26040,6 +26163,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
              * code handles anyway: keep it.
              */
             if(old->active != 0) return true;
+            bounds_off = old->bounds_off || old->bounds_due;
             *node = old->next;
             context->generated_bytes -= old->executable_bytes;
             release_code(context, old);
@@ -26055,13 +26179,16 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
      * for sites the interpreter does not profile (region_store_list_site). */
     tinyjit_compile_frame = request->kind == REG_JIT_COMPILE_LOOP && vm != NULL ? vm->top_frame : NULL;
     region_code_liveness_reset();
+    tinyjit_loop_bounds_off = bounds_off != 0;
     TinyJitCode* compiled = compile_function(request->decl, request->code);
+    tinyjit_loop_bounds_off = false;
     tinyjit_compile_frame = NULL;
     region_code_liveness_reset();
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
     context->compile_requests++;
     if(compiled == NULL) return false;
     compiled->signature = signature;
+    compiled->bounds_off = bounds_off;
     compiled->next = context->code;
     context->code = compiled;
     request->code->jit_code = compiled;
@@ -26162,13 +26289,17 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     const bool relink = !stale && old->relink_due;
     old->relink_due = 0;
     if(relink) old->relinked = 1; /* once, whatever comes of it */
+    /* An entry check of item indexes failed: never such checks again. */
+    const bool bounds = old->bounds_due != 0;
+    old->bounds_due = 0;
+    if(bounds) old->bounds_off = 1;
     const bool epoch_only = stale && !code_version_stale(old, tinypy_current_vm);
     if(stale) {
         old->stale_entries = 0;
         /* Also when it fails: bounded either way. */
         if(epoch_only) old->epoch_recompiles++;
         else old->version_recompiles++;
-    } else if(!relink && typed_site_count(code) <= old->typed_sites) {
+    } else if(!relink && !bounds && typed_site_count(code) <= old->typed_sites) {
         old->reprofiled = 1; /* the helpers are not about types: never again */
         return old;
     }
@@ -26179,20 +26310,24 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     const int64_t compile_t0 = time_monotonic_ns();
     /* Its field epochs have moved often enough: no typed fields from now on. */
     tinyjit_typed_fields_off = old->epoch_recompiles >= TINYJIT_EPOCH_RECOMPILES;
+    tinyjit_loop_bounds_off = old->bounds_off != 0;
     TinyJitCode* fresh = compile_function(decl, code);
     tinyjit_typed_fields_off = false;
+    tinyjit_loop_bounds_off = false;
     tinyjit_compile_frame = NULL;
     region_code_liveness_reset();
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
     context->compile_requests++;
     if(fresh == NULL) return old;
     if(relink) jit_trace(decl, "recompiled: %u calls went through the helper to native callees", old->slow_calls);
+    else if(bounds && !stale) jit_trace(decl, "recompiled: an index of a loop left its list, checked on every trip now");
     else if(epoch_only)
         jit_trace(decl, "recompiled: a field of a class it reads has held another type (%u)", old->epoch_recompiles);
     else if(stale) jit_trace(decl, "recompiled: a version its guards carry moved (%u)", old->version_recompiles);
     else jit_trace(decl, "recompiled with the profile of %u helper steps", old->helper_steps);
     fresh->signature = old->signature;
-    fresh->reprofiled = stale || relink ? old->reprofiled : 1;
+    fresh->reprofiled = stale || relink || bounds ? old->reprofiled : 1;
+    fresh->bounds_off = old->bounds_off;
     fresh->relinked = old->relinked;
     fresh->version_recompiles = old->version_recompiles;
     fresh->epoch_recompiles = old->epoch_recompiles;

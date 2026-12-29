@@ -150,9 +150,9 @@ bool tinypy_tuple__getitem__(int argc, py_Ref argv) {
     int length = py_tuple_len(argv);
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
-        int index = py_toint(py_arg(1));
+        py_i64 index = py_toint(py_arg(1));
         if(!tinypy__normalize_index_of(&index, length, "tuple index")) return false;
-        *py_retval() = *py_getslot(argv, index);
+        *py_retval() = *py_getslot(argv, (int)index);
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
@@ -168,6 +168,8 @@ bool tinypy_tuple__getitem__(int argc, py_Ref argv) {
         }
         py_pop();
         return true;
+    } else if(_1->type == tp_bigint) {
+        return IndexError("cannot fit 'int' into an index-sized integer");
     } else {
         return TypeError("tuple indices must be integers");
     }

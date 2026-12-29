@@ -1,5 +1,187 @@
 # TinyPy lightweight tracing-region JIT
 
+## Side entries below an inner header; range() of any int; a range loop's indexes checked on the way in; one exit test a trip (2026-12-29)
+
+### Wrong results after a side entry inside nested loops (since 4fb2b0e)
+
+A region entered at a side entry inside nested loops (the interpreter jumps
+into the innermost loop's header when it gets hot, or into a loop body after
+a call it ran) comes round to the outer loops' headers without what came
+before them on the way in. `region_enter_inner` gave an inner header phis
+only for the registers its loop writes; a value the header had from its way
+in (a parameter or a local read before the loop, `m` in
+`for i in range(m): for j in range(i + 1, m)`, a list's item) was used
+round the loop as it was, though on the side entry's path nothing had
+computed it: the code read whatever the machine register held. Sums came
+out wrong, `for j` loops ended at garbage, some loops never ended (a
+three-level triangular loop: 423.0 for 652.5; `flat(5, 50)` 47984250 for
+6000000). Since 4fb2b0e (late locals and short ranges in registers); 598d0d1
+is right on these shapes. When a side entry lies inside the inner loop, a
+value the header has from its way in now gets a phi there too (the side
+entry's value comes round the loop); a copy or an object is read from
+memory instead, or, pending, keeps the register in memory across the inner
+loops (`inner_conflict`, built again).
+
+That exposed a second fault: `region_phi_input` gave a value phi whatever
+the state was. A list item carried raw (its two words) round an inner loop
+reached the new int phi at the outer header as its header word (3: every
+trip after the first used 3 as the item). Every value phi takes a state of
+its own type now; another type is a conflict (built again, the register in
+memory), never a wrong word.
+
+`tests/jit/side_entry_inner_values.py` (three and four levels, a float and
+an int accumulator, a local and a list item read before the middle loop,
+the same with while loops; CPython's values): fails on every commit since 4fb2b0e that I built (4fb2b0e, 5d742e8, e36cc7e, 7e7321f, 827e9ca, 426407f, 3ab2ed6, 26321cd, 3e7658e, de88ae5) with
+every TINYPY_JIT_FUEL, passes now.
+
+### range() with ints of any size
+
+`range()` raised `TypeError: expected 'int', got 'int'` for any argument
+outside 64 bits (CPython takes any int). Compared with CPython 3.15, more
+was off: a range was unhashable; `3.0 in range(5)` was False (CPython looks
+for what is not an int with ==, value by value); `range(10)[2:2**40]` gave
+`range(2, 0)` and `range(10)[::2**40]` a ValueError (slice parts read into
+an int); `len(range(-2**63, 2**63 - 1))` gave a ValueError (the length,
+2^64 - 1, read as -1) and its items were wrong; `reversed(range(-2**63,
+-2**63 + 3))` lost its last value; the messages were not CPython's.
+
+A range whose start, stop and step fit in int64 keeps them in its Range, as
+before: the interpreter's FOR_RANGE, the HIR's versioned range loops and
+the JIT take its RangeIterator as they did. Any other range keeps its ints
+in three slots and step 0 in its Range (no range has it); its iterator is a
+`longrange_iterator` (CPython's name; a type without a fixed id, registered
+last), which none of the range loops take: they iterate it the generic way.
+Everything a range does is written over ints of any size (intops.h): len
+(OverflowError past int64, as CPython), bool (a range of 2^64 values is
+true), items, slices (CPython's compute_slice), membership/index/count (ints
+by arithmetic, anything else by == through the values), ==, hash ((length,
+start, step) with None where they do not tell ranges apart, CPython's),
+repr, reversed, start/stop/step; arguments with `__index__`. An int64 range
+whose reversed iterator would stop beyond int64 takes the generic iterator.
+A sequence pattern reads a range's length through len() (it had its own
+computation): `match range(2**64)` raises OverflowError, as CPython.
+
+### Indexes and slices past 32 bits
+
+Lists, tuples, str, bytes and bytearray read an index into an int: `x[2**32]`
+was `x[0]`, `x[2:2**40]` was `[]`, `x[::2**32]` raised `slice step cannot
+be zero`, `list.insert(2**32, v)` inserted at the front; pop, del, item
+stores and `list.index`'s start the same. `tinypy__normalize_index` takes
+an int64 now and its callers keep one; `tinypy__parse_int_slice` reads the
+parts as int64 (a bigint by its sign: beyond every length) before clipping
+to the length, and clamps the step to the length (any longer step selects
+one item, as that one does; the slice loops adding it stay within int). A
+bigint index of a list, tuple, str or bytes raises CPython's `IndexError:
+cannot fit 'int' into an index-sized integer`.
+
+### x[j + c] checked on the way into its loop
+
+ITEM_ADDR checked every index against the list's length, a branch a trip.
+`jit_opt_loop_bounds` (after LICM in each round) finds `x[j + c]` (c a
+constant, or an int the loop does not change, added or subtracted) in a
+range loop: the header leaves when the count phi is zero and every way back
+takes it one lower, j's phi goes up by the range's step on every way back
+(the range's advance), and the list's data and length are the same round the
+loop (LICM read them on the way in, which it does only when the loop cannot
+change them; nothing in the loop calls or writes the heap). Every index the
+loop forms then lies between the first, `j0 + c`, and the last,
+`j0 + (count0 - 1) * step0 + c` (modulo 2^64: the range's last value is an
+int64, a sum beyond the ints lands far from every length), so ITEM_BOUNDS
+checks both on each edge into the loop (unsigned: a negative index fails as
+one past the end does; an empty range passes) and the ITEM_ADDRs keep only
+their address (JIT_IMM_ITEM_INDEX_PROVEN). Placed when the accesses run more
+often than the edges in (blocks outside every cycle count once). A literal
+step of 1 or -1 on the edge (an inner `range(a, b)`, `range(a, b, -1)`) has
+a cheaper check: `first <= length && count <= length - first` (or `first <
+length && count <= first + 1`), two compares and no multiplication; an empty
+range whose first index is out fails it, which is harmless (no trip indexes
+anything; the interpreter runs none). nbody's inner loop runs 2 trips on
+average: the general check (ten instructions) cost it 2 % of instructions,
+the cheaper one 0.7 %.
+
+A failed check leaves as LICM's hoisted guards do (from the region's entry
+when nothing was written on the way, else through the edge's own state): the
+interpreter takes the loop from its header and raises the IndexError on the
+trip that makes it, with that trip's state. It also marks the running code
+(TinyJitCode::bounds_due, written by the machine code through
+`run->compiled`, with reprofile_due and no direct entry), and the next entry
+compiles it again without these checks (bounds_off, kept by every later
+compilation of the code): a loop that formed a negative index, or that
+breaks out before an index past the end, is checked on every trip from then
+on, as before.
+
+### One exit test a trip
+
+An inner range loop tested its count twice a trip: the header's
+`count != 0`, and the test on the way back that sends the last trip through
+the block that writes the loop's variable. `jit_opt_thread_headers` (after
+the passes, once) sends each edge whose dominating branch has decided the
+header's test straight to the successor the header would take: round the
+loop to the body, the last trip to the exit. The header keeps only the ways
+in. Its phis that the successor's side still reads get phis there (the
+header's value on the way in, the edge's on the way round) and those reads
+take them: instructions, phi operands, resume states (copied when a state
+is also read where the header's value stays). Only a header that holds its
+phis, constants and the test, and a successor with no other way in; a read
+the new phi would not dominate leaves the edge as it was.
+
+| per trip of Av's inner loop | before | bounds on the way in | one exit test | LuaJIT |
+|---|---|---|---|---|
+| instructions | 28.6 | 26.6 | 25.7 | ~24 |
+| cycles | 3.57 | 3.34 | 3.24 | 3.7 |
+| branches | 6 | 5 | 4 | 6 |
+
+| min of 9 | de88ae5 | now | LuaJIT |
+|---|---|---|---|
+| competitive/spectral-norm.py | 40.7 ms | 37.2 ms | 37.7 ms |
+| competitive/nbody.py | 27.3 ms | 27.8 ms | |
+| competitive/primes.py | 207.2 ms | 203.5 ms | |
+
+The benchmark suite's geomean is 0.9998; the rows that moved up (recursive,
+descriptors, vec, loop_1, simple) have the same instructions and measure
+level again.
+
+Tests: `tests/291_range.py` (ranges beyond int64 and across its ends, len,
+bool, items, slices with parts of any size, membership by value, ==, hash,
+patterns, hot loops over both kinds; indexes and slices past 32 bits of
+every sequence), `tests/jit/loop_item_bounds.py` (each case in code of its
+own, hot first: past the end, the first index out, empty ranges, negative
+indexes, steps down, larger steps, near the ends of int64, a count above
+INT64_MAX, added and subtracted ints, constants on both sides, a shorter
+list, a list that shrinks or is replaced in the loop, Av's shape),
+`tests/jit/loop_exit_test.py` (values after the loop, its variable, zero
+trips, break and continue, resumes half way with the trips before them
+counted once, inner loops under outer ones, swaps).
+
+Mutants, each failing a test: the general check without its first-index or
+last-index compare, with signed compares, with the step not multiplied; the
+step-1 check without its first compare, signed, one too loose; the step -1
+check without its first compare, one too loose; a subtracted constant or
+int taken as added; the side entries' phis taken away; the phi input's type
+check taken away; the threaded phis' operands in the wrong order; the known
+outcome inverted. Not observable: the empty-range shortcut of the general
+check (an empty range failing the check runs no trip in the interpreter; it
+costs a compilation); resume states left with the header's values (the
+allocator gives the old phi and the new one the same register in these
+loops); the header's latch operands left as they were (only an invariant
+phi has one, and its value is the same).
+
+nbody: the exit test makes it 1.8-2.2 % slower in cycles with fewer
+instructions, its machine code the same but for float register numbers and
+the jump that skips the header; the same with either edge threaded alone,
+with the JIT's code shifted by 0..12 NOPs, with three link orders and with
+the heap shifted before its objects. Not alignment nor layout, then; most
+likely the branch predictor (its inner loops run 4, 3, 2, 1, 0 trips), but
+not found. A triangular loop with the same trip pattern is 10 % faster with
+it, short constant loops 20-25 %.
+
+Found, not changed: the multi-entry LICM keeps a list's data and length in
+an inner loop that stores into another list (so no entry check there); a
+function made by `exec` has no module globals, so an inner `range()` of
+it is not the region's own (no count phi); `<` between ranges raises
+TinyPy's generic message (`unsupported operand type(s) for '<'`), not
+CPython's `'<' not supported between instances of 'range' and 'range'`.
+
 ## spectral-norm: invariant reads out of inner loops, an outer int bounded once (2026-12-29)
 
 `competitive/spectral-norm.py` ran 1.7x LuaJIT's time. Its inner loops (Av,

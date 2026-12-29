@@ -511,6 +511,8 @@ static bool str__getitem__(int argc, py_Ref argv) {
         if(!tinypy__parse_int_slice(_1, v.length, &start, &stop, &step)) return false;
         str_slice_into(&v, start, stop, step, py_retval());
         return true;
+    } else if(_1->type == tp_bigint) {
+        return IndexError("cannot fit 'int' into an index-sized integer");
     } else {
         return TypeError("string indices must be integers");
     }
@@ -1821,7 +1823,7 @@ static bool bytes__getitem__(int argc, py_Ref argv) {
     unsigned char* data = py_tobytes(&argv[0], &size);
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
-        int index = py_toint(_1);
+        py_i64 index = py_toint(_1);
         if(!tinypy__normalize_index(&index, size)) return false;
         py_newint(py_retval(), data[index]);
         return true;
@@ -1838,6 +1840,8 @@ static bool bytes__getitem__(int argc, py_Ref argv) {
         memcpy(p, res.data, res.length);
         c11_vector__dtor(&res);
         return true;
+    } else if(_1->type == tp_bigint) {
+        return IndexError("cannot fit 'int' into an index-sized integer");
     } else {
         return TypeError("bytes indices must be integers");
     }

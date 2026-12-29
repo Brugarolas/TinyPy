@@ -162,6 +162,7 @@ static const JitOptimizationPass default_pipeline[] = {
     {"phi-simplify", jit_opt_phi_simplify},
     {"gvn", jit_opt_gvn},
     {"licm", jit_opt_licm},
+    {"loop-bounds", jit_opt_loop_bounds},
     {"redundant-guards", jit_opt_redundant_guards},
     {"load-forwarding", jit_opt_load_forwarding},
     {"sink", jit_opt_sink},
@@ -217,8 +218,14 @@ bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, 
 bool jit_optimizer_run_default(JitRegion* region, char* error, uint32_t error_size) {
     JitOptimizer optimizer;
     jit_optimizer_init(&optimizer);
-    return optimizer_run(default_pipeline, (int)(sizeof(default_pipeline) / sizeof(default_pipeline[0])),
-                         optimizer.verify_after_each_pass, optimizer.max_rounds, region, error, error_size);
+    if(!optimizer_run(default_pipeline, (int)(sizeof(default_pipeline) / sizeof(default_pipeline[0])),
+                      optimizer.verify_after_each_pass, optimizer.max_rounds, region, error, error_size))
+        return false;
+    /* Last: the loops' shape is what the passes above take apart. */
+    if(!jit_opt_thread_headers(region)) return true;
+    jit_region_rebuild_cfg(region);
+    jit_region_recompute_uses(region);
+    return jit_region_verify(region, error, error_size);
 }
 
 bool jit_opt_canonicalize(JitRegion* region) {
@@ -2797,6 +2804,627 @@ bool jit_opt_licm(JitRegion* region) {
     }
     if(changed) jit_region_recompute_uses(region);
     changed |= licm_multi_entry(region);
+    return changed;
+}
+
+/*
+ * ---------- A range loop's item indexes, checked on the way in ----------
+ *
+ * x[j + c] in a loop over a range (c a constant, or an int the loop does
+ * not change, added or subtracted, as the step, the data and the length
+ * below): the header leaves when the count phi is
+ * zero and every way back takes it one lower, j's phi goes up by the same
+ * step on every way back (the range's advance), and the list's data and
+ * length are the same round the loop (defined outside it, or phis of the
+ * header that only pass themselves round: LICM read them on the way in,
+ * which it does only when the loop cannot change them). Every index the
+ * loop forms then lies between the first (j0 + c) and the last
+ * (j0 + (count0 - 1) * step0 + c), so one check of both on each edge into
+ * the loop (ITEM_BOUNDS) does what the check of every trip did, and the
+ * ITEM_ADDR keeps only its address (JIT_IMM_ITEM_INDEX_PROVEN). An empty
+ * range passes (no trip indexes anything); a negative index (one from the
+ * end) fails the entry check as one past the end does.
+ *
+ * A failed entry check leaves as LICM's hoisted guards do: the interpreter
+ * takes the loop from its header with the frame of the way in, and raises
+ * the IndexError on the trip that makes it, with that trip's state. The code
+ * is then compiled again without these checks (region->loop_bounds_off),
+ * which is today's check on every trip.
+ */
+#define LOOP_BOUNDS_EDGES 8
+#define LOOP_BOUNDS_KEYS 8
+#define LOOP_BOUNDS_ADDRS 16
+
+typedef struct LoopBoundsKey {
+    JitValueId index_phi;
+    JitValueId step;
+    JitValueId length;
+    int64_t offset;
+    JitValueId added;  /* an int the loop does not change, added to j (or JIT_INVALID_VALUE) */
+    uint32_t sign;     /* 1: added, 2: subtracted */
+} LoopBoundsKey;
+
+/* v on entry edge k (predecessor index k of `header`): the operand of a
+ * header phi that only passes itself round, v itself when the loop does not
+ * define it; JIT_INVALID_VALUE when it changes round the loop. */
+static JitValueId bounds_entry_value(const JitRegion* region, const JitBlock* header, const bool* member,
+                                     const JitBlockId* owner, JitValueId v, int k) {
+    const JitInst* def = defining_inst(region, v);
+    if(def == NULL) return JIT_INVALID_VALUE;
+    const JitBlockId at = owner[jit_region_value_const(region, v)->def];
+    if(at == JIT_INVALID_BLOCK) return JIT_INVALID_VALUE;
+    if(!member[at]) return v;
+    if(at != header->id || def->op != JIT_OP_PHI || def->operands.count != (uint32_t)header->predecessors.length)
+        return JIT_INVALID_VALUE;
+    const JitValueId* ops = jit_inst_operands(region, def);
+    for(int i = 0; i < header->predecessors.length; i++)
+        if(member[c11__getitem(JitBlockId, &header->predecessors, i)] && ops[i] != v) return JIT_INVALID_VALUE;
+    return ops[k];
+}
+
+/* The one value phi `phi` of `header` takes on every way back, or JIT_INVALID_VALUE. */
+static JitValueId bounds_back_value(const JitRegion* region, const JitBlock* header, const bool* member,
+                                    const JitInst* phi) {
+    if(phi->operands.count != (uint32_t)header->predecessors.length) return JIT_INVALID_VALUE;
+    const JitValueId* ops = jit_inst_operands(region, phi);
+    JitValueId back = JIT_INVALID_VALUE;
+    for(int i = 0; i < header->predecessors.length; i++) {
+        if(!member[c11__getitem(JitBlockId, &header->predecessors, i)]) continue;
+        if(back != JIT_INVALID_VALUE && ops[i] != back) return JIT_INVALID_VALUE;
+        back = ops[i];
+    }
+    return back;
+}
+
+bool jit_opt_loop_bounds(JitRegion* region) {
+    if(region->loop_bounds_off || region->blocks.length <= 1 || region->insts.length > JIT_OPT_MAX_LICM_INSTS)
+        return false;
+    bool any = false;
+    c11__foreach(JitInst, &region->insts, inst) {
+        if(!inst->removed && inst->op == JIT_OP_ITEM_ADDR && inst->operands.count == 3 &&
+           (inst->imm.u32 & JIT_IMM_ITEM_INDEX_PROVEN) == 0) {
+            any = true;
+            break;
+        }
+    }
+    if(!any) return false;
+    JitOptFlow flow;
+    if(!opt_flow_init(region, &flow)) return false;
+    JitBlockId owner[JIT_OPT_MAX_LICM_INSTS];
+    for(int i = 0; i < region->insts.length; i++) owner[i] = JIT_INVALID_BLOCK;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        c11__foreach(JitInstId, &block->insts, id) owner[*id] = block->id;
+    }
+    bool changed = false;
+    const int nblocks = region->blocks.length;
+    /* How often blocks run (ranges_block_runs): a side entry has its loop's frequency. */
+    int8_t cyclic[JIT_OPT_MAX_BLOCKS];
+    memset(cyclic, -1, sizeof(cyclic));
+    for(int hb = 0; hb < nblocks; hb++) {
+        if(!flow.reachable[hb] || flow.root[hb]) continue;
+        const JitBlock* header = jit_region_block_const(region, (JitBlockId)hb);
+        if(header->insts.length < 2 || header->predecessors.length > JIT_OPT_MAX_BLOCKS) continue;
+        /* The range header's test: count != 0 ? body : exit. */
+        const JitInst* term = jit_region_inst_const(region, c11_vector__back(JitInstId, &header->insts));
+        if(term->removed || term->op != JIT_OP_BRANCH || term->operands.count != 1) continue;
+        const JitInst* test = defining_inst(region, jit_inst_operands(region, term)[0]);
+        int64_t k;
+        if(test == NULL || test->op != JIT_OP_NE_I64 || test->operands.count != 2 ||
+           !const_i64(region, jit_inst_operands(region, test)[1], &k) || k != 0)
+            continue;
+        const JitValueId count = jit_inst_operands(region, test)[0];
+        const JitInst* count_phi = defining_inst(region, count);
+        const JitInstId count_def = jit_region_value_const(region, count)->def;
+        if(count_phi == NULL || count_phi->op != JIT_OP_PHI || owner[count_def] != (JitBlockId)hb) continue;
+        JitBlockId latch = JIT_INVALID_BLOCK;
+        c11__foreach(JitBlockId, &header->predecessors, p) {
+            if(flow.reachable[*p] && opt_dominates(&flow, (JitBlockId)hb, *p)) {
+                latch = *p;
+                break;
+            }
+        }
+        bool member[JIT_OPT_MAX_BLOCKS];
+        if(latch == JIT_INVALID_BLOCK || !licm_loop_members(region, &flow, latch, (JitBlockId)hb, member)) continue;
+        const JitBlockId body = term->imm.u32, out = term->aux;
+        if(body >= (JitBlockId)nblocks || out >= (JitBlockId)nblocks || !member[body] || member[out]) continue;
+        /* Every way back takes the count one lower. */
+        const JitInst* fewer = defining_inst(region, bounds_back_value(region, header, member, count_phi));
+        if(fewer == NULL || fewer->op != JIT_OP_SUB_I64 || fewer->operands.count != 2 ||
+           jit_inst_operands(region, fewer)[0] != count || !const_i64(region, jit_inst_operands(region, fewer)[1], &k) ||
+           k != 1)
+            continue;
+        /* Nothing in the loop that could change a list's length (a call, an append). */
+        LicmEffects effects;
+        licm_effects_init(&effects);
+        for(int b = 0; b < nblocks; b++)
+            if(member[b]) licm_effects_add_block(&effects, region, jit_region_block_const(region, (JitBlockId)b));
+        if(effects.heap_dirty) continue;
+        /* The edges in, and how a check on each leaves (as LICM's hoisted guards). */
+        int edge_index[LOOP_BOUNDS_EDGES];
+        JitBlockId edge_pred[LOOP_BOUNDS_EDGES];
+        JitStateId edge_state[LOOP_BOUNDS_EDGES];
+        int32_t edge_pc[LOOP_BOUNDS_EDGES];
+        int edges = 0;
+        bool ok = true;
+        uint64_t entry_runs = 0;
+        const int32_t header_pc = licm_block_pc(region, (JitBlockId)hb);
+        for(int i = 0; i < header->predecessors.length && ok; i++) {
+            const JitBlockId p = c11__getitem(JitBlockId, &header->predecessors, i);
+            if(member[p]) continue;
+            const JitBlock* pred = jit_region_block_const(region, p);
+            if(edges == LOOP_BOUNDS_EDGES || !flow.reachable[p] || pred->successors.length != 1 || pred->insts.length == 0) {
+                ok = false;
+                break;
+            }
+            int32_t pc = licm_restart_pc(region, &flow, p);
+            JitStateId state = JIT_INVALID_STATE;
+            if(pc < 0) {
+                pc = header_pc;
+                state = licm_entry_state(region, p, header_pc);
+                if(state == JIT_INVALID_STATE) ok = false;
+            }
+            edge_index[edges] = i;
+            edge_pred[edges] = p;
+            edge_state[edges] = state;
+            edge_pc[edges] = pc;
+            edges++;
+            entry_runs += ranges_block_runs(region, p, cyclic);
+        }
+        if(!ok || edges == 0) continue;
+        /* The item accesses through j + c, hotter than the way in. */
+        LoopBoundsKey keys[LOOP_BOUNDS_KEYS];
+        JitInstId addrs[LOOP_BOUNDS_ADDRS];
+        int nkeys = 0, naddrs = 0;
+        for(int b = 0; b < nblocks; b++) {
+            if(!member[b] || b == hb || !opt_dominates(&flow, body, (JitBlockId)b)) continue;
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+            if(ranges_block_runs(region, (JitBlockId)b, cyclic) <= entry_runs) continue;
+            c11__foreach(JitInstId, &block->insts, id) {
+                const JitInst* inst = jit_region_inst_const(region, *id);
+                if(inst->removed || inst->op != JIT_OP_ITEM_ADDR || inst->operands.count != 3 ||
+                   (inst->imm.u32 & JIT_IMM_ITEM_INDEX_PROVEN) != 0 || naddrs == LOOP_BOUNDS_ADDRS)
+                    continue;
+                const JitValueId* io = jit_inst_operands(region, inst);
+                JitValueId j = io[0], added = JIT_INVALID_VALUE;
+                int64_t offset = 0;
+                uint32_t sign = 0;
+                const JitInst* sum = defining_inst(region, io[0]);
+                if(sum != NULL && (sum->op == JIT_OP_ADD_I64 || sum->op == JIT_OP_SUB_I64) && sum->operands.count == 2) {
+                    /* j + c, c + j, j - c: c a constant or an int the loop does not change. */
+                    const JitValueId* so = jit_inst_operands(region, sum);
+                    const bool add = sum->op == JIT_OP_ADD_I64;
+                    for(int side = 0; side < (add ? 2 : 1) && j == io[0]; side++) {
+                        const JitValueId other = so[side == 0 ? 1 : 0];
+                        const JitInst* other_def = defining_inst(region, other);
+                        if(const_i64(region, other, &k)) {
+                            j = so[side];
+                            offset = add ? k : -k;
+                        } else if(other_def != NULL && other_def->type.representation == JIT_TYPE_I64 &&
+                                  bounds_entry_value(region, header, member, owner, other, edge_index[0]) !=
+                                      JIT_INVALID_VALUE) {
+                            j = so[side];
+                            added = other;
+                            sign = add ? 1u : 2u;
+                        }
+                    }
+                }
+                if(offset < -(INT64_C(1) << 30) || offset > (INT64_C(1) << 30)) continue;
+                /* j: a phi of the header that the range's advance moves on. */
+                const JitInst* j_phi = defining_inst(region, j);
+                if(j_phi == NULL || j_phi->op != JIT_OP_PHI ||
+                   owner[jit_region_value_const(region, j)->def] != (JitBlockId)hb)
+                    continue;
+                const JitInst* advance = defining_inst(region, bounds_back_value(region, header, member, j_phi));
+                if(advance == NULL || advance->op != JIT_OP_ADD_I64 || advance->operands.count != 2 ||
+                   jit_inst_operands(region, advance)[0] != j ||
+                   !(advance->imm.u32 == JIT_IMM_INT_RANGE_STEP ||
+                     (advance->imm.u32 == JIT_IMM_INT_WRAPS && advance->aux == JIT_AUX_RANGE_ADVANCE)))
+                    continue;
+                const JitValueId step = jit_inst_operands(region, advance)[1];
+                /* The step, the items and the length the same round the loop;
+                 * the length that of those items. */
+                bool fits = true;
+                for(int e = 0; e < edges && fits; e++) {
+                    const JitValueId s = bounds_entry_value(region, header, member, owner, step, edge_index[e]);
+                    const JitValueId d = bounds_entry_value(region, header, member, owner, io[1], edge_index[e]);
+                    const JitValueId n = bounds_entry_value(region, header, member, owner, io[2], edge_index[e]);
+                    const JitInst* length = defining_inst(region, n);
+                    fits = s != JIT_INVALID_VALUE && d != JIT_INVALID_VALUE && length != NULL &&
+                           (added == JIT_INVALID_VALUE ||
+                            bounds_entry_value(region, header, member, owner, added, edge_index[e]) != JIT_INVALID_VALUE) &&
+                           length->op == JIT_OP_ITEM_LENGTH && length->operands.count >= 1 &&
+                           jit_inst_operands(region, length)[0] == d;
+                }
+                if(!fits) continue;
+                int key = -1;
+                for(int q = 0; q < nkeys; q++)
+                    if(keys[q].index_phi == j && keys[q].step == step && keys[q].length == io[2] &&
+                       keys[q].offset == offset && keys[q].added == added && keys[q].sign == sign)
+                        key = q;
+                if(key < 0) {
+                    if(nkeys == LOOP_BOUNDS_KEYS) continue;
+                    keys[nkeys++] = (LoopBoundsKey){j, step, io[2], offset, added, sign};
+                }
+                addrs[naddrs++] = *id;
+            }
+        }
+        if(naddrs == 0) continue;
+        /* The checks on every edge in, before its jump to the header. */
+        for(int e = 0; e < edges; e++) {
+            const JitBlock* pred = jit_region_block_const(region, edge_pred[e]);
+            const JitSourceLocation source =
+                jit_region_inst_const(region, c11_vector__back(JitInstId, &pred->insts))->source;
+            for(int q = 0; q < nkeys; q++) {
+                const int i = edge_index[e];
+                const JitValueId operands[5] = {
+                    jit_inst_operands(region, defining_inst(region, keys[q].index_phi))[i],
+                    bounds_entry_value(region, header, member, owner, keys[q].step, i),
+                    jit_inst_operands(region, jit_region_inst_const(region, count_def))[i],
+                    bounds_entry_value(region, header, member, owner, keys[q].length, i),
+                    keys[q].sign != 0 ? bounds_entry_value(region, header, member, owner, keys[q].added, i)
+                                      : JIT_INVALID_VALUE,
+                };
+                JitImmediate imm = {.i64 = keys[q].offset};
+                /* A step of 1 or -1 on this edge: the cheaper check. */
+                int64_t unit = 0;
+                const uint32_t form = const_i64(region, operands[1], &unit) && (unit == 1 || unit == -1)
+                                          ? (unit == 1 ? JIT_ITEM_BOUNDS_UP : JIT_ITEM_BOUNDS_DOWN)
+                                          : 0u;
+                const JitInstId check = licm_emit_before_terminator(region, edge_pred[e], JIT_OP_ITEM_BOUNDS,
+                                                                    jit_type_unknown(JIT_TYPE_VOID), operands,
+                                                                    keys[q].sign != 0 ? 5u : 4u, imm,
+                                                                    keys[q].sign | form, source);
+                JitInst* placed = jit_region_inst(region, check);
+                placed->resume_state = edge_state[e];
+                placed->source.bytecode_ip = edge_pc[e];
+                header = jit_region_block_const(region, (JitBlockId)hb);
+            }
+        }
+        for(int a = 0; a < naddrs; a++) jit_region_inst(region, addrs[a])->imm.u32 |= JIT_IMM_ITEM_INDEX_PROVEN;
+        changed = true;
+        /* The instructions grew: the owners of the new ones (outside every loop here). */
+        if(region->insts.length > JIT_OPT_MAX_LICM_INSTS) break;
+        for(int i = 0; i < region->insts.length; i++) owner[i] = JIT_INVALID_BLOCK;
+        c11__foreach(JitBlock, &region->blocks, block) {
+            c11__foreach(JitInstId, &block->insts, id) owner[*id] = block->id;
+        }
+    }
+    if(changed) jit_region_recompute_uses(region);
+    return changed;
+}
+
+static void phi_remove_edge(JitRegion* region, JitBlockId to, int index);
+
+/*
+ * ---------- One exit test a trip ----------
+ *
+ * A range loop's header tests the count (count != 0 ? body : exit), and the
+ * way back from the body has just tested the same count (the last trip
+ * writes the loop's variable on its own path): every trip tests it twice.
+ * An edge from a block whose dominating branch already decided the header's
+ * test goes straight to the successor the header would take (jump
+ * threading): the way round the loop then skips the header, which stays the
+ * loop's way in, and the last trip's path goes to the exit directly.
+ *
+ * The header must hold nothing but its phis, the test (the comparison of a
+ * phi with a constant) and constants. Where the header's phis are read past
+ * the successor (in blocks it reaches without the header), the successor
+ * gets a phi of its own (the header's value on the way in, the edge's on the
+ * way round) and those reads take it: instructions, phi operands, resume
+ * states (copied when a state is also read elsewhere). A read that the new
+ * phi would not dominate leaves the edge as it was.
+ */
+#define THREAD_MAX_PHIS 64
+
+/* Where a header phi is read, for jit_opt_thread_headers: 0 not past the
+ * successor, 1 past it and dominated by it, -1 past it, not dominated. */
+static int thread_location(const JitOptFlow* flow, const bool* past, JitBlockId target, JitBlockId at) {
+    if(!past[at]) return 0;
+    return opt_dominates(flow, target, at) ? 1 : -1;
+}
+
+static int thread_phi_index(const JitValueId* phis, int count, JitValueId v) {
+    for(int i = 0; i < count; i++)
+        if(phis[i] == v) return i;
+    return -1;
+}
+
+/* Does the branch ending a block that dominates `from` decide `cond`
+ * (an `op` of a, b)? 1 true, 0 false, -1 not known. */
+static int thread_known(const JitRegion* region, JitBlockId from, JitBlockId stop, JitOpcode op, JitValueId a,
+                        JitValueId b) {
+    JitBlockId at = from;
+    for(int step = 0; step < 8; step++) {
+        const JitBlock* block = jit_region_block_const(region, at);
+        if(block->predecessors.length != 1) return -1;
+        const JitBlockId up = c11__getitem(JitBlockId, &block->predecessors, 0);
+        if(up == stop || up == at) return -1;
+        const JitBlock* q = jit_region_block_const(region, up);
+        if(q->insts.length == 0) return -1;
+        const JitInst* term = jit_region_inst_const(region, c11_vector__back(JitInstId, &q->insts));
+        if(!term->removed && term->op == JIT_OP_BRANCH && term->operands.count == 1 && term->imm.u32 != term->aux) {
+            const JitInst* d = defining_inst(region, jit_inst_operands(region, term)[0]);
+            int64_t x, y;
+            if(d != NULL && d->op == op && d->operands.count == 2 && jit_inst_operands(region, d)[0] == a &&
+               (jit_inst_operands(region, d)[1] == b ||
+                (const_i64(region, jit_inst_operands(region, d)[1], &x) && const_i64(region, b, &y) && x == y)))
+                return at == term->imm.u32 ? 1 : 0;
+        }
+        at = up;
+    }
+    return -1;
+}
+
+/* Thread the edge pred -> header (pred is predecessor `index` of header) to
+ * `target`. False (nothing changed) when a read of a header phi forbids it. */
+static bool thread_edge(JitRegion* region, const JitOptFlow* flow, JitBlockId header, JitBlockId pred, int index,
+                        JitBlockId target) {
+    const int nblocks = region->blocks.length;
+    /* Blocks the target reaches without the header. */
+    bool past[JIT_OPT_MAX_BLOCKS] = {false};
+    JitBlockId work[JIT_OPT_MAX_BLOCKS];
+    int count = 0;
+    past[target] = true;
+    work[count++] = target;
+    while(count > 0) {
+        const JitBlock* block = jit_region_block_const(region, work[--count]);
+        c11__foreach(JitBlockId, &block->successors, s) {
+            if(*s == header || past[*s]) continue;
+            past[*s] = true;
+            work[count++] = *s;
+        }
+    }
+    /* The header's phis and their values on the threaded edge. */
+    const JitBlock* h = jit_region_block_const(region, header);
+    JitValueId phis[THREAD_MAX_PHIS], on_edge[THREAD_MAX_PHIS];
+    JitTypeInfo types[THREAD_MAX_PHIS];
+    int nphis = 0;
+    c11__foreach(JitInstId, &h->insts, id) {
+        const JitInst* inst = jit_region_inst_const(region, *id);
+        if(inst->removed || inst->op != JIT_OP_PHI) continue;
+        if(nphis == THREAD_MAX_PHIS || inst->operands.count != (uint32_t)h->predecessors.length) return false;
+        phis[nphis] = inst->result;
+        on_edge[nphis] = jit_inst_operands(region, inst)[index];
+        types[nphis] = inst->type;
+        nphis++;
+    }
+    /* Every read: where it is, and whether the new phi takes it (the edge's
+     * own operands are reads at its end: the new phis take them). */
+    bool wanted[THREAD_MAX_PHIS] = {false};
+    for(int b = 0; b < nblocks; b++) {
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        c11__foreach(JitInstId, &block->insts, id) {
+            const JitInst* inst = jit_region_inst_const(region, *id);
+            if(inst->removed) continue;
+            const JitValueId* ops = jit_inst_operands(region, inst);
+            for(uint32_t k = 0; k < inst->operands.count; k++) {
+                const int p = thread_phi_index(phis, nphis, ops[k]);
+                if(p < 0) continue;
+                JitBlockId at = (JitBlockId)b;
+                if(inst->op == JIT_OP_PHI) {
+                    if(k >= (uint32_t)block->predecessors.length) return false;
+                    at = c11__getitem(JitBlockId, &block->predecessors, k);
+                }
+                const int where = thread_location(flow, past, target, at);
+                if(where < 0) return false;
+                if(where > 0) wanted[p] = true;
+            }
+            if(inst->resume_state == JIT_INVALID_STATE) continue;
+            const JitState* state = c11__at(JitState, &region->states, inst->resume_state);
+            const JitValueId* locals = jit_state_locals(region, state);
+            const JitValueId* stack = jit_state_stack(region, state);
+            for(uint32_t k = 0; k < state->locals.count + state->stack.count; k++) {
+                const JitValueId v = k < state->locals.count ? locals[k] : stack[k - state->locals.count];
+                const int p = thread_phi_index(phis, nphis, v);
+                if(p < 0) continue;
+                const int where = thread_location(flow, past, target, (JitBlockId)b);
+                if(where < 0) return false;
+                if(where > 0) wanted[p] = true;
+            }
+        }
+    }
+    /* The target's predecessors once threaded (rebuild order: by block id). */
+    const JitBlock* t = jit_region_block_const(region, target);
+    if(t->predecessors.length != 1 || c11__getitem(JitBlockId, &t->predecessors, 0) != header) return false;
+    c11__foreach(JitInstId, &t->insts, id) {
+        const JitInst* inst = jit_region_inst_const(region, *id);
+        if(!inst->removed && inst->op == JIT_OP_PHI) return false;
+    }
+    const bool edge_first = pred < header;
+    /* Its phis, first in the block. */
+    JitValueId repl[THREAD_MAX_PHIS];
+    for(int p = 0; p < nphis; p++) repl[p] = JIT_INVALID_VALUE;
+    FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
+    int placed = 0;
+    for(int p = 0; p < nphis; p++) {
+        if(!wanted[p]) continue;
+        JitBlock* blk = jit_region_block(region, target);
+        if(blk->insts.length == 0) return false;
+        const JitInst* first = jit_region_inst_const(region, c11__getitem(JitInstId, &blk->insts, 0));
+        const JitSourceLocation source = first->source;
+        const JitInstId term = c11_vector__back(JitInstId, &blk->insts);
+        blk->insts.length--;
+        JitBuilder builder;
+        jit_builder_init(&builder, region, target);
+        jit_builder_set_source(&builder, source.bytecode_ip, source.line);
+        const JitValueId ops[2] = {edge_first ? on_edge[p] : phis[p], edge_first ? phis[p] : on_edge[p]};
+        JitImmediate none;
+        memset(&none, 0, sizeof(none));
+        const JitInstId phi = jit_builder_emit(&builder, JIT_OP_PHI, types[p], ops, 2, none, 0);
+        blk = jit_region_block(region, target);
+        blk->insts.length--;
+        const int at = placed++; /* (a macro: the index once) */
+        jit_scratch_insert(JitInstId, arena, &blk->insts, at, phi);
+        jit_scratch_push(JitInstId, arena, &blk->insts, term);
+        repl[p] = jit_region_inst_const(region, phi)->result;
+    }
+    /* Their operands from the edge: a header phi read there is the new one. */
+    const bool edge_past = thread_location(flow, past, target, pred) > 0;
+    for(int n = 0; n < placed && edge_past; n++) {
+        const JitInst* phi = jit_region_inst_const(region, c11__getitem(JitInstId, &jit_region_block_const(region, target)->insts, n));
+        JitValueId* ops = c11__at(JitValueId, &region->operands, phi->operands.offset);
+        const int q = thread_phi_index(phis, nphis, ops[edge_first ? 0 : 1]);
+        if(q >= 0 && repl[q] != JIT_INVALID_VALUE) ops[edge_first ? 0 : 1] = repl[q];
+    }
+    /* The reads past the target take its phis. */
+    JitStateId* state_copy = NULL;
+    const int nstates = region->states.length;
+    bool* state_elsewhere = NULL;
+    if(nstates > 0) {
+        state_copy = malloc(sizeof(JitStateId) * (size_t)nstates);
+        state_elsewhere = calloc((size_t)nstates, sizeof(bool));
+        if(state_copy == NULL || state_elsewhere == NULL) {
+            free(state_copy);
+            free(state_elsewhere);
+            return false; /* the phis are unread: DCE drops them */
+        }
+        for(int i = 0; i < nstates; i++) state_copy[i] = JIT_INVALID_STATE;
+        /* States also read where the header's values stay. */
+        for(int b = 0; b < nblocks; b++) {
+            const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+            const bool takes = past[b] && opt_dominates(flow, target, (JitBlockId)b);
+            if(takes) continue;
+            c11__foreach(JitInstId, &block->insts, id) {
+                const JitInst* inst = jit_region_inst_const(region, *id);
+                if(!inst->removed && inst->resume_state != JIT_INVALID_STATE && inst->resume_state < (JitStateId)nstates)
+                    state_elsewhere[inst->resume_state] = true;
+            }
+        }
+    }
+    for(int b = 0; b < nblocks; b++) {
+        const JitBlock* block = jit_region_block_const(region, (JitBlockId)b);
+        for(int n = 0; n < block->insts.length; n++) {
+            const JitInstId id = c11__getitem(JitInstId, &jit_region_block_const(region, (JitBlockId)b)->insts, n);
+            JitInst* inst = jit_region_inst(region, id);
+            if(inst->removed) continue;
+            block = jit_region_block_const(region, (JitBlockId)b);
+            JitValueId* ops = inst->operands.count == 0 ? NULL : c11__at(JitValueId, &region->operands, inst->operands.offset);
+            for(uint32_t k = 0; k < inst->operands.count; k++) {
+                const int p = thread_phi_index(phis, nphis, ops[k]);
+                if(p < 0 || repl[p] == JIT_INVALID_VALUE || ops[k] == repl[p]) continue;
+                JitBlockId at = (JitBlockId)b;
+                /* the new phis: done above */
+                if(inst->op == JIT_OP_PHI && (JitBlockId)b == target) continue;
+                if(inst->op == JIT_OP_PHI) {
+                    at = c11__getitem(JitBlockId, &block->predecessors, k);
+                    if((JitBlockId)b == header && at == pred) continue; /* removed below */
+                }
+                if(thread_location(flow, past, target, at) > 0) ops[k] = repl[p];
+            }
+            const JitStateId st = inst->resume_state;
+            if(st == JIT_INVALID_STATE || st >= (JitStateId)nstates || !past[b] ||
+               !opt_dominates(flow, target, (JitBlockId)b))
+                continue;
+            const JitState* state = c11__at(JitState, &region->states, st);
+            bool reads = false;
+            const JitValueId* locals = jit_state_locals(region, state);
+            const JitValueId* stack = jit_state_stack(region, state);
+            for(uint32_t k = 0; k < state->locals.count + state->stack.count && !reads; k++) {
+                const JitValueId v = k < state->locals.count ? locals[k] : stack[k - state->locals.count];
+                const int p = thread_phi_index(phis, nphis, v);
+                reads = p >= 0 && repl[p] != JIT_INVALID_VALUE;
+            }
+            if(!reads) continue;
+            JitStateId use = st;
+            if(state_elsewhere[st]) {
+                if(state_copy[st] == JIT_INVALID_STATE) {
+                    const uint32_t nl = state->locals.count, ns = state->stack.count;
+                    JitValueId* values = malloc(sizeof(JitValueId) * (size_t)(nl + ns + 1));
+                    if(values == NULL) continue; /* keeps the state: the header's values, still right on entry */
+                    memcpy(values, locals, sizeof(JitValueId) * nl);
+                    memcpy(values + nl, stack, sizeof(JitValueId) * ns);
+                    state_copy[st] = jit_region_clone_state(region, st, values, nl, values + nl, ns);
+                    free(values);
+                }
+                use = state_copy[st];
+                inst = jit_region_inst(region, id);
+                inst->resume_state = use;
+            }
+            JitState* target_state = c11__at(JitState, &region->states, use);
+            JitValueId* tl = c11__at(JitValueId, &region->state_values, target_state->locals.offset);
+            JitValueId* ts = c11__at(JitValueId, &region->state_values, target_state->stack.offset);
+            for(uint32_t k = 0; k < target_state->locals.count; k++) {
+                const int p = thread_phi_index(phis, nphis, tl[k]);
+                if(p >= 0 && repl[p] != JIT_INVALID_VALUE) tl[k] = repl[p];
+            }
+            for(uint32_t k = 0; k < target_state->stack.count; k++) {
+                const int p = thread_phi_index(phis, nphis, ts[k]);
+                if(p >= 0 && repl[p] != JIT_INVALID_VALUE) ts[k] = repl[p];
+            }
+        }
+    }
+    free(state_copy);
+    free(state_elsewhere);
+    /* The edge itself: out of the header's phis, onto the target. */
+    phi_remove_edge(region, header, index);
+    JitBlock* p = jit_region_block(region, pred);
+    JitInst* jump = jit_region_inst(region, c11_vector__back(JitInstId, &p->insts));
+    jump->aux = target;
+    jit_region_rebuild_cfg(region);
+    return true;
+}
+
+bool jit_opt_thread_headers(JitRegion* region) {
+    if(region->blocks.length <= 1 || region->blocks.length > JIT_OPT_MAX_BLOCKS) return false;
+    bool changed = false;
+    for(int round = 0; round < 16; round++) {
+        JitOptFlow flow;
+        if(!opt_flow_init(region, &flow)) break;
+        bool done = false;
+        for(int hb = 0; hb < region->blocks.length && !done; hb++) {
+            if(!flow.reachable[hb] || flow.root[hb]) continue;
+            const JitBlock* header = jit_region_block_const(region, (JitBlockId)hb);
+            if(header->insts.length == 0 || header->predecessors.length < 2) continue;
+            const JitInst* term = jit_region_inst_const(region, c11_vector__back(JitInstId, &header->insts));
+            if(term->removed || term->op != JIT_OP_BRANCH || term->operands.count != 1 || term->imm.u32 == term->aux)
+                continue;
+            /* The test: a phi of the header against a constant, made in the header. */
+            const JitValueId cond = jit_inst_operands(region, term)[0];
+            const JitInst* test = defining_inst(region, cond);
+            if(test == NULL || test->op != JIT_OP_NE_I64 || test->operands.count != 2) continue;
+            const JitValueId a = jit_inst_operands(region, test)[0], b = jit_inst_operands(region, test)[1];
+            const JitInst* phi = defining_inst(region, a);
+            int64_t k;
+            if(phi == NULL || phi->op != JIT_OP_PHI || !const_i64(region, b, &k)) continue;
+            /* Nothing else in the header: its phis, constants, the test. */
+            bool plain = true, phi_here = false, test_here = false;
+            c11__foreach(JitInstId, &header->insts, id) {
+                const JitInst* inst = jit_region_inst_const(region, *id);
+                if(inst->removed || *id == c11_vector__back(JitInstId, &header->insts)) continue;
+                if(inst->result == a) phi_here = true;
+                else if(inst->result == cond) test_here = true;
+                else if(inst->op != JIT_OP_PHI && inst->op != JIT_OP_CONST_I64 && inst->op != JIT_OP_CONST_F64 &&
+                        inst->op != JIT_OP_CONST_BOOL)
+                    plain = false;
+            }
+            if(!plain || !phi_here || !test_here || phi->operands.count != (uint32_t)header->predecessors.length) continue;
+            /* The test's result read by the branch alone. */
+            if(jit_region_value_const(region, cond)->use_count != 1) continue;
+            for(int i = 0; i < header->predecessors.length && !done; i++) {
+                const JitBlockId pred = c11__getitem(JitBlockId, &header->predecessors, i);
+                if(pred == (JitBlockId)hb || !flow.reachable[pred] || !opt_dominates(&flow, (JitBlockId)hb, pred)) continue;
+                const JitBlock* p = jit_region_block_const(region, pred);
+                if(p->insts.length == 0 || p->successors.length != 1) continue;
+                const JitInst* jump = jit_region_inst_const(region, c11_vector__back(JitInstId, &p->insts));
+                if(jump->removed || jump->op != JIT_OP_JUMP) continue;
+                const JitValueId on_edge = jit_inst_operands(region, phi)[i];
+                const int known = thread_known(region, pred, (JitBlockId)hb, JIT_OP_NE_I64, on_edge, b);
+                if(known < 0) continue;
+                const JitBlockId target = known ? term->imm.u32 : term->aux;
+                if(target == (JitBlockId)hb || target == pred) continue;
+                if(thread_edge(region, &flow, (JitBlockId)hb, pred, i, target)) {
+                    done = changed = true;
+                    jit_region_recompute_uses(region);
+                }
+                header = jit_region_block_const(region, (JitBlockId)hb);
+                term = jit_region_inst_const(region, c11_vector__back(JitInstId, &header->insts));
+                phi = defining_inst(region, a);
+                if(phi == NULL) break;
+            }
+        }
+        if(!done) break;
+    }
+    if(changed) jit_region_recompute_uses(region);
     return changed;
 }
 

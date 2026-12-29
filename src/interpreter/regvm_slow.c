@@ -376,19 +376,9 @@ static int match_pattern_body(py_Ref subject, py_Ref pattern, py_Ref captures) {
          * unpacking, unlike matching, accepts arbitrary iterables. */
         if(!py_isinstance(subject, tp_list) && !py_isinstance(subject, tp_tuple) &&
            !py_isinstance(subject, tp_range)) return 0;
-        uint64_t length;
-        if(subject->type == tp_range) {
-            const Range* range = py_touserdata(subject);
-            bool positive = range->step > 0;
-            bool empty = positive ? range->start >= range->stop : range->start <= range->stop;
-            uint64_t distance = positive ? (uint64_t)range->stop - (uint64_t)range->start
-                                         : (uint64_t)range->start - (uint64_t)range->stop;
-            uint64_t step = positive ? (uint64_t)range->step : 0u - (uint64_t)range->step;
-            length = empty ? 0 : (distance - 1) / step + 1;
-        } else {
-            if(!py_len(subject)) return -1;
-            length = (uint64_t)py_toint(py_retval());
-        }
+        /* A range's length too (OverflowError beyond int64, as CPython). */
+        if(!py_len(subject)) return -1;
+        const uint64_t length = (uint64_t)py_toint(py_retval());
         const int count = py_tuple_len(pattern) - 2;
         if(index < 0 ? length != (uint64_t)count : length < (uint64_t)(count - 1)) return 0;
         /* Destinations must be stable stack slots: generic iteration can run

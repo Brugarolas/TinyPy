@@ -248,7 +248,8 @@ try:
     assert False, 'expected an error'
 except (IndexError, TypeError):
     pass
-# range(2**70): no error in CPython
+# range() of bigints, as CPython (tests/291_range.py has the rest)
+assert list(range(2**70, 2**70 + 2)) == [2**70, 2**70 + 1] and len(range(0, 2**70, 2**68)) == 4
 
 def grow_add(start, steps):
     acc = start

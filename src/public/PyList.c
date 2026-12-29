@@ -379,9 +379,9 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
     List* self = py_touserdata(py_arg(0));
     py_Ref _1 = py_arg(1);
     if(_1->type == tp_int) {
-        int index = py_toint(py_arg(1));
+        py_i64 index = py_toint(py_arg(1));
         if(!tinypy__normalize_index_of(&index, self->length, "list index")) return false;
-        List__load(self, index, py_retval());
+        List__load(self, (int)index, py_retval());
         return true;
     } else if(_1->type == tp_slice) {
         int start, stop, step;
@@ -394,6 +394,8 @@ bool tinypy_list__getitem__(int argc, py_Ref argv) {
             List__extend_raw(list, (char*)self->data + (size_t)i * self->elem_size, 1);
         }
         return true;
+    } else if(_1->type == tp_bigint) {
+        return IndexError("cannot fit 'int' into an index-sized integer");
     } else {
         return TypeError("list indices must be integers");
     }
@@ -472,11 +474,12 @@ bool tinypy_list__setitem__(int argc, py_Ref argv) {
         py_newnone(py_retval());
         return true;
     }
+    if(py_arg(1)->type == tp_bigint) return IndexError("cannot fit 'int' into an index-sized integer");
     PY_CHECK_ARG_TYPE(1, tp_int);
     List* self = py_touserdata(py_arg(0));
-    int index = py_toint(py_arg(1));
+    py_i64 index = py_toint(py_arg(1));
     if(!tinypy__normalize_index_of(&index, self->length, "list assignment index")) return false;
-    py_list_setitem(py_arg(0), index, py_arg(2));
+    py_list_setitem(py_arg(0), (int)index, py_arg(2));
     py_newnone(py_retval());
     return true;
 }
@@ -520,10 +523,11 @@ static bool list__delitem__(int argc, py_Ref argv) {
         return true;
     }
 
+    if(py_arg(1)->type == tp_bigint) return IndexError("cannot fit 'int' into an index-sized integer");
     PY_CHECK_ARG_TYPE(1, tp_int);
-    int index = py_toint(py_arg(1));
+    py_i64 index = py_toint(py_arg(1));
     if(!tinypy__normalize_index_of(&index, self->length, "list assignment index")) return false;
-    py_list_delitem(py_arg(0), index);
+    py_list_delitem(py_arg(0), (int)index);
     py_newnone(py_retval());
     return true;
 }
@@ -720,7 +724,7 @@ static bool list_count(int argc, py_Ref argv) {
     int count = 0;
     for(int i = 0; i < py_list_len(py_arg(0)); i++) {
         py_TValue value;
-        tinypy_list_read(py_arg(0), i, &value);
+        tinypy_list_read(py_arg(0), (int)i, &value);
         int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) count++;
@@ -747,16 +751,16 @@ static bool list_copy(int argc, py_Ref argv) {
 
 static bool list_index(int argc, py_Ref argv) {
     if(argc > 3) return TypeError("index() takes at most 3 arguments");
-    int start = 0;
+    py_i64 start = 0;
     if(argc == 3) {
         PY_CHECK_ARG_TYPE(2, tp_int);
         start = py_toint(py_arg(2));
         if(start < 0) start += py_list_len(py_arg(0));
         if(start < 0) start = 0;
     }
-    for(int i = start; i < py_list_len(py_arg(0)); i++) {
+    for(py_i64 i = start; i < py_list_len(py_arg(0)); i++) {
         py_TValue value;
-        tinypy_list_read(py_arg(0), i, &value);
+        tinypy_list_read(py_arg(0), (int)i, &value);
         int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) {
@@ -780,7 +784,7 @@ static bool list_remove(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     for(int i = 0; i < py_list_len(py_arg(0)); i++) {
         py_TValue value;
-        tinypy_list_read(py_arg(0), i, &value);
+        tinypy_list_read(py_arg(0), (int)i, &value);
         int res = py_equal(&value, py_arg(1));
         if(res == -1) return false;
         if(res) {
@@ -793,7 +797,7 @@ static bool list_remove(int argc, py_Ref argv) {
 }
 
 static bool list_pop(int argc, py_Ref argv) {
-    int index;
+    py_i64 index;
     if(argc == 1) {
         index = -1;
     } else if(argc == 2) {
@@ -805,8 +809,8 @@ static bool list_pop(int argc, py_Ref argv) {
     List* self = py_touserdata(py_arg(0));
     if(self->length == 0) return IndexError("pop from empty list");
     if(!tinypy__normalize_index_of(&index, self->length, "pop index")) return false;
-    List__load(self, index, py_retval());
-    py_list_delitem(py_arg(0), index);
+    List__load(self, (int)index, py_retval());
+    py_list_delitem(py_arg(0), (int)index);
     return true;
 }
 
@@ -814,11 +818,11 @@ static bool list_insert(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     PY_CHECK_ARG_TYPE(1, tp_int);
     List* self = py_touserdata(py_arg(0));
-    int index = py_toint(py_arg(1));
+    py_i64 index = py_toint(py_arg(1));
     if(index < 0) index += self->length;
     if(index < 0) index = 0;
     if(index > self->length) index = self->length;
-    py_list_insert(py_arg(0), index, py_arg(2));
+    py_list_insert(py_arg(0), (int)index, py_arg(2));
     py_newnone(py_retval());
     return true;
 }

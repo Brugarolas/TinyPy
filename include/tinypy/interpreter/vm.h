@@ -261,8 +261,9 @@ bool tinypy__parse_int_slice(py_Ref slice,
                          int* restrict start,
                          int* restrict stop,
                          int* restrict step);
-bool tinypy__normalize_index(int* index, int length);
-bool tinypy__normalize_index_of(int* index, int length, const char* what);
+/* An int index (int64: a caller must not narrow it first) into [0, length). */
+bool tinypy__normalize_index(py_i64* index, int length);
+bool tinypy__normalize_index_of(py_i64* index, int length, const char* what);
 
 bool tinypy__object_new(int argc, py_Ref argv);
 bool tinypy__object_str(int argc, py_Ref argv);
@@ -346,6 +347,8 @@ py_Type tinypy_nativefunc__register();
 py_Type tinypy_boundmethod__register();
 py_Type tinypy_range__register();
 py_Type tinypy_range_iterator__register();
+/* The iterator of a range beyond int64 (no fixed type id: registered last). */
+void tinypy_longrange_iterator__register();
 py_Type tinypy_module__register();
 py_Type tinypy_BaseException__register();
 py_Type tinypy_Exception__register();

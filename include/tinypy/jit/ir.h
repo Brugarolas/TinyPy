@@ -34,6 +34,16 @@ typedef uint32_t JitLoopId;
 #define JIT_IMM_DIV_RHS_NONZERO 0x8u
 #define JIT_IMM_DIV_RHS_NOT_MIN 0x10u
 #define JIT_IMM_ITEM_INDEX_NONNEG 0x400000u
+/* ITEM_ADDR flag bit: every index it can see was checked on the way into its
+ * loop (ITEM_BOUNDS, jit_opt_loop_bounds): no check left, only the address. */
+#define JIT_IMM_ITEM_INDEX_PROVEN 0x1000000u
+/* ITEM_BOUNDS aux bits beside the added int's sign (1 added, 2 subtracted):
+ * the step is 1 (the indexes are first .. first + count - 1: first <= length
+ * and count <= length - first) or -1 (first < length and count <= first + 1).
+ * Either fails for an empty range whose first index is out (harmless: no
+ * trip indexes anything, the interpreter runs none). */
+#define JIT_ITEM_BOUNDS_UP 4u
+#define JIT_ITEM_BOUNDS_DOWN 8u
 /* The ADD advancing a range loop's current by its step (region_range_body):
  * bounded by the loop's RANGE_BOUND when the optimizer places one. */
 #define JIT_IMM_INT_RANGE_STEP UINT32_C(0x52535450)
@@ -373,6 +383,17 @@ typedef enum JitOpcode {
      * checks of that arithmetic: one check per entry, not one per trip. Its
      * resume state is the read's (nothing happened in between). */
     JIT_OP_INT_BOUND,
+    /* ITEM_BOUNDS: the indexes a range loop will give an item access, checked
+     * on an edge into the loop (jit_opt_loop_bounds). Operands: the range's
+     * current, step and count on that edge, and the list's length; imm.i64 is
+     * the constant the index adds to the loop's variable, and an int the loop
+     * does not change, operand 4, is added (aux 1) or subtracted (aux 2) too
+     * (c below is the sum). Unless the count is
+     * zero, the first index (current + c) and the last (current + (count - 1)
+     * * step + c) must lie in [0, length), else it exits (the interpreter
+     * takes the loop from its header) and asks for its code to be compiled
+     * again without such checks (TinyJitCode::bounds_due). */
+    JIT_OP_ITEM_BOUNDS,
     /* The range loop's variable (register aux & 0xFF, named by the MOVE after
      * FOR_RANGE) written back when the loop ends: operands (current, step) as
      * the header holds them; the iterator in register aux >> 8 still holds the
@@ -557,6 +578,8 @@ typedef struct JitRegion {
     bool contains_calls;
     bool contains_allocations;
     bool contains_exception_handlers;
+    /* No ITEM_BOUNDS: one of this code's has failed (jit_opt_loop_bounds). */
+    bool loop_bounds_off;
 } JitRegion;
 
 typedef struct JitBuilder {

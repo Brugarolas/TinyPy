@@ -254,7 +254,7 @@ static bool bytearray__getitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     const ByteArray* self = py_touserdata(argv);
     if(py_arg(1)->type == tp_int) {
-        int index = (int)py_arg(1)->_i64;
+        py_i64 index = py_arg(1)->_i64;
         if(!tinypy__normalize_index_of(&index, self->bytes.length, "bytearray index")) return false;
         py_newint(py_retval(), ((const unsigned char*)self->bytes.data)[index]);
         return true;
@@ -277,7 +277,7 @@ static bool bytearray__setitem__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(3);
     ByteArray* self = py_touserdata(argv);
     if(py_arg(1)->type == tp_int) {
-        int index = (int)py_arg(1)->_i64;
+        py_i64 index = py_arg(1)->_i64;
         unsigned char byte;
         if(!tinypy__normalize_index_of(&index, self->bytes.length, "bytearray index") || !byte_value(py_arg(2), &byte))
             return false;
@@ -347,15 +347,15 @@ static bool bytearray_insert(int argc, py_Ref argv) {
 static bool bytearray_pop(int argc, py_Ref argv) {
     if(argc > 2) return TypeError("pop() takes at most 1 argument (%d given)", argc - 1);
     ByteArray* self = py_touserdata(argv);
-    int index = -1;
+    py_i64 index = -1;
     if(argc == 2) {
         PY_CHECK_ARG_TYPE(1, tp_int);
-        index = (int)py_arg(1)->_i64;
+        index = py_arg(1)->_i64;
     }
     if(self->bytes.length == 0) return IndexError("pop from empty bytearray");
     if(!tinypy__normalize_index_of(&index, self->bytes.length, "pop index")) return false;
     const unsigned char byte = ((const unsigned char*)self->bytes.data)[index];
-    c11_vector__erase(unsigned char, &self->bytes, index);
+    c11_vector__erase(unsigned char, &self->bytes, (int)index);
     py_newint(py_retval(), byte);
     return true;
 }
