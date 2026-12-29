@@ -159,7 +159,8 @@ so augmented assignments retain their distinct dispatch semantics.
 | merkletrees          | 1.592  s        | 0.434  s      | -72.7% (  3.7x faster)  |
 | nbody                |  37.1 ms        |  26.2 ms      | -29.3% (  1.4x faster)  |
 | primes               | 306.2 ms        | 165.1 ms      | -46.1% (  1.9x faster)  |
-| __TOTAL__            |                 |               |  3.2x faster            |
+| spectral-norm        |  38.2 ms        |  36.3 ms      | -5%                    |
+| __TOTAL__            |                 |               |  2.7x faster            |
 
 (The large gap in binarytrees comes from automatic memoization, one of TinyPy's optimization passes. Without it, TinyPy is still faster than LuaJIT).
 
