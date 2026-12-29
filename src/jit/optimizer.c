@@ -741,7 +741,9 @@ static Interval ranges_phi_input(const JitRegion* region, const RangeBounds* bou
 }
 
 /* The intervals of every value; `fits` marks checked ADD/SUB/MUL that cannot overflow. */
-static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval* iv, bool* fits) {
+/* `assume` (NULL: none): per value, the k of a bound ranges_bound_invariants
+ * considers placing on it (-1: none). */
+static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval* iv, bool* fits, const int8_t* assume) {
     for(int i = 0; i < region->values.length; i++) {
         const JitType t = jit_region_value_const(region, (JitValueId)i)->type.representation;
         iv[i] = (t == JIT_TYPE_I64 || t == JIT_TYPE_BOOL) ? IV_UNSET : IV_TOP;
@@ -784,6 +786,14 @@ static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval
                     next = inst->type.representation == JIT_TYPE_BOOL ? iv_make(0, 1) : IV_TOP;
                     break;
                 case JIT_OP_ITEM_LENGTH: next = iv_make(0, INT32_MAX); break;
+                case JIT_OP_INT_BOUND: {
+                    const int64_t b = INT64_C(1) << (inst->imm.u32 & 0xFFu);
+                    next = (inst->imm.u32 & 0x100u) ? iv_make(0, b - 1) : iv_make(-b, b - 1);
+                    if(n == 1 && iv_set(iv[ops[0]]) && !iv_top(iv[ops[0]]) && iv[ops[0]].lo >= next.lo &&
+                       iv[ops[0]].hi <= next.hi)
+                        next = iv[ops[0]];
+                    break;
+                }
                 case JIT_OP_RANGE_LOAD:
                     if(facts.k < 0 || !ranges_is_range_load(inst, inst->imm.u32 & 0xFFu)) break;
                     if((inst->imm.u32 & 0xFFu) == 0) next = yielded;                          /* current */
@@ -806,7 +816,9 @@ static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval
                 }
                 case JIT_OP_ADD_I64: case JIT_OP_SUB_I64: case JIT_OP_MUL_I64: {
                     if(n != 2 || !iv_set(iv[ops[0]]) || !iv_set(iv[ops[1]])) continue;
-                    if(inst->op == JIT_OP_ADD_I64 && inst->imm.u32 == JIT_IMM_INT_RANGE_STEP && facts.k >= 0) {
+                    if(inst->op == JIT_OP_ADD_I64 && facts.k >= 0 &&
+                       (inst->imm.u32 == JIT_IMM_INT_RANGE_STEP ||
+                        (inst->imm.u32 == JIT_IMM_INT_WRAPS && inst->aux == JIT_AUX_RANGE_ADVANCE))) {
                         next = yielded; /* every advance lands on a yielded value or one past the end */
                         break;
                     }
@@ -848,6 +860,10 @@ static bool ranges_intervals(const JitRegion* region, RangeFacts facts, Interval
                     if(const_i64(region, ops[1], &d) && d > 0) next = iv_make(0, d - 1);
                     break;
                 default: break;
+            }
+            if(assume != NULL && assume[inst->result] >= 0) {
+                const int64_t b = INT64_C(1) << assume[inst->result];
+                next = iv_make(-b, b - 1);
             }
             if(fits != NULL &&
                (inst->op == JIT_OP_ADD_I64 || inst->op == JIT_OP_SUB_I64 || inst->op == JIT_OP_MUL_I64))
@@ -955,6 +971,194 @@ static bool ranges_place_bounds(JitRegion* region, RangeFacts facts) {
     return placed;
 }
 
+/* How often block `b` runs for ranges_bound_invariants: its frequency inside a
+ * cycle, once per entry outside every one (memo: -1 not known, 0/1). */
+static uint32_t ranges_block_runs(const JitRegion* region, JitBlockId b, int8_t* cyclic) {
+    if(cyclic[b] < 0) {
+        bool seen[JIT_OPT_MAX_BLOCKS] = {false};
+        JitBlockId work[JIT_OPT_MAX_BLOCKS];
+        int count = 0;
+        cyclic[b] = 0;
+        c11__foreach(JitBlockId, &jit_region_block_const(region, b)->successors, succ) {
+            if(!seen[*succ]) { seen[*succ] = true; work[count++] = *succ; }
+        }
+        while(count > 0) {
+            const JitBlockId x = work[--count];
+            if(x == b) { cyclic[b] = 1; break; }
+            c11__foreach(JitBlockId, &jit_region_block_const(region, x)->successors, succ) {
+                if(!seen[*succ]) { seen[*succ] = true; work[count++] = *succ; }
+            }
+        }
+    }
+    return cyclic[b] ? jit_region_block_const(region, b)->frequency : 1u;
+}
+
+/* A checked addition, subtraction or multiplication of ints. */
+static bool ranges_checked(const JitInst* inst) {
+    return !inst->removed && inst->result != JIT_INVALID_VALUE && inst->imm.u32 != JIT_IMM_INT_WRAPS &&
+           (inst->op == JIT_OP_ADD_I64 || inst->op == JIT_OP_SUB_I64 || inst->op == JIT_OP_MUL_I64) &&
+           inst->type.representation == JIT_TYPE_I64;
+}
+
+/*
+ * Ints read on the way into a loop (a frame register's guard, which LICM has
+ * taken out of the loop: an outer loop's variable) that the loop's checked
+ * arithmetic uses, directly or through a phi of the loop's entries: a bound
+ * right after each read (INT_BOUND, exiting as the read would) can prove
+ * that arithmetic unable to overflow (i + j - 1, with j a bounded range's
+ * value). Placed when the checks it removes run more often than the bounds
+ * (block frequencies), with the largest k that removes the most. `fits`:
+ * what the current facts prove already. A bound leaves as its read does:
+ * with the read's resume state, or with none from the read's pc (a guard
+ * LICM moved to an entry restarts the interpreter there).
+ */
+static bool ranges_bound_invariants(JitRegion* region, RangeFacts facts, const Interval* known, const bool* fits) {
+    const int nvalues = region->values.length;
+    if(nvalues > JIT_OPT_MAX_SCCP_VALUES || region->insts.length > JIT_OPT_MAX_LICM_INSTS) return false;
+    /* Anything to do? A checked operation not proven, fed by an int read of
+     * unknown size (directly or through a phi). Most regions have none. */
+    bool any = false;
+    for(int i = 0; i < region->insts.length && !any; i++) {
+        const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
+        if(!ranges_checked(inst) || fits[inst->result]) continue;
+        const JitValueId* ops = jit_inst_operands(region, inst);
+        for(uint32_t n = 0; n < inst->operands.count && !any; n++) {
+            const JitInst* def = defining_inst(region, ops[n]);
+            if(def == NULL) continue;
+            if(def->op == JIT_OP_GUARDED_REG) any = iv_top(known[ops[n]]);
+            else if(def->op == JIT_OP_PHI) {
+                const JitValueId* phi_ops = jit_inst_operands(region, def);
+                for(uint32_t k = 0; k < def->operands.count && !any; k++) {
+                    const JitInst* leaf = defining_inst(region, phi_ops[k]);
+                    any = leaf != NULL && leaf->op == JIT_OP_GUARDED_REG && iv_top(known[phi_ops[k]]);
+                }
+            }
+        }
+    }
+    if(!any) return false;
+    static JitBlockId home[JIT_OPT_MAX_LICM_INSTS];
+    for(int i = 0; i < region->insts.length; i++) home[i] = JIT_INVALID_BLOCK;
+    c11__foreach(JitBlock, &region->blocks, block) {
+        c11__foreach(JitInstId, &block->insts, id) home[*id] = block->id;
+    }
+    const int nblocks = region->blocks.length;
+    if(nblocks > JIT_OPT_MAX_BLOCKS) return false;
+    /* How often a block runs: its frequency, or once per entry outside every
+     * cycle (a side entry's blocks carry the frequency of the loop they enter).
+     * Found for the blocks asked about only. */
+    int8_t cyclic[JIT_OPT_MAX_BLOCKS];
+    memset(cyclic, -1, sizeof(cyclic));
+#define RANGES_RUNS(b) ranges_block_runs(region, (b), cyclic)
+    static int8_t assume[JIT_OPT_MAX_SCCP_VALUES];
+    memset(assume, -1, (size_t)nvalues);
+    static Interval iv[JIT_OPT_MAX_SCCP_VALUES];
+    static bool trial_fits[JIT_OPT_MAX_SCCP_VALUES];
+    int candidates = 0;
+    uint64_t cost = 0, most = 0;
+    for(int i = 0; i < region->insts.length; i++) {
+        const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
+        if(!ranges_checked(inst) || fits[inst->result] || home[i] == JIT_INVALID_BLOCK) continue;
+        const JitValueId* ops = jit_inst_operands(region, inst);
+        bool fed = false;
+        uint32_t runs = 0;
+        for(uint32_t n = 0; n < inst->operands.count; n++) {
+            JitValueId leaves[1 + 16];
+            int leaf_count = 0;
+            leaves[leaf_count++] = ops[n];
+            const JitInst* def = defining_inst(region, ops[n]);
+            if(def != NULL && def->op == JIT_OP_PHI && def->operands.count <= 16) {
+                const JitValueId* phi_ops = jit_inst_operands(region, def);
+                for(uint32_t k = 0; k < def->operands.count; k++) leaves[leaf_count++] = phi_ops[k];
+            }
+            for(int l = 0; l < leaf_count; l++) {
+                const JitValueId v = leaves[l];
+                const JitInstId d = jit_region_value_const(region, v)->def;
+                if(d >= (JitInstId)region->insts.length || home[d] == JIT_INVALID_BLOCK) continue;
+                const JitInst* read = jit_region_inst_const(region, d);
+                if(read->removed || read->op != JIT_OP_GUARDED_REG || read->type.representation != JIT_TYPE_I64 ||
+                   !iv_top(known[v]))
+                    continue;
+                if(runs == 0) runs = RANGES_RUNS(home[i]);
+                const uint32_t read_runs = RANGES_RUNS(home[d]);
+                if(read_runs >= runs) continue;
+                fed = true;
+                if(assume[v] >= 0) continue;
+                assume[v] = 0;
+                candidates++;
+                cost += read_runs;
+            }
+        }
+        if(fed) most += runs;
+    }
+    /* At best every check they feed goes: not worth bounding otherwise. */
+    if(candidates == 0 || most <= cost) return false;
+    /* The tightest bound proves the most (a wider one never proves more):
+     * when it does not pay, none does; else the widest that proves as much. */
+    static const int8_t trials[] = {24, 27, 30};
+    int8_t best_k = -1;
+    uint64_t best_gain = 0;
+    for(size_t t = 0; t < sizeof(trials) / sizeof(trials[0]); t++) {
+        for(int v = 0; v < nvalues; v++)
+            if(assume[v] >= 0) assume[v] = trials[t];
+        memset(trial_fits, 0, sizeof(bool) * (size_t)nvalues);
+        if(!ranges_intervals(region, facts, iv, trial_fits, assume)) break;
+        uint64_t gain = 0;
+        for(int i = 0; i < region->insts.length; i++) {
+            const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
+            if(ranges_checked(inst) && !fits[inst->result] && trial_fits[inst->result] && home[i] != JIT_INVALID_BLOCK)
+                gain += RANGES_RUNS(home[i]);
+        }
+        if(t == 0) {
+            if(gain <= cost) return false;
+            best_gain = gain;
+        } else if(gain < best_gain) {
+            break;
+        }
+        best_k = trials[t];
+    }
+    if(best_k < 0 || best_gain <= cost) return false;
+    /* A bound after each read; the instructions use it, the states keep the
+     * read (the same value, and the bound's own exit comes before it). */
+    for(int v = 0; v < nvalues; v++) {
+        if(assume[v] < 0) continue;
+        const JitInstId d = jit_region_value_const(region, (JitValueId)v)->def;
+        const JitBlockId b = home[d];
+        JitBlock* block = jit_region_block(region, b);
+        int pos = -1;
+        for(int i = 0; i < block->insts.length && pos < 0; i++)
+            if(c11__getitem(JitInstId, &block->insts, i) == d) pos = i;
+        if(pos < 0 || block->insts.length == 0) continue;
+        const JitInst* read = jit_region_inst_const(region, d);
+        const JitSourceLocation source = read->source;
+        const JitStateId state = read->resume_state;
+        const JitTypeInfo type = read->type;
+        const JitInstId term = c11_vector__back(JitInstId, &block->insts);
+        block->insts.length--;
+        JitBuilder builder;
+        jit_builder_init(&builder, region, b);
+        jit_builder_set_source(&builder, source.bytecode_ip, source.line);
+        const JitValueId operand = (JitValueId)v;
+        JitImmediate imm = {.u32 = (uint32_t)best_k};
+        const JitValueId bounded = jit_builder_emit_value(&builder, JIT_OP_INT_BOUND, type, &operand, 1, imm, 0);
+        const JitInstId bound_id = jit_region_value_const(region, bounded)->def;
+        jit_region_inst(region, bound_id)->resume_state = state;
+        block = jit_region_block(region, b);
+        block->insts.length--;
+        FrontendArena* arena = region->use_scratch ? &region->scratch : NULL;
+        jit_scratch_insert(JitInstId, arena, &block->insts, pos + 1, bound_id);
+        jit_scratch_push(JitInstId, arena, &block->insts, term);
+        c11__foreach(JitInst, &region->insts, use) {
+            if(use->removed || use == jit_region_inst(region, bound_id)) continue;
+            JitValueId* uops = use->operands.count == 0 ? NULL : c11__at(JitValueId, &region->operands, use->operands.offset);
+            for(uint32_t n = 0; n < use->operands.count; n++)
+                if(uops[n] == operand) uops[n] = bounded;
+        }
+    }
+    jit_region_recompute_uses(region);
+    return true;
+#undef RANGES_RUNS
+}
+
 bool jit_opt_integer_ranges(JitRegion* region) {
     bool changed = false;
     if(region->values.length <= JIT_OPT_MAX_SCCP_VALUES) {
@@ -969,7 +1173,7 @@ bool jit_opt_integer_ranges(JitRegion* region) {
          * is bounded like them, as the intervals below take it to be. */
         if(range_loop && facts.k >= 0 && ranges_convert_markers(region, facts)) changed = true;
         memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
-        bool have = ranges_intervals(region, facts, iv, fits);
+        bool have = ranges_intervals(region, facts, iv, fits, NULL);
         if(range_loop && facts.k < 0 && have) {
             /* Would a bound on the range remove checks? The largest k that
              * removes as many as the smallest. */
@@ -979,7 +1183,7 @@ bool jit_opt_integer_ranges(JitRegion* region) {
             for(size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
                 RangeFacts trial = {candidates[i], hint};
                 memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
-                if(!ranges_intervals(region, trial, iv, fits)) continue;
+                if(!ranges_intervals(region, trial, iv, fits, NULL)) continue;
                 const int removed = ranges_removable(region, fits);
                 if(removed > best) {
                     best = removed;
@@ -993,7 +1197,12 @@ bool jit_opt_integer_ranges(JitRegion* region) {
                 else facts.k = -1;
             }
             memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
-            have = ranges_intervals(region, facts, iv, fits);
+            have = ranges_intervals(region, facts, iv, fits, NULL);
+        }
+        if(have && ranges_bound_invariants(region, facts, iv, fits)) {
+            changed = true;
+            memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
+            have = ranges_intervals(region, facts, iv, fits, NULL);
         }
         if(have && region->values.length <= JIT_OPT_MAX_SCCP_VALUES) {
             for(int i = 0; i < region->values.length; i++)
@@ -1005,6 +1214,8 @@ bool jit_opt_integer_ranges(JitRegion* region) {
             if(have && (inst->op == JIT_OP_ADD_I64 || inst->op == JIT_OP_SUB_I64 || inst->op == JIT_OP_MUL_I64) &&
                inst->imm.u32 != JIT_IMM_INT_WRAPS && fits[inst->result] &&
                inst->type.representation == JIT_TYPE_I64) {
+                /* A range's advance stays one for the next round's intervals. */
+                if(inst->imm.u32 == JIT_IMM_INT_RANGE_STEP) inst->aux = JIT_AUX_RANGE_ADVANCE;
                 inst->imm.u32 = JIT_IMM_INT_WRAPS;
                 inst->resume_state = JIT_INVALID_STATE;
                 changed = true;
@@ -1518,7 +1729,8 @@ static bool licm_safe(const JitInst* inst) {
  * which are invariant in a loop without heap writes other than list items and
  * iterators, calls or barriers (`licm_loop_clean`); the collector runs only at
  * interpreter safepoints, so an object pointer kept across iterations stays
- * valid. CHECK_TYPE and the frame-register guards stay where they are.
+ * valid. CHECK_TYPE stays where it is; a frame-register guard moves when the
+ * loop leaves its register alone (licm_guarded_candidate).
  */
 /*
  * What a loop (or the path from the region entry to a preheader) does that
@@ -1649,6 +1861,13 @@ static bool licm_guarded_candidate(const JitInst* inst, const LicmEffects* loop)
             return !loop->heap_dirty && (inst->operands.count >= 2 || licm_receiver_stable(inst, loop));
         case JIT_OP_ITEM_DATA:
             return !loop->heap_dirty && (inst->operands.count != 0 || licm_receiver_stable(inst, loop));
+        case JIT_OP_GUARDED_REG:
+            /* A frame register the loop leaves alone (an outer loop's variable
+             * read by an inner loop): its value and type are the same on every
+             * trip. Frame slots change through STORE_REG and item stores
+             * (`regs`), other runtime writes (none: `runtime_dirty`) and calls
+             * (exec may rebind a local: `heap_dirty`). */
+            return !loop->heap_dirty && !loop->runtime_dirty && licm_receiver_stable(inst, loop);
         default: return false;
     }
 }
@@ -1662,6 +1881,14 @@ static bool licm_read_candidate(const JitInst* inst, const LicmEffects* loop) {
 
 /* The blocks of the natural loop with back edge latch -> header, or false when
  * some predecessor of a member is not dominated by the header. */
+/*
+ * The loop of every back edge into `header` (a loop with two ways back, as
+ * a range loop whose last trip writes its variable on the way to the exit
+ * test, or a `continue`, is one loop: the natural loop of one edge alone would
+ * see the other latch as a way in, and nothing could leave through it).
+ * `latch` is one of them; the loop is handled once, at its first latch
+ * (licm_first_latch).
+ */
 static bool licm_loop_members(const JitRegion* region, const JitOptFlow* flow, JitBlockId latch, JitBlockId header,
                               bool* member) {
     JitBlockId work[JIT_OPT_MAX_BLOCKS];
@@ -1672,6 +1899,11 @@ static bool licm_loop_members(const JitRegion* region, const JitOptFlow* flow, J
         member[latch] = true;
         work[count++] = latch;
     }
+    c11__foreach(JitBlockId, &jit_region_block_const(region, header)->predecessors, p) {
+        if(!flow->reachable[*p] || member[*p] || !opt_dominates(flow, header, *p)) continue;
+        member[*p] = true;
+        work[count++] = *p;
+    }
     while(count > 0) {
         const JitBlock* block = jit_region_block_const(region, work[--count]);
         c11__foreach(JitBlockId, &block->predecessors, pred) {
@@ -1681,6 +1913,13 @@ static bool licm_loop_members(const JitRegion* region, const JitOptFlow* flow, J
             work[count++] = *pred;
         }
     }
+    return true;
+}
+
+/* Is `latch` the first block that closes a loop at `header`? (Each loop once.) */
+static bool licm_first_latch(const JitRegion* region, const JitOptFlow* flow, JitBlockId latch, JitBlockId header) {
+    c11__foreach(JitBlockId, &jit_region_block_const(region, header)->predecessors, p)
+        if(*p < latch && flow->reachable[*p] && opt_dominates(flow, header, *p)) return false;
     return true;
 }
 
@@ -1710,7 +1949,9 @@ static bool licm_split_preheaders(JitRegion* region, JitOptFlow* flow) {
         const JitBlock* latch_block = jit_region_block_const(region, (JitBlockId)latch);
         for(int si = 0; si < latch_block->successors.length; si++) {
             const JitBlockId header = c11__getitem(JitBlockId, &latch_block->successors, si);
-            if(!opt_dominates(flow, header, (JitBlockId)latch) || flow->root[header]) continue;
+            if(!opt_dominates(flow, header, (JitBlockId)latch) || flow->root[header] ||
+               !licm_first_latch(region, flow, (JitBlockId)latch, header))
+                continue;
             bool member[JIT_OPT_MAX_BLOCKS];
             if(!licm_loop_members(region, flow, (JitBlockId)latch, header, member)) continue;
             const JitBlockId pred = licm_outside_pred(region, member, header);
@@ -2439,7 +2680,9 @@ static bool licm_multi_entry(JitRegion* region) {
         for(int si = 0; si < jit_region_block_const(region, (JitBlockId)latch)->successors.length && alive; si++) {
             const JitBlockId header =
                 c11__getitem(JitBlockId, &jit_region_block_const(region, (JitBlockId)latch)->successors, si);
-            if(!opt_dominates(&flow, header, (JitBlockId)latch) || flow.root[header]) continue;
+            if(!opt_dominates(&flow, header, (JitBlockId)latch) || flow.root[header] ||
+               !licm_first_latch(region, &flow, (JitBlockId)latch, header))
+                continue;
             memset(&scc, 0, sizeof(scc));
             if(!licm_loop_members(region, &flow, (JitBlockId)latch, header, scc.member)) continue;
             if(licm_outside_pred(region, scc.member, header) != JIT_INVALID_BLOCK) continue; /* one preheader: done */
@@ -2484,7 +2727,9 @@ bool jit_opt_licm(JitRegion* region) {
         const JitBlock* latch_block = jit_region_block_const(region, (JitBlockId)latch);
         c11__foreach(JitBlockId, &latch_block->successors, header_ptr) {
             const JitBlockId header = *header_ptr;
-            if(!opt_dominates(&flow, header, (JitBlockId)latch) || flow.root[header]) continue;
+            if(!opt_dominates(&flow, header, (JitBlockId)latch) || flow.root[header] ||
+               !licm_first_latch(region, &flow, (JitBlockId)latch, header))
+                continue;
             bool member[JIT_OPT_MAX_BLOCKS];
             if(!licm_loop_members(region, &flow, (JitBlockId)latch, header, member)) continue;
             const JitBlockId preheader = licm_outside_pred(region, member, header);

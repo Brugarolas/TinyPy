@@ -37,6 +37,9 @@ typedef uint32_t JitLoopId;
 /* The ADD advancing a range loop's current by its step (region_range_body):
  * bounded by the loop's RANGE_BOUND when the optimizer places one. */
 #define JIT_IMM_INT_RANGE_STEP UINT32_C(0x52535450)
+/* The aux of that ADD once jit_opt_integer_ranges has made it INT_WRAPS (the
+ * bound proves it): still a range's advance for the next round's intervals. */
+#define JIT_AUX_RANGE_ADVANCE 1u
 /* RANGE_LOAD imm (kind JIT_IMM_RANGE_KIND_RANGE, bits 8-15 == 0) bit: when the
  * region was compiled, the live iterator had current >= 0 and step > 0. */
 #define JIT_IMM_RANGE_KIND_RANGE 0u
@@ -362,6 +365,14 @@ typedef enum JitOpcode {
      * the optimizer makes it a bound with the others' k when it places them,
      * and it emits nothing otherwise; bit 8 there is the entry's own hint. */
     JIT_OP_RANGE_BOUND,
+    /* INT_BOUND: operand 0 (an int) itself, once it is known to be small:
+     * exits unless it lies in [-2^k, 2^k) (imm.u32 & 0xFF = k; bit 8: in
+     * [0, 2^k) instead). jit_opt_integer_ranges puts it right after a read
+     * of an int that the arithmetic of a loop uses (a frame register's guard
+     * on the way into the loop), when knowing its size removes the overflow
+     * checks of that arithmetic: one check per entry, not one per trip. Its
+     * resume state is the read's (nothing happened in between). */
+    JIT_OP_INT_BOUND,
     /* The range loop's variable (register aux & 0xFF, named by the MOVE after
      * FOR_RANGE) written back when the loop ends: operands (current, step) as
      * the header holds them; the iterator in register aux >> 8 still holds the

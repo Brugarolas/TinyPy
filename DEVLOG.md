@@ -1,5 +1,77 @@
 # TinyPy lightweight tracing-region JIT
 
+## spectral-norm: invariant reads out of inner loops, an outer int bounded once (2026-12-29)
+
+`competitive/spectral-norm.py` ran 1.7x LuaJIT's time. Its inner loops (Av,
+Atv: `a = a + x[j] * A(i, j)`, A inlined, both loops in one region) were
+bound by branches, not instructions: 12 a trip at two a cycle is the 6.0
+cycles measured (a build with one branch less: 0.5 cycles less). LuaJIT's
+trip has 6.
+
+| per trip of the inner loop | before | now | LuaJIT |
+|---|---|---|---|
+| instructions | 45.6 | 28.6 | ~24 |
+| cycles | 5.97 | 3.59 | 3.7 |
+| branches | 12 | 6 | 6 |
+| competitive/spectral-norm.py | 66.0 ms | 42.6 ms | 37.7 ms |
+
+The benchmark suite's geomean is 0.987 (vec 0.75, negation_int 0.79); the
+rows that moved up have the same instructions (layout).
+
+**A loop is every way back to its header** (`licm_loop_members`,
+`licm_first_latch`). The range loop whose last trip writes its variable on
+the way to the exit test has two back edges; the natural loop of one alone
+took the other for a way in with no state for a guard to leave through, and
+nothing left the loop: the list's storage kind, data and length were read
+on every trip. They are read on the loop's way in now (ITEM_DATA, ITEM_LENGTH,
+as LICM already allowed). The outer loop stays a memory iterator (its
+range in registers is off with side entries, `region_range_fits`'s measured
+policy), which is why the inner loop has two entries (the side entry at
+pc 17, the outer loop's body).
+
+**A frame register's guard leaves the loop** when the loop leaves that
+register alone: no STORE_REG or item store into it (`regs`), no other runtime
+write, no call (`licm_guarded_candidate`, GUARDED_REG). The outer loop's
+variable `i`, read with its type check on every trip, is read once per entry.
+
+**An int read once per entry is bounded once** (JIT_OP_INT_BOUND, placed by
+`ranges_bound_invariants` in jit_opt_integer_ranges): exits unless the value
+is in [-2^k, 2^k); its result has that interval, so `i + j - 1` and
+`ij * (ij - 1)` with `j` a bounded range's value cannot overflow and lose
+their four checks. Candidates are GUARDED_REG ints of unknown size feeding
+checked arithmetic of a block that runs more often (a block outside every
+cycle runs once per entry: a side entry's blocks carry the frequency of the
+loop they enter); placed when the checks removed outweigh the bounds; k is
+the widest of 24, 27, 30 that removes as many as 24 (when 24 does not pay,
+none does: one trial). A bound leaves as its read would (the read's resume
+state, or none from its pc). The range's advance keeps what it is once the
+first round has made it INT_WRAPS (`JIT_AUX_RANGE_ADVANCE`): the second
+round, after LICM, could no longer bound the range's values otherwise.
+
+Costs: the search runs where a checked operation is fed by such a read and
+mostly finds nothing: +0.15 % instructions on string_build (compilation,
+no bound placed). nbody: 0.5 % slower with 1.5 M instructions less, its hot
+loop identical (276 bytes) and moved from 32 to 56 mod 64 when `main`'s code
+shrank by 244 bytes (JIT code layout).
+
+Tests: `tests/jit/licm_loop_variables.py` (an outer variable read by an inner
+loop: a `continue`, its type changing between entries, a zero-trip inner
+loop, rebound inside, a growing list, exec, an attribute written on the way
+to one back edge), `tests/jit/loop_int_bounds.py` (around the bound, past it,
+products that need 64 bits or a bigint, i + j overflowing, negatives, in and
+out of the bound call after call; spectral's A, bit for bit). Mutants: a
+guard hoisted though its register is written, a bound without its check, a
+bound eight times too wide: each fails a test.
+
+Found, not changed: `range()` with ends outside 64 bits raises `TypeError:
+expected 'int', got 'int'` (CPython takes any int).
+
+Left for later (one branch each): the bounds check of `x[j]` (its first and
+last index checked on the way in), the loop's two exit tests, the poll,
+the division's zero check (needs float ranges); and `float(i)` out of a
+loop with several entries (an invariant phi of the entries for
+`licm_scc_hoist`).
+
 ## A construction's constants as immediates; -x and +x in the interpreter (2026-12-29)
 
 ### Constant arguments of a construction in a fast body

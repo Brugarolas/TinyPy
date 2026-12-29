@@ -14535,6 +14535,28 @@ static bool emit_region_range_bound(TinyJitEmitter* out, const JitLirFunction* l
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* INT_BOUND: see JIT_OP_INT_BOUND. The value moves to its result; one
+ * unsigned comparison decides both sides ((v + 2^k) < 2^(k+1)). */
+static bool emit_region_int_bound(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst, int pc) {
+    struct sljit_compiler* c = out->compiler;
+    const unsigned k = inst->imm.u32 & 0xFFu;
+    const bool nonneg = (inst->imm.u32 & 0x100u) != 0;
+    if(inst->defs.count != 1 || inst->uses.count != 1 || k < 8 || k > 30) return false;
+    const sljit_s32 dst = lir_phys_reg(jit_lir_inst_defs(lir, inst)[0]);
+    sljit_s32 src;
+    sljit_sw srcw;
+    if(dst < 0 || !lir_source(lir, jit_lir_inst_uses(lir, inst)[0], &src, &srcw)) return false;
+    const sljit_sw bound = (sljit_sw)1 << k;
+    if(src != dst || srcw != 0) sljit_emit_op1(c, SLJIT_MOV, dst, 0, src, srcw);
+    if(nonneg) {
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, dst, 0, SLJIT_IMM, bound), pc);
+    } else {
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, dst, 0, SLJIT_IMM, bound);
+        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2 * bound), pc);
+    }
+    return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
 /* RANGE_VAR_SYNC: see JIT_OP_RANGE_VAR_SYNC. */
 static bool emit_region_range_var_sync(TinyJitEmitter* out, const JitLirFunction* lir, const JitLirInst* inst) {
     struct sljit_compiler* c = out->compiler;
@@ -16216,6 +16238,8 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 if(!emit_region_range_load(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_BOUND) {
                 if(!emit_region_range_bound(out, lir, inst, pc)) return false;
+            } else if(inst->aux3 == (uint32_t)JIT_OP_INT_BOUND) {
+                if(!emit_region_int_bound(out, lir, inst, pc)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_RANGE_VAR_SYNC) {
                 if(!emit_region_range_var_sync(out, lir, inst)) return false;
             } else if(inst->aux3 == (uint32_t)JIT_OP_ITEM_ADDR) {
