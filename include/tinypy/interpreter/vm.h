@@ -156,6 +156,11 @@ typedef struct VM {
      * list, tuple or object namespaces or the GC debug callback change, so
      * the loop guard reads one byte. */
     bool reg_versioned, reg_versioned_ready;
+    /* NEG and POS take an exact int or float in line: int's and float's
+     * __neg__ and __pos__ are the C ones (a program may replace them, and the
+     * replacement is called). Recomputed with reg_versioned, when the int or
+     * float namespace changes; false until the builtins are complete. */
+    bool reg_numeric_unary;
     /* Classes whose instances fast copies may keep virtual (hir_class.h,
      * regclass.c); NULL until a lowering registers one. */
     struct PyHirClassTable* hir_classes;
@@ -265,6 +270,9 @@ bool tinypy__object_str(int argc, py_Ref argv);
 bool tinypy_wrapper__self(int argc, py_Ref argv);
 
 const char* tinypy_op2str(py_Name op);
+/* `-x`, `+x` or `~x` (op: __neg__, __pos__ or __invert__) by the operand type's method, or
+ * CPython's TypeError when it has none. Result in py_retval(). */
+bool tinypy_unary_op(py_Name op, py_Ref value);
 
 typedef enum FrameResult {
     RES_ERROR = 0,

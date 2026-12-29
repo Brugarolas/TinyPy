@@ -51,7 +51,7 @@ static bool access(RegBytecode w, unsigned limit, Access* e) {
     switch(op) {
     case RBC_NOP: case RBC_SUPER_DATA: case RBC_JUMP: case RBC_RETURN_NONE:
     case RBC_DELETE_GLOBAL: case RBC_DELETE_NAME: break;
-    case RBC_MOVE: case RBC_NEG: case RBC_NOT: case RBC_INVERT: case RBC_GET_ITER:
+    case RBC_MOVE: case RBC_NEG: case RBC_NOT: case RBC_INVERT: case RBC_POS: case RBC_GET_ITER:
     case RBC_UNARY_STAR: case RBC_WITH_ENTER:
         READ(b); WRITE(a); F(3); break;
     case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_NIL: case RBC_LOAD_ELLIPSIS:

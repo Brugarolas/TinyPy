@@ -32,9 +32,16 @@ const char* tinypy_op2str(py_Name op) {
     if(__or__ == op) return "|";
     if(__xor__ == op) return "^";
     if(__neg__ == op) return "-";
+    if(__pos__ == op) return "+";
     if(__invert__ == op) return "~";
     if(__matmul__ == op) return "@";
     return py_name2str(op);
+}
+
+bool tinypy_unary_op(py_Name op, py_Ref value) {
+    py_Ref magic = py_tpfindmagic(value->type, op);
+    if(magic == NULL) return TypeError("bad operand type for unary %s: '%t'", tinypy_op2str(op), value->type);
+    return py_call(magic, 1, value);
 }
 
 bool tinypy_stack_binaryop(VM* self, py_Name op, py_Name rop) {

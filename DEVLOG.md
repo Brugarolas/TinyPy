@@ -1,5 +1,127 @@
 # TinyPy lightweight tracing-region JIT
 
+## A construction's constants as immediates; -x and +x in the interpreter (2026-12-29)
+
+### Constant arguments of a construction in a fast body
+
+`Node(1, None, None)` in a fast body wrote each constant to its slot of the
+window (the construction read its arguments from memory), then copied the
+slots into the object, and stored the plan's own constants (`self.hash =
+None`) word by word: 28 instructions for the leaf of `make`. A scalar
+constant (int, float, bool, None) now stays a constant of the frame
+(`InlineConstructFacts::arg_is_constant`): the construction writes it into
+the object as immediates; a check after the body's first effect resumes the
+interpreter, whose stub writes every constant of the frame to its slot
+first, as it always did; a check before declines, and the caller makes the
+call with its own arguments. Only scalars, as the plan's own constants:
+nothing in the code is a reference for the collector to keep or move; a
+`str` argument still gets its slot. The known words of the object (these,
+the plan's constants, the nil padding) are written after the copies,
+grouped by value, each loaded once: the leaf is 12 instructions (4 loads, 8
+stores).
+
+The slots the constants no longer get hold what they held: the entry fills
+the window with zeros, every write to it is a value, and after the call the
+inliner marks those registers unknown (a resume writes an unknown register
+as nil), as before.
+
+| | before | now |
+|---|---|---|
+| competitive/merkletrees.py | 413 ms | 404 ms |
+| the same, instructions | 8950 M | 8790 M |
+
+`tests/jit/fast_construct_constants.py`: each leaf calls a function and then
+constructs from constants of every scalar kind (and a str), so a check that
+fails there resumes the interpreter, which makes the call from the slots:
+`__init__` replaced half way, the class's instances sized again (another
+instance with more attributes), a field whose node knew floats given an int
+constant. A build whose resume stubs lose the constants crashes on it.
+
+Found on the way, not changed: a fast body compiled before its class's
+`__init__` has code keeps that construction an ordinary call for good
+(`make_a: fast body: it leaves at pc=19 (a class that is not constructed in
+line)`); nothing compiles it again when `__init__` gets its plan. The test
+makes each `__init__` hot first. Also: after the construction the result is
+stored to its slot and copied to slot 0 for the return (4 instructions that
+a direct store would spare).
+
+### -x in the interpreter
+
+NEG called `tinypy_callmagic(__neg__)` for every operand: about 120
+instructions per `-x`. An exact int (but INT64_MIN, whose negation needs a
+bigint: `int.__neg__` makes it) and an exact float (`-x`, not `0.0 - x`:
+`-(0.0)` is `-0.0`) are now negated in line, while `VM::reg_numeric_unary`
+says int's and float's `__neg__` and `__pos__` are the C ones. TinyPy lets a
+program replace them and `tests/jit/numeric_negation.py` asserts the
+replacement is called (the JIT checks the same at compilation), so the
+handler reads that byte, which `RegVM__refresh_versioned` recomputes when
+the int or float namespace changes, as `reg_versioned`. Everything else
+(bool, which is no int here; instances; a replaced method) goes to the cold
+handler `neg_slow`.
+
+| no JIT | before | now |
+|---|---|---|
+| 5 000 000 `x = -x`, int | 35.0 ms, 991 M instructions | 14.1 ms, 391 M |
+| the same, float | 34.7 ms, 966 M instructions | 13.6 ms, 376 M |
+| benchmarks/negation_int.py | 41.7 ms | 18.7 ms |
+| benchmarks/negation_float.py | 47.1 ms | 25.5 ms |
+
+INVERT already inverted an exact int in line (`~x` cannot overflow); it
+does not consult a replaced `int.__invert__`, like binary arithmetic.
+
+### +x
+
+A SyntaxError until now (`+` had no prefix rule). `+` parses as `-` does;
+`+5` folds to the number. New source opcode `OP_UNARY_POSITIVE` and
+register opcode `RBC_POS`, both appended (no other opcode moves: `.pyc`
+files keep their meaning), and the magic name `__pos__`, appended too. Every
+table that describes operands knows POS (reads B, writes A): HIR flow,
+lowering (both), the verifier, the register allocator, the escape analysis,
+memoization, the JIT's read/write tables; the JIT calls it through
+`reg_jit_simple`. `int.__pos__`, `float.__pos__` and cmath's
+`complex.__pos__` exist now. In the interpreter POS is served by the NEG
+handler (`op == RBC_NEG ? -x : x`, two instructions more for NEG): a
+handler of its own lands where the opcode order puts it, before the cold
+handlers and the replicas, and moving those by its 192 bytes made
+`numeric_redundancy` (no JIT, which runs no NEG) 7 % slower with the same
+instructions, over eight link orders.
+
+Parity fixes on the way:
+
+- `-x`, `+x`, `~x` of a type without the method: CPython's TypeError (`bad
+  operand type for unary -: 'str'`), was AttributeError
+  (`tinypy_unary_op`, used by the handlers and the JIT's helper).
+- `-'abc'` compiled to `'abc'`: the constant fold dropped the minus of a
+  literal that is not a number.
+- `- -3` compiled to `-3`: the fold set the literal's sign instead of
+  flipping it.
+
+Rows that moved with equal instructions (fib, primes, recursive with the
+JIT) are level over eight link orders of both builds.
+
+### Build options
+
+`build/tinypy.build.ts` has `--dispatch tailcall|threaded|switch` (the
+register VM's dispatch, perf.h; by default the fastest the compiler supports)
+and `--asserts` (TinyPy's `assert()`s kept in an optimized build), each in its
+own build directory (`build-mimalloc-jit-switch-asserts`, ...), so that
+Clank tracks the variants' dependencies like any build. The validation's
+checking build is `--release --dispatch switch --asserts`: the dispatch of
+GCC and MSVC builds, which CI (Clang everywhere, so tail calls) does not run.
+
+Elsewhere: the benchmark suite with the JIT, geomean 0.999; without it,
+0.969 (1.001 without the two negation rows). Tests: `tests/012_unary_ops.py`
+(cold and hot: INT64_MIN, 0.0, -0.0, nan, bigints, complex, literals and
+precedence, eval/exec, a module compiled to `.pyc`, classes with and without
+the methods, methods given and taken away, replaced builtin methods, bool,
+and an int subclass where the runtime has them).
+
+Found, not changed: `int` and `float` cannot be subclassed (`type 'int' is
+not an acceptable base type`); a builtin type's methods can be reassigned
+(CPython: TypeError; TinyPy's dialect, tested); the builtin `complex` is a
+function that imports cmath (`isinstance(1j, complex)` raises TypeError,
+`type(1j) is complex` is False).
+
 ## Constructions in fast bodies: the version for the plan, the entry for the VM (2026-12-29)
 
 `emit_inline_construct_body` checked, at every object a fast body made,

@@ -655,6 +655,11 @@ static TINYPY_INLINE uint32_t reg_builtins(VM* self) {
  */
 void RegVM__refresh_versioned(VM* self, py_Type type_namespace) {
     if(!self->reg_versioned_ready) return;
+    if(!type_namespace || type_namespace == tp_int || type_namespace == tp_float)
+        self->reg_numeric_unary = reg_method_is(tp_int, __neg__, tinypy_int__neg__) &&
+                                  reg_method_is(tp_float, __neg__, tinypy_float__neg__) &&
+                                  reg_method_is(tp_int, __pos__, tinypy_int__pos__) &&
+                                  reg_method_is(tp_float, __pos__, tinypy_float__pos__);
     if(type_namespace && type_namespace != tp_list && type_namespace != tp_tuple && type_namespace != tp_object) return;
     const bool was = self->reg_versioned;
     self->reg_versioned = reg_method_is(tp_list, __getitem__, tinypy_list__getitem__) &&
@@ -3148,11 +3153,15 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegC
         case RBC_MATCH_PATTERN: return RegVM__slow_match_pattern(&R[B], &R[C], &R[A]);
         case RBC_INVERT:
             if(R[B].type == tp_int) { py_newint(&R[A], ~R[B]._i64); return true; }
-            if(!tinypy_callmagic(__invert__, 1, &R[B])) return false;
+            if(!tinypy_unary_op(__invert__, &R[B])) return false;
             R[A] = self->last_retval;
             return true;
         case RBC_NEG:
-            if(!tinypy_callmagic(__neg__, 1, &R[B])) return false;
+            if(!tinypy_unary_op(__neg__, &R[B])) return false;
+            R[A] = self->last_retval;
+            return true;
+        case RBC_POS:
+            if(!tinypy_unary_op(__pos__, &R[B])) return false;
             R[A] = self->last_retval;
             return true;
         case RBC_BUILD_STRING: return RegVM__slow_build_string(self, &R[A], &R[B], C);
@@ -3322,7 +3331,7 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
         case RBC_BUILD_TUPLE: case RBC_BUILD_LIST: return reg_jit_build_sequence;
         case RBC_IS: case RBC_IS_NOT: case RBC_CONTAINS: case RBC_NOT_CONTAINS:
         case RBC_GET_ITER: case RBC_BUILD_DICT: case RBC_DICT_ADD: case RBC_LIST_APPEND:
-        case RBC_NEG: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_NEG: case RBC_INVERT: case RBC_POS: case RBC_UNPACK_EX:
         case RBC_MATCH_PATTERN:
         case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
             return reg_jit_simple;

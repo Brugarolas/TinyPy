@@ -150,6 +150,19 @@ bool tinypy_int__neg__(int argc, py_Ref argv) {
     return tinypy_int_neg(py_retval(), &argv[0]);
 }
 
+/* +x of an int (a bigint too) or a float: the number itself. */
+bool tinypy_int__pos__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_assign(py_retval(), &argv[0]);
+    return true;
+}
+
+bool tinypy_float__pos__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(1);
+    py_newfloat(py_retval(), py_tofloat(&argv[0]));
+    return true;
+}
+
 bool tinypy_float__neg__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     py_f64 val = py_tofloat(&argv[0]);
@@ -931,6 +944,8 @@ void tinypy_number__register() {
     // __neg__
     py_bindmagic(tp_int, __neg__, tinypy_int__neg__);
     py_bindmagic(tp_float, __neg__, tinypy_float__neg__);
+    py_bindmagic(tp_int, __pos__, tinypy_int__pos__);
+    py_bindmagic(tp_float, __pos__, tinypy_float__pos__);
 
     // __repr__
     py_bindmagic(tp_int, __repr__, int__repr__);

@@ -94,6 +94,9 @@ class complex:
 
     def __neg__(self):
         return complex(-self.real, -self.imag)
+
+    def __pos__(self):
+        return complex(self.real, self.imag)
     
     def __hash__(self):
         return hash((self.real, self.imag))

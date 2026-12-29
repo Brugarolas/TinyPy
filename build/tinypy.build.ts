@@ -16,6 +16,8 @@ import { join, relative, resolve, sep } from 'node:path';
 
 type AllocatorMode = 'mimalloc' | 'system';
 type JitMode = 'on' | 'off';
+/** How the register VM dispatches (include/tinypy/interpreter/perf.h); undefined: the compiler's best. */
+type DispatchMode = 'tailcall' | 'threaded' | 'switch';
 
 interface TinyPyOptions {
   readonly allocator: AllocatorMode;
@@ -24,6 +26,8 @@ interface TinyPyOptions {
   readonly hashTest: boolean;
   readonly packageRelease: boolean;
   readonly library: boolean;
+  readonly dispatch: DispatchMode | undefined;
+  readonly asserts: boolean;
   readonly cliArgs: string[];
 }
 
@@ -38,6 +42,8 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
   let library = false;
   let allocatorSelected = false;
   let jitSelected = false;
+  let dispatch: DispatchMode | undefined;
+  let asserts = false;
   const cliArgs: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -77,12 +83,18 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
       continue;
     }
 
+    if (arg === '--asserts') {
+      if (asserts) throw new Error('Specify --asserts only once.');
+      asserts = true;
+      continue;
+    }
+
     const equal = arg.indexOf('=');
     const option = equal === -1 ? arg : arg.slice(0, equal);
     if (option === '--interpreter') {
       throw new Error('--interpreter was removed: the register VM is the only interpreter.');
     }
-    if (option !== '--allocator' && option !== '--jit') {
+    if (option !== '--allocator' && option !== '--jit' && option !== '--dispatch') {
       cliArgs.push(arg);
       continue;
     }
@@ -99,7 +111,13 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
       i++;
     }
 
-    if (option === '--allocator') {
+    if (option === '--dispatch') {
+      if (dispatch !== undefined) throw new Error('Specify --dispatch only once.');
+      if (value !== 'tailcall' && value !== 'threaded' && value !== 'switch') {
+        throw new Error(`Invalid dispatch ${JSON.stringify(value)}. Expected tailcall, threaded or switch.`);
+      }
+      dispatch = value;
+    } else if (option === '--allocator') {
       if (allocatorSelected) throw new Error('Specify --allocator only once.');
       if (value !== 'mimalloc' && value !== 'system') {
         throw new Error(`Invalid allocator ${JSON.stringify(value)}. Expected mimalloc or system.`);
@@ -133,11 +151,12 @@ function selectTinyPyOptions(argv: readonly string[]): TinyPyOptions {
     }
     cliArgs.unshift('--pgo', 'auto');
   }
-  return { allocator, jit, mirTest, hashTest, packageRelease, library, cliArgs };
+  return { allocator, jit, mirTest, hashTest, packageRelease, library, dispatch, asserts, cliArgs };
 }
 
 async function main(): Promise<void> {
-  const { allocator, jit, mirTest, hashTest, packageRelease, library, cliArgs } = selectTinyPyOptions(process.argv.slice(2));
+  const { allocator, jit, mirTest, hashTest, packageRelease, library, dispatch, asserts, cliArgs } =
+    selectTinyPyOptions(process.argv.slice(2));
   const options = parseCli(cliArgs);
   const inspectionOnly = options === 'help' || options.doctor || options.clean;
   const automaticPgo = options !== 'help' && options.pgo === true;
@@ -212,8 +231,10 @@ async function main(): Promise<void> {
   const determinismFlags = windows ? [] : ['-ffp-contract=off', '-fno-fast-math'];
   const builder = new ProjectBuilder({
     rootDir: root,
-    // Separate allocator/JIT combinations for reproducible benchmarks.
-    buildDir: `build-${allocator}${jit === 'on' ? '-jit' : ''}${library ? '-shared' : ''}`,
+    // Separate allocator/JIT combinations for reproducible benchmarks, and the
+    // dispatch and assertion variants.
+    buildDir: `build-${allocator}${jit === 'on' ? '-jit' : ''}${library ? '-shared' : ''}` +
+      `${dispatch ? `-${dispatch}` : ''}${asserts ? '-asserts' : ''}`,
     toolchain: 'auto',
     // Automatic PGO defaults to release; normal builds retain the debug default.
     profile: automaticPgo ? 'release' : 'debug',
@@ -329,6 +350,19 @@ async function main(): Promise<void> {
     ];
   })();
 
+  /*
+   * --dispatch selects the register VM's dispatch (perf.h; by default the
+   * fastest the compiler supports: tail calls on Clang). --asserts keeps
+   * TinyPy's assert()s in an optimized build (the -DNDEBUG of --release comes
+   * first): the checking configurations of the validation, at full speed.
+   */
+  const dispatchDefines: Record<string, number> =
+    dispatch === 'tailcall' ? { TINYPY_REGVM_DISPATCH_TAILCALL: 1, TINYPY_REGVM_DISPATCH_THREADED: 0 }
+      : dispatch === 'threaded' ? { TINYPY_REGVM_DISPATCH_TAILCALL: 0, TINYPY_REGVM_DISPATCH_THREADED: 1 }
+        : dispatch === 'switch' ? { TINYPY_REGVM_DISPATCH_TAILCALL: 0, TINYPY_REGVM_DISPATCH_THREADED: 0 }
+          : {};
+  const assertFlags = asserts ? ['-UNDEBUG'] : [];
+
   const interpreterSources = sourceTree('src', {
     extensions: ['.c'],
     exclude: [
@@ -360,11 +394,13 @@ async function main(): Promise<void> {
       ...(jit === 'on' ? ['lib/sljit/sljit_src'] : []),
       'lib/yyjson/include',
     ],
-    cFlags: [...allocatorFlags, ...interpreterCodegenFlags, ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
+    cFlags: [...allocatorFlags, ...interpreterCodegenFlags, ...assertFlags,
+      ...(process.env.TINYPY_LIB_CFLAGS ?? '').split(' ').filter(Boolean)],
     defines: {
       TINYPY_ENABLE_JIT: jit === 'on' ? 1 : 0,
       // py_initialize() configures mimalloc (src/public/GlobalSetup.c).
       TINYPY_USE_MIMALLOC: useMimalloc ? 1 : 0,
+      ...dispatchDefines,
     },
     dependencies: ['xxhash', 'yyjson', ...(useMimalloc ? ['mimalloc'] : []), ...(jit === 'on' ? ['sljit'] : [])],
     pic: true,
@@ -373,6 +409,7 @@ async function main(): Promise<void> {
   builder.addExecutable('tinypy-cli', {
     sources: ['examples/main.c'],
     includeDirs: ['include'],
+    cFlags: assertFlags,
     // The training executable calls the exported API of the shared runtime.
     defines: library ? { TINYPY_USE_SHARED: 1 } : {},
     // LLVM-MinGW otherwise reserves only 1 MiB: nested JIT/helper frames can
@@ -429,6 +466,8 @@ async function main(): Promise<void> {
     'TinyPy options:\n' +
     '  --allocator MODE         mimalloc | system (default: mimalloc)\n' +
     '  --jit MODE               on | off (default: off)\n' +
+    '  --dispatch MODE          tailcall | threaded | switch (default: the fastest the compiler supports)\n' +
+    '  --asserts                keep TinyPy\'s assert()s in an optimized build\n' +
     '  --mir-test               build the standalone RegVM -> MIR C test\n' +
     '  --hash-test              build the xxHash runtime dispatch C test\n' +
     '  --pgo-train              compatibility alias for --pgo auto\n' +

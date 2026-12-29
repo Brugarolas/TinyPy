@@ -244,6 +244,7 @@
     X(RBC_CONTAINS, CONTAINS) \
     X(RBC_NOT_CONTAINS, CONTAINS) \
     X(RBC_NEG, NEG) \
+    X(RBC_POS, NEG) \
     X(RBC_NOT, NOT) \
     X(RBC_INVERT, INVERT) \
     X(RBC_GET_ITER, GET_ITER) \
@@ -318,6 +319,7 @@
     X(cmp_branch_slow) \
     X(cmp_i8_branch_slow) \
     X(is_slow) \
+    X(neg_slow) \
     X(not_slow) \
     X(jump_if_slow) \
     X(shortcut_slow) \

@@ -2611,16 +2611,26 @@ static Error* exprUnaryOp(Compiler* self) {
     Expr* e = Ctx__s_popx(ctx());
     switch(op) {
         case TK_SUB: {
-            // constant fold
-            if(e->vt->is_literal) {
-                LiteralExpr* le = (LiteralExpr*)e;
-                if(le->value->index == TokenValue_I64 || le->value->index == TokenValue_F64 ||
-                   le->value->index == TokenValue_BIGINT) {
-                    le->negated = true;
-                }
+            // constant fold: a number only (`-'abc'` is the str's negation, a TypeError),
+            // and `- -3` is 3
+            LiteralExpr* le = e->vt->is_literal ? (LiteralExpr*)e : NULL;
+            if(le != NULL && (le->value->index == TokenValue_I64 || le->value->index == TokenValue_F64 ||
+                              le->value->index == TokenValue_BIGINT)) {
+                le->negated = !le->negated;
                 Ctx__s_push(ctx(), e);
             } else {
                 Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, e, OP_UNARY_NEGATIVE));
+            }
+            break;
+        }
+        case TK_ADD: {
+            // constant fold: `+5` is 5 (and `+'abc'` a TypeError, when it runs)
+            const LiteralExpr* le = e->vt->is_literal ? (const LiteralExpr*)e : NULL;
+            if(le != NULL && (le->value->index == TokenValue_I64 || le->value->index == TokenValue_F64 ||
+                              le->value->index == TokenValue_BIGINT)) {
+                Ctx__s_push(ctx(), e);
+            } else {
+                Ctx__s_push(ctx(), (Expr*)UnaryExpr__new(self->arena, line, e, OP_UNARY_POSITIVE));
             }
             break;
         }
@@ -4970,7 +4980,7 @@ const static PrattRule rules[TK__COUNT__] = {
     [TK_LPAREN] =      { exprGroup,     exprCall,           PREC_PRIMARY    },
     [TK_LBRACKET] =    { exprList,      exprSubscr,         PREC_PRIMARY    },
     [TK_MOD] =         { NULL,          exprBinaryOp,       PREC_FACTOR     },
-    [TK_ADD] =         { NULL,          exprBinaryOp,       PREC_TERM       },
+    [TK_ADD] =         { exprUnaryOp,   exprBinaryOp,       PREC_TERM       },
     [TK_SUB] =         { exprUnaryOp,   exprBinaryOp,       PREC_TERM       },
     [TK_MUL] =         { exprUnaryOp,   exprBinaryOp,       PREC_FACTOR     },
     [TK_INVERT] =      { exprUnaryOp,   NULL,               PREC_UNARY      },

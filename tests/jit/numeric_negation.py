@@ -33,8 +33,8 @@ def outcome(x):
     try:
         value = negate(x)
         return type(value), value
-    except AttributeError:
-        return AttributeError, None
+    except TypeError as error:
+        return TypeError, str(error)
 
 
 # Bool must keep its own dispatch, even on runtimes where it is not an int

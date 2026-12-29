@@ -865,7 +865,7 @@ static bool is_iter_helper_op(RegOpcode op) {
 static bool is_helper_op(RegOpcode op) {
     switch(op) {
         case RBC_CALL: case RBC_CALL_IC:
-        case RBC_POW: case RBC_MATMUL: case RBC_INVERT: case RBC_UNPACK_EX:
+        case RBC_POW: case RBC_MATMUL: case RBC_INVERT: case RBC_POS: case RBC_UNPACK_EX:
         case RBC_MATCH_PATTERN:
         case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP: case RBC_LOAD_SUBSCR_BRANCH:
         case RBC_STORE_SUBSCR: case RBC_UNPACK_SEQUENCE:
@@ -1729,7 +1729,7 @@ static bool temp_read_later(const RegCode* code, const bool* entry, int pc, unsi
         } else {
             switch(op) {
                 case RBC_NOP: break;
-                case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_INVERT:
+                case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_INVERT: case RBC_POS:
                     reads = b == reg;
                     writes = a == reg;
                     break;
@@ -3232,7 +3232,7 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
     } else {
         switch(op) {
             case RBC_NOP: case RBC_JUMP: case RBC_RETURN_NONE: break;
-            case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_INVERT: READ(b); WRITE(a); break;
+            case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_INVERT: case RBC_POS: READ(b); WRITE(a); break;
             case RBC_LOAD_BOOL:
                 if(c != 0) READ(c - 1u); /* a guard reads the local before it */
                 WRITE(a);
@@ -11901,7 +11901,7 @@ static bool splice_callee_word(RegBytecode w, unsigned shift, unsigned consts, u
         case RBC_CMP_I8_BRANCH: /* register A against the constant B */
             *out = RBC_ABC(op, a, RBC_B(w), RBC_C(w));
             return true;
-        case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_GET_ITER:
+        case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_POS: case RBC_GET_ITER:
             if(b > 0xFFu) return false;
             *out = RBC_ABC(op, a, b, RBC_C(w));
             return true;
@@ -13755,6 +13755,11 @@ typedef struct InlineConstructFacts {
     bool vm_checked;
     /* The type each argument is known to have on this path, or 0. */
     py_Type arg_type[JIT_EA_MAX_COMPONENTS];
+    /* An argument that is a scalar constant of the body (`Node(1, None,
+     * None)`): written into the object as immediates, never read from its
+     * slot, which it does not have (a resume stub writes it there). */
+    bool arg_is_constant[JIT_EA_MAX_COMPONENTS];
+    py_TValue arg_constant[JIT_EA_MAX_COMPONENTS];
 } InlineConstructFacts;
 
 static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned argc, InlineConstruct* ic);
@@ -20605,7 +20610,8 @@ static bool inline_fast_call(TinyInlineCtx* x, TinyInlineEnv* env, int pc, unsig
  * built from the plan of its __init__ (emit_inline_construct): the instance
  * is allocated and filled in line. The construction reads its arguments from
  * memory and uses the scratch registers, so every register goes to its own
- * slot of the window first, constants of the call included. Nothing is
+ * slot of the window first, but for the call's scalar constants, which go
+ * into the object as immediates. Nothing is
  * observable until the instance is stored somewhere: a check that fails here
  * is like any other (the body declines, or the interpreter makes the call).
  * INLINE_WALKED: not such a site (nothing done).
@@ -20650,11 +20656,25 @@ static int inline_fast_construct(TinyInlineCtx* x, TinyInlineEnv* env, int pc, R
         env->effects = true;
     }
     if(!inline_fast_homes(x, env, nregs, nregs, false)) return INLINE_FAIL;
-    /* Constant arguments have no slot of their own until now. */
+    /* What is not in its slot now is a constant, and it stays one of the
+     * frame: the construction writes it into the object as immediates, a
+     * check below that resumes the interpreter writes it to its slot first
+     * (inline_guard: the resume stub stores the frame), and a check that
+     * declines leaves the call to the caller, with its own arguments. Only
+     * scalars (int, float, bool, None: no object for the collector to keep
+     * or move), as the plan's own constants; another constant, or one past
+     * what the construction can name, gets its slot here. */
+    InlineConstructFacts facts;
+    memset(&facts, 0, sizeof(facts)); /* (the immediates' padding too) */
     for(unsigned i = 0; i < argc; i++) {
         const unsigned r = a + 2u + i;
         const TinyIv old = env->regs[r];
         if(fast_in_place(&old, r)) continue;
+        if(i < JIT_EA_MAX_COMPONENTS && iv_constant_value(&old, &facts.arg_constant[i]) &&
+           !facts.arg_constant[i].is_ptr) {
+            facts.arg_is_constant[i] = true;
+            continue;
+        }
         TinyIv home;
         if(!iv_new(x, env, IV_ARG, &home)) return INLINE_FAIL;
         home.slot = (uint16_t)r;
@@ -20697,8 +20717,6 @@ static int inline_fast_construct(TinyInlineCtx* x, TinyInlineEnv* env, int pc, R
      * check. Not the class's sizing (max_slot_count moves without the
      * version), nor the field nodes: those are below.
      */
-    InlineConstructFacts facts;
-    memset(&facts, 0, sizeof(facts));
     facts.plan_by_version = ic.version == x->version;
     if(facts.plan_by_version && !inline_version_guard(x, env)) return INLINE_FAIL;
     facts.vm_checked = env->vm_checked;
@@ -23719,7 +23737,8 @@ static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned ar
 
 /* The checks and the construction: arguments at [args + args_at], the
  * instance into register `dst`. Uses R0-R3 and R6. False: out of memory.
- * `facts`: what a fast body knows there, which spares checks; NULL: none. */
+ * `facts`: what a fast body knows there, which spares checks and gives the
+ * arguments that are constants (not in memory); NULL: none. */
 static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruct* ic, sljit_s32 args,
                                        sljit_sw args_at, unsigned dst, TinyJumpList* slow, bool call_allocator,
                                        const InlineConstructFacts* facts) {
@@ -23795,8 +23814,10 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
             continue;
         }
         if(field->component < 0) continue;
-        const py_Type known = facts != NULL && field->component < JIT_EA_MAX_COMPONENTS
-                                  ? facts->arg_type[field->component] : 0;
+        const bool named = facts != NULL && field->component < JIT_EA_MAX_COMPONENTS;
+        const py_Type known = !named ? 0
+                              : facts->arg_is_constant[field->component] ? facts->arg_constant[field->component].type
+                                                                         : facts->arg_type[field->component];
         if(known != 0 && (int)known == (int)node->field_type) continue;
         if(known != 0) {
             sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&node->field_type);
@@ -23832,20 +23853,44 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)sizeof(PyObject), SLJIT_R1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage, SLJIT_R3, 0); /* the shape */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage + 8, SLJIT_IMM, (sljit_sw)(ic->capacity | (1u << 16)));
+    /* The words that are known go in after the copies, each value loaded
+     * once (a None is two words, which a row of Nones and the nil padding
+     * repeat): nothing sees the object before the last store. */
+    enum { CONSTANT_WORDS = 16 * (sizeof(py_TValue) / sizeof(uint64_t)) };
+    uint64_t word_value[CONSTANT_WORDS];
+    sljit_sw word_at[CONSTANT_WORDS];
+    unsigned words = 0;
     for(unsigned i = 0; i < ic->capacity; i++) {
         const JitEaField* field = i < (unsigned)plan->field_count ? &plan->fields[i] : NULL;
+        /* A constant of the plan, or an argument that is a constant of the body. */
+        const py_TValue* constant = field == NULL ? NULL
+                                    : field->component < 0 ? &field->constant
+                                    : facts != NULL && field->component < JIT_EA_MAX_COMPONENTS &&
+                                              facts->arg_is_constant[field->component]
+                                        ? &facts->arg_constant[field->component]
+                                        : NULL;
         for(size_t w = 0; w < sizeof(py_TValue); w += sizeof(uint64_t)) {
             const sljit_sw at = values + (sljit_sw)(i * sizeof(py_TValue) + w);
-            if(field != NULL && field->component >= 0) {
+            if(field != NULL && constant == NULL) {
                 sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(args),
                                args_at + (sljit_sw)((size_t)field->component * sizeof(py_TValue) + w));
                 sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), at, SLJIT_R1, 0);
             } else {
                 uint64_t word = 0;
-                if(field != NULL) memcpy(&word, (const char*)&field->constant + w, sizeof(word));
-                sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), at, SLJIT_IMM, (sljit_sw)word);
+                if(constant != NULL) memcpy(&word, (const char*)constant + w, sizeof(word));
+                if(words == CONSTANT_WORDS) return false;
+                word_value[words] = word;
+                word_at[words++] = at;
             }
         }
+    }
+    for(unsigned i = 0; i < words; i++) {
+        bool loaded = false;
+        for(unsigned j = 0; j < i && !loaded; j++) loaded = word_value[j] == word_value[i];
+        if(loaded) continue;
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)word_value[i]);
+        for(unsigned j = i; j < words; j++)
+            if(word_value[j] == word_value[i]) sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), word_at[j], SLJIT_R1, 0);
     }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), field_offset(dst, 0), SLJIT_IMM,
                    (sljit_sw)object_value_word(ic->type));
@@ -23957,8 +24002,9 @@ static void emit_helper_call(TinyJitEmitter* out, int pc) {
     emit_helper_call_raw(out, pc, false);
 }
 
-/* Unlike binary arithmetic, RegVM always dispatches __neg__, including for
- * exact int/float values. Check the canonical methods at compilation and the
+/* Unlike binary arithmetic, a replaced int.__neg__ or float.__neg__ is called
+ * (RegVM negates exact numbers in line only while both are the C ones,
+ * VM::reg_numeric_unary). Check the canonical methods at compilation and the
  * type version at execution, so monkeypatching retains that behavior. Both
  * numeric types have native paths without needing monomorphic feedback. */
 static void emit_neg(TinyJitEmitter* out, RegBytecode inst, int pc) {

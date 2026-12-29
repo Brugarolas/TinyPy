@@ -70,6 +70,7 @@ static bool flow_impl(const CodeObject* co, Opcode op, uint16_t arg, int32_t reg
         case OP_UNARY_NEGATIVE:
         case OP_UNARY_NOT:
         case OP_UNARY_INVERT:
+        case OP_UNARY_POSITIVE:
         case OP_UNARY_STAR:
         case OP_GET_ITER:
         case OP_BEGIN_CLASS:

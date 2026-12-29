@@ -104,6 +104,8 @@ void tinypy_list_generalize(List* self);
 /* Canonical methods, also used to guard the JIT's builtin fast paths. */
 bool tinypy_int__neg__(int argc, py_Ref argv);
 bool tinypy_float__neg__(int argc, py_Ref argv);
+bool tinypy_int__pos__(int argc, py_Ref argv);
+bool tinypy_float__pos__(int argc, py_Ref argv);
 /* True only while all exact-number floor/mod dispatch methods are canonical. */
 bool tinypy_number_divmod_native(bool modulo);
 bool tinypy_number_pow_native(void);

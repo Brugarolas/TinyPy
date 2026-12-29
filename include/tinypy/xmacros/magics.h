@@ -92,5 +92,7 @@ MAGIC_METHOD(__aexit__)
 MAGIC_METHOD(__get__)
 MAGIC_METHOD(__set__)
 MAGIC_METHOD(__delete__)
+// +x (appended: the names before keep their order)
+MAGIC_METHOD(__pos__)
 
 #endif

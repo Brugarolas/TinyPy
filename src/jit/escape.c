@@ -160,7 +160,7 @@ static void effects(const RegCode* code, int pc, EaEffects* e) {
         case RBC_ADD_I8_COMMIT: case RBC_SUB_I8_COMMIT: case RBC_MUL_I8_COMMIT:
         case RBC_CMP_LT_I8: case RBC_CMP_LE_I8: case RBC_CMP_EQ_I8:
         case RBC_CMP_NE_I8: case RBC_CMP_GT_I8: case RBC_CMP_GE_I8:
-        case RBC_NEG: case RBC_NOT: case RBC_INVERT: case RBC_GET_ITER:
+        case RBC_NEG: case RBC_NOT: case RBC_INVERT: case RBC_POS: case RBC_GET_ITER:
             regs_add(&e->reads, b);
             regs_add(&e->writes, a);
             break;

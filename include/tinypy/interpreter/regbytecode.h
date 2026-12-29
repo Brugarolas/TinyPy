@@ -279,6 +279,8 @@ typedef enum RegOpcode {
     RBC_STORE_DEREF,
     RBC_DELETE_DEREF,
     RBC_STORE_CLOSURE,
+    /* POS A, B: R[A] = +R[B]. */
+    RBC_POS,
     RBC__COUNT,
 } RegOpcode;
 

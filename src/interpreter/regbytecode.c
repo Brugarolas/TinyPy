@@ -876,12 +876,14 @@ static bool lower_instruction(RegBuilder* b, const Bytecode* bc) {
         case OP_UNARY_NEGATIVE:
         case OP_UNARY_NOT:
         case OP_UNARY_INVERT:
+        case OP_UNARY_POSITIVE:
         case OP_GET_ITER: {
             uint16_t src, dst;
             if(!vpop(b, &src) || !result_reg(b, src, UINT16_MAX, &dst)) return false;
             RegOpcode rop = op == OP_UNARY_NEGATIVE ? RBC_NEG
                               : op == OP_UNARY_NOT   ? RBC_NOT
                               : op == OP_UNARY_INVERT ? RBC_INVERT
+                              : op == OP_UNARY_POSITIVE ? RBC_POS
                                                       : RBC_GET_ITER;
             if(!emit_def(b, RBC_ABC(rop, dst, src, 0), dst, true)) return false;
             return vpush(b, dst);
@@ -2079,6 +2081,7 @@ static bool writes_a_only(RegOpcode op) {
         case RBC_NEG:
         case RBC_NOT:
         case RBC_INVERT:
+        case RBC_POS:
         case RBC_GET_ITER: return true;
         default: return false;
     }
@@ -2831,6 +2834,7 @@ bool RegCode__verify(const RegCode* code, const CodeObject* co, RegLowerError* e
             case RBC_NEG:
             case RBC_NOT:
             case RBC_INVERT:
+            case RBC_POS:
             case RBC_GET_ITER:
                 ok = verify_reg(code, a) && verify_reg(code, b);
                 break;
@@ -3171,6 +3175,7 @@ const char* RegOpcode__name(RegOpcode op) {
         [RBC_NEG] = "NEG",
         [RBC_NOT] = "NOT",
         [RBC_INVERT] = "INVERT",
+        [RBC_POS] = "POS",
         [RBC_GET_ITER] = "GET_ITER",
         [RBC_FOR_ITER] = "FOR_ITER",
         [RBC_JUMP] = "JUMP",

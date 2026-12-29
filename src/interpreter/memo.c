@@ -116,6 +116,7 @@ static bool memo_pure_opcode(Opcode op, bool* worth) {
         case OP_UNARY_NEGATIVE:
         case OP_UNARY_NOT:
         case OP_UNARY_INVERT:
+        case OP_UNARY_POSITIVE:
         case OP_GET_ITER:
         case OP_UNPACK_SEQUENCE:
         case OP_RAISE_ASSERT: return true;

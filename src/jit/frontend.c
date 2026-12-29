@@ -306,6 +306,7 @@ static int32_t opcode_stack_required(Opcode op, uint16_t arg) {
         case OP_UNARY_NOT:
         case OP_UNARY_STAR:
         case OP_UNARY_INVERT:
+        case OP_UNARY_POSITIVE:
         case OP_GET_ITER:
         case OP_FOR_ITER:
         case OP_POP_IMPORT_STAR:
@@ -424,6 +425,7 @@ static int32_t opcode_fallthrough_delta(Opcode op, uint16_t arg) {
         case OP_UNARY_NOT:
         case OP_UNARY_STAR:
         case OP_UNARY_INVERT:
+        case OP_UNARY_POSITIVE:
         case OP_GET_ITER:
         case OP_BEGIN_CLASS:
         case OP_EXCEPTION_MATCH:

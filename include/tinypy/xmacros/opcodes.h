@@ -165,5 +165,7 @@ OPCODE(DELETE_DEREF)
 OPCODE(CAPTURE_NAME)
 OPCODE(CAPTURE_SCOPE)
 OPCODE(STORE_CLOSURE)
+/* +x: the operand type's __pos__. */
+OPCODE(UNARY_POSITIVE)
 /**************************/
 #endif

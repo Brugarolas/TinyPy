@@ -109,6 +109,7 @@ void VM__ctor(VM* self) {
     }
     self->top_frame = NULL;
     self->reg_versioned = self->reg_versioned_ready = false;
+    self->reg_numeric_unary = false;
     self->hir_classes = NULL;
     RegVM__classes_install();
 

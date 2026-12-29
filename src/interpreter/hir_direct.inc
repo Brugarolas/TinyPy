@@ -60,7 +60,7 @@ static bool direct_supported(Opcode op) {
         case OP_LOAD_SMALL_INT: case OP_LOAD_ELLIPSIS: case OP_LOAD_NULL:
         case OP_LOAD_NAME_AS_INT: case OP_LOAD_GLOBAL: case OP_LOAD_NONLOCAL: case OP_LOAD_NAME:
         case OP_LOAD_FUNCTION: case OP_BUILD_BYTES: case OP_BUILD_IMAG: case OP_UNARY_STAR: case OP_MATCH_PATTERN: case OP_UNARY_NEGATIVE: case OP_UNARY_NOT: case OP_UNARY_INVERT:
-        case OP_GET_ITER: case OP_LOAD_SUBSCR: case OP_STORE_SUBSCR: case OP_DELETE_SUBSCR:
+        case OP_UNARY_POSITIVE: case OP_GET_ITER: case OP_LOAD_SUBSCR: case OP_STORE_SUBSCR: case OP_DELETE_SUBSCR:
         case OP_LOAD_ATTR: case OP_LOAD_SELF_ATTR: case OP_LOAD_METHOD:
         case OP_CALL: case OP_CALL_VARGS:
         case OP_BUILD_TUPLE: case OP_BUILD_LIST: case OP_BUILD_SET: case OP_BUILD_STRING: case OP_BUILD_DICT:
@@ -1012,8 +1012,9 @@ static bool direct_op(HirDirect* d,int32_t k,const PyHirSsaOp* op) {
             if(!emit_def(b,word,dst,true)) return false;
             break;
         }
-        case OP_UNARY_NEGATIVE: case OP_UNARY_NOT: case OP_UNARY_INVERT: case OP_GET_ITER: {
-            RegOpcode rop=opcode==OP_UNARY_NEGATIVE?RBC_NEG:opcode==OP_UNARY_NOT?RBC_NOT:opcode==OP_UNARY_INVERT?RBC_INVERT:RBC_GET_ITER;
+        case OP_UNARY_NEGATIVE: case OP_UNARY_NOT: case OP_UNARY_INVERT: case OP_UNARY_POSITIVE: case OP_GET_ITER: {
+            RegOpcode rop=opcode==OP_UNARY_NEGATIVE?RBC_NEG:opcode==OP_UNARY_NOT?RBC_NOT:opcode==OP_UNARY_INVERT?RBC_INVERT:
+                          opcode==OP_UNARY_POSITIVE?RBC_POS:RBC_GET_ITER;
             if(!direct_result(d,r[0],HIR_DEAD_REG,&dst) || !emit_def(b,RBC_ABC(rop,dst,r[0],0),dst,true)) return false;
             break;
         }

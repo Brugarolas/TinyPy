@@ -768,13 +768,36 @@ REG_HANDLER_BODY
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
 
+/*
+ * -x, and +x: one handler (a handler of its own for POS, a rare opcode,
+ * would move the cold handlers and the replicas, which follow the handlers
+ * in opcode order, and that made an untouched benchmark 7 % slower with the
+ * same instructions).
+ */
 REG_HANDLER_BEGIN(NEG)
 REG_HANDLES(RBC_NEG)
+REG_HANDLES(RBC_POS)
 REG_HANDLER_BODY
     /* The operand type lets the JIT keep negations inside numeric regions. */
     if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[B].type);
+    /* An exact int or float in line, while int's and float's __neg__ and
+     * __pos__ are the C ones (VM::reg_numeric_unary). INT64_MIN has no
+     * negation in 64 bits: int.__neg__ makes it. -x, not 0.0 - x, which is
+     * 0.0 for 0.0; +x is x. Anything else (bool, which is no int here,
+     * instances, a replaced method) calls its type's method. */
+    if(R[B].type == tp_int && R[B]._i64 != INT64_MIN && self->reg_numeric_unary) {
+        py_newint(&R[A], op == RBC_NEG ? -R[B]._i64 : R[B]._i64);
+    } else if(R[B].type == tp_float && self->reg_numeric_unary) {
+        py_newfloat(&R[A], op == RBC_NEG ? -R[B]._f64 : R[B]._f64);
+    } else {
+        REG_GOTO(neg_slow);
+    }
+    REG_DISPATCH_NEXT();
+REG_HANDLER_END
+REG_COLD_BEGIN(neg_slow)
+REG_HANDLER_BODY
     REG_SYNC_IP();
-    if(!tinypy_callmagic(__neg__, 1, &R[B])) REG_FAIL();
+    if(!tinypy_unary_op(op == RBC_NEG ? __neg__ : __pos__, &R[B])) REG_FAIL();
     R[A] = self->last_retval;
     REG_DISPATCH_NEXT();
 REG_HANDLER_END
@@ -809,7 +832,7 @@ REG_HANDLER_BODY
         py_newint(&R[A], ~R[B]._i64);
     } else {
         REG_SYNC_IP();
-        if(!tinypy_callmagic(__invert__, 1, &R[B])) REG_FAIL();
+        if(!tinypy_unary_op(__invert__, &R[B])) REG_FAIL();
         R[A] = self->last_retval;
     }
     REG_DISPATCH_NEXT();
@@ -1938,3 +1961,4 @@ REG_REPLICA_SET(3)
 #endif
 #undef REG_REPLICA_SET
 #endif
+
