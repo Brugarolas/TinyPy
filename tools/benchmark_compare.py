@@ -5,6 +5,12 @@ python tools/benchmark_compare.py --engine before=tmp/perf/tinypy-before.exe \
     --engine cpython=python --repeat 5 --output tmp/perf/results.json
 
 Use --all --timing wall to compare every script, including startup and JIT warmup.
+
+After the timed runs, each benchmark runs once more per engine with
+TINYPY_JIT_STATS=1: a benchmark that ends with native entries given up
+(disabled_entries: a loop or a function the JIT left to the interpreter for
+the rest of the run) is listed in a warning, with the entries, and in the
+output file. --no-entry-check skips that.
 """
 import argparse
 import hashlib
@@ -28,6 +34,8 @@ def main():
     parser.add_argument("--all", action="store_true", help="Run every benchmarks/*.py workload")
     parser.add_argument("--timing", choices=["auto", "wall", "workload"], default="auto",
                         help="auto uses printed timing when available, otherwise process wall time")
+    parser.add_argument("--no-entry-check", action="store_true",
+                        help="Skip the extra run that looks for native entries given up")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -70,13 +78,42 @@ def main():
     for name, results in samples.items():
         print(name + ": " + ", ".join(f"{engine}={statistics.median(s['seconds'] for s in runs):.6f}"
                                       for engine, runs in results.items()))
+    given_up = {} if args.no_entry_check else entries_given_up(root, engines, args.benchmarks, env)
+    if given_up:
+        print("\nWARNING: native entries given up (the code they led to runs interpreted from then on):")
+        for name, found in given_up.items():
+            for engine, entry in found.items():
+                print(f"  {name:20} {engine:12} {entry['count']}: " + "; ".join(entry["entries"]))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps({"engines": engines, "timing": args.timing,
                                           "sha256": fingerprints,
                                           "platform": platform.platform(),
                                           "python": platform.python_version(),
+                                          "disabled_entries": given_up,
                                           "samples": samples}, indent=2))
+
+
+def entries_given_up(root, engines, benchmarks, env):
+    """{benchmark: {engine: {"count": n, "entries": [...]}}} for the runs that end with
+    disabled_entries != 0 under TINYPY_JIT_STATS=1 (one run more each, not timed). An
+    engine that prints no such statistics (CPython, a build without the JIT) is asked once."""
+    env = dict(env, TINYPY_JIT_STATS="1")
+    given_up = {}
+    silent = set()
+    for name in benchmarks:
+        for engine, exe in engines.items():
+            if engine in silent:
+                continue
+            run = subprocess.run([exe, str(root / "benchmarks" / (name + ".py"))], cwd=root, env=env,
+                                 text=True, capture_output=True, timeout=180)
+            match = re.search(r"\bdisabled_entries=(\d+)", run.stderr)
+            if match is None:
+                silent.add(engine)
+            elif int(match[1]) != 0:
+                given_up.setdefault(name, {})[engine] = {
+                    "count": int(match[1]), "entries": re.findall(r"disabled entry: (.*)", run.stderr)}
+    return given_up
 
 
 if __name__ == "__main__":

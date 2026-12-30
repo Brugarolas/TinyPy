@@ -373,7 +373,10 @@ typedef enum JitOpcode {
      * the entry like the loads. k == JIT_RANGE_BOUND_UNPLACED marks an entry
      * whose states the region computed instead of loading (a virtual range):
      * the optimizer makes it a bound with the others' k when it places them,
-     * and it emits nothing otherwise; bit 8 there is the entry's own hint. */
+     * and it emits nothing otherwise; bit 8 there is the entry's own hint.
+     * One that fails also asks for its code to be compiled again without
+     * range bounds (TinyJitCode::small_due): a range may be large, and its
+     * loop would be left to the interpreter at every entry. */
     JIT_OP_RANGE_BOUND,
     /* INT_BOUND: operand 0 (an int) itself, once it is known to be small:
      * exits unless it lies in [-2^k, 2^k) (imm.u32 & 0xFF = k; bit 8: in
@@ -381,7 +384,10 @@ typedef enum JitOpcode {
      * of an int that the arithmetic of a loop uses (a frame register's guard
      * on the way into the loop), when knowing its size removes the overflow
      * checks of that arithmetic: one check per entry, not one per trip. Its
-     * resume state is the read's (nothing happened in between). */
+     * resume state is the read's (nothing happened in between). Only on an
+     * int the loop keeps within the bound, and only where the bound proves
+     * something by itself (ranges_bound_invariants). One that fails also asks
+     * for its code to be compiled again without any (TinyJitCode::small_due). */
     JIT_OP_INT_BOUND,
     /* ITEM_BOUNDS: the indexes a range loop will give an item access, checked
      * on an edge into the loop (jit_opt_loop_bounds). Operands: the range's
@@ -580,6 +586,10 @@ typedef struct JitRegion {
     bool contains_exception_handlers;
     /* No ITEM_BOUNDS: one of this code's has failed (jit_opt_loop_bounds). */
     bool loop_bounds_off;
+    /* No INT_BOUND, no RANGE_BOUND: one of this code's has failed, an int or
+     * a range was not as small as the bound took it to be (jit_opt_integer_ranges). */
+    bool int_bounds_off;
+    bool range_bounds_off;
 } JitRegion;
 
 typedef struct JitBuilder {

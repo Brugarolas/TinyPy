@@ -1,5 +1,230 @@
 # TinyPy lightweight tracing-region JIT
 
+## A bound that fails no longer costs a loop its native code (2026-12-30)
+
+A regression of de88ae5 (in 0.8.0; 0.7.1 and 3e7658e do not have it), in
+time only: the results were right.
+
+```python
+def work(n, k, s):
+    for x in range(n):
+        s += x * k          # also x + k, k * x, y = x * k; s += y
+    return s
+```
+
+After its first 32768 trips the loop ran in the interpreter, in that call
+and in every later one. Per trip, in nanoseconds (arm64, release, a process
+for each row, the fastest of five calls of a million trips unless said):
+
+| | 3e7658e | 3e6df1a | now |
+|---|---|---|---|
+| `s += x * k`, k = 7 | 0.49 | 2.86 | 0.37 |
+| the same, s = 2^40 on the way in (20000 trips) | 0.55 | 3.00 | 0.40 |
+| `s += x + k` | 0.50 | 2.83 | 0.37 |
+| `y = x * k; s += y` | 0.53 | 2.86 | 0.37 |
+| `s ^= x * k`, k = 2^40 | 0.40 | 4.77 | 0.39 |
+| `s ^= x * k + j`, j = 2^40 | 0.53 | 5.56 | 0.53 |
+| `s += x * k * 0.5`, k = 2^40 | 0.68 | 4.51 | 0.66 |
+| `s = (s + x * k) & 0xFFFFFFFFFF` | 0.53 | 5.65 | 0.49 |
+| `s = (s * 3 + x * k) % 1099511627689` | 3.55 | 10.29 | 3.57 |
+| an inner loop's `s ^= (i + j) * (j + 1)`, i from 2^30 - 5000 | 0.81 | 3.72 | 0.54 |
+| `for x in range(2**40, 2**40 + n): s ^= x * 3` | 7.15 | 4.76 | 0.53 |
+| that loop from -2000000, compiled while it counted up from 5 | 7.15 | 4.76 | 0.50 |
+| `s ^= x * k`, k = 7 (no bound fails) | 0.40 | 0.30 | 0.30 |
+| `s = (s * 31 + x * k) % 1000003` (no bound fails) | 3.57 | 3.46 | 3.46 |
+
+### What happened
+
+`ranges_bound_invariants` puts a bound (INT_BOUND: within 2^k, k up to 30)
+on an int read on the way into a loop when knowing its size removes
+overflow checks of the loop. It took its candidates as one lot. Here they
+were `k`, whose bound with the range's proves `x * k`, and `s`, whose bound
+proves nothing (an accumulator's phi is any int after a few trips) and was
+placed because the lot paid. The first entry passes with s = 0. The poll
+leaves after 32768 trips; the next entry reads s as the loop left it, past
+2^30, and fails, as does every one after it. Thirty-two entries without a
+trip and the entry is given up (note_entry_outcome), which the interpreter
+records for the loop itself (REG_JIT_DISABLED): no code of that function
+enters it again. With k = 0 (s stays 0) or a fuel that never runs out
+nothing shows; with s past 2^30 from the start the first entry fails.
+
+The same end waited for any bound that failed for good reasons: a factor of
+2^40, an outer variable past 2^30. And for RANGE_BOUND, which is older (the
+two rows of ranges are as slow in 0.7.1 as in 3e7658e): a range of large
+values, or one from below zero in a loop compiled while it counted up from
+zero or above.
+
+### Each bound answers for itself
+
+Two conditions, each bound taken alone (`ranges_bound_invariants`):
+
+* **The loop keeps the int within the bound** (`ranges_bound_kept`). What
+  the bound says of the read must stay true of every phi the read flows
+  into, by the intervals of the trial: a later entry reads what the loop
+  made of the register. An accumulator's phi does not stay (nor would the
+  bound prove anything there). Nor does `s = (s + x * k) & 0xFFFFFFFFFF`,
+  whose bound did prove the sum and failed after the first poll just the
+  same. `s = (s * 31 + x * k) % 1000003` keeps s under 2^30: its bound
+  stays, and `s * 31` goes on unchecked.
+* **It proves something of its own**: the checks that go only because it
+  is there, the other bounds placed, must run more often than its own check
+  (block frequencies, as before). A read that feeds arithmetic its bound
+  cannot prove (`xs[j] * k2`) gets none, whatever the others gain: it would
+  only be one more way to fail.
+
+k is the widest of 30, 27, 24 that proves the most with the bounds the loop
+keeps; one trial with the tightest on every candidate still settles the
+regions where no bound pays (most). spectral-norm's Av and Atv lose one
+bound each, on `N` at the region's entry (its phi joins the side entry's
+read, which had none: the bound proved nothing), and keep the two on `i`.
+
+### A bound that fails is compiled out
+
+Knowing all of the above, a bound still fails when the int is large. Its
+guards now leave through a stub of their own (emit_lir_block: a bound has
+one also when it has no state to write) that marks the running code first
+(`TinyJitCode::small_due`, with reprofile_due and no direct entry, as
+ITEM_BOUNDS does): the next entry compiles the function again without the
+bounds of that kind, INT_BOUND or RANGE_BOUND (`small_off`, kept by every
+later compilation; JitRegion::int_bounds_off / range_bounds_off), and the
+arithmetic they proved is checked on every trip from then on. One
+compilation per kind and function at most. The stub is out of line: the
+loop's code is what it was.
+
+A bound that failed does not wait for the code's other activations to
+return before the code is compiled again (`recompile_now`; a relink did not
+either: the old code is retired). It would fail again at each entry
+meanwhile and the entry be given up, which the new code cannot undo: a
+function that calls itself before its loop, or whose caller is still in its
+own native code, with a large argument in the inner call. This holds for
+ITEM_BOUNDS too. If compiling again fails, the code stays as it is and is
+not asked again (`recompile_failed`).
+
+A callee's loop spliced into its caller has its bounds in the caller's
+code: that is the code marked and compiled again.
+
+### The other entry checks of de88ae5 and 699e9a3
+
+Looked for one that could pass on the first entry and fail from the first
+poll on, with 60 loop shapes timed on 3e7658e, 3e6df1a and this code, each
+in a process of its own, counting entries given up:
+
+* ITEM_BOUNDS: an entry after a poll has a later first index, the same last
+  one and a smaller count, so it passes if the first did; and a failure
+  already asked for the code without them (seen: a range that ends past the
+  list with a `break` before it, negative indexes, an empty inner range
+  whose first index is out).
+* A frame register's guard taken out of a loop (GUARDED_REG), a list's data
+  and length read on the way in: only what the loop does not write, so an
+  entry after a poll reads what the first did.
+* RANGE_BOUND: the entry after a poll has a later current and the same last
+  value. It failed only for a range that was large or of the other sign
+  from its first entry (above).
+
+No other shape differs between 3e7658e and 3e6df1a.
+
+### Seeing it
+
+* TINYPY_JIT_STATS prints a line for each entry given up: the function, the
+  entry's pc, and where the last of its 32 futile runs left
+  (`disabled entry: work pc=6, left 32 times running at pc=6 (FOR_RANGE)`),
+  and counts `bound_recompiles`.
+* `tools/benchmark_compare.py` runs every benchmark once more per engine
+  with the statistics on, after the timed runs, and ends with a warning
+  that lists the benchmarks that finish with entries given up, and the
+  entries (`--no-entry-check` skips it; the output file has them under
+  `disabled_entries`). Three do today, none through a bound: primes (the
+  entry of `step1`, left at its LOAD_SUBSCR), string_index (two loops
+  whose BUILD_SLICE always leaves), try_raise_all (a division that raises
+  on every trip).
+* `benchmarks/loop_parameters.py`: seven loops whose factors, offsets,
+  starting values and range ends are arguments, two million trips a call,
+  with small arguments and with ones past 2^30 and 2^40. 161 ms on 0.7.1
+  and 3e7658e (the large ranges), 347 ms on 3e6df1a, 49 ms now. The other
+  loop benchmarks have constants where this one has arguments, or fewer
+  trips than a poll.
+
+### Measurements
+
+| min of 9, ms | 3e6df1a | now |
+|---|---|---|
+| competitive/spectral-norm.py | 36.8 | 36.9 |
+| competitive/nbody.py | 27.6 | 27.6 |
+| competitive/primes.py | 202.5 | 202.7 |
+| competitive/merkletrees.py | 394.7 | 395.9 |
+| competitive/binarytrees.py | 25.2 | 25.3 |
+| competitive/coro-prime-sieve.py 2000 | 36.8 | 36.5 |
+| benchmarks/loop_parameters.py | 346.6 | 49.3 |
+
+spectral-norm again, 21 alternating runs: 36.24 and 36.11 ms; 1047.6 M and
+1047.9 M instructions (the search tries each bound alone: a few more
+passes over the regions that have candidates). The 64 older rows of the
+suite: geomean 0.9999. The
+rows that moved more than 2 % (sum, recursive, vec, descriptors up;
+gen_hot_loop, fib, try_body, loop_0_if down) measure level when timed again
+alternating 25 times, with the same instructions within 0.2 %. The build
+without the JIT is the same binary, byte for byte.
+
+A function with a bound is 40 to 150 bytes longer (the stubs, after its
+code), and sljit's allocator hands out blocks from the end of its chunk:
+the function starts that much lower and its loop lands elsewhere in its
+cache line. Of the shapes above, `s += x * k * 0.5` with k = 7 is 3 %
+slower in cycles for it (10 % in the short run of the table), its loop the
+same ten instructions (at 12 instead of 28 mod 64) and the instructions
+retired the same; two others moved in the table's process and not in a
+script of their own.
+
+### Tests
+
+`tests/jit/loop_bound_failures.py`: sixteen programs, each run in a process
+of its own with TINYPY_JIT_STATS=1 (and here by exec, for the values): what
+it prints is what CPython prints, no entry was given up, and the code was
+compiled again for a failed bound exactly as often as the case says, which
+tells both that a bound was there to fail and that none was where none
+should be. The accumulators above; a factor of 2^40 from the first call and
+after small ones; factors just under the bound; masks over and under it; a
+factor of what nothing bounds; large ranges, up and down, and one below
+zero after one above; an outer variable past the bound with two values
+pending; a factor and then the range; an index check before and after a
+bound; a callee spliced into its caller; the code's own activation running.
+It fails on 3e6df1a at the first case.
+
+Mutants, each failing that test: the kept condition off, or true of no phi,
+or asked of 2^24 whatever k; no bound answering for itself; k always 24;
+either flag ignored by the optimizer (the code compiled again at every
+entry); no mark for INT_BOUND or for RANGE_BOUND, or the mark without
+reprofile_due; a failed bound waiting for the other activations; the stub
+without its state's writes; the flags of either kind not handed to the
+next code; reprofile_code taking a bound alone for nothing to do. Survived:
+the kept condition asked of the phis that take the read directly only (no
+region has the read reach a loop's phi through another phi); the direct
+entry left in place when a bound fails (a caller then calls the old code
+until one of its loops comes round: no case has a callee called directly
+that runs no trip).
+
+Clank builds release, no JIT, debug (verifier), debug without the JIT and
+switch dispatch with asserts: tests/ and tests/jit on all five; the
+verifier on the release build; fuel 1/3/5 (debug tests/jit, release
+everything) and 5 on switch; NOFUSE, NOFAST, FAST_STRESS, FAST_LEAVE; the
+three bound tests with fuel 1, 2, 3, 5, 8 and 1000 on debug and switch; GC
+stress (collect at every safepoint, verify, evacuate, young copy) on the
+loop tests and 291_range on debug and switch; the C runners and the shape
+tools; every benchmark run to its asserts.
+
+### Found, not changed
+
+* A loop compiled for a list of ints and later given floats, or a tuple,
+  loses its entry the same way (4.2 and 3.5 ns a trip for 0.4), through a
+  guard of a type; so it did in 3e7658e. The remedy would be the one here
+  (compile again with what the frame holds now, a bounded number of times).
+* `for j in range(i + 2, n): xs[j]` with a list of n items: the inner range
+  is empty on the last outer trip and its first index is out, which the
+  cheap form of ITEM_BOUNDS takes for a failure (as its comment says): the
+  loop is compiled again with a check on every trip (0.42 to 0.51 ns).
+* A range bounded to [0, 2^k) that is later entered from below zero loses
+  its bound altogether; compiled again it could take the two-sided one
+  (0.50 ns a trip for 0.34).
+
 ## More generator expressions inline; try statements inside versioned range loops; a fused region's exits (2026-12-30)
 
 What the previous section left: generator expressions in parentheses with

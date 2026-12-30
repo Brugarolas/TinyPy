@@ -1004,21 +1004,97 @@ static bool ranges_checked(const JitInst* inst) {
            inst->type.representation == JIT_TYPE_I64;
 }
 
+/* The bounds one trial of ranges_bound_invariants may place: a read beyond
+ * them stays unbounded. */
+#define RANGES_MAX_CANDIDATES 16
+
+typedef struct RangeTrial {
+    const JitRegion* region;
+    RangeFacts facts;
+    const bool* fits;       /* what is proven without any bound */
+    const JitBlockId* home; /* per instruction: its block */
+    int8_t* cyclic;         /* ranges_block_runs's memo */
+    int8_t* assume;         /* per value: the k of the bound tried on it, -1 none */
+    Interval* iv;           /* the trial's intervals */
+    bool* trial_fits;
+} RangeTrial;
+
+/* The intervals with the bounds `assume` holds, and how often the checks run
+ * that they prove and `fits` did not. False: the intervals did not settle. */
+static bool ranges_trial_run(RangeTrial* t, uint64_t* gain) {
+    const JitRegion* region = t->region;
+    memset(t->trial_fits, 0, sizeof(bool) * (size_t)region->values.length);
+    if(!ranges_intervals(region, t->facts, t->iv, t->trial_fits, t->assume)) return false;
+    *gain = 0;
+    for(int i = 0; i < region->insts.length; i++) {
+        const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
+        if(ranges_checked(inst) && !t->fits[inst->result] && t->trial_fits[inst->result] &&
+           t->home[i] != JIT_INVALID_BLOCK)
+            *gain += ranges_block_runs(region, t->home[i], t->cyclic);
+    }
+    return true;
+}
+
+/*
+ * A bound on `v`, read on the way into a loop, is checked again on every
+ * later way in (after a poll, a guard's exit and the trips the interpreter
+ * ran): the read then gives what the loop has made of the register. So what
+ * the bound says of `v` must go on being true of every phi `v` flows into
+ * (through other phis too), by the trial's intervals. It is not of an
+ * accumulator's (its phi grows whatever its first value: the bound proves
+ * nothing there either), nor of a value the loop masks to more bits than k:
+ * either would pass on the first entry and fail on every one after the first
+ * poll. Nor of a join with a larger value, where the bound is of no use.
+ */
+static bool ranges_bound_kept(RangeTrial* t, JitValueId v, int k) {
+    const JitRegion* region = t->region;
+    const int64_t bound = INT64_C(1) << k;
+    static bool carries[JIT_OPT_MAX_SCCP_VALUES]; /* `v`, and the phis it flows into */
+    memset(carries, 0, sizeof(bool) * (size_t)region->values.length);
+    carries[v] = true;
+    for(bool grew = true; grew;) {
+        grew = false;
+        for(int i = 0; i < region->insts.length; i++) {
+            const JitInst* phi = jit_region_inst_const(region, (JitInstId)i);
+            if(phi->removed || phi->op != JIT_OP_PHI || phi->result == JIT_INVALID_VALUE || carries[phi->result] ||
+               t->home[i] == JIT_INVALID_BLOCK)
+                continue;
+            const JitValueId* ops = jit_inst_operands(region, phi);
+            bool takes = false;
+            for(uint32_t n = 0; n < phi->operands.count && !takes; n++) takes = carries[ops[n]];
+            if(!takes) continue;
+            const Interval now = t->iv[phi->result];
+            if(iv_set(now) && (now.lo < -bound || now.hi > bound - 1)) return false;
+            carries[phi->result] = true;
+            grew = true;
+        }
+    }
+    return true;
+}
+
 /*
  * Ints read on the way into a loop (a frame register's guard, which LICM has
  * taken out of the loop: an outer loop's variable) that the loop's checked
  * arithmetic uses, directly or through a phi of the loop's entries: a bound
  * right after each read (INT_BOUND, exiting as the read would) can prove
  * that arithmetic unable to overflow (i + j - 1, with j a bounded range's
- * value). Placed when the checks it removes run more often than the bounds
- * (block frequencies), with the largest k that removes the most. `fits`:
- * what the current facts prove already. A bound leaves as its read does:
- * with the read's resume state, or with none from the read's pc (a guard
- * LICM moved to an entry restarts the interpreter there).
+ * value). `fits`: what the current facts prove already. A bound leaves as
+ * its read does: with the read's resume state, or with none from the read's
+ * pc (a guard LICM moved to an entry restarts the interpreter there).
+ *
+ * Every bound answers for itself. The loop must keep its int within it
+ * (ranges_bound_kept): the entry after the first poll would fail otherwise.
+ * And the checks that go only because it is there, the other bounds placed,
+ * must run more often than its own check does (block frequencies): a read
+ * that feeds arithmetic its bound does not prove gets none, whatever the
+ * others gain. k is the widest of 24, 27, 30 that proves the most. A bound
+ * that fails when the code runs asks for the code without any
+ * (JitRegion::int_bounds_off): an int may be large for good reasons.
  */
 static bool ranges_bound_invariants(JitRegion* region, RangeFacts facts, const Interval* known, const bool* fits) {
     const int nvalues = region->values.length;
-    if(nvalues > JIT_OPT_MAX_SCCP_VALUES || region->insts.length > JIT_OPT_MAX_LICM_INSTS) return false;
+    if(region->int_bounds_off || nvalues > JIT_OPT_MAX_SCCP_VALUES || region->insts.length > JIT_OPT_MAX_LICM_INSTS)
+        return false;
     /* Anything to do? A checked operation not proven, fed by an int read of
      * unknown size (directly or through a phi). Most regions have none. */
     bool any = false;
@@ -1057,8 +1133,11 @@ static bool ranges_bound_invariants(JitRegion* region, RangeFacts facts, const I
     memset(assume, -1, (size_t)nvalues);
     static Interval iv[JIT_OPT_MAX_SCCP_VALUES];
     static bool trial_fits[JIT_OPT_MAX_SCCP_VALUES];
+    JitValueId candidate[RANGES_MAX_CANDIDATES];
+    uint32_t check_runs[RANGES_MAX_CANDIDATES]; /* how often each one's bound would run */
     int candidates = 0;
-    uint64_t cost = 0, most = 0;
+    uint64_t most = 0;
+    uint32_t cheapest = UINT32_MAX;
     for(int i = 0; i < region->insts.length; i++) {
         const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
         if(!ranges_checked(inst) || fits[inst->result] || home[i] == JIT_INVALID_BLOCK) continue;
@@ -1085,42 +1164,95 @@ static bool ranges_bound_invariants(JitRegion* region, RangeFacts facts, const I
                 if(runs == 0) runs = RANGES_RUNS(home[i]);
                 const uint32_t read_runs = RANGES_RUNS(home[d]);
                 if(read_runs >= runs) continue;
+                if(assume[v] >= 0) {
+                    fed = true;
+                    continue;
+                }
+                if(candidates == RANGES_MAX_CANDIDATES) continue;
                 fed = true;
-                if(assume[v] >= 0) continue;
                 assume[v] = 0;
-                candidates++;
-                cost += read_runs;
+                candidate[candidates] = v;
+                check_runs[candidates++] = read_runs;
+                if(read_runs < cheapest) cheapest = read_runs;
             }
         }
         if(fed) most += runs;
     }
-    /* At best every check they feed goes: not worth bounding otherwise. */
-    if(candidates == 0 || most <= cost) return false;
-    /* The tightest bound proves the most (a wider one never proves more):
-     * when it does not pay, none does; else the widest that proves as much. */
-    static const int8_t trials[] = {24, 27, 30};
+    /* At best every check they feed goes: not worth one bound otherwise. */
+    if(candidates == 0 || most <= cheapest) return false;
+    RangeTrial trial = {region, facts, fits, home, cyclic, assume, iv, trial_fits};
+#define RANGES_ASSUME(set, k)                                                                      \
+    for(int c = 0; c < candidates; c++) assume[candidate[c]] = (((set) >> c) & 1u) != 0 ? (int8_t)(k) : (int8_t)-1
+    /* The tightest bound on all of them proves the most any choice can
+     * (a wider one, or fewer of them, never proves more): one trial settles
+     * the regions where no bound pays, which is most of them. */
+    uint32_t live = (UINT32_C(1) << candidates) - 1u;
+    uint64_t top;
+    RANGES_ASSUME(live, 24);
+    if(!ranges_trial_run(&trial, &top) || top <= cheapest) return false;
+    /* The widest k that proves the most, the bounds the loop does not keep
+     * left out (out for a wide k: out for the tighter ones). */
+    static const int8_t trials[] = {30, 27, 24};
     int8_t best_k = -1;
     uint64_t best_gain = 0;
-    for(size_t t = 0; t < sizeof(trials) / sizeof(trials[0]); t++) {
-        for(int v = 0; v < nvalues; v++)
-            if(assume[v] >= 0) assume[v] = trials[t];
-        memset(trial_fits, 0, sizeof(bool) * (size_t)nvalues);
-        if(!ranges_intervals(region, facts, iv, trial_fits, assume)) break;
+    uint32_t best_live = 0;
+    for(size_t t = 0; t < sizeof(trials) / sizeof(trials[0]) && live != 0; t++) {
         uint64_t gain = 0;
-        for(int i = 0; i < region->insts.length; i++) {
-            const JitInst* inst = jit_region_inst_const(region, (JitInstId)i);
-            if(ranges_checked(inst) && !fits[inst->result] && trial_fits[inst->result] && home[i] != JIT_INVALID_BLOCK)
-                gain += RANGES_RUNS(home[i]);
+        bool settled;
+        for(;;) {
+            RANGES_ASSUME(live, trials[t]);
+            settled = ranges_trial_run(&trial, &gain);
+            if(!settled) break;
+            uint32_t kept = live;
+            for(int c = 0; c < candidates; c++)
+                if(((live >> c) & 1u) != 0 && !ranges_bound_kept(&trial, candidate[c], trials[t])) kept &= ~(UINT32_C(1) << c);
+            if(kept == live) break;
+            live = kept;
+            gain = 0;
+            if(live == 0) break;
         }
-        if(t == 0) {
-            if(gain <= cost) return false;
+        if(!settled) break;
+        if(gain > best_gain) {
             best_gain = gain;
-        } else if(gain < best_gain) {
-            break;
+            best_k = trials[t];
+            best_live = live;
         }
-        best_k = trials[t];
+        if(best_gain == top) break;
     }
-    if(best_k < 0 || best_gain <= cost) return false;
+    if(best_k < 0) return false;
+    /* Each bound for itself: what goes on being proven without it? Until
+     * none goes (one fewer changes what the others are for). */
+    live = best_live;
+    for(bool changed = true; changed && live != 0;) {
+        changed = false;
+        RANGES_ASSUME(live, best_k);
+        if(!ranges_trial_run(&trial, &best_gain)) return false;
+        for(int c = 0; c < candidates; c++) {
+            if(((live >> c) & 1u) == 0 || ranges_bound_kept(&trial, candidate[c], best_k)) continue;
+            live &= ~(UINT32_C(1) << c);
+            changed = true;
+        }
+        if(changed) continue;
+        for(int c = 0; c < candidates; c++) {
+            if(((live >> c) & 1u) == 0) continue;
+            uint64_t without;
+            assume[candidate[c]] = -1;
+            if(!ranges_trial_run(&trial, &without)) return false;
+            if(without < best_gain && best_gain - without > check_runs[c]) {
+                assume[candidate[c]] = best_k;
+                continue;
+            }
+            live &= ~(UINT32_C(1) << c);
+            best_gain = without;
+            changed = true;
+        }
+    }
+    uint64_t cost = 0;
+    for(int c = 0; c < candidates; c++)
+        if(((live >> c) & 1u) != 0) cost += check_runs[c];
+    if(live == 0 || best_gain <= cost) return false;
+    RANGES_ASSUME(live, best_k);
+#undef RANGES_ASSUME
     /* A bound after each read; the instructions use it, the states keep the
      * read (the same value, and the bound's own exit comes before it). */
     for(int v = 0; v < nvalues; v++) {
@@ -1178,7 +1310,7 @@ bool jit_opt_integer_ranges(JitRegion* region) {
         if(range_loop && facts.k >= 0 && ranges_convert_markers(region, facts)) changed = true;
         memset(fits, 0, sizeof(bool) * (size_t)region->values.length);
         bool have = ranges_intervals(region, facts, iv, fits, NULL);
-        if(range_loop && facts.k < 0 && have) {
+        if(range_loop && facts.k < 0 && have && !region->range_bounds_off) {
             /* Would a bound on the range remove checks? The largest k that
              * removes as many as the smallest. */
             const int base = ranges_removable(region, fits);

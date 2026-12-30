@@ -102,6 +102,13 @@ static uint32_t tinyjit_baked_epoch[TINYJIT_CODE_EPOCHS];
 static uint32_t tinyjit_baked_epoch_count;
 static bool tinyjit_typed_fields_off; /* this compilation reads no field as typed */
 static bool tinyjit_loop_bounds_off;  /* this compilation checks item indexes on every trip */
+/* Bounds a region places on trust, to drop the overflow checks of its
+ * arithmetic: an int read on the way into a loop is small (INT_BOUND), a
+ * range's values are (RANGE_BOUND). One that fails asks for its code without
+ * those of its kind (TinyJitCode::small_due). */
+#define TINYJIT_SMALL_INTS 1u
+#define TINYJIT_SMALL_RANGE 2u
+static uint8_t tinyjit_small_off; /* TINYJIT_SMALL_*: this compilation places none of these */
 /* False: no room to watch this class too (its fields are read with their checks). */
 static bool jit_bake_field_epoch(ShapeArena* arena) {
     for(uint32_t i = 0; i < tinyjit_baked_epoch_count; i++)
@@ -448,6 +455,16 @@ typedef struct TinyJitCode {
      * on (bounds_off). Written by machine code. */
     uint8_t bounds_due;
     uint8_t bounds_off;
+    /* Likewise for the bounds of TINYJIT_SMALL_*: one failed (an int or a
+     * range was large: the first time, or once the loop had run), and would
+     * at every entry from then on, until the entry was given up for good
+     * (note_entry_outcome). Compiled again without those of its kind
+     * (small_off). small_due is written by machine code. */
+    uint8_t small_due;
+    uint8_t small_off;
+    /* Compiling it again failed (not for a version that moved): it stays as
+     * it is, whatever asks (a bound's machine code would at every entry). */
+    uint8_t recompile_failed;
     /* VM::type_version its guards carry as an immediate (0: none does). When
      * the version has moved the code is stale: entries are declined
      * (stale_entries of them, while the interpreter refills the caches) and
@@ -523,6 +540,22 @@ _Static_assert(offsetof(TinyJitCode, active) % 8 == 0 &&
 #error "TinyJitCode::active and ::fast_calls are updated as one little-endian word"
 #endif
 
+/* Asked to be compiled again (reprofile_code), which has not failed before. */
+static TINYPY_INLINE bool recompile_pending(const TinyJitCode* compiled) {
+    return compiled->reprofile_due && !compiled->recompile_failed;
+}
+
+/* When that is done: at the next entry that finds no activation of the code
+ * running. A relink does not wait for that, nor does a bound that failed
+ * (bounds_due, small_due): the entry would fail again every time it is
+ * tried, be given up after TINYJIT_FUTILE_LIMIT of them (note_entry_outcome),
+ * and the interpreter gives a loop's entry up for every later code of the
+ * function (REG_JIT_DISABLED). The old code is retired, as a relink's. */
+static TINYPY_INLINE bool recompile_now(const TinyJitCode* compiled) {
+    return recompile_pending(compiled) &&
+           (compiled->active == 0 || compiled->relink_due || (compiled->bounds_due | compiled->small_due) != 0);
+}
+
 #define TINYJIT_STALE_WARMUP 16     /* entries declined before stale code is compiled again */
 #define TINYJIT_STALE_RECOMPILES 4  /* per function: a class that keeps changing is not chased */
 
@@ -585,6 +618,8 @@ static void mir_dump_write(const char* text, void* ctx) {
 static bool optimize_mir(JitRegion* region, char* reason, uint32_t reason_size) {
     const int64_t t0 = time_monotonic_ns();
     region->loop_bounds_off = tinyjit_loop_bounds_off;
+    region->int_bounds_off = (tinyjit_small_off & TINYJIT_SMALL_INTS) != 0;
+    region->range_bounds_off = (tinyjit_small_off & TINYJIT_SMALL_RANGE) != 0;
     bool ok = jit_optimizer_run_default(region, reason, reason_size);
     if(ok && region_divmod_magic(region)) {
         /* The multipliers are plain constants: hoisted like any other, then
@@ -622,6 +657,14 @@ static void SLJIT_FUNC tinyjit_refresh_cells(TinyJitCode* code) {
     }
 }
 
+#define TINYJIT_DISABLED_LOG 8
+typedef struct TinyDisabledEntry {
+    char name[40];
+    int32_t entry_pc; /* the entry given up */
+    int32_t left_pc;  /* where its last run resumed the interpreter, and at which opcode */
+    int32_t left_op;
+} TinyDisabledEntry;
+
 typedef struct TinyJitContext {
     TinyJitCode* code;
     /* Codes replaced while activations of them were still running (a relink
@@ -637,6 +680,9 @@ typedef struct TinyJitContext {
     uint64_t virtual_factory_returns;
     uint64_t resumed;
     uint64_t disabled_entries;
+    /* The first entries given up (note_entry_outcome), for TINYPY_JIT_STATS:
+     * the name is copied, the code may be gone by the time they are printed. */
+    TinyDisabledEntry disabled_log[TINYJIT_DISABLED_LOG];
     size_t generated_bytes;
     uint64_t lir_islands;
     uint64_t lir_instructions;
@@ -649,6 +695,7 @@ typedef struct TinyJitContext {
     uint64_t released; /* code dropped because its function died */
     uint64_t reprofiled; /* functions recompiled with a helper-recorded type profile */
     uint64_t version_recompiled; /* functions recompiled after the type version of their guards moved */
+    uint64_t bound_recompiles;   /* ...and without the bounds one of which had failed (bounds_due, small_due) */
     uint64_t virtual_sites;   /* allocations compiled as scalar-replaced objects */
     uint64_t materialized;    /* virtual objects created for real (deopt/force) */
     uint64_t resumed_at[RBC__COUNT]; /* resumes by the opcode resumed at (TINYPY_JIT_STATS) */
@@ -780,13 +827,18 @@ typedef struct TinyJitIsland {
     bool fused;
 } TinyJitIsland;
 
-/* An out-of-line island exit: write the guard's deferred registers, then resume. */
+/* An out-of-line island exit: write the guard's deferred registers, then
+ * resume. `small` (TINYJIT_SMALL_*): the guard was a bound of that kind, and
+ * the code is first marked to be compiled again without them; such a guard
+ * has a stub also when it has no state (JIT_INVALID_LIR_STATE: nothing to
+ * write). */
 typedef struct TinyExitStub {
     const TinyJitIsland* island;
     JitLirStateId state;
     int pc;
     TinyJumpList jumps;
     TinyExitRestore restore;
+    uint8_t small;
 } TinyExitStub;
 
 /* ------------------------------------------------------------------------ */
@@ -13651,7 +13703,8 @@ static void emit_scalar_alias_clear(TinyJitEmitter* out, unsigned dst) {
 }
 
 /* A guard of this island instruction needs its deferred writes performed. */
-static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitLirStateId state, int pc) {
+static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitLirStateId state, int pc,
+                          uint8_t small) {
     if(out->island_exits.count == 0) return true;
     if(out->stub_count == out->stub_capacity) {
         if(out->stub_capacity > UINT32_MAX / 2u) return false;
@@ -13669,6 +13722,7 @@ static bool add_exit_stub(TinyJitEmitter* out, const TinyJitIsland* island, JitL
     stub->state = state;
     stub->pc = pc;
     stub->restore = out->exit_restore;
+    stub->small = small;
     out->exit_restore.op = 0;
     for(uint32_t i = 0; i < out->island_exits.count; i++) {
         if(!jump_list_push(&stub->jumps, out->island_exits.items[i])) {
@@ -16456,26 +16510,49 @@ static bool emit_splice_resumes(TinyJitEmitter* out) {
     return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
 }
 
+/* A bound of the running code failed (`which`: TINYJIT_SMALL_*): the code is
+ * marked to be compiled again without such bounds before its next entry
+ * (reprofile_code), and nothing calls it directly meanwhile. At the start of
+ * an exit stub: R0 and R1 are free. A run without its code (a fast body's
+ * caller from C) marks nothing. */
+static bool emit_small_failed(struct sljit_compiler* c, uint8_t which) {
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(compiled));
+    struct sljit_jump* none = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, small_due));
+    sljit_emit_op2(c, SLJIT_OR, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)which);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, small_due), SLJIT_R1, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, reprofile_due), SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(TinyJitCode, direct_entry), SLJIT_IMM, 0);
+    struct sljit_label* marked = sljit_emit_label(c);
+    if(none == NULL || marked == NULL) return false;
+    sljit_set_label(none, marked);
+    return true;
+}
+
 static bool emit_exit_stubs(TinyJitEmitter* out) {
     struct sljit_compiler* c = out->compiler;
     for(uint32_t i = 0; i < out->stub_count; i++) {
         const TinyExitStub* stub = &out->stubs[i];
         const JitLirFunction* lir = &stub->island->lir;
-        if(stub->state >= (JitLirStateId)lir->states.length) return false;
-        const JitLirState* state = c11__at(JitLirState, &lir->states, stub->state);
-        const JitLirOperand* values = jit_lir_state_locals(lir, state);
-        const uint32_t* regs = stub->island->exit_regs + stub->island->exit_offset[stub->state];
+        /* Without a state (a bound's guard that resumes from memory): the mark only. */
+        const bool stateless = stub->state == JIT_INVALID_LIR_STATE;
+        if(stateless ? stub->small == 0 : stub->state >= (JitLirStateId)lir->states.length) return false;
+        const JitLirState* state = stateless ? NULL : c11__at(JitLirState, &lir->states, stub->state);
+        const JitLirOperand* values = stateless ? NULL : jit_lir_state_locals(lir, state);
+        const uint32_t* regs = stateless ? NULL : stub->island->exit_regs + stub->island->exit_offset[stub->state];
+        const uint32_t local_count = stateless ? 0u : state->locals.count;
         if(!jump_list_bind((TinyJumpList*)&stub->jumps, sljit_emit_label(c))) return false;
         if(stub->restore.op != 0) /* the operand the result overwrote */
             sljit_emit_op2(c, stub->restore.op, stub->restore.reg, 0, stub->restore.reg, 0, stub->restore.src,
                            stub->restore.srcw);
+        if(stub->small != 0 && !emit_small_failed(c, stub->small)) return false;
         sljit_s32 flag = SLJIT_IMM, step = 0, list = 0;
         sljit_sw flagw = 1, stepw = 0, listw = 0;
         /* Virtual iterators to make: after every write (the call clobbers
          * scratch registers), from operands saved in the run when met. */
         unsigned make_regkind[TINYJIT_MAX_MAKES];
         unsigned make_count = 0;
-        for(uint32_t k = 0; k < state->locals.count; k++) {
+        for(uint32_t k = 0; k < local_count; k++) {
             const unsigned kind = (regs[k] >> 8) & 7u;
             const bool global = (regs[k] & TINYJIT_EXIT_GLOBAL) != 0;
             if(regs[k] & TINYJIT_EXIT_ARG) {
@@ -16984,8 +17061,14 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
                 continue;
             default: break;
         }
-        /* Guards of an instruction with deferred writes leave through a stub. */
-        const bool stubbed = inst->state != JIT_INVALID_LIR_STATE;
+        /* Guards of an instruction with deferred writes leave through a stub;
+         * so do those of a bound taken on trust, state or none: its stub asks
+         * for the code without such bounds (TinyExitStub::small). */
+        const uint8_t small = inst->op != JIT_LIR_RUNTIME                 ? 0u
+                              : inst->aux3 == (uint32_t)JIT_OP_INT_BOUND   ? TINYJIT_SMALL_INTS
+                              : inst->aux3 == (uint32_t)JIT_OP_RANGE_BOUND ? TINYJIT_SMALL_RANGE
+                                                                           : 0u;
+        const bool stubbed = inst->state != JIT_INVALID_LIR_STATE || small != 0;
         out->island_exits.count = 0;
         out->exit_restore.op = 0;
         out->guard_sink = stubbed ? &out->island_exits : NULL;
@@ -17434,7 +17517,7 @@ static bool emit_lir_block(TinyJitEmitter* out, const TinyJitIsland* island, int
         }
     instruction_done:
         out->guard_sink = NULL;
-        if(stubbed && !add_exit_stub(out, island, inst->state, pc)) return false;
+        if(stubbed && !add_exit_stub(out, island, inst->state, pc, small)) return false;
         if(out->failed || sljit_get_compiler_error(c) != SLJIT_SUCCESS) return false;
     }
     return true;
@@ -18593,11 +18676,10 @@ static TINYPY_INLINE int native_call_from(VM* vm, py_Ref callable, int argc, py_
        code->function_jit_state != REG_JIT_COMPILED || code->jit_code == NULL ||
        argc != decl->args.length ||
        ((TinyJitCode*)code->jit_code)->valid_entry_pc[0] == 0 ||
-       /* The interpreter's entry recompiles first, when it can: now, or never
+       /* The interpreter's entry recompiles first, when it can: now, or not
         * while this code runs further up the stack (then declining would only
         * send every call of a recursion through the interpreter). */
-       (((TinyJitCode*)code->jit_code)->reprofile_due &&
-        (((TinyJitCode*)code->jit_code)->active == 0 || ((TinyJitCode*)code->jit_code)->relink_due)) ||
+       recompile_now((TinyJitCode*)code->jit_code) ||
        code_is_stale((TinyJitCode*)code->jit_code, vm) || /* and decides about stale code */
        vm->recursion_depth + 1 >= vm->max_recursion_depth || VM__c_stack_low(vm))
         return -1;
@@ -27020,6 +27102,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
     /* A recycled RegCode address must never retain stale executable code. */
     TinyJitCode** node = &context->code;
     uint8_t bounds_off = 0; /* the old code's entry checks of item indexes failed */
+    uint8_t small_off = 0;  /* ...or its bounds of an int or of a range (TINYJIT_SMALL_*) */
     while(*node != NULL) {
         if((*node)->regcode == request->code) {
             TinyJitCode* old = *node;
@@ -27030,6 +27113,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
              */
             if(old->active != 0) return true;
             bounds_off = old->bounds_off || old->bounds_due;
+            small_off = old->small_off | old->small_due;
             *node = old->next;
             context->generated_bytes -= old->executable_bytes;
             release_code(context, old);
@@ -27046,8 +27130,10 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
     tinyjit_compile_frame = request->kind == REG_JIT_COMPILE_LOOP && vm != NULL ? vm->top_frame : NULL;
     region_code_liveness_reset();
     tinyjit_loop_bounds_off = bounds_off != 0;
+    tinyjit_small_off = small_off;
     TinyJitCode* compiled = compile_function(request->decl, request->code);
     tinyjit_loop_bounds_off = false;
+    tinyjit_small_off = 0;
     tinyjit_compile_frame = NULL;
     region_code_liveness_reset();
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
@@ -27055,6 +27141,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
     if(compiled == NULL) return false;
     compiled->signature = signature;
     compiled->bounds_off = bounds_off;
+    compiled->small_off = small_off;
     compiled->next = context->code;
     context->code = compiled;
     request->code->jit_code = compiled;
@@ -27127,15 +27214,26 @@ static void native_release(VM* vm, RegCode* code, void* userdata) {
 /*
  * An entry that keeps returning without completing a backedge or a return
  * (e.g. a loop whose body always side-exits) costs more than it saves.
+ * `left_pc`: where this one resumed the interpreter.
  */
 static void note_entry_outcome(TinyJitContext* context, TinyJitCode* compiled,
-                               int32_t start_pc, bool useful) {
+                               int32_t start_pc, bool useful, int32_t left_pc) {
     if(useful) {
         compiled->futile[start_pc] = 0;
         return;
     }
     if(++compiled->futile[start_pc] >= TINYJIT_FUTILE_LIMIT) {
         compiled->valid_entry_pc[start_pc] = 0;
+        if(context->disabled_entries < TINYJIT_DISABLED_LOG) {
+            TinyDisabledEntry* entry = &context->disabled_log[context->disabled_entries];
+            const c11_string* name = compiled->source != NULL ? compiled->source->name : NULL;
+            snprintf(entry->name, sizeof(entry->name), "%s", name != NULL ? name->data : "?");
+            entry->entry_pc = start_pc;
+            entry->left_pc = left_pc;
+            entry->left_op = left_pc >= 0 && compiled->regcode != NULL && left_pc < compiled->regcode->code.length
+                                 ? (int32_t)RBC_OP(c11__getitem(RegBytecode, &compiled->regcode->code, left_pc))
+                                 : -1;
+        }
         context->disabled_entries++;
     }
 }
@@ -27143,10 +27241,10 @@ static void note_entry_outcome(TinyJitContext* context, TinyJitCode* compiled,
 /*
  * Compile `code` again in place of `old`: with the type profile its helper
  * steps recorded, because the type_version in its guards has moved (`stale`),
- * or to call directly what it called through the helper (a relink). Only a
- * relink may find `old` running (a recursion that never unwinds would never
- * get it otherwise): `old` is retired then, and freed when its last
- * activation returns. Returns the code to enter.
+ * to call directly what it called through the helper (a relink), or without
+ * the bounds one of which failed. Only the last two may find `old` running
+ * (recompile_now): `old` is retired then, and freed when its last activation
+ * returns. Returns the code to enter.
  */
 static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, RegCode* code, TinyJitCode* old,
                                    bool stale) {
@@ -27159,13 +27257,17 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     const bool bounds = old->bounds_due != 0;
     old->bounds_due = 0;
     if(bounds) old->bounds_off = 1;
+    /* A bound of an int or of a range failed: none of its kind again. */
+    const uint8_t small = old->small_due;
+    old->small_due = 0;
+    old->small_off |= small;
     const bool epoch_only = stale && !code_version_stale(old, tinypy_current_vm);
     if(stale) {
         old->stale_entries = 0;
         /* Also when it fails: bounded either way. */
         if(epoch_only) old->epoch_recompiles++;
         else old->version_recompiles++;
-    } else if(!relink && !bounds && typed_site_count(code) <= old->typed_sites) {
+    } else if(!relink && !bounds && small == 0 && typed_site_count(code) <= old->typed_sites) {
         old->reprofiled = 1; /* the helpers are not about types: never again */
         return old;
     }
@@ -27177,23 +27279,36 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     /* Its field epochs have moved often enough: no typed fields from now on. */
     tinyjit_typed_fields_off = old->epoch_recompiles >= TINYJIT_EPOCH_RECOMPILES;
     tinyjit_loop_bounds_off = old->bounds_off != 0;
+    tinyjit_small_off = old->small_off;
     TinyJitCode* fresh = compile_function(decl, code);
     tinyjit_typed_fields_off = false;
     tinyjit_loop_bounds_off = false;
+    tinyjit_small_off = 0;
     tinyjit_compile_frame = NULL;
     region_code_liveness_reset();
     tinyjit_phase_ns[PHASE_TOTAL] += time_monotonic_ns() - compile_t0;
     context->compile_requests++;
-    if(fresh == NULL) return old;
+    if(fresh == NULL) {
+        /* A bound that failed asks again at every entry (its machine code
+         * does): the old code stays, and its entries meet their own fate. */
+        if(!stale) old->recompile_failed = 1;
+        return old;
+    }
     if(relink) jit_trace(decl, "recompiled: %u calls went through the helper to native callees", old->slow_calls);
     else if(bounds && !stale) jit_trace(decl, "recompiled: an index of a loop left its list, checked on every trip now");
+    else if(small != 0 && !stale)
+        jit_trace(decl, "recompiled: %s not small, its arithmetic checked on every trip now",
+                  small == TINYJIT_SMALL_INTS ? "an int read on the way into a loop was"
+                  : small == TINYJIT_SMALL_RANGE ? "a range's values were"
+                                                 : "an int and a range's values were");
     else if(epoch_only)
         jit_trace(decl, "recompiled: a field of a class it reads has held another type (%u)", old->epoch_recompiles);
     else if(stale) jit_trace(decl, "recompiled: a version its guards carry moved (%u)", old->version_recompiles);
     else jit_trace(decl, "recompiled with the profile of %u helper steps", old->helper_steps);
     fresh->signature = old->signature;
-    fresh->reprofiled = stale || relink || bounds ? old->reprofiled : 1;
+    fresh->reprofiled = stale || relink || bounds || small != 0 ? old->reprofiled : 1;
     fresh->bounds_off = old->bounds_off;
+    fresh->small_off = old->small_off;
     fresh->relinked = old->relinked;
     fresh->version_recompiles = old->version_recompiles;
     fresh->epoch_recompiles = old->epoch_recompiles;
@@ -27220,6 +27335,7 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     context->compiled++;
     if(stale) context->version_recompiled++;
     else context->reprofiled++;
+    if(bounds || small != 0) context->bound_recompiles++;
     context->generated_bytes += fresh->executable_bytes;
     return fresh;
 }
@@ -27264,8 +27380,7 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
        frame->locals == NULL || code->nregs == 0 || code->nregs > TINYJIT_MAX_REGS ||
        start_pc < 0 || start_pc >= code->code.length) return false;
     TinyJitCode* compiled = find_code(context, code, frame->co);
-    if(compiled != NULL && compiled->reprofile_due && (compiled->active == 0 || compiled->relink_due))
-        compiled = reprofile_code(context, frame, code, compiled, false);
+    if(compiled != NULL && recompile_now(compiled)) compiled = reprofile_code(context, frame, code, compiled, false);
     if(compiled != NULL && code_is_stale(compiled, vm) && code_stale_recompilable(compiled, vm)) {
         /* Every guard on the type version (or the regions that compare a
          * field epoch) would leave at once. The interpreter runs the code
@@ -27339,21 +27454,21 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
         tinyjit_sync_tries(code, frame, start_pc, pc);
         exit->kind = REG_JIT_EXIT_ERROR;
         context->helper_errors++;
-        note_entry_outcome(context, compiled, start_pc, true);
+        note_entry_outcome(context, compiled, start_pc, true, -1);
         return true;
     }
     if(result >= 0 && result < code->nregs) {
         vm->last_retval = frame->locals[result];
         exit->kind = REG_JIT_EXIT_RETURN;
         context->completed++;
-        note_entry_outcome(context, compiled, start_pc, true);
+        note_entry_outcome(context, compiled, start_pc, true, -1);
         return true;
     }
     if(result == TINYJIT_RETURN_NONE) {
         py_newnone(&vm->last_retval);
         exit->kind = REG_JIT_EXIT_RETURN;
         context->completed++;
-        note_entry_outcome(context, compiled, start_pc, true);
+        note_entry_outcome(context, compiled, start_pc, true, -1);
         return true;
     }
     if(result >= TINYJIT_RESUME_BASE &&
@@ -27368,7 +27483,7 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
         /* A generator's trip ends at its yield: that is no futile entry (its
          * code is compiled only with work enough per trip, RegCode::no_jit). */
         note_entry_outcome(context, compiled, start_pc,
-                           did_backedge || RBC_OP(c11__getitem(RegBytecode, &code->code, pc)) == RBC_YIELD);
+                           did_backedge || RBC_OP(c11__getitem(RegBytecode, &code->code, pc)) == RBC_YIELD, pc);
         return true;
     }
     return false;
@@ -27448,7 +27563,7 @@ void TinyJit__detach(VM* vm) {
                 "lir_islands=%llu lir_instructions=%llu "
                 "colored_vregs=%llu spills=%llu shared_ic_sites=%llu helper_call_sites=%llu "
                 "helper_errors=%llu side_exit_sites=%llu released=%llu reprofiled=%llu version_recompiled=%llu "
-                "virtual_allocations=%llu materialized=%llu virtual_factory_returns=%llu\n",
+                "virtual_allocations=%llu materialized=%llu virtual_factory_returns=%llu bound_recompiles=%llu\n",
                 (unsigned long long)context->compiled,
                 (unsigned long long)context->entered,
                 (unsigned long long)context->completed,
@@ -27470,7 +27585,14 @@ void TinyJit__detach(VM* vm) {
                 (unsigned long long)context->version_recompiled,
                 (unsigned long long)context->virtual_sites,
                 (unsigned long long)context->materialized,
-                (unsigned long long)context->virtual_factory_returns);
+                (unsigned long long)context->virtual_factory_returns,
+                (unsigned long long)context->bound_recompiles);
+        for(uint64_t i = 0; i < context->disabled_entries && i < TINYJIT_DISABLED_LOG; i++) {
+            const TinyDisabledEntry* entry = &context->disabled_log[i];
+            fprintf(stderr, "[TinyPy SLJIT] disabled entry: %s pc=%d, left %d times running at pc=%d (%s)\n",
+                    entry->name, (int)entry->entry_pc, TINYJIT_FUTILE_LIMIT, (int)entry->left_pc,
+                    entry->left_op >= 0 ? RegOpcode__name((RegOpcode)entry->left_op) : "?");
+        }
         {
             /* The opcodes native code most often hands back to the interpreter. */
             int order[RBC__COUNT];
