@@ -72,8 +72,11 @@ void tinypy_generator_stop_escaped(py_Type type, py_StackRef p0) {
         py_StackRef inner = py_pushtmp();
         *inner = stop_iter;
         RuntimeError("%s raised %t", type == tp_coroutine ? "coroutine" : "generator", stop_iter.type);
+        /* raised from it, as CPython does (_PyErr_FormatFromCause) */
         BaseException* exc = py_touserdata(&vm->unhandled_exc);
         exc->inner_exc = *inner;
+        exc->cause = *inner;
+        exc->suppress_context = true;
         py_pop();
     }
 }
@@ -172,6 +175,34 @@ static int generator_resume(py_Ref self, py_Ref sent, bool throwing) {
 }
 
 int generator__iternext(py_Ref self) { return generator_resume(self, py_None(), false); }
+
+bool tinypy_generator_fuse_enter(py_Ref obj, const py_Frame* consumer, uint64_t serial, int32_t resume_pc,
+                                 py_TValue* window, int nregs) {
+    if(obj->type != tp_generator) return false;
+    Generator* gen = py_touserdata(obj);
+    const py_Frame* frame = gen->frame;
+    if(gen->state != 1 || gen->awaited || frame == NULL || gen->resume_pc != resume_pc ||
+       frame->storage_kind != FRAME_STORAGE_DETACHED || frame->exc_stack.length != 0)
+        return false;
+    const py_TValue* saved = PyObject__slots(obj->_obj) + TINYPY_GENERATOR_SAVED;
+    if(saved[0].type != tp_function) return false;
+    const Function* fn = PyObject__userdata((PyObject*)saved[0]._obj);
+    const FuncDecl* decl = fn->decl;
+    if(fn->cfunc != NULL || fn->closure != NULL || fn->module != consumer->module || consumer->globals == NULL ||
+       fn->globals.type != consumer->globals->type || fn->globals._obj != consumer->globals->_obj ||
+       decl->serial != serial || decl->regcode_state != REGCODE_READY ||
+       &decl->code != frame->co || decl->regcode == NULL || decl->regcode->nregs != nregs ||
+       (frame->locals - saved) + nregs != gen->count)
+        return false;
+    memcpy(window, frame->locals, (size_t)nregs * sizeof(py_TValue));
+    return true;
+}
+
+void tinypy_generator_fuse_park(py_Ref obj, int32_t resume_pc, const py_TValue* window, int nregs) {
+    Generator* gen = py_touserdata(obj);
+    memcpy(gen->frame->locals, window, (size_t)nregs * sizeof(py_TValue));
+    gen->resume_pc = resume_pc;
+}
 TINYPY_DEFINE_NEXT_WRAPPER(generator)
 
 static bool resume_result(int result) {

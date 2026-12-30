@@ -105,6 +105,9 @@ extern uint64_t tinypy_jit_helper_calls[RBC__COUNT];
  * exception set.
  */
 int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
+/* FOR_GENERATOR: the same, a generator resumed directly from here when it
+ * can be (RegVM__resume_generator_direct). */
+int RegVM__jit_generator_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 /* CMP_BRANCH / CMP_I8_BRANCH at pc on any operand types: 1 = true, 0 = false, -1 = exception. */
 int RegVM__jit_compare_truth(VM* self, py_Frame* frame, RegCode* rc, int32_t pc);
 /* The same, fused with a following UNPACK_SEQUENCE. */

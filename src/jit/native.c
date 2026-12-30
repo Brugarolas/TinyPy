@@ -37,6 +37,7 @@
  */
 #include "tinypy/common/xxhash.h"
 #include "tinypy/interpreter/memo.h"
+#include "tinypy/interpreter/generator.h"
 #include "tinypy/compiler/arena.h"
 #include "tinypy/jit/native.h"
 
@@ -296,6 +297,9 @@ typedef struct TinyJitRun {
      * sequence or count, index and step, saved as the stub meets them, before
      * any call there (object builds come later) clobbers scratch registers. */
     sljit_sw make_args[TINYJIT_MAX_MAKES][3];
+    /* VM::stack.sp before a fused generator's window was put under it
+     * (tinyjit_gfuse_enter), for the exit that takes it back. */
+    py_TValue* gfuse_sp;
 } TinyJitRun;
 
 /* Leave native code with `value` (a register index, TINYJIT_RETURN_NONE or a
@@ -771,6 +775,9 @@ typedef struct TinyJitIsland {
     FuncDecl** inline_decls; /* indexed by PC relative to first_pc */
     struct TinyRegionData* region; /* regions: globals, fields and constructions their ops index */
     bool hole_island;
+    /* A fused generator's region (TinyInlineSplice::fused): entered only at
+     * entry_pcs[0], code reaching first_pc included. */
+    bool fused;
 } TinyJitIsland;
 
 /* An out-of-line island exit: write the guard's deferred registers, then resume. */
@@ -3132,6 +3139,27 @@ struct TinyInlineSplice {
     bool* entry;
     uint8_t* kind;
     uint8_t* loop_targets;
+    /*
+     * A generator's loop fused into its consumer's instead (gfuse_build): the
+     * callee is the generator's code and `code` the consumer's with the
+     * generator's in place of its FOR, the consumer's body where the yield
+     * was. There is no call: the generator object exists, in the consumer's
+     * register `iterator`, and the region takes it over while it runs
+     * (tinyjit_gfuse_enter). PCs past the consumer's own: length + g for the
+     * generator's pc g, where an exit leaves it suspended at g and the
+     * consumer resumes at its FOR (`header`); length + callee length + p for
+     * the consumer's pc p, where the generator is left suspended at its
+     * YIELD_RESUME (`resume`) and the consumer resumes at p.
+     */
+    bool fused;
+    int resume;             /* the generator's YIELD_RESUME */
+    unsigned iterator;      /* the consumer FOR's A: the generator */
+    int header, loop_end;   /* the consumer's FOR and the pc after its loop */
+    int entry_at;           /* where `code` is entered: the YIELD_RESUME's place */
+    int region_first, region_last; /* the generator's loop around the yield, in `code` */
+    /* The frame being compiled as `code` sees it: the consumer's registers,
+     * then the generator's as they are now (compile_frame_of). */
+    py_Frame snapshot;
 };
 
 /* The splice being compiled (the region builder's code is its `code`), or NULL. */
@@ -3143,6 +3171,19 @@ static _Thread_local const TinyInlineSplice* tinyjit_spliced;
 
 static const TinyInlineSplice* splice_of(const RegCode* code) {
     return tinyjit_splice != NULL && code == &tinyjit_splice->code ? tinyjit_splice : NULL;
+}
+
+/* How far the PCs of code compiled with `sp` reach (TinyInlineSplice). */
+static int splice_code_length(const TinyInlineSplice* sp) {
+    const int caller = sp->caller->code.length, callee = sp->callee->code.length;
+    return sp->fused ? caller + callee + caller : caller + callee;
+}
+
+/* Is `pc` of the splice's code the callee's? */
+static bool splice_inner(const TinyInlineSplice* sp, int pc) {
+    if(!sp->fused) return pc >= sp->body && pc < sp->after;
+    const int real = sp->real[pc], caller = sp->caller->code.length;
+    return real >= caller && real < caller + sp->callee->code.length;
 }
 
 static _Thread_local const py_Frame* tinyjit_compile_frame; /* defined below */
@@ -3159,8 +3200,10 @@ static const py_Frame* compile_frame_of(const CodeObject* source, unsigned reg) 
     if(frame == NULL || source == NULL) return NULL;
     if(frame->co == source) return frame;
     const TinyInlineSplice* sp = tinyjit_splice;
-    if(sp != NULL && source == &sp->source && frame->co == sp->caller_source && reg < (unsigned)sp->caller->nregs)
-        return frame;
+    if(sp != NULL && source == &sp->source && frame->co == sp->caller_source) {
+        if(sp->fused) return &sp->snapshot; /* both frames' registers, the generator's as it is now */
+        if(reg < (unsigned)sp->caller->nregs) return frame;
+    }
     return NULL;
 }
 
@@ -3333,7 +3376,7 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
             case RBC_CALL: case RBC_CALL_IC: {
                 if(splice != NULL) {
                     /* The named locals of the frame the call is made from. */
-                    const bool inner = pc >= splice->body && pc < splice->after;
+                    const bool inner = splice_inner(splice, pc);
                     const RegCode* frame = inner ? splice->callee : splice->caller;
                     if(frame->nlocals > (unsigned)frame->nregs) {
                         *reads_all = true;
@@ -5438,7 +5481,7 @@ static bool region_survives(const RegionBuild* rb, unsigned reg) {
      * ones live where the callee ends. */
     const TinyInlineSplice* splice = splice_of(rb->code);
     if(splice != NULL && reg == splice->result) return true;
-    if(splice != NULL && reg < (unsigned)splice->caller->nregs && reg_is_temp(rb->code, reg) &&
+    if(splice != NULL && !splice->fused && reg < (unsigned)splice->caller->nregs && reg_is_temp(rb->code, reg) &&
        region_live_at(rb, splice->after, reg))
         return true;
     return !reg_is_temp(rb->code, reg) || reg >= (unsigned)rb->code->nregs;
@@ -9154,6 +9197,7 @@ static void region_slot_const(RegionBuild* rb, unsigned reg, bool none) {
  * entry sets them to nil (TINYJIT_SPLICE_FILL in region_entry_checks).
  */
 #define TINYJIT_SPLICE_FILL (UINT32_C(1) << 24)
+
 static bool region_splice_enter(RegionBuild* rb, const TinyInlineSplice* splice, int pc) {
     const unsigned nregs = (unsigned)splice->callee->nregs;
     if(splice->result >= (unsigned)rb->code->nregs || splice->shift + nregs > TINYJIT_REGION_STATE) return false;
@@ -9551,7 +9595,9 @@ static bool region_find_blocks(RegionBuild* rb) {
         c11__foreach(RegLoopProfile, &code->loop_profiles, loop) profiled |= loop->header_pc == rb->blocks[h].start;
         const TinyInlineSplice* splice = splice_of(code);
         /* Not inside a spliced callee: the interpreter runs that in a frame of its own. */
-        if(splice != NULL && rb->blocks[h].start >= splice->call_pc && rb->blocks[h].start < splice->after) profiled = false;
+        if(splice != NULL && (splice->fused || (rb->blocks[h].start >= splice->call_pc &&
+                                                rb->blocks[h].start < splice->after)))
+            profiled = false; /* a fused generator's: entered only where it resumes */
         for(int k = 0; k < rb->side_count; k++) side_already |= rb->side_pc[k] == rb->blocks[h].start;
         if(profiled && !side_already) {
             if(rb->side_count == TINYJIT_REGION_MAX_BLOCKS) return false;
@@ -10954,7 +11000,10 @@ static void region_entry_checks(RegionBuild* rb, JitBlockId block, int pc, JitBl
     jit_builder_set_block(rb->builder, block);
     jit_builder_set_source(rb->builder, pc, -1);
     const TinyInlineSplice* splice = splice_of(rb->code);
-    if(splice != NULL) {
+    /* A fused generator is taken over before the entry reads any register
+     * (emit_lir_island), so that every check here fails by an exit that
+     * gives it back (tinyjit_gfuse_park). */
+    if(splice != NULL && !splice->fused) {
         /* The spliced callee's registers: room for them, and nil in each
          * (TINYJIT_SPLICE_FILL), once per entry. See region_splice_enter. */
         JitImmediate none = {0};
@@ -11315,7 +11364,11 @@ static bool region_build_once(RegionBuild* rb, TinyJitIsland* island) {
         const int s = region_block_of(rb, rb->side_pc[k]);
         if(s >= 0 && rb->in_loop[s] && !rb->side_header[k]) unpack_head = false;
     }
-    if(rb->ranges[0].reg >= 0 && rb->loop_side_entries > 0 && !unpack_head && !region_short_range(rb)) {
+    /* A fused generator's loop has one way in, where it resumes (a side entry
+     * of the generator's loop, taken once per run of the consumer's loop). */
+    const TinyInlineSplice* fused = splice_of(rb->code);
+    if(fused != NULL && !fused->fused) fused = NULL;
+    if(rb->ranges[0].reg >= 0 && rb->loop_side_entries > 0 && !unpack_head && !region_short_range(rb) && fused == NULL) {
         /* Side entries inside the loop: every way back in would reload the
          * iterator (a division for the count); stepping it in memory is
          * cheaper. Even entries only at profiled inner headers: the loop then
@@ -12396,6 +12449,506 @@ static bool try_spliced_region(TinyJitIsland* island, const RegCode* code, const
     return true;
 }
 
+/*
+ * The consumer's instruction or the generator's at `from`, now at `to` in the
+ * fused code: its relative jumps (a compare-branch's in its second word) to
+ * where `map` puts their targets. False: one does not fit.
+ */
+static bool gfuse_relocate(const RegCode* code, int from, int to, RegBytecode w, const int* map, int map_length,
+                           RegBytecode* out) {
+    const RegOpcode op = RBC_OP(w);
+    if(op == RBC_SUPER_DATA) {
+        const int target = from + RBC_SBX(w);
+        if(target < 0 || target >= map_length || map[target] < 0) return false;
+        const int sbx = map[target] - to;
+        if(sbx < INT16_MIN || sbx > INT16_MAX) return false;
+        *out = RBC_ASBX(op, RBC_A(w), sbx);
+        return true;
+    }
+    int targets[2];
+    if(op != RBC_CMP_BRANCH && op != RBC_CMP_I8_BRANCH && branch_targets(code, from, targets) == 1) {
+        if(targets[0] < 0 || targets[0] >= map_length || map[targets[0]] < 0) return false;
+        const int sbx = map[targets[0]] - to;
+        if(sbx < INT16_MIN || sbx > INT16_MAX) return false;
+        *out = RBC_ASBX(op, RBC_A(w), sbx);
+        return true;
+    }
+    *out = w;
+    return true;
+}
+
+#define GFUSE_UNKNOWN 0xFFFFu
+
+/* The type an operator gives exact ints and floats (GFUSE_UNKNOWN: any other). */
+static uint16_t gfuse_numeric(RegOpcode op, uint16_t lhs, uint16_t rhs) {
+    const bool lnum = lhs == tp_int || lhs == tp_float, rnum = rhs == tp_int || rhs == tp_float;
+    if(!lnum || !rnum) return GFUSE_UNKNOWN;
+    if(op == RBC_TRUEDIV) return tp_float;
+    if(lhs == tp_int && rhs == tp_int) return tp_int;
+    switch(op) {
+        case RBC_BITAND: case RBC_BITOR: case RBC_BITXOR: case RBC_LSHIFT: case RBC_RSHIFT: return GFUSE_UNKNOWN;
+        default: return tp_float;
+    }
+}
+
+/*
+ * The operand types the generator's sites never recorded (its code may run
+ * unprofiled, RegCode::no_jit), inferred forward from its registers as they
+ * are where it is suspended (`now`, from YIELD_RESUME at `y + 1`), joined
+ * where paths meet: written into the fused code's own profile, which the
+ * region builder reads as any other (and checks the same way: a wrong type
+ * only costs exits). Only numeric operations and comparisons.
+ */
+static void gfuse_profiles(TinyInlineSplice* sp, const RegCode* rc, const FuncDecl* decl, const py_TValue* now, int y,
+                           const int* gmap) {
+    const int glen = rc->code.length, nregs = rc->nregs;
+    if(glen > 4096 || nregs > TINYJIT_MAX_REGS) return;
+    uint16_t* in = malloc(sizeof(uint16_t) * (size_t)glen * (size_t)nregs);
+    uint32_t* pair = malloc(sizeof(uint32_t) * (size_t)glen); /* lhs | rhs << 16; 0: none, UINT32_MAX: mixed */
+    bool* reached = calloc((size_t)glen, 1);
+    int* work = malloc(sizeof(int) * (size_t)glen * 4u);
+    uint16_t out[TINYJIT_MAX_REGS];
+    if(in == NULL || pair == NULL || reached == NULL || work == NULL) goto done;
+    memset(pair, 0, sizeof(uint32_t) * (size_t)glen);
+    for(int r = 0; r < nregs; r++) {
+        const py_Type t = now[r].type;
+        in[(size_t)(y + 1) * (size_t)nregs + (size_t)r] = t == tp_int || t == tp_float || t == tp_bool || t == tp_NoneType ||
+                                                             t == tp_range_iterator ? (uint16_t)t : GFUSE_UNKNOWN;
+    }
+    reached[y + 1] = true;
+    int count = 0;
+    work[count++] = y + 1;
+    while(count > 0) {
+        const int pc = work[--count];
+        const uint16_t* state = &in[(size_t)pc * (size_t)nregs];
+        memcpy(out, state, sizeof(uint16_t) * (size_t)nregs);
+        const RegBytecode w = c11__getitem(RegBytecode, &rc->code, pc);
+        const RegOpcode op = RBC_OP(w);
+        const unsigned a = RBC_A(w), b = RBC_B(w), c = RBC_C(w);
+        uint16_t lhs = GFUSE_UNKNOWN, rhs = GFUSE_UNKNOWN;
+        bool typed = false;
+#define GT(r) ((r) < (unsigned)nregs ? state[(r)] : GFUSE_UNKNOWN)
+#define SET(r, t) do { if((r) < (unsigned)nregs) out[(r)] = (t); } while(0)
+        if(op == RBC_MOVE) SET(a, GT(b));
+        else if(op == RBC_LOAD_I16) SET(a, tp_int);
+        else if(op == RBC_LOAD_NONE) SET(a, tp_NoneType);
+        else if(op == RBC_LOAD_CONST) {
+            const unsigned k = RBC_BX(w);
+            const py_Type t = k < (unsigned)decl->code.consts.length ? c11__getitem(py_TValue, &decl->code.consts, k).type : 0;
+            SET(a, t == tp_int || t == tp_float ? (uint16_t)t : GFUSE_UNKNOWN);
+        } else if(is_arith_i8(op)) {
+            lhs = GT(b), rhs = tp_int, typed = true;
+            SET(a, gfuse_numeric(op, lhs, rhs));
+        } else if(is_compare_i8(op)) {
+            lhs = GT(b), rhs = tp_int, typed = true;
+            SET(a, tp_bool);
+        } else if(is_compare_binary(op)) {
+            lhs = GT(b), rhs = GT(c), typed = true;
+            SET(a, tp_bool);
+        } else if(int_binary_lir(op) != JIT_LIR__COUNT || op == RBC_TRUEDIV || op == RBC_POW) {
+            lhs = GT(b), rhs = GT(c), typed = true;
+            SET(a, op == RBC_POW ? GFUSE_UNKNOWN : gfuse_numeric(op, lhs, rhs));
+        } else if(op == RBC_CMP_BRANCH) {
+            lhs = GT(a), rhs = GT(b), typed = true;
+        } else if(op == RBC_CMP_I8_BRANCH) {
+            lhs = GT(a), rhs = tp_int, typed = true;
+        } else if(op == RBC_NEG) {
+            lhs = rhs = GT(b), typed = true;
+            SET(a, lhs == tp_int || lhs == tp_float ? lhs : GFUSE_UNKNOWN);
+        } else if(op == RBC_FOR_RANGE || (op == RBC_FOR_ITER && GT(a) == tp_range_iterator)) {
+            SET(a + 1u, tp_int);
+        } else {
+            uint64_t reads[4], writes[4];
+            bool all = false;
+            instruction_registers(rc, pc, reads, writes, &all);
+            for(int r = 0; r < nregs; r++)
+                if(rset_test(writes, (unsigned)r)) out[r] = GFUSE_UNKNOWN;
+        }
+#undef GT
+#undef SET
+        if(typed) {
+            const uint32_t seen = (uint32_t)lhs | ((uint32_t)rhs << 16);
+            pair[pc] = pair[pc] == 0 || pair[pc] == seen ? seen : UINT32_MAX;
+        }
+        int next[3], n = 0;
+        int targets[2];
+        const int nt = branch_targets(rc, pc, targets);
+        for(int i = 0; i < nt; i++) next[n++] = targets[i];
+        if(op != RBC_CMP_BRANCH && op != RBC_CMP_I8_BRANCH && falls_through(op) && pc + 1 < glen) next[n++] = pc + 1;
+        for(int i = 0; i < n; i++) {
+            const int to = next[i];
+            if(to < 0 || to >= glen) continue;
+            uint16_t* target = &in[(size_t)to * (size_t)nregs];
+            bool changed = !reached[to];
+            if(!reached[to]) {
+                memcpy(target, out, sizeof(uint16_t) * (size_t)nregs);
+                reached[to] = true;
+            } else {
+                for(int r = 0; r < nregs; r++)
+                    if(target[r] != out[r] && target[r] != GFUSE_UNKNOWN) {
+                        target[r] = GFUSE_UNKNOWN;
+                        changed = true;
+                    }
+            }
+            if(changed && count < glen * 4) work[count++] = to;
+        }
+    }
+    /* Sites the generator has no types for, with both operands known numbers. */
+    for(int pc = 0; pc < glen; pc++) {
+        const uint32_t p = pair[pc];
+        const uint16_t lhs = (uint16_t)(p & 0xFFFFu), rhs = (uint16_t)(p >> 16);
+        if(p == 0 || p == UINT32_MAX || (lhs != tp_int && lhs != tp_float) || (rhs != tp_int && rhs != tp_float)) continue;
+        const RegProfileSite* own = RegProfile__site(rc, pc);
+        if(own != NULL && own->types.first_count != 0) continue;
+        const int to = gmap[pc];
+        if(sp->code.profile_sites.length >= sp->code.profile_sites.capacity) break;
+        RegProfileSite* site = (RegProfileSite*)sp->code.profile_sites.data + sp->code.profile_sites.length;
+        memset(site, 0, sizeof(*site));
+        site->pc = to;
+        site->source_ip = c11__getitem(int32_t, &sp->code.source_ip, to);
+        site->executions = 64;
+        site->types.first_pair = p;
+        site->types.first_count = 64;
+        ((RegRuntimeSite*)sp->code.runtime_sites.data)[to].feedback_index = (uint16_t)sp->code.profile_sites.length;
+        sp->code.profile_sites.length++;
+    }
+done:
+    free(in);
+    free(pair);
+    free(reached);
+    free(work);
+}
+
+/*
+ * A generator's loop fused into the loop at `header` that consumes it (a FOR
+ * over a generator), or NULL. The generator is the one the compiled frame is
+ * iterating (the region takes the object over at each entry, and gives it
+ * back at each exit: tinyjit_gfuse_enter / park): a plain generator function
+ * with one yield, inside a loop of its own, and no try. The fused code is the
+ * consumer's with the generator's code in place of its FOR, the yield
+ * replaced by the item into the FOR's target and the consumer's body, whose
+ * jumps back to the FOR go to the YIELD_RESUME's place (where an entry comes
+ * in: the generator is suspended there whenever the consumer is at its FOR):
+ *
+ *   consumer [0, header)  JUMP resume  generator [0, y)  MOVE item  body
+ *   generator (y, length)  consumer (body end, length)
+ *
+ * so that the generator's loop is the region's, with its header and back
+ * edge. Its registers follow the consumer's (shift = consumer nregs).
+ */
+static TinyInlineSplice* gfuse_build(const RegCode* code, const CodeObject* source, int header, FrontendArena* arena) {
+    const int length = code->code.length;
+    const RegBytecode head = c11__getitem(RegBytecode, &code->code, header);
+    const unsigned it = RBC_A(head);
+    if((RBC_OP(head) != RBC_FOR_GENERATOR && RBC_OP(head) != RBC_FOR_ITER) || it + 1u >= (unsigned)code->nregs)
+        return NULL;
+    /* The consumer's loop: the jumps back to its FOR, the last one its end. */
+    int back = -1;
+    for(int pc = header; pc < length; pc += instruction_width(code, pc)) {
+        int targets[2];
+        const int count = branch_targets(code, pc, targets);
+        for(int i = 0; i < count; i++)
+            if(targets[i] == header && pc > header) back = pc;
+    }
+    if(back < 0 || header + RBC_SBX(head) <= back) return NULL;
+    /* The generator it iterates now. */
+    const py_Frame* frame = compile_frame_of(source, it);
+    if(frame == NULL || frame->is_locals_special || frame->locals[it].type != tp_generator) return NULL;
+    PyObject* object = frame->locals[it]._obj;
+    const Generator* gen = PyObject__userdata(object);
+    const py_TValue* saved = (const py_TValue*)object->flex + TINYPY_GENERATOR_SAVED;
+    if(gen->frame == NULL || gen->state != 1 || saved[0].type != tp_function) return NULL;
+    const Function* fn = PyObject__userdata((PyObject*)saved[0]._obj);
+    FuncDecl* decl = fn->decl;
+    /* It reads names where the consumer does (TinyJitRun::globals): no closure, the same globals. */
+    if(fn->cfunc != NULL || fn->closure != NULL || decl->type != FuncType_GENERATOR ||
+       decl->regcode_state != REGCODE_READY || &decl->code == source || fn->module != frame->module ||
+       frame->globals == NULL || fn->globals.type != frame->globals->type || fn->globals._obj != frame->globals->_obj)
+        return NULL;
+    const RegCode* rc = decl->regcode;
+    const int glen = rc->code.length;
+    if(rc->has_handlers || rc->nregs == 0 || glen < 3 || rc->source_ip.length != glen || rc->runtime_sites.length != glen ||
+       (gen->frame->locals - saved) + rc->nregs != gen->count || gen->frame->exc_stack.length != 0)
+        return NULL;
+    /* Its one yield, and the innermost loop around it. */
+    int y = -1;
+    for(int pc = 0; pc < glen; pc++) {
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &rc->code, pc));
+        if(op == RBC_YIELD) {
+            if(y >= 0) return NULL;
+            y = pc;
+        } else if(op == RBC_AWAIT || op == RBC_GET_AWAITABLE || op == RBC_GET_AITER || op == RBC_GET_ANEXT ||
+                  op == RBC_END_ASYNC_FOR) {
+            return NULL;
+        }
+    }
+    if(y < 0 || y + 1 >= glen || RBC_OP(c11__getitem(RegBytecode, &rc->code, y + 1)) != RBC_YIELD_RESUME) return NULL;
+    int hg = -1, jb = -1;
+    for(int pc = y + 2; pc < glen; pc += instruction_width(rc, pc)) {
+        int targets[2];
+        const int count = branch_targets(rc, pc, targets);
+        for(int i = 0; i < count; i++)
+            if(targets[i] <= y && targets[i] >= hg) {
+                if(targets[i] > hg) jb = -1;
+                hg = targets[i];
+                jb = pc;
+            }
+    }
+    if(hg < 0 || jb < 0) return NULL;
+    const unsigned shift = (unsigned)code->nregs;
+    if(shift + (unsigned)rc->nregs > 200u) return NULL;
+    /* What was sent (None) is often read by nothing: then no store of it. */
+    const unsigned sent = RBC_A(c11__getitem(RegBytecode, &rc->code, y + 1));
+    uint64_t(*glive)[4] = function_liveness(rc);
+    const bool sent_read = glive == NULL || sent >= TINYJIT_MAX_REGS || rset_test(glive[y + 2], sent);
+    free(glive);
+    /* The layout. */
+    const int gbase = header + 1, ymove = gbase + y, bbase = ymove + 1, rbase = bbase + (back - header);
+    const int pbase = rbase + (glen - y - 1), total = pbase + (length - back - 1);
+    if(total > TINYJIT_MAX_CODE || total >= TINYJIT_REGION_MAX_CODE + header) return NULL;
+    int* cmap = FrontendArena__calloc(arena, (size_t)length + 1, sizeof(int));
+    int* gmap = FrontendArena__calloc(arena, (size_t)glen + 1, sizeof(int));
+    TinyInlineSplice* sp = FrontendArena__calloc(arena, 1, sizeof(*sp));
+    if(cmap == NULL || gmap == NULL || sp == NULL) return NULL;
+    for(int p = 0; p <= length; p++)
+        cmap[p] = p < header ? p : p == header ? rbase : p <= back ? bbase + (p - header - 1) : pbase + (p - back - 1);
+    for(int g = 0; g <= glen; g++) gmap[g] = g < y ? gbase + g : g == y ? ymove : rbase + (g - y - 1);
+    /* The consumer's body must not touch the generator, nor jump before its loop. */
+    for(int pc = header + 1; pc <= back; pc += instruction_width(code, pc)) {
+        uint64_t reads[4], writes[4];
+        bool all = false;
+        instruction_registers(code, pc, reads, writes, &all);
+        if(all || rset_test(reads, it) || rset_test(writes, it)) return NULL;
+        int targets[2];
+        const int count = branch_targets(code, pc, targets);
+        for(int i = 0; i < count; i++)
+            if(targets[i] < header) return NULL;
+    }
+    sp->caller = code;
+    sp->caller_source = source;
+    sp->callee = rc;
+    sp->decl = decl;
+    sp->call_pc = sp->body = sp->after = -1;
+    sp->shift = shift;
+    sp->result = UINT32_MAX;
+    sp->argc = 0;
+    sp->callee_at = gmap;
+    sp->fused = true;
+    sp->resume = y + 1;
+    sp->iterator = it;
+    sp->header = header;
+    sp->loop_end = back + 1;
+    sp->entry_at = rbase;
+    sp->region_first = gmap[hg];
+    sp->region_last = gmap[jb] + instruction_width(rc, jb);
+    py_TValue* both = FrontendArena__alloc(arena, sizeof(py_TValue) * ((size_t)shift + (size_t)rc->nregs));
+    if(both == NULL) return NULL;
+    memcpy(both, frame->locals, sizeof(py_TValue) * (size_t)shift);
+    memcpy(both + shift, gen->frame->locals, sizeof(py_TValue) * (size_t)rc->nregs);
+    sp->snapshot = *frame;
+    sp->snapshot.locals = both;
+    sp->real = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(int32_t));
+    sp->entry = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(bool));
+    sp->kind = FrontendArena__calloc(arena, (size_t)total + 1, sizeof(uint8_t));
+    RegCode* out = &sp->code;
+    out->code = splice_vector(arena, total, sizeof(RegBytecode));
+    out->source_ip = splice_vector(arena, total, sizeof(int32_t));
+    out->runtime_sites = splice_vector(arena, total, sizeof(RegRuntimeSite));
+    out->inline_caches = splice_vector(arena, code->inline_caches.length + rc->inline_caches.length, sizeof(RegInlineCache));
+    /* Room for the types gfuse_profiles infers, one site per generator PC. */
+    out->profile_sites = splice_vector(arena, code->profile_sites.length + rc->profile_sites.length + glen,
+                                       sizeof(RegProfileSite));
+    out->profile_sites.length = code->profile_sites.length + rc->profile_sites.length;
+    out->loop_profiles = splice_vector(arena, code->loop_profiles.length + rc->loop_profiles.length, sizeof(RegLoopProfile));
+    sp->source = *source;
+    sp->source.consts = splice_vector(arena, source->consts.length + decl->code.consts.length, sizeof(py_TValue));
+    sp->source.names = splice_vector(arena, source->names.length + decl->code.names.length, sizeof(py_Name));
+    if(sp->real == NULL || sp->entry == NULL || sp->kind == NULL || out->code.data == NULL || out->source_ip.data == NULL ||
+       out->runtime_sites.data == NULL || out->inline_caches.data == NULL || out->profile_sites.data == NULL ||
+       out->loop_profiles.data == NULL || sp->source.consts.data == NULL || sp->source.names.data == NULL)
+        return NULL;
+    out->nregs = (uint16_t)(shift + (unsigned)rc->nregs);
+    out->nlocals = code->nlocals;
+    out->temp_base = code->temp_base;
+    out->max_stack = code->max_stack;
+    out->function_entries = code->function_entries;
+    RegBytecode* words = out->code.data;
+    int32_t* ips = out->source_ip.data;
+    RegRuntimeSite* sites = out->runtime_sites.data;
+    const RegRuntimeSite none = {.cache_index = REG_IC_NONE, .feedback_index = REG_PROFILE_NONE, .loop_index = REG_PROFILE_NONE};
+    const int callee_pcs = length + glen; /* the consumer's PCs as exits: callee_pcs + p */
+    /* The consumer's instructions, the FOR a jump to where the generator resumes. */
+    for(int pc = 0; pc < length; pc++) {
+        const int to = cmap[pc];
+        const RegBytecode w = c11__getitem(RegBytecode, &code->code, pc);
+        if(pc == header) {
+            words[header] = RBC_ASBX(RBC_JUMP, 0, rbase - header);
+            ips[header] = c11__getitem(int32_t, &code->source_ip, pc);
+            sites[header] = none;
+            sp->real[header] = header;
+            continue;
+        }
+        if(!gfuse_relocate(code, pc, to, w, cmap, length + 1, &words[to])) return NULL;
+        ips[to] = c11__getitem(int32_t, &code->source_ip, pc);
+        sites[to] = c11__getitem(RegRuntimeSite, &code->runtime_sites, pc);
+        sp->real[to] = pc < header ? pc : callee_pcs + pc;
+    }
+    /* The generator's: registers moved, constants and names after the consumer's. */
+    const int caches = code->inline_caches.length, profiles = code->profile_sites.length, loops = code->loop_profiles.length;
+    for(int pc = 0; pc < glen; pc++) {
+        const RegBytecode w = c11__getitem(RegBytecode, &rc->code, pc);
+        const RegOpcode op = RBC_OP(w);
+        const int to = gmap[pc];
+        RegRuntimeSite site = c11__getitem(RegRuntimeSite, &rc->runtime_sites, pc);
+        if(site.cache_index != REG_IC_NONE) site.cache_index = (uint16_t)(site.cache_index + caches);
+        if(site.feedback_index != REG_PROFILE_NONE) site.feedback_index = (uint16_t)(site.feedback_index + profiles);
+        if(site.loop_index != REG_PROFILE_NONE) site.loop_index = (uint16_t)(site.loop_index + loops);
+        ips[to] = c11__getitem(int32_t, &rc->source_ip, pc);
+        sites[to] = site;
+        sp->real[to] = length + pc;
+        if(op == RBC_YIELD) {
+            /* The item into the FOR's target; the consumer's body comes next. */
+            if(RBC_A(w) + shift > 0xFFu) return NULL;
+            words[to] = RBC_ABC(RBC_MOVE, it + 1u, RBC_A(w) + shift, 0);
+            sites[to] = none;
+            continue;
+        }
+        if(op == RBC_YIELD_RESUME) {
+            /* What was sent: None, from a FOR (a dead register keeps what it held). */
+            if(RBC_A(w) + shift > 0xFFu) return NULL;
+            words[to] = sent_read ? RBC_ABX(RBC_LOAD_NONE, RBC_A(w) + shift, 0) : RBC_ABC(RBC_NOP, 0, 0, 0);
+            sites[to] = none;
+            continue;
+        }
+        if(op == RBC_RETURN || op == RBC_RETURN_NONE) {
+            /* Never run here: where the generator ends, an exit (the interpreter finishes it). */
+            words[to] = RBC_ABC(RBC_RETURN_NONE, 0, 0, 0);
+            sites[to] = none;
+            continue;
+        }
+        RegBytecode moved;
+        if(op == RBC_FOR_LIST || op == RBC_FOR_TUPLE) {
+            /* Sequence steps, as FOR_ITER (A the iterator, a jump in sBx). */
+            if(RBC_A(w) + shift + 1u > 0xFFu) return NULL;
+            moved = RBC_ABX(op, RBC_A(w) + shift, RBC_BX(w));
+        } else if(!splice_callee_word(w, shift, (unsigned)source->consts.length, (unsigned)source->names.length, &moved)) {
+            jit_trace(decl, "not fused into the loop at pc=%d: instruction %d (%s)", header, pc, RegOpcode__name(op));
+            return NULL;
+        }
+        if(!gfuse_relocate(rc, pc, to, moved, gmap, glen + 1, &words[to])) return NULL;
+    }
+    sp->entry[rbase] = true;
+    sp->real[total] = callee_pcs + length;
+    memcpy(out->inline_caches.data, code->inline_caches.data, (size_t)caches * sizeof(RegInlineCache));
+    memcpy((RegInlineCache*)out->inline_caches.data + caches, rc->inline_caches.data,
+           (size_t)rc->inline_caches.length * sizeof(RegInlineCache));
+    for(int i = 0; i < profiles + rc->profile_sites.length; i++) {
+        RegProfileSite* site = c11__at(RegProfileSite, &out->profile_sites, i);
+        *site = i < profiles ? c11__getitem(RegProfileSite, &code->profile_sites, i)
+                             : c11__getitem(RegProfileSite, &rc->profile_sites, i - profiles);
+        if(i < profiles) site->pc = site->pc >= 0 && site->pc < length && site->pc != header ? cmap[site->pc] : -1;
+        else site->pc = site->pc >= 0 && site->pc < glen ? gmap[site->pc] : -1;
+    }
+    for(int i = 0; i < loops + rc->loop_profiles.length; i++) {
+        RegLoopProfile* loop = c11__at(RegLoopProfile, &out->loop_profiles, i);
+        *loop = i < loops ? c11__getitem(RegLoopProfile, &code->loop_profiles, i)
+                          : c11__getitem(RegLoopProfile, &rc->loop_profiles, i - loops);
+        if(i < loops) loop->header_pc = loop->header_pc > header && loop->header_pc <= back ? cmap[loop->header_pc] : -1;
+        else loop->header_pc = loop->header_pc >= 0 && loop->header_pc < glen ? gmap[loop->header_pc] : -1;
+    }
+    memcpy(sp->source.consts.data, source->consts.data, (size_t)source->consts.length * sizeof(py_TValue));
+    memcpy((py_TValue*)sp->source.consts.data + source->consts.length, decl->code.consts.data,
+           (size_t)decl->code.consts.length * sizeof(py_TValue));
+    memcpy(sp->source.names.data, source->names.data, (size_t)source->names.length * sizeof(py_Name));
+    memcpy((py_Name*)sp->source.names.data + source->names.length, decl->code.names.data,
+           (size_t)decl->code.names.length * sizeof(py_Name));
+    gfuse_profiles(sp, rc, decl, gen->frame->locals, y, gmap);
+    tinyjit_splice = sp; /* classify_site and the loop targets read the fused code */
+    for(int pc = 0; pc < total; pc++) {
+        const RegOpcode op = RBC_OP(words[pc]);
+        sp->kind[pc] = (uint8_t)classify_site(out, pc, op);
+        if((op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) && pc + 1 < total) sp->kind[++pc] = TINYJIT_SITE_NATIVE;
+    }
+    sp->loop_targets = region_loop_targets(out, arena);
+    tinyjit_splice = NULL;
+    if(sp->loop_targets == NULL || !sp->loop_targets[sp->region_first]) return NULL;
+    jit_trace(decl, "fused into the loop at pc=%d: its loop at %d..%d, resumed at %d, registers from %u", header,
+              sp->region_first, sp->region_last, rbase, shift);
+    return sp;
+}
+
+/*
+ * The region of the loop at `header` over a generator fused into it
+ * (gfuse_build): built over the fused code, given the consumer's PCs (and
+ * the exits' virtual ones). Only what runs no Python code and allocates
+ * nothing: the generator object is stale while it runs.
+ */
+static bool try_fused_region(TinyJitIsland* island, const RegCode* code, const CodeObject* source, const bool* entry,
+                             int header, int* last) {
+    (void)entry;
+    if(getenv("TINYPY_JIT_NOFUSE") != NULL) return false; /* A/B knob while this is new */
+    if(tinyjit_spliced != NULL) return false; /* one per function: the emitter numbers one callee's PCs */
+    TinyInlineSplice* sp = gfuse_build(code, source, header, island->arena);
+    if(sp == NULL) return false;
+    FrontendArena* arena = island->arena;
+    JitEaResult none;
+    memset(&none, 0, sizeof(none));
+    bool member[TINYJIT_REGION_MAX_CODE];
+    bool useful = false;
+    const int first = sp->region_first;
+    tinyjit_splice = sp;
+    region_code_liveness_reset();
+    int fused_last = region_form(&sp->code, &sp->source, sp->kind, &none, sp->loop_targets, first, false, member, &useful);
+    const int tail_end = sp->entry_at + (sp->callee->code.length - sp->resume); /* the generator's code ends there */
+    bool built = useful && fused_last >= sp->region_last && fused_last <= tail_end &&
+                 build_region(island, &sp->code, &sp->source, sp->entry, sp->kind, &none, member, false, first,
+                              &fused_last, -1);
+    tinyjit_splice = NULL;
+    region_code_liveness_reset();
+    const char* why = built ? NULL : !useful ? "the region would do nothing" : "the region was not built";
+    if(!built && fused_last < sp->code.code.length)
+        jit_trace(sp->decl, "fused region pc=%d: formed %d..%d, the generator's loop is %d..%d (stops at %s, kind %d)",
+                  header, first, fused_last, first, sp->region_last,
+                  RegOpcode__name(RBC_OP(c11__getitem(RegBytecode, &sp->code.code, fused_last))), (int)sp->kind[fused_last]);
+    if(built && (fused_last < sp->region_last || fused_last > tail_end)) why = "the region is not the generator's loop";
+    if(built && why == NULL && (island->entry_count != 1 || island->entry_pcs[0] != sp->entry_at))
+        why = "entered elsewhere than where the generator resumes";
+    if(built && why == NULL && island->region != NULL && island->region->allocates) why = "the region allocates";
+    for(int pc = first; built && why == NULL && island->inline_decls != NULL && pc < fused_last; pc++)
+        if(island->inline_decls[pc - first] != NULL) why = "a call is inlined in the region";
+    c11__foreach(JitLirBlock, &island->lir.blocks, block) {
+        c11__foreach(JitLirInst, &block->insts, inst) {
+            if(!built || why != NULL) break;
+            if(inst->op == JIT_LIR_RUNTIME &&
+               (inst->aux3 == (uint32_t)JIT_OP_CONSTRUCT || inst->aux3 == (uint32_t)JIT_OP_MATERIALIZE))
+                why = "the region makes objects";
+        }
+    }
+    if(why != NULL) {
+        jit_trace(sp->decl, "fused region pc=%d dropped: %s", header, why);
+        if(built) jit_lir_destroy(&island->lir);
+        memset(island, 0, sizeof(*island));
+        island->arena = arena;
+        return false;
+    }
+    /* The consumer's PCs, and the exits' (TinyInlineSplice::fused). */
+    c11__foreach(JitLirBlock, &island->lir.blocks, block) {
+        c11__foreach(JitLirInst, &block->insts, inst) {
+            if(inst->source.bytecode_ip >= 0) inst->source.bytecode_ip = sp->real[inst->source.bytecode_ip];
+            if(inst->op == JIT_LIR_RETURN && inst->aux != 0) inst->aux = (uint32_t)sp->real[inst->aux - 1u] + 1u;
+        }
+    }
+    island->entry_pcs[0] = header;
+    island->first_pc = header;
+    island->last_pc = sp->loop_end;
+    island->member = NULL; /* every PC of the range */
+    island->fused = true;
+    *last = island->last_pc;
+    tinyjit_spliced = sp;
+    jit_trace(sp->decl, "fused region at the loop pc=%d..%d built", header, island->last_pc);
+    return true;
+}
+
 static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
                                 const bool* entry, const uint8_t* kind,
                                 const JitEaResult* ea, TinyJitIsland** result,
@@ -12446,10 +12999,13 @@ static bool prepare_lir_islands(const RegCode* code, const CodeObject* source,
         const bool loop_head = op == RBC_FOR_ITER || op == RBC_FOR_RANGE || op == RBC_CMP_BRANCH ||
                                op == RBC_CMP_I8_BRANCH || op == RBC_FOR_LIST || op == RBC_FOR_TUPLE ||
                                op == RBC_FOR_DICT || op == RBC_FOR_DICT_UNPACK || op == RBC_FOR_UNPACK;
-        if(loop_head && entry[pc] &&
+        /* A loop over a generator: its loop fused into this one (try_fused_region). */
+        const bool generator_head = op == RBC_FOR_GENERATOR || op == RBC_FOR_ITER;
+        if((loop_head || generator_head) && entry[pc] &&
            (kind[pc] == TINYJIT_SITE_NATIVE || kind[pc] == TINYJIT_SITE_HELPER) &&
-           (try_spliced_region(&islands[count], code, source, entry, pc, &region_last, -1) ||
-            try_region(&islands[count], code, source, entry, kind, ea, loop_targets, pc, &region_last, -1))) {
+           ((generator_head && try_fused_region(&islands[count], code, source, entry, pc, &region_last)) ||
+            (loop_head && (try_spliced_region(&islands[count], code, source, entry, pc, &region_last, -1) ||
+                           try_region(&islands[count], code, source, entry, kind, ea, loop_targets, pc, &region_last, -1))))) {
             TinyJitIsland* island = &islands[count++];
             *max_stack = *max_stack > island->lir.local_stack_size ? *max_stack : island->lir.local_stack_size;
             *colored += island->physical_vregs;
@@ -14588,6 +15144,57 @@ static bool emit_region_splice_fill(TinyJitEmitter* out, unsigned shift, unsigne
 }
 
 /*
+ * A fused generator taken over on entry (TinyInlineSplice::fused): its
+ * registers into the window, which the value stack's top then covers (the
+ * collector sees them, and nothing written above the stack's top lands on
+ * them). 1: taken; 0: not the generator the code was fused with, as the code
+ * left it (suspended at its yield, the same function), nothing done.
+ */
+static sljit_sw SLJIT_FUNC tinyjit_gfuse_enter(TinyJitRun* run, sljit_sw info, sljit_sw serial) {
+    const unsigned iterator = (unsigned)info & 0xFFu, shift = ((unsigned)info >> 8) & 0xFFu;
+    const unsigned nregs = ((unsigned)info >> 16) & 0xFFu;
+    const int32_t resume = (int32_t)((uint64_t)info >> 32);
+    VM* vm = run->vm;
+    py_TValue* regs = run->frame->locals;
+    py_TValue* window = regs + shift;
+    if(window + nregs > vm->stack.end ||
+       !tinypy_generator_fuse_enter(&regs[iterator], run->frame, (uint64_t)serial, resume, window, (int)nregs))
+        return 0;
+    run->gfuse_sp = vm->stack.sp;
+    if(vm->stack.sp < window + nregs) vm->stack.sp = window + nregs;
+    return 1;
+}
+
+/* Leaving a fused generator's region at an exit: the generator back, suspended at `resume`. */
+static void SLJIT_FUNC tinyjit_gfuse_park(TinyJitRun* run, sljit_sw resume, sljit_sw info) {
+    const unsigned iterator = (unsigned)info & 0xFFu, shift = ((unsigned)info >> 8) & 0xFFu;
+    const unsigned nregs = ((unsigned)info >> 16) & 0xFFu;
+    py_TValue* regs = run->frame->locals;
+    tinypy_generator_fuse_park(&regs[iterator], (int32_t)resume, regs + shift, (int)nregs);
+    run->vm->stack.sp = run->gfuse_sp;
+}
+
+/* Where a fused generator's region is entered, before its entry block. */
+static bool emit_region_gfuse_enter(TinyJitEmitter* out) {
+    struct sljit_compiler* c = out->compiler;
+    const TinyInlineSplice* sp = out->splice;
+    if(sp == NULL || !sp->fused) return false;
+    const uint64_t info = (uint64_t)sp->iterator | ((uint64_t)sp->shift << 8) | ((uint64_t)sp->callee->nregs << 16) |
+                          ((uint64_t)(uint32_t)sp->resume << 32);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)info);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)sp->decl->serial);
+    sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3(W, P, W, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_gfuse_enter));
+    struct sljit_jump* taken = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    /* Not ours: the interpreter resumes the generator at the FOR, as it would have. */
+    emit_native_return(c, TINYJIT_RESUME_BASE + sp->header);
+    struct sljit_label* go = sljit_emit_label(c);
+    if(taken == NULL || go == NULL) return false;
+    sljit_set_label(taken, go);
+    return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+}
+
+/*
  * SPLICE_ENTER (see ir.h): what emit_direct_call checks of the function it is
  * about to call, less what belongs to a frame (there is none: the callee's
  * registers are the caller's next ones); then nil in each of them.
@@ -15783,6 +16390,27 @@ static bool emit_splice_resumes(TinyJitEmitter* out) {
     const TinyInlineSplice* sp = out->splice;
     const int length = out->code->code.length;
     if(sp == NULL) return true;
+    if(sp->fused) {
+        /* A fused generator's: given back, suspended where the exit leaves it
+         * (one of its own PCs) or at its yield (one of the consumer's), then
+         * the interpreter resumes the consumer at its FOR or at that PC. Also
+         * where the region's exits jump to. */
+        const int callee = sp->callee->code.length;
+        const uint64_t info = (uint64_t)sp->iterator | ((uint64_t)sp->shift << 8) | ((uint64_t)sp->callee->nregs << 16);
+        for(int pc = length; pc < out->code_length; pc++) {
+            const bool own = pc < length + callee;
+            if(!own && pc - length - callee < sp->header) continue; /* never left for: before the loop */
+            out->resume[pc] = sljit_emit_label(c);
+            if(out->resume[pc] == NULL) return false;
+            if(out->blocks[pc] == NULL) out->blocks[pc] = out->resume[pc];
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)(own ? pc - length : sp->resume));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)info);
+            sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS3V(P, W, W), SLJIT_IMM, SLJIT_FUNC_ADDR(tinyjit_gfuse_park));
+            emit_native_return(c, TINYJIT_RESUME_BASE + (own ? sp->header : pc - length - callee));
+        }
+        return sljit_get_compiler_error(c) == SLJIT_SUCCESS;
+    }
     for(int pc = length; pc < out->code_length; pc++) {
         out->resume[pc] = sljit_emit_label(c);
         if(out->resume[pc] == NULL) return false;
@@ -16805,6 +17433,12 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
     out->blocks[island->first_pc] = sljit_emit_label(c);
     if(out->blocks[island->first_pc] == NULL) return false;
     out->chain_end = -1;
+    /* A fused generator's region: the generator taken over, then on to the
+     * one entry (code reaching first_pc included). */
+    struct sljit_label* fused_entry = out->blocks[island->first_pc];
+    if(island->fused && (island->entry_count != 1 || !emit_region_gfuse_enter(out) ||
+                         !block_jump(out, sljit_emit_jump(c, SLJIT_JUMP), island->entry_blocks[0])))
+        return false;
     for(int b = 0; b < block_count; b++) {
         labels[b] = sljit_emit_label(c);
         if(labels[b] != NULL && b <= out->chain_end) continue; /* folded into a compare chain */
@@ -16826,6 +17460,7 @@ static bool emit_lir_island(TinyJitEmitter* out, const TinyJitIsland* island) {
         if(island->entry_blocks[k] >= (uint32_t)block_count) return false;
         out->blocks[island->entry_pcs[k]] = labels[island->entry_blocks[k]];
     }
+    if(island->fused) out->blocks[island->first_pc] = fused_entry;
     out->block_jump_count = 0;
     if(out->failed) jit_trace(NULL, "island pc=%d: emission failed after its blocks", island->first_pc);
     return !out->failed && sljit_get_compiler_error(c) == SLJIT_SUCCESS;
@@ -22836,6 +23471,14 @@ static sljit_sw SLJIT_FUNC tinyjit_iter_step(TinyJitRun* run, sljit_sw pc) {
     return result;
 }
 
+static sljit_sw SLJIT_FUNC tinyjit_generator_step(TinyJitRun* run, sljit_sw pc) {
+    const int result = RegVM__jit_generator_next(run->vm, run->frame, run->code, (int32_t)pc);
+    run->caches = (RegInlineCache*)run->code->inline_caches.data;
+    run->type_version = run->vm->type_version;
+    run->helper_calls++;
+    return result;
+}
+
 /* Exact dict iterators need no VM work for keys, values, or fused items.
  * Return 3 to retry through the interpreter bridge when semantics need it. */
 static sljit_sw SLJIT_FUNC tinyjit_dict_iter_step(TinyJitRun* run, sljit_sw pc, sljit_sw unpack) {
@@ -22876,7 +23519,8 @@ static void emit_iter_helper(TinyJitEmitter* out, RegBytecode inst, int pc) {
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S1, 0);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw)pc);
     sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM,
-                     SLJIT_FUNC_ADDR(tinyjit_iter_step));
+                     RBC_OP(inst) == RBC_FOR_GENERATOR ? SLJIT_FUNC_ADDR(tinyjit_generator_step)
+                                                       : SLJIT_FUNC_ADDR(tinyjit_iter_step));
     remember_target(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0),
                     pc, TINYJIT_TARGET_ERROR);
     emit_conditionally_branch(out, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 2,
@@ -26055,7 +26699,7 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     out.covered = covered;
     out.handler_code = handler_code;
     out.splice = tinyjit_spliced;
-    out.code_length = code->code.length + (out.splice != NULL ? out.splice->callee->code.length : 0);
+    out.code_length = out.splice != NULL ? splice_code_length(out.splice) : code->code.length;
     out.fix_capacity = (size_t)out.code_length * 16u;
     out.blocks = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.blocks));
     out.resume = FrontendArena__calloc(arena, (size_t)out.code_length, sizeof(*out.resume));

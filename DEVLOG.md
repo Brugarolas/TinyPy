@@ -1,5 +1,185 @@
 # TinyPy lightweight tracing-region JIT
 
+## Generators fused into the loops consuming them; the HIR under a try (2026-12-31)
+
+The first two items of the proposal at the end of the next section. A
+generator nothing else holds runs inside the loop that consumes it, without
+a generator object (generator expressions passed to a builtin) or without
+resuming it (a generator function's loop, in native code); and, without the
+JIT, the HIR optimizes loops inside a try.
+
+| benchmark (min of 5, ms) | 17f1123 | now | its pair |
+|---|---|---|---|
+| gen_sum, JIT (`sum(x * x for x in range(n))`) | 180.3 | 6.1 | 7.7 |
+| gen_sum, no JIT | 180.6 | 46.1 | 45.6 |
+| gen_light, JIT (`for x in evens(n)`, one multiply per yield) | 209.4 | 7.7 | 5.7 |
+| gen_heavy, JIT (300 trips of an inner loop between yields) | 19.0 | 13.0 | 9.9 |
+
+The 48 rows of the suite and competitive/ that have no generator: JIT
+geomean 0.998, no JIT 1.000 (see "Layout" below).
+
+### Generator expressions passed to a builtin: the compiler
+
+`sum`, `any`, `all`, `min`, `max`, `list`, `tuple`, `set` and `sorted`
+called with a generator expression as their only argument, and
+`x.join(<genexpr>)`: the expression's tokens are parsed twice, as before
+(the function `<genexpr>`, for the call as written) and inline, as an inline
+comprehension's (hidden locals, compiler.c FusedCallExpr). The call compares
+what the name holds with the builtin vm.c keeps under a name no program can
+write (`@=sum`; `@=str.join` against the method LOAD_METHOD finds): the same
+object, the loop runs inline and feeds the builtin's work on each item
+directly (`acc = acc + item` with the operator, not in place, as sum() adds;
+min()/max() replace on a strict comparison, the first of equal items stays;
+any()/all() leave early; tuple(), sorted() and join() are called with the
+list); another object, the call runs as written. The comparison is made where
+CPython looks the name up, before the outer iterable is evaluated, so it
+assumes nothing that could change later: a name rebound inside the loop does
+not matter, as it does not to CPython, whose builtin is already running.
+
+Not fused (the call as written): a lambda or another generator expression
+inside (they would capture hidden locals), `:=`, `await`, `async for`, and
+`eval`, `exec`, `locals`, `vars`, `dir`, `super`, whose result depends on the
+frame they run in; `sum(g, start)` and `min(g, key=...)`, whose generator
+expression must be parenthesized, are not fused yet.
+
+What CPython shows of the generator does not change. An exception raised in
+what the generator would have run (each next() of the outer iterator, the
+inner clauses, the filters, the element) has a `<genexpr>` entry in its
+traceback at the line raised, and the frame's own at the line of the call;
+a StopIteration there becomes the RuntimeError a generator makes of it. The
+builtin's own work (sum()'s `+`, min()'s comparison, any()'s truth test, a
+set's hashing) raises with no `<genexpr>` entry, as in CPython, where the
+builtin does it in C. The compiler marks both kinds of code with blocks of
+two new types (CodeBlockType_INLINE_GENEXPR, whose end2 is the call's line,
+and INLINE_CONSUMER); `py_BaseException__stpush` looks at them when
+`CodeObject::has_inline_genexpr` (set again when code is loaded), so the
+interpreter's code is the same as before.
+
+Found and fixed on the way: the RuntimeError of PEP 479 had no `__cause__`
+(only `__context__`), here and in real generators.
+
+### Generator loops in native code: the region takes the generator over
+
+A loop `for x in g` whose iterator, when the loop is compiled, is a
+generator suspended at its only yield, in a loop of its own, with no try, no
+closure and the consumer's globals: its region is compiled over fused code
+(native.c gfuse_build), the consumer's bytecode with the generator's in place
+of the FOR, the yield replaced by the item into the FOR's target followed by
+the consumer's body, whose jumps back to the FOR go to where the generator
+resumes. The generator's registers sit above the consumer's. The region is
+the generator's own loop, entered only where it resumes, which is where the
+consumer's FOR is:
+
+* Entering (tinyjit_gfuse_enter, before the entry reads any register): the
+  object must be a generator of that function (its declaration's serial),
+  suspended at that yield, with the same register count and globals; its
+  registers are copied into the window, and the value stack's top raised over
+  it, so that the collector sees them. Another generator: the interpreter
+  goes on, nothing done.
+* Leaving, by any exit (tinyjit_gfuse_park): the window goes back to the
+  object, suspended where the native code was (one of the generator's own
+  PCs: the interpreter resumes the consumer at its FOR, which resumes the
+  generator there) or at its yield (one of the consumer's PCs, resumed there).
+  The PCs past the consumer's own name those exits (TinyInlineSplice::fused).
+* In between the object is stale, so nothing may see it: regions that
+  allocate, construct, materialize or inline a call are not fused (a Python
+  call could reach the object), nor bodies that touch the FOR's register.
+
+The generator's code often ran without profile (a light generator stays in
+the interpreter, RegCode::no_jit), which left its compares and float
+operations untyped: the fused code gets profile sites inferred from the
+generator's registers as they are at the yield (gfuse_profiles, a forward
+type propagation; a wrong type only costs exits), and the region builder
+reads the generator's current registers as the compiled frame's
+(compile_frame_of). A region entered once per run of the consumer keeps its
+range in registers even though its one entry is a side entry.
+
+A loop consuming a generator that is not fused now resumes it directly
+(RegVM__jit_generator_next): gen_light without fusion was 219 ms, 183 with
+it.
+
+### The HIR in functions with try statements (no JIT)
+
+The second item of the proposal: without the JIT, a loop that builds a
+list, a tuple or an object was x4-x13 slower inside a try than without one,
+the whole function being opaque to the HIR (`PyHirSsa__has_opaque_control`).
+Now a range loop held by a try, in a function whose only special control is
+its try statements (`PyHirCfg::handlers_only`: no with, cell, class or
+suspension), is versioned (hir_version.c) and its bindings kept in scalar
+banks (hir_ea.c plan_scalars) as elsewhere:
+
+| no JIT, min of 5, ms | 17f1123 | now | without the try |
+|---|---|---|---|
+| `try: for i in range(n): p = [i, 1]; ...` | 67.0 | 8.5 | 7.7 |
+| the same with `t = (i, i + 1)` | 32.5 | 8.9 | 7.9 |
+| the same with `p = P(i, i + 1)` | 100.9 | 14.4 | 7.7 |
+
+What it took:
+
+* The versioned view used the code's blocks, where a BEGIN_TRY's handler is
+  read from (`CodeBlock::end`), in the original numbering: the view now has
+  blocks of its own, one per try entry, its handler carried through the
+  copies as the entry's target (version_flow).
+* SCCP's local facts in such functions: a handler's entry joins an unknown
+  state (no value, no record, traced), since an exception leaves the try
+  body anywhere.
+* No binding a handler may read is kept virtual (handler_live_locals: the
+  locals live where a handler starts, by the code's own reads). What looks at
+  the frame from outside (locals(), a debugger) sees the others as it does on
+  the normal path.
+
+Not done: a try inside the loop (try_body's shape). A guard of the fast copy
+lands in the generic copy under the other copy's try entry, which the
+control model rejects, and the loop's iterator reaches the FOR through the
+handler as a fresh value, which leaves the range unknown; both need SCCP to
+keep the facts of a handler's preserved operand prefix. Versioning refuses
+loops with try operations inside them. With the JIT nothing changes (these
+passes are the interpreter's; the suite runs the same instructions).
+
+Tests: tests/hir_try_scalars.py (69 calls, CPython's values: handlers,
+finally blocks and code after the try reading the binding, exceptions in the
+middle of the loop, break, return, tracebacks, locals(), del, a local whose
+type changes before the raise). Mutant caught: virtual bindings a handler
+reads (a finally found its local unbound). Survived: the unknown state at a
+handler's entry (with try operations kept out of versioned loops, a handler
+is always reached from traced code, whose facts a line event clears first).
+
+### Layout
+
+Four no-JIT rows (gen_heavy_plain, gen_hot_loop_plain, try_loop, with_loop,
+all range loops with ints) first measured 10-12% slower with the same
+instructions: a smaller `reg_push_traceback`, inlined into handlers, moved
+the replicated handlers (`_r1`) by 64 bytes. With the interpreter unchanged
+(the traceback logic moved into `py_BaseException__stpush`) they are 2-4%
+slower, with every handler's code identical and the whole handler block
+shifted by 6784 bytes (the compiler grew): 17f1123 with 6784 bytes of
+padding in compiler.o (same handler addresses) is as slow, so it is the
+shift, not the code. With the HIR work below the block moved again and the
+four rows are within 1% (no-JIT suite geomean 1.000; the rows that moved,
+string_index +3% and two 4 ms ones, have the same instructions, or 0.3%
+more at start-up: the hidden builtins).
+
+### Tests, mutants
+
+tests/jit/fused_genexpr.py (323 calls) and tests/jit/fused_generators.py
+(225 calls), values from CPython 3.15: every builtin and form, order of
+evaluation, early exits, ties, NaN, tracebacks of each kind of error,
+StopIteration, names rebound before, during and after; breaks followed by
+consuming the same generator, continue, filters, nested loops, globals
+changed half way, ints past 64 bits, a type that changes, division by zero
+inside the generator, generators with a closure, a try or two yields (not
+fused), one FOR over generators of two functions. Suites (release, no JIT,
+debug with the MIR verifier, switch with asserts), TINYPY_JIT_FUEL 1/3/5,
+GC stress: clean.
+
+Mutants caught: no write-back at exits; no check of the generator's function
+(twin generators differing only in a constant were needed); the sent None
+always dropped; no `<genexpr>` entry; no StopIteration conversion; the
+consumer's work reported in the generator; the frame's entry at the raising
+line; the guard always true. Survived: no raise of the stack's top over the
+window (no test reaches a moving collection during a fused region's exit;
+kept, the window is above the frame's top otherwise).
+
 ## Hot loops in functions with try, with and yield (2026-12-30)
 
 A function with a `try`, a `with`, a `yield` or an `await` was never handed
@@ -301,11 +481,10 @@ a plan of its own (the manager's type from the frame, its version).
 
 2. Let the HIR optimizer see functions with handlers
    (`PyHirSsa__has_opaque_control`, hir_ssa.c, gives up on the whole
-   function). Gain: modest now. The JIT already brings a compiled loop under
-   a try to its pair (try_body x0.98, try_loop x1.01); what is left is the
-   interpreter's share: code outside hot loops in such functions, which the
-   HIR's rewrites (superinstructions, scalar banks, removed stores) speed up
-   by 1.2-2x elsewhere. Cost: medium. hir_dominance.c already models the
+   function). Gain: none with the JIT (measured afterwards: every function
+   treated as one with handlers gives the suite the same instructions), only
+   without it, where the HIR's scalar replacement is worth x5-14 on a loop
+   that builds a list, a tuple or an object, and 0-8% on numeric loops. Cost: medium. hir_dominance.c already models the
    exception arcs (PY_HIR_ARC_EXCEPTION, HANDLER_ENTRY); the SSA builder would
    need phis at each handler's entry with an input from every protected
    point, and every pass a review (a store a handler reads is not dead; no

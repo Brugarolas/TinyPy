@@ -307,6 +307,9 @@ typedef struct SccpLocals {
     int8_t agg_of[64];       /* slot -> record, -1 if untracked */
     uint32_t* agg;           /* [block][agg_words] */
     uint32_t cur_agg[3 * SCCP_AGG_MAX * SCCP_AGG_WORDS];
+    /* The current state, kept across a handler entry (which joins an unknown one). */
+    uint32_t saved_meta[192];
+    uint32_t saved_agg[3 * SCCP_AGG_MAX * SCCP_AGG_WORDS];
     uint8_t* pure;           /* [ip] a subscript proven to be a builtin projection */
     /* Constructor entry guards (hir_class.h): bit `slot` while no call or
      * global store happened since the entry guard of that slot passed, on
@@ -688,7 +691,9 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena, FrontendArena* keep) {
     const CodeObject* co = cfg->source;
     SccpLocals inline_locals;
     SccpLocals* locals = NULL;
-    if(cfg->range_guards && !s->opaque_control && co->nlocals > 0 && co->nlocals <= 64) {
+    /* Also with try statements (PyHirCfg::handlers_only): a handler's entry
+     * knows nothing (below). */
+    if(cfg->range_guards && (!s->opaque_control || cfg->handlers_only) && co->nlocals > 0 && co->nlocals <= 64) {
         locals = &inline_locals;
         locals->count = (unsigned)co->nlocals;
         locals->width = 3u * locals->count;
@@ -968,7 +973,24 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena, FrontendArena* keep) {
                     kind = SCCP_EDGE_CLASS;
                     slot = PY_HIR_CTOR_SLOT(s->ops[b->end-1].arg);
                 }
-                changed |= sccp_locals_edge(locals, edge.block, kind, slot);
+                if(edge.kind == PY_HIR_EDGE_HANDLER_ENTRY) {
+                    /* An exception may leave the try body anywhere: the
+                     * handler knows no local's value, holds no record and may
+                     * run traced. */
+                    memcpy(locals->saved_meta, locals->cur_meta, locals->width * sizeof(uint32_t));
+                    if(locals->agg) memcpy(locals->saved_agg, locals->cur_agg, locals->agg_words * sizeof(uint32_t));
+                    const uint8_t trace = locals->cur_trace, classes = locals->cur_classes;
+                    for(unsigned i = 0; i < locals->width; ++i) locals->cur_meta[i] = PY_HIR_FACT_DEFINED;
+                    if(locals->agg) memset(locals->cur_agg, 0, locals->agg_words * sizeof(uint32_t));
+                    locals->cur_classes = 0;
+                    changed |= sccp_locals_join(locals, edge.block, 1);
+                    memcpy(locals->cur_meta, locals->saved_meta, locals->width * sizeof(uint32_t));
+                    if(locals->agg) memcpy(locals->cur_agg, locals->saved_agg, locals->agg_words * sizeof(uint32_t));
+                    locals->cur_trace = trace;
+                    locals->cur_classes = classes;
+                } else {
+                    changed |= sccp_locals_edge(locals, edge.block, kind, slot);
+                }
             }
             PyHirValueId base = s->blocks[edge.block].parameter_base;
             const PyHirSsaEdge* se = &sb->edges[e];

@@ -1502,6 +1502,277 @@ CallExpr* CallExpr__new(FrontendArena* arena, int line, Expr* callable) {
     return self;
 }
 
+/*
+ * A builtin consumer called with a generator expression as its only argument,
+ * `sum(x * x for x in xs)`: while the name still means the builtin (the
+ * callee is compared with the copy kept under `@=sum`, vm.c) the
+ * expression's loops run inline, on hidden locals as an inline
+ * comprehension's do (comp_scope_push), and each item goes straight to what
+ * the builtin does with it; otherwise the call runs as written. No generator
+ * object is made, so nothing can see one, and the builtin sees nothing else
+ * of its argument than the items. What the generator would have run itself
+ * (each next() of the outer iterator, the inner clauses, the filters, the
+ * element) sits in a CodeBlockType_INLINE_GENEXPR block and the builtin's own
+ * work on an item in a CodeBlockType_INLINE_CONSUMER one: an exception raised
+ * in the first is reported from a `<genexpr>` frame, as CPython reports it,
+ * and a StopIteration there becomes the RuntimeError leaving a generator
+ * makes of it (RegVM__push_traceback).
+ */
+typedef enum FusedKind {
+    FUSED_SUM,
+    FUSED_ANY,
+    FUSED_ALL,
+    FUSED_MIN,
+    FUSED_MAX,
+    FUSED_LIST,
+    FUSED_TUPLE,
+    FUSED_SET,
+    FUSED_SORTED,
+    FUSED_JOIN, /* `sep.join(...)`: str.join() makes a list of its argument first */
+} FusedKind;
+
+/* The names vm.c also keeps under `@=name` (and str.join under `@=str.join`). */
+static const struct {
+    const char* name;
+    FusedKind kind;
+} fused_consumers[] = {
+    {"sum", FUSED_SUM},   {"any", FUSED_ANY},     {"all", FUSED_ALL}, {"min", FUSED_MIN},       {"max", FUSED_MAX},
+    {"list", FUSED_LIST}, {"tuple", FUSED_TUPLE}, {"set", FUSED_SET}, {"sorted", FUSED_SORTED},
+};
+
+typedef struct FusedCallExpr {
+    EXPR_COMMON_HEADER
+    CallExpr* call;  /* as written: the callee and the generator expression */
+    Expr* element;   /* the generator expression parsed again, in this scope */
+    c11_vector /*T=GeneratorClause, arena-owned*/ clauses;
+    FusedKind kind;
+    py_Name builtin; /* `@=sum` */
+    /* While emitting: hidden locals (or -1), and the jumps of any()/all() to
+     * their early result. */
+    int acc, best, item, seen;
+    c11_vector /*T=int, arena-owned*/ found;
+} FusedCallExpr;
+
+/* What the builtin does with one item, `iterators` loops deep. */
+static void fused_item(Ctx* ctx, FusedCallExpr* self, int iterators) {
+    const int line = self->line;
+    switch(self->kind) {
+        case FUSED_SUM:
+            /* acc = acc + item, as sum() adds: the operator, not in place */
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, BC_KEEPLINE);
+            vtemit_(self->element, ctx);
+            Ctx__enter_block(ctx, CodeBlockType_INLINE_CONSUMER);
+            Ctx__emit_(ctx, OP_BINARY_ADD, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->acc, line);
+            Ctx__exit_block(ctx);
+            break;
+        case FUSED_ANY:
+        case FUSED_ALL: {
+            vtemit_(self->element, ctx);
+            Ctx__enter_block(ctx, CodeBlockType_INLINE_CONSUMER);
+            const int next =
+                Ctx__emit_(ctx, self->kind == FUSED_ANY ? OP_POP_JUMP_IF_FALSE : OP_POP_JUMP_IF_TRUE, BC_NOARG, line);
+            for(int i = 0; i < iterators; i++) Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, line);
+            FrontendArena__push(int, ctx->arena, &self->found, Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line));
+            Ctx__exit_block(ctx);
+            Ctx__patch_jump(ctx, next);
+            break;
+        }
+        case FUSED_MIN:
+        case FUSED_MAX: {
+            /* An item replaces the best one only when it compares strictly
+             * lower (min) or higher (max): the first wins ties (builtins.c). */
+            vtemit_(self->element, ctx);
+            Ctx__enter_block(ctx, CodeBlockType_INLINE_CONSUMER);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->item, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->seen, line);
+            const int first = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->best, line);
+            Ctx__emit_(ctx, self->kind == FUSED_MAX ? OP_COMPARE_GT : OP_COMPARE_LT, BC_NOARG, line);
+            const int keep = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->best, line);
+            const int done = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
+            Ctx__patch_jump(ctx, first);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->best, line);
+            Ctx__emit_(ctx, OP_LOAD_TRUE, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->seen, line);
+            Ctx__patch_jump(ctx, keep);
+            Ctx__patch_jump(ctx, done);
+            Ctx__exit_block(ctx);
+            break;
+        }
+        default: {
+            /* Into the list (or set) under the iterator, as a comprehension's
+             * item; with several clauses it lives in `acc` (emit_comp_clause). */
+            const Opcode add = self->kind == FUSED_SET ? OP_SET_ADD : OP_LIST_APPEND;
+            if(self->acc >= 0) {
+                Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, BC_KEEPLINE);
+                Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, BC_KEEPLINE);
+            }
+            vtemit_(self->element, ctx);
+            Ctx__enter_block(ctx, CodeBlockType_INLINE_CONSUMER);
+            Ctx__emit_(ctx, add, BC_NOARG, line);
+            Ctx__exit_block(ctx);
+            if(self->acc >= 0) {
+                Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
+                Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, BC_KEEPLINE);
+            }
+            break;
+        }
+    }
+}
+
+/* The loops of clause `index` inwards (emit_comp_clause, inline). */
+static void fused_clause(Ctx* ctx, FusedCallExpr* self, int index) {
+    const GeneratorClause* clause = c11__at(GeneratorClause, &self->clauses, index);
+    vtemit_(clause->iter, ctx);
+    Ctx__emit_(ctx, OP_GET_ITER, BC_NOARG, BC_KEEPLINE);
+    /* The caller calls iter() on the outer iterable, to make the generator
+     * with it: everything after runs in the generator. */
+    if(index == 0) {
+        const int scope = Ctx__enter_block(ctx, CodeBlockType_INLINE_GENEXPR);
+        c11__at(CodeBlock, &ctx->co->blocks, scope)->end2 = self->line;
+        ctx->co->has_inline_genexpr = true;
+    }
+    const int loop = Ctx__enter_block(ctx, CodeBlockType_FOR_LOOP);
+    const int start = Ctx__emit_(ctx, OP_FOR_ITER, loop, BC_KEEPLINE);
+    comp_scope_push(ctx, clause->target);
+    bool stored = vtemit_store(clause->target, ctx);
+    assert(stored);
+    (void)stored;
+    c11_vector skip = Ctx__patches();
+    c11__foreach(Expr*, &clause->filters, filter) Ctx__emit_cond(ctx, *filter, false, &skip);
+    if(index + 1 < self->clauses.length) fused_clause(ctx, self, index + 1);
+    else fused_item(ctx, self, self->clauses.length);
+    Ctx__patch_jumps(ctx, &skip);
+    Ctx__emit_jump(ctx, start, BC_KEEPLINE);
+    Ctx__exit_block(ctx);
+    if(index == 0) Ctx__exit_block(ctx);
+}
+
+static void FusedCallExpr__emit_(Expr* self_, Ctx* ctx) {
+    FusedCallExpr* self = (FusedCallExpr*)self_;
+    const int line = self->line;
+    const int scope = ctx->comp_vars.length;
+    const int acc_depth = ctx->comp_acc;
+    const bool method = self->kind == FUSED_JOIN;
+    if(method) {
+        /* [func, self] as CallExpr__emit_ leaves them, func compared */
+        AttribExpr* attrib = (AttribExpr*)self->call->callable;
+        vtemit_(attrib->child, ctx);
+        Ctx__emit_(ctx, OP_LOAD_METHOD, Ctx__add_name(ctx, attrib->name), attrib->line);
+        Ctx__emit_(ctx, OP_DUP_TOP_TWO, BC_NOARG, line);
+        Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, line);                            // [func, self, func]
+    } else {
+        vtemit_(self->call->callable, ctx);                                     // [f]
+        Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);                            // [f, f]
+    }
+    Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, self->builtin), line);  // [.., builtin]
+    Ctx__emit_(ctx, OP_IS_OP, 0, line);
+    const int generic = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);  // [f] or [func, self]
+    self->acc = self->best = self->item = self->seen = -1;
+    self->found = Ctx__patches();
+    switch(self->kind) {
+        case FUSED_SUM:
+            self->acc = comp_acc_slot(ctx);
+            Ctx__emit_int(ctx, 0, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->acc, line);
+            break;
+        case FUSED_MIN:
+        case FUSED_MAX:
+            self->best = comp_acc_slot(ctx);
+            self->item = comp_acc_slot(ctx);
+            self->seen = comp_acc_slot(ctx);
+            Ctx__emit_(ctx, OP_LOAD_FALSE, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->seen, line);
+            break;
+        case FUSED_ANY:
+        case FUSED_ALL: break;
+        default:
+            /* tuple() and sorted() are called with the list */
+            if(self->kind == FUSED_TUPLE || self->kind == FUSED_SORTED) {
+                Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
+            }
+            Ctx__emit_(ctx, self->kind == FUSED_SET ? OP_BUILD_SET : OP_BUILD_LIST, 0, line);
+            if(self->clauses.length > 1) {
+                self->acc = comp_acc_slot(ctx);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->acc, line);
+            }
+            break;
+    }
+    fused_clause(ctx, self, 0);
+    ctx->comp_vars.length = scope;
+    switch(self->kind) {
+        case FUSED_SUM: Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, line); break;
+        case FUSED_ANY:
+        case FUSED_ALL: {
+            Ctx__emit_(ctx, self->kind == FUSED_ANY ? OP_LOAD_FALSE : OP_LOAD_TRUE, BC_NOARG, line);
+            const int done = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
+            Ctx__patch_jumps(ctx, &self->found);
+            Ctx__emit_(ctx, self->kind == FUSED_ANY ? OP_LOAD_TRUE : OP_LOAD_FALSE, BC_NOARG, line);
+            Ctx__patch_jump(ctx, done);
+            break;
+        }
+        case FUSED_MIN:
+        case FUSED_MAX: {
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->seen, line);
+            const int empty = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->best, line);
+            const int done = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
+            Ctx__patch_jump(ctx, empty);
+            /* No item: the builtin's own error, given an empty iterable. */
+            Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
+            Ctx__emit_(ctx, OP_BUILD_TUPLE, 0, line);
+            Ctx__emit_(ctx, OP_CALL, 1, line);
+            Ctx__patch_jump(ctx, done);
+            break;
+        }
+        default:
+            if(self->acc >= 0) Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, line);
+            if(self->kind == FUSED_TUPLE || self->kind == FUSED_SORTED || method) Ctx__emit_(ctx, OP_CALL, 1, line);
+            break;
+    }
+    /* The hidden locals keep nothing alive. */
+    const int held[] = {self->acc, self->best, self->item};
+    for(int i = 0; i < 3; i++) {
+        if(held[i] < 0) continue;
+        Ctx__emit_(ctx, OP_LOAD_NONE, BC_NOARG, line);
+        Ctx__emit_(ctx, OP_STORE_FAST, held[i], line);
+    }
+    ctx->comp_acc = acc_depth;
+    if(!method) {
+        Ctx__emit_(ctx, OP_ROT_TWO, BC_NOARG, line);  // [result, f]
+        Ctx__emit_(ctx, OP_POP_TOP, BC_NOARG, line);  // [result]
+    }
+    const int end = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
+    /* The call as written, the callee already evaluated (CallExpr__emit_). */
+    Ctx__patch_jump(ctx, generic);
+    if(!method) Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+    vtemit_(c11__getitem(Expr*, &self->call->args, 0), ctx);
+    Ctx__emit_(ctx, OP_CALL, 1, line);
+    Ctx__patch_jump(ctx, end);
+}
+
+static FusedCallExpr* FusedCallExpr__new(FrontendArena* arena, CallExpr* call, FusedKind kind, py_Name builtin) {
+    const static ExprVt Vt = {.emit_ = FusedCallExpr__emit_};
+    FusedCallExpr* self = FrontendArena__alloc_or_abort(arena, sizeof(FusedCallExpr));
+    self->vt = &Vt;
+    self->line = call->line;
+    self->call = call;
+    self->element = NULL;
+    c11_vector__ctor(&self->clauses, sizeof(GeneratorClause));
+    self->kind = kind;
+    self->builtin = builtin;
+    self->acc = self->best = self->item = self->seen = -1;
+    c11_vector__ctor(&self->found, sizeof(int));
+    return self;
+}
+
 /* context.c */
 static void Ctx__ctor(Ctx* self, FrontendArena* arena, CodeObject* co, FuncDecl* func, int level, py_Name n_self) {
     self->arena = arena;
@@ -2875,6 +3146,111 @@ static Error* compile_inline_comp(Compiler* self, int line, Opcode build) {
     return NULL;
 }
 
+/*
+ * May the generator expression in tokens [first, end) run inline in this
+ * scope? Not when it makes functions (a lambda, a generator expression of its
+ * own: they would capture its targets, which are hidden locals here), binds
+ * names of this scope (`:=`), suspends, or uses what depends on the frame it
+ * runs in (eval, exec, locals, vars, dir, super).
+ */
+static bool fusable_tokens(Compiler* self, int first, int end) {
+    TokenIndex open[32];
+    int depth = 0;
+    for(int i = first; i < end; i++) {
+        const Token* t = tk(i);
+        switch(t->type) {
+            case TK_LPAREN:
+            case TK_LBRACKET:
+            case TK_LBRACE:
+                if(depth >= 32) return false;
+                open[depth++] = t->type;
+                break;
+            case TK_RPAREN:
+            case TK_RBRACKET:
+            case TK_RBRACE:
+                if(depth == 0) return false;
+                depth--;
+                break;
+            case TK_FOR:
+                if(depth > 0 && open[depth - 1] == TK_LPAREN) return false;
+                break;
+            case TK_LAMBDA:
+            case TK_WALRUS:
+            case TK_AWAIT:
+            case TK_ASYNC:
+            case TK_YIELD:
+            case TK_YIELD_FROM: return false;
+            case TK_ID: {
+                static const char* const frame_names[] = {"eval", "exec", "locals", "vars", "dir", "super"};
+                const c11_sv name = Token__sv(t);
+                for(size_t k = 0; k < sizeof(frame_names) / sizeof(frame_names[0]); k++) {
+                    if(c11__sveq2(name, frame_names[k])) return false;
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+    return depth == 0;
+}
+
+/* `call` (at the top of the expression stack) is a call of a builtin consumer
+ * whose generator expression starts at token `first`: parse the expression
+ * again, inline, and stand for the call with both (FusedCallExpr). */
+static Error* fuse_generator_call(Compiler* self, CallExpr* call, int first) {
+    Error* err;
+    /* Where a comprehension may run inline (compile_comprehension). */
+    if(ctx()->func == NULL || ctx()->is_compiling_class) return NULL;
+    FusedKind kind;
+    char hidden[16];
+    if(call->callable->vt->is_name) {
+        const py_Name name = ((NameExpr*)call->callable)->name;
+        int which = -1;
+        for(int k = 0; k < (int)(sizeof(fused_consumers) / sizeof(fused_consumers[0])); k++) {
+            if(py_name(fused_consumers[k].name) == name) which = k;
+        }
+        if(which < 0) return NULL;
+        kind = fused_consumers[which].kind;
+        snprintf(hidden, sizeof(hidden), "@=%s", fused_consumers[which].name);
+    } else if(call->callable->vt->is_attrib && ((AttribExpr*)call->callable)->name == py_name("join")) {
+        kind = FUSED_JOIN;
+        snprintf(hidden, sizeof(hidden), "@=str.join");
+    } else {
+        return NULL;
+    }
+    const int end = self->i;
+    if(!fusable_tokens(self, first, end)) return NULL;
+    FusedCallExpr* fused = FusedCallExpr__new(self->arena, call, kind, py_name(hidden));
+    self->i = first;
+    check(EXPR(self));
+    fused->element = Ctx__s_popx(ctx());
+    do {
+        GeneratorClause clause = {0};
+        c11_vector__ctor(&clause.filters, sizeof(Expr*));
+        consume(TK_FOR);
+        check(EXPR_VARS(self));
+        clause.target = Ctx__s_popx(ctx());
+        consume(TK_IN);
+        self->comprehension_iter++;
+        err = parse_expression(self, PREC_TERNARY + 1, false);
+        self->comprehension_iter--;
+        if(err) return err;
+        clause.iter = Ctx__s_popx(ctx());
+        while(match(TK_IF)) {
+            check(parse_expression(self, PREC_TERNARY + 1, false));
+            Expr* filter = Ctx__s_popx(ctx());
+            FrontendArena__push(Expr*, self->arena, &clause.filters, filter);
+        }
+        FrontendArena__push(GeneratorClause, self->arena, &fused->clauses, clause);
+    } while(curr()->type == TK_FOR);
+    if(self->i != end) return SyntaxError(self, "generator expression parsed differently inline");
+    Expr* top = Ctx__s_popx(ctx());
+    assert(top == (Expr*)call);
+    (void)top;
+    Ctx__s_push(ctx(), (Expr*)fused);
+    return NULL;
+}
+
 static Error* compile_comprehension(Compiler* self, int line, Opcode build, const CompAhead* ahead) {
     if(ahead->asynchronous) {
         if(!can_await(self))
@@ -3024,10 +3400,12 @@ static Error* exprCall(Compiler* self) {
         if(generator_ahead(self, &asynchronous)) {
             if(e->args.length || e->kwargs.length)
                 return SyntaxError(self, "generator expression must be parenthesized");
+            const int first = self->i;
             check(compile_generator_expr(self, line, asynchronous));
             FrontendArena__push(Expr*, self->arena, &e->args, Ctx__s_popx(ctx()));
             if(curr()->type != TK_RPAREN)
                 return SyntaxError(self, "generator expression must be parenthesized");
+            if(!asynchronous) check(fuse_generator_call(self, e, first));
             break;
         }
         if(curr()->type == TK_ID && next()->type == TK_ASSIGN) {

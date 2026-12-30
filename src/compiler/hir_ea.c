@@ -924,10 +924,61 @@ static bool plan_scalar(const PyHirSsa* s, FrontendArena* scratch, int32_t k, in
     return true;
 }
 
+/*
+ * With try statements (PyHirCfg::handlers_only): the locals a handler may read
+ * before writing them, on some path from its entry. An exception reaches a
+ * handler from anywhere in its try body with the frame's slots as they are
+ * then, so a binding kept virtual there must be one no handler reads. Reads
+ * are the code's own (LOAD_FAST, DELETE_FAST): what looks at the frame from
+ * outside (locals(), a debugger) sees a binding nothing reads any more as it
+ * does on the normal path (RegVM__force_frame builds the live ones only).
+ * Bit i: local i; all bits when the function has more than 64.
+ */
+static uint64_t handler_live_locals(const PyHirSsa* s, FrontendArena* scratch) {
+    const PyHirCfg* cfg = s->cfg;
+    const int32_t nb = cfg->block_count;
+    if(cfg->source->nlocals > 64) return UINT64_MAX;
+    uint64_t* use = FrontendArena__calloc(scratch, (size_t)nb, sizeof(*use));
+    uint64_t* def = FrontendArena__calloc(scratch, (size_t)nb, sizeof(*def));
+    uint64_t* live = FrontendArena__calloc(scratch, (size_t)nb, sizeof(*live));
+    if(!use || !def || !live) return UINT64_MAX;
+    for(int32_t k = 0; k < nb; ++k) {
+        const PyHirBlock* b = &cfg->blocks[k];
+        for(int32_t ip = b->start; ip < b->end; ++ip) {
+            const PyHirSsaOp* op = &s->ops[ip];
+            if(!op->present) continue;
+            const uint64_t bit = op->arg < 64 ? UINT64_C(1) << op->arg : 0;
+            if(op->opcode == OP_LOAD_FAST || op->opcode == OP_DELETE_FAST) use[k] |= bit & ~def[k];
+            if(op->opcode == OP_STORE_FAST || op->opcode == OP_DELETE_FAST) def[k] |= bit;
+        }
+    }
+    for(bool changed = true; changed;) {
+        changed = false;
+        for(int32_t k = nb - 1; k >= 0; --k) {
+            const PyHirBlock* b = &cfg->blocks[k];
+            uint64_t out = 0;
+            for(unsigned e = 0; e < b->successor_count; ++e) out |= live[b->successors[e].block];
+            const uint64_t in = use[k] | (out & ~def[k]);
+            if(in != live[k]) {
+                live[k] = in;
+                changed = true;
+            }
+        }
+    }
+    uint64_t read = 0;
+    for(int32_t k = 0; k < nb; ++k) {
+        const PyHirBlock* b = &cfg->blocks[k];
+        for(unsigned e = 0; e < b->successor_count; ++e)
+            if(b->successors[e].kind == PY_HIR_EDGE_HANDLER_ENTRY) read |= live[b->successors[e].block];
+    }
+    return read;
+}
+
 static uint8_t plan_scalars(const PyHirSsa* s, FrontendArena* scratch, PyHirRewrite* plan,
                             uint8_t* occupied, PyHirBanks* banks) {
     const PyHirCfg* cfg = s->cfg;
-    if(!banks || !banks->ops || !s->traced || s->opaque_control || !cfg->range_guards) return 0;
+    if(!banks || !banks->ops || !s->traced || (s->opaque_control && !cfg->handlers_only) || !cfg->range_guards) return 0;
+    const uint64_t handler_reads = s->opaque_control ? handler_live_locals(s, scratch) : 0;
     /* Resume guards read X even when no binding is planned. */
     if(cfg->resume_guards) banks->state = true;
     uint8_t width = 0;
@@ -942,6 +993,7 @@ static uint8_t plan_scalars(const PyHirSsa* s, FrontendArena* scratch, PyHirRewr
             if((op->opcode != OP_BUILD_TUPLE && op->opcode != OP_BUILD_LIST &&
                 !(op->opcode == OP_CALL && PyHirSsa__ctor_site(s, ip, &callee))) ||
                s->ops[ip + 1].opcode != OP_STORE_FAST) continue;
+            if(s->opaque_control && (s->ops[ip + 1].arg >= 64 || ((handler_reads >> s->ops[ip + 1].arg) & 1u))) continue;
             ++attempts;
             if(!uses) {
                 uses = FrontendArena__calloc(scratch, (size_t)s->value_count + 1, sizeof(*uses));
@@ -1031,7 +1083,8 @@ bool PyHirEa__candidate(const PyHirCfg* cfg) {
 
 uint8_t PyHirEa__plan(const PyHirSsa* s,FrontendArena* scratch,
                      PyHirRewrite* plan,uint8_t* live_params,PyHirBanks* banks) {
-    if(s->opaque_control || !PyHirEa__candidate(s->cfg)) return 0;
+    /* With try statements only scalar banks, of bindings no handler reads (plan_scalars). */
+    if((s->opaque_control && !s->cfg->handlers_only) || !PyHirEa__candidate(s->cfg)) return 0;
     uint8_t* occupied=FrontendArena__calloc(scratch,(size_t)s->cfg->source->source_words.length,1);
     if(!occupied) return 0;
     uint8_t width=plan_join(s,scratch,plan,live_params,occupied);
@@ -1043,7 +1096,7 @@ uint8_t PyHirEa__plan(const PyHirSsa* s,FrontendArena* scratch,
 #else
     (void)banks;
 #endif
-    uint8_t extra=plan_linear(s,scratch,plan,occupied);
+    uint8_t extra=s->opaque_control ? 0 : plan_linear(s,scratch,plan,occupied);
     if(extra>width) width=extra;
 #else
     (void)banks;

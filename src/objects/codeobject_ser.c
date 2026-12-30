@@ -260,6 +260,9 @@ static bool CodeObject__deserialize(c11_deserializer* d, const char* filename, S
                        c11_deserializer__read_bytes(d, blocks_len * sizeof(CodeBlock)),
                        blocks_len);
     c11_deserializer__consume_mark(d, ']');
+    c11__foreach(CodeBlock, &co.blocks, block) {
+        if(block->type == CodeBlockType_INLINE_GENEXPR) co.has_inline_genexpr = true;
+    }
 
     // func_decls
     int func_decls_len = c11_deserializer__read_i32(d);

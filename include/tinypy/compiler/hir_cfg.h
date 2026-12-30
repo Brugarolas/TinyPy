@@ -67,6 +67,9 @@ typedef struct PyHirCfg {
     int32_t max_stack;
     int32_t max_canonical_stack;
     bool has_handlers;
+    /* Opaque only by its try statements: no with, cell, class or suspension
+     * (escape analysis and range versioning handle that much). */
+    bool handlers_only;
     /* PyHirSsa__has_opaque_control, decided by the builder: 0 unknown, 1 no, 2 yes. */
     uint8_t opaque_control;
     /* Reachable OP_GUARD_RANGE_LOOP operations (versioned range loops). */
@@ -119,6 +122,8 @@ bool PyHirCfg__flow(const CodeObject* co, const Bytecode* bc, int32_t ip, PyHirF
 /* Analyze the persistent source operation at a stable ID. */
 bool PyHirCfg__flow_at(const CodeObject* co, int32_t ip, PyHirFlow* out);
 /* An operation with opaque frame state (see PyHirSsa__has_opaque_control). */
+/* The opaque operations a try statement is made of. */
+bool PyHirCfg__handler_opcode(Opcode op);
 bool PyHirCfg__opaque_opcode(Opcode op);
 /* The flow of a reachable operation of `cfg`: cached by the builder. */
 static inline bool PyHirCfg__op_flow(const PyHirCfg* cfg, int32_t ip, PyHirFlow* out) {

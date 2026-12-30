@@ -66,6 +66,22 @@ static inline void tinypy_generator_suspended(Generator* gen, uint64_t* clock) {
     }
 }
 uint64_t tinypy_generator_stamp(const PyObject* object);
+
+/*
+ * A generator's loop fused into the native loop consuming it (native.c,
+ * TinyInlineSplice::fused). Entering, its `nregs` registers are copied to
+ * `window` when `obj` is a generator of the function whose declaration has
+ * `serial`, suspended at `resume_pc` and running that function's code (the
+ * checks reg_gen_runnable makes), a function without a closure whose globals
+ * are the `consumer` frame's (the fused code reads names as the consumer
+ * does); false otherwise, nothing done. Leaving, the
+ * window goes back to its frame and it is suspended at `resume_pc`, as if it
+ * had stopped there: whoever resumes it next goes on from that instruction.
+ * In between nothing but the native loop runs, so nothing sees the object.
+ */
+bool tinypy_generator_fuse_enter(py_Ref obj, const py_Frame* consumer, uint64_t serial, int32_t resume_pc,
+                                 py_TValue* window, int nregs);
+void tinypy_generator_fuse_park(py_Ref obj, int32_t resume_pc, const py_TValue* window, int nregs);
 static inline bool tinypy_generator_type(py_Type type) {
     return type == tp_generator || type == tp_coroutine || type == tp_async_generator;
 }

@@ -333,6 +333,21 @@ void VM__ctor(VM* self) {
     py_setdict(self->builtins, py_name("bytearray"), py_tpobject(tp_bytearray));
     tinypy_builtins_native__register(self->builtins);
     tinypy_longrange_iterator__register();
+    /* A generator expression passed to one of these runs inline (compiler.c
+     * FusedCallExpr) while the name still means the builtin: the call
+     * compares what it finds under the name with the builtin kept here, under
+     * a name no program can write. */
+    static const char* const fusable[] = {"sum", "any", "all", "min", "max", "list", "tuple", "set", "sorted"};
+    for(size_t i = 0; i < sizeof(fusable) / sizeof(fusable[0]); i++) {
+        char hidden[16];
+        snprintf(hidden, sizeof(hidden), "@=%s", fusable[i]);
+        py_ItemRef builtin = py_getdict(self->builtins, py_name(fusable[i]));
+        assert(builtin != NULL);
+        py_setdict(self->builtins, py_name(hidden), builtin);
+    }
+    py_ItemRef join = py_getdict(py_tpobject(tp_str), py_name("join"));
+    assert(join != NULL);
+    py_setdict(self->builtins, py_name("@=str.join"), join);
 
 #undef INJECT_BUILTIN_EXC
 #undef validate

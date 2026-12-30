@@ -8,12 +8,41 @@
 #include "tinypy/interpreter/types.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/bindings.h"
+#include "tinypy/interpreter/generator.h"
+#include "tinypy/compiler/hir_source.h"
+
+/*
+ * Inside a generator expression run inline (compiler.c FusedCallExpr) an
+ * exception was raised in the generator CPython would have run: its
+ * `<genexpr>` entry comes first, at the line raised; a StopIteration becomes
+ * the RuntimeError a generator makes of it; and the frame's own entry is at
+ * the line of the call (returned). Not inside what the consumer does with an
+ * item (CodeBlockType_INLINE_CONSUMER), which CPython runs in the builtin.
+ */
+static int traceback_inline_genexpr(py_Frame* frame, py_Ref exc, int lineno) {
+    const CodeObject* co = frame->co;
+    if(frame->ip < 0) return lineno;
+    int index = PyHirSource__location(co, frame->ip).iblock;
+    while(index > 0) {
+        const CodeBlock* block = c11__at(CodeBlock, &co->blocks, index);
+        if(block->type == CodeBlockType_INLINE_CONSUMER) return lineno;
+        if(block->type == CodeBlockType_INLINE_GENEXPR) {
+            py_BaseException__stpush(NULL, exc, co->src, lineno, "<genexpr>");
+            tinypy_generator_stop_escaped(tp_generator, tinypy_current_vm->stack.sp);
+            return block->end2;
+        }
+        index = block->parent;
+    }
+    return lineno;
+}
 
 void py_BaseException__stpush(py_Frame* frame,
                               py_Ref self,
                               SourceData_ src,
                               int lineno,
                               const char* func_name) {
+    if(frame != NULL && frame->co->has_inline_genexpr && src == frame->co->src)
+        lineno = traceback_inline_genexpr(frame, self, lineno);
     BaseException* ud = py_touserdata(self);
     /*
      * An outlined module loop runs in a synthetic frame called by the module

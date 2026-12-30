@@ -24,7 +24,11 @@ typedef struct VersionOp {
 static bool version_flow(const CodeObject* co, const VersionOp* op, PyHirFlow* flow) {
     const PyHirSourceOp source = {op->opcode, op->immediate, op->target, op->location.lineno,
                                   op->location.iblock};
-    return PyHirCfg__flow_source(co, &source, flow);
+    if(!PyHirCfg__flow_source(co, &source, flow)) return false;
+    /* A try's handler is carried as its target here, moved by the copies
+     * (the code's blocks only know where it was before them). */
+    if(op->opcode == OP_BEGIN_TRY) flow->target = op->target;
+    return true;
 }
 
 static bool is_binary(uint16_t op) { return op >= OP_BINARY_ADD && op <= OP_COMPARE_GE; }
@@ -604,6 +608,10 @@ static int32_t version_candidate(const CodeObject* co, const VersionOp* ops, int
     const VersionOp* last = &ops[end - 1];
     if((last->opcode != OP_JUMP_FORWARD && last->opcode != OP_LOOP_CONTINUE) || last->target != h) return -1;
     if(ops[h + 1].opcode != OP_STORE_FAST) return -1;
+    /* A try may hold the loop, not be in it: a guard of the fast copy would
+     * land under another try entry, in the generic copy. */
+    for(int32_t ip = h; ip < end; ++ip)
+        if(PyHirCfg__handler_opcode((Opcode)ops[ip].opcode)) return -1;
     const int32_t callee = version_callee(co, ops, targeted, h - 2);
     if(callee < 0 || ops[callee + 1].opcode != OP_LOAD_NULL) return -1;
     const uint16_t kind = ops[callee].opcode;
@@ -716,12 +724,14 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
     if(!co || !co->source_packed || co->is_outline) return false;
     const int32_t n = co->source_words.length;
     if(n < 6 || n > VERSION_MAX_SOURCE / 2 || PyHirSource__count(co) != n) return false;
-    /* Cheap filter: a range loop, and no special control (handlers,
-     * suspension, classes, context managers): their frame state is opaque. */
+    /* Cheap filter: a range loop, and no special control but try statements
+     * (suspension, classes, context managers: their frame state is opaque;
+     * a try's handler is moved with the code, see the view's blocks below). */
     bool any = false;
     for(int32_t ip = 0; ip < n; ++ip) {
         const PyHirSourceHeader h = PyHirSource__header(co, ip);
-        if(PyHirCfg__opaque_opcode((Opcode)h.opcode) || h.opcode == OP_GUARD_RANGE_LOOP ||
+        if((PyHirCfg__opaque_opcode((Opcode)h.opcode) && !PyHirCfg__handler_opcode((Opcode)h.opcode)) ||
+           h.opcode == OP_GUARD_RANGE_LOOP ||
            h.opcode == OP_GUARD_NUMERIC_LOCAL || h.opcode == OP_GUARD_RESUME || h.opcode == OP_GUARD_TUPLE_LOCAL ||
            h.opcode == OP_GUARD_CTOR)
             return false;
@@ -739,6 +749,14 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
     for(int32_t ip = 0; ip < n; ++ip) {
         const PyHirSourceHeader h = PyHirSource__header(co, ip);
         ops[ip] = (VersionOp){h.opcode, h.immediate, h.target, PyHirSource__location(co, ip), ip, false};
+        if(h.opcode == OP_BEGIN_TRY) {
+            const int32_t block = ops[ip].location.iblock;
+            if(block < 0 || block >= co->blocks.length) {
+                FrontendArena__destroy(&arena);
+                return false;
+            }
+            ops[ip].target = c11__getitem(CodeBlock, &co->blocks, block).end;
+        }
     }
     const py_Name range = py_name("range");
     int32_t count = n;
@@ -784,6 +802,25 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
         FrontendArena__destroy(&arena);
         return false;
     }
+    /* The view's blocks: the code's, and one of its own for each try entry,
+     * whose end is its handler where the view has it (CodeBlock::end is
+     * what BEGIN_TRY's handler is read from). */
+    int32_t tries = 0;
+    for(int32_t ip = 0; ip < count; ++ip) tries += ops[ip].opcode == OP_BEGIN_TRY;
+    CodeBlock* blocks = FrontendArena__alloc(&arena, sizeof(CodeBlock) * (size_t)(co->blocks.length + tries + 1));
+    if(!blocks) {
+        FrontendArena__destroy(&arena);
+        return false;
+    }
+    memcpy(blocks, co->blocks.data, sizeof(CodeBlock) * (size_t)co->blocks.length);
+    int32_t block_count = co->blocks.length;
+    for(int32_t ip = 0; ip < count; ++ip) {
+        VersionOp* op = &ops[ip];
+        if(op->opcode != OP_BEGIN_TRY) continue;
+        const CodeBlock* try_block = &blocks[op->location.iblock];
+        blocks[block_count] = (CodeBlock){try_block->type, try_block->parent, ip, op->target, -1};
+        op->location.iblock = block_count++;
+    }
     int32_t run_count = 0;
     for(int32_t ip = 0; ip < count; ++ip) {
         const VersionOp* op = &ops[ip];
@@ -799,6 +836,7 @@ bool PyHirVersion__build(PyHirVersioned* out, const CodeObject* co) {
             runs[run_count++] = (PyHirLocationRun){ip, op->location};
     }
     out->view = *co;
+    out->view.blocks = (c11_vector){blocks, block_count, block_count, (int)sizeof(CodeBlock)};
     out->view.source_words = (c11_vector){words, count, count, (int)sizeof(uint32_t)};
     out->view.source_locations = (c11_vector){runs, run_count, run_count, (int)sizeof(PyHirLocationRun)};
     out->view.source_packed = true;

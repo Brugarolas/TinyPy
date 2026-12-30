@@ -44,6 +44,16 @@ typedef enum CodeBlockType {
     /* Compiler cleanup regions; BEGIN_TRY still owns the runtime handler. */
     CodeBlockType_FINALLY_TRY,
     CodeBlockType_FINALLY_RETURN,
+    /* A generator expression run inline by the call it is the argument of
+     * (compiler.c FusedCallExpr): an exception raised in it is reported as
+     * raised in a `<genexpr>` frame of its own, and a StopIteration becomes a
+     * RuntimeError, as leaving a generator (RegVM__push_traceback). `end2` is
+     * the line of the call. */
+    CodeBlockType_INLINE_GENEXPR,
+    /* Inside one, what the consumer itself does with each item (sum()'s `+`,
+     * min()'s comparison, any()'s truth test, a set's insertion): no frame of
+     * the generator expression. */
+    CodeBlockType_INLINE_CONSUMER,
 } CodeBlockType;
 
 typedef enum Opcode {
@@ -95,6 +105,9 @@ typedef struct CodeObject {
     bool is_outline;
     /* False only for synthetic fixtures using the compatibility projection. */
     bool source_packed;
+    /* Some block is a CodeBlockType_INLINE_GENEXPR: what the traceback of an
+     * exception unwinding this code asks before looking at the blocks. */
+    bool has_inline_genexpr;
     /* Last run index returned by PyHirSource__location. A hint only: every
      * use is bounds-checked and validated against the run array, so a stale
      * or concurrently written value merely costs a binary search. */

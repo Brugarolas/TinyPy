@@ -413,6 +413,14 @@ static bool opaque_opcode(Opcode op) {
 
 bool PyHirCfg__opaque_opcode(Opcode op) { return opaque_opcode(op); }
 
+bool PyHirCfg__handler_opcode(Opcode op) {
+    switch(op) {
+        case OP_BEGIN_TRY: case OP_END_TRY: case OP_HANDLE_EXCEPTION: case OP_EXCEPTION_MATCH:
+        case OP_PUSH_EXCEPTION: case OP_RE_RAISE: case OP_RAISE_CURRENT: return true;
+        default: return false;
+    }
+}
+
 static bool needs_canonical_stack(Opcode op, const PyHirFlow* flow) {
     /* All branch operands are conservatively reserved, plus the non-branch
      * instructions whose lowering materializes the entire stack. */
@@ -453,7 +461,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
         cfg.has_handlers |= shape.opcode == OP_BEGIN_TRY;
         has_delete_fast |= shape.opcode == OP_DELETE_FAST;
     }
-    bool opaque = cfg.has_handlers;
+    bool opaque = cfg.has_handlers, other_opaque = false;
     int32_t work_len = 1;
     work[0] = 0;
     while(work_len > 0) {
@@ -482,6 +490,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
                                (flow.terminal ? PY_HIR_OP_FLOW_TERMINAL : 0)),
         };
         opaque |= opaque_opcode((Opcode)shape.opcode);
+        other_opaque |= opaque_opcode((Opcode)shape.opcode) && !PyHirCfg__handler_opcode((Opcode)shape.opcode);
         if(shape.opcode == OP_GUARD_RANGE_LOOP && cfg.range_guards < UINT16_MAX) ++cfg.range_guards;
         if(shape.opcode == OP_GUARD_RESUME && cfg.resume_guards < UINT16_MAX) ++cfg.resume_guards;
         if(flow.has_fallthrough && !merge_depth(cfg.depth, ip + 1, (int64_t)current + flow.fall_effect,
@@ -543,6 +552,7 @@ static bool build_cfg_impl(PyHirCfg* out, FrontendArena* arena, FrontendArena* s
                 source_shape(co, source, last).opcode == OP_BEGIN_TRY ? PY_HIR_EDGE_HANDLER_ENTRY : PY_HIR_EDGE_BRANCH};
     }
     cfg.opaque_control = opaque ? 2 : 1;
+    cfg.handlers_only = cfg.has_handlers && !other_opaque;
     if(TINYPY_HIR_VERIFY && !PyHirCfg__verify(&cfg)) return fail(error, PY_HIR_CFG_INVALID, -1, "HIR CFG verification failed");
     /* A handler can observe a deletion at any point in its try body. Until
      * exceptional edges are modeled per effect, retain the original safe

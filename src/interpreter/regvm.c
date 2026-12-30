@@ -3257,6 +3257,22 @@ int RegVM__jit_iter_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
     return 1;
 }
 
+#if TINYPY_ENABLE_JIT
+int RegVM__jit_generator_next(VM* self, py_Frame* frame, RegCode* rc, int32_t pc) {
+    REG_JIT_HELPER_COUNT(rc, pc);
+    const RegBytecode inst = c11__getitem(RegBytecode, &rc->code, pc);
+    py_TValue* const it = &frame->locals[RBC_A(inst)];
+    if(it->type != tp_generator) return RegVM__jit_iter_next(self, frame, rc, pc);
+    frame->ip = c11__getitem(int32_t, &rc->source_ip, pc);
+    int res = RegVM__resume_generator_direct(self, it->_obj, NULL);
+    if(res == REG_RESUME_NOT_TAKEN) res = generator__iternext(it);
+    if(res < 0) return 0;
+    if(res == 0) return 2;
+    it[1] = self->last_retval;
+    return 1;
+}
+#endif
+
 /*
  * Advance and unpack, executing any intervening preparation in order. Only
  * the adjacent dict.items() case can avoid materializing the item tuple.

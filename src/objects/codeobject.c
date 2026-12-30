@@ -153,6 +153,7 @@ void CodeObject__ctor(CodeObject* self, SourceData_ src, c11_sv name) {
     self->end_line = -1;
     self->is_outline = false;
     self->source_packed = true;
+    self->has_inline_genexpr = false;
     self->location_hint = 0;
     self->exec_regcode = NULL;
 
