@@ -325,6 +325,7 @@
     X(shortcut_slow) \
     X(gen_yield) \
     X(gen_yield_try) \
+    X(yield_resume_jit) \
     X(async_for) \
     X(async_for_cold) \
     X(async_for_back) \

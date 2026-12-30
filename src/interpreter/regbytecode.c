@@ -121,6 +121,9 @@ void RegCode__ctor(RegCode* self) {
     self->jit_code = NULL;
     self->trace_stores = NULL;
     self->frame_state = NULL;
+    self->handler_of = NULL;
+    self->try_at = NULL;
+    self->try_nodes = NULL;
 }
 
 void RegCode__dtor(RegCode* self) {
@@ -128,6 +131,9 @@ void RegCode__dtor(RegCode* self) {
     if(self->fusion) py_free(self->fusion);
     if(self->trace_stores) py_free(self->trace_stores);
     if(self->frame_state) py_free(self->frame_state);
+    if(self->handler_of) py_free(self->handler_of);
+    if(self->try_at) py_free(self->try_at);
+    if(self->try_nodes) py_free(self->try_nodes);
     if(self->handlers) py_free(self->handlers);
     if(self->slow_handlers) py_free(self->slow_handlers);
     if(self->prof_handlers) py_free(self->prof_handlers);
@@ -1166,6 +1172,228 @@ static void shrink_vector(c11_vector* v) {
 static bool prepare_runtime(RegCode* code, const CodeObject* co, RegLowerError* error,
                             FrontendArena* arena, bool hir_rewritten, bool fresh_lowering, const uint8_t* quiet);
 
+/*
+ * RegCode::handler_of, try_at and try_nodes: a forward walk from pc 0 carrying
+ * the try entries open at each pc (handler pc, and whether its
+ * HANDLE_EXCEPTION has run), which must be the same on every path to a pc.
+ * BEGIN_TRY pushes an open entry, on its way on and at its handler (the
+ * frame's entry exists there, its exception not yet moved into it);
+ * HANDLE_EXCEPTION marks the top entry handling; END_TRY pops it. An
+ * exception raised at a pc lands in the innermost open entry's handler
+ * (Frame__find_handler drops the handling ones above it), whose own state
+ * must be those entries up to it. Nothing set when a merge or a handler
+ * disagrees, the nesting is too deep, or memory ran out: the body stays
+ * interpreted.
+ */
+#define REG_HANDLER_MAX_DEPTH 20
+#define REG_HANDLER_HANDLING 0x40000000
+
+static int reg_handler_targets(const RegCode* code, int pc, int targets[3], int* width) {
+    const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
+    const RegOpcode op = RBC_OP(inst);
+    *width = 1;
+    int n = 0;
+    switch(op) {
+        case RBC_JUMP: targets[n++] = pc + RBC_SBX(inst); return n;
+        case RBC_RETURN: case RBC_RETURN_NONE: case RBC_RAISE: case RBC_RE_RAISE: return 0;
+        case RBC_FOR_ITER: case RBC_FOR_GENERATOR: case RBC_FOR_ARRAY2D: case RBC_FOR_LIST:
+        case RBC_FOR_TUPLE: case RBC_FOR_DICT: case RBC_FOR_DICT_UNPACK: case RBC_FOR_UNPACK: case RBC_FOR_RANGE:
+        case RBC_FOR_STR: case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE: case RBC_JUMP_IF_TRUE_OR_POP:
+        case RBC_JUMP_IF_FALSE_OR_POP: case RBC_SHORTCUT_IF_FALSE_OR_POP: case RBC_JUMP_IF_NOT_MATCH:
+        case RBC_END_ASYNC_FOR:
+            targets[n++] = pc + RBC_SBX(inst);
+            break;
+        case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH: {
+            if(pc + 1 >= code->code.length) return -1;
+            const RegBytecode ext = c11__getitem(RegBytecode, &code->code, pc + 1);
+            *width = 2;
+            targets[n++] = pc + 1 + RBC_SBX(ext);
+            targets[n++] = pc + 2 + RBC_A(ext);
+            return n;
+        }
+        default: break;
+    }
+    targets[n++] = pc + *width;
+    return n;
+}
+
+/*
+ * Is suspendable code worth compiling? When a loop of it (a backward branch's
+ * span) never suspends: its back edges ask the JIT (a long loop between two
+ * yields). Or when a loop suspends only by `yield` (no await: an async
+ * generator's or coroutine's steps stay the interpreter's) with work enough
+ * per trip besides it: every resumption then enters native code where the
+ * yield left it (the region's side entry after YIELD_RESUME) and leaves at
+ * the next yield, which costs more than the interpreter's resumption when a
+ * trip does little (TINYPY_JIT_RESUME_WORK operations, measured). Code that
+ * is neither stays interpreted, and its back edges ask nothing.
+ */
+#ifndef TINYPY_JIT_RESUME_WORK
+#define TINYPY_JIT_RESUME_WORK 8
+#endif
+static bool reg_work_op(RegOpcode op) {
+    return (op >= RBC_ADD && op <= RBC_CMP_GE) || (op >= RBC_ADD_INT && op <= RBC_CMP_GE_NUM) ||
+           (op >= RBC_ADD_I8 && op <= RBC_CMP_GE_I8) || op == RBC_LOAD_SUBSCR || op == RBC_STORE_SUBSCR ||
+           op == RBC_LOAD_ATTR || op == RBC_STORE_ATTR || op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH;
+}
+
+static bool reg_quiet_loop(const RegCode* code) {
+    const int length = code->code.length;
+    const char* knob = getenv("TINYPY_JIT_RESUME_WORK");
+    const int resume_work = knob != NULL && knob[0] != '\0' ? atoi(knob) : TINYPY_JIT_RESUME_WORK;
+    for(int pc = 0; pc < length;) {
+        int targets[3], width;
+        const int count = reg_handler_targets(code, pc, targets, &width);
+        for(int k = 0; k < count; k++) {
+            const int t = targets[k];
+            if(t < 0 || t > pc) continue;
+            bool quiet = true, awaits = false;
+            int work = 0;
+            for(int q = t; q <= pc; q++) {
+                const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, q));
+                if(op == RBC_YIELD || op == RBC_YIELD_RESUME) quiet = false;
+                if(op == RBC_AWAIT || op == RBC_GET_AWAITABLE || op == RBC_GET_ANEXT || op == RBC_END_ASYNC_FOR)
+                    awaits = true;
+                work += reg_work_op(op) ? 1 : 0;
+            }
+            if(quiet && !awaits) return true;
+            if(!awaits && resume_work >= 0 && work >= resume_work) return true;
+        }
+        pc += width > 0 ? width : 1;
+    }
+    return false;
+}
+
+static void reg_handler_table(RegCode* code) {
+    const int length = code->code.length;
+    if(length <= 0 || length >= INT32_MAX / REG_HANDLER_MAX_DEPTH) return;
+    int8_t* depth = py_malloc((size_t)length);
+    int32_t* entries = py_malloc(sizeof(int32_t) * (size_t)length * REG_HANDLER_MAX_DEPTH);
+    int* work = py_malloc(sizeof(int) * (size_t)length);
+    int32_t* out = py_malloc(sizeof(int32_t) * (size_t)length);
+    uint16_t* at = py_malloc(sizeof(uint16_t) * (size_t)length);
+    int* node_of = py_malloc(sizeof(int) * (size_t)length * 2); /* handler pc (x2 + handling) -> node */
+    RegTryNode* nodes = NULL;
+    int node_count = 1, node_capacity = 0;
+    bool ok = depth != NULL && entries != NULL && work != NULL && out != NULL && at != NULL && node_of != NULL;
+    if(ok) memset(depth, -1, (size_t)length);
+    int top = 0;
+#define STATE(pc) (entries + (size_t)(pc) * REG_HANDLER_MAX_DEPTH)
+    /* Reach `to` with the `n` entries `from`: the same as before, or the first time. */
+#define REACH(to, from, n)                                                                         \
+    do {                                                                                           \
+        const int _to = (to), _n = (n);                                                            \
+        if(_to < 0 || _to >= length) { ok = false; break; }                                        \
+        if(depth[_to] < 0) {                                                                       \
+            depth[_to] = (int8_t)_n;                                                               \
+            memcpy(STATE(_to), (from), sizeof(int32_t) * (size_t)_n);                              \
+            work[top++] = _to;                                                                     \
+        } else if(depth[_to] != _n || memcmp(STATE(_to), (from), sizeof(int32_t) * (size_t)_n) != 0) { \
+            ok = false;                                                                            \
+        }                                                                                          \
+    } while(0)
+    const int32_t none[1] = {0};
+    if(ok) REACH(0, none, 0);
+    while(ok && top > 0) {
+        const int pc = work[--top];
+        int32_t state[REG_HANDLER_MAX_DEPTH];
+        int n = depth[pc];
+        memcpy(state, STATE(pc), sizeof(int32_t) * (size_t)n);
+        const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
+        switch(RBC_OP(inst)) {
+            case RBC_BEGIN_TRY:
+                if(n == REG_HANDLER_MAX_DEPTH) { ok = false; break; }
+                state[n++] = pc + RBC_SBX(inst);
+                REACH(pc + RBC_SBX(inst), state, n);
+                break;
+            case RBC_HANDLE_EXCEPTION:
+                if(n == 0 || state[n - 1] != pc) { ok = false; break; }
+                state[n - 1] |= REG_HANDLER_HANDLING;
+                break;
+            case RBC_END_TRY:
+                if(n == 0) ok = false;
+                else n--;
+                break;
+            default: break;
+        }
+        if(!ok) break;
+        int targets[3], width;
+        const int count = reg_handler_targets(code, pc, targets, &width);
+        if(count < 0) { ok = false; break; }
+        for(int k = 0; k < count && ok; k++) REACH(targets[k], state, n);
+    }
+    /* Each pc's handler (the handler's own entries must agree) and its stack
+     * of entries as a node: one per handler and state, its parent the same
+     * on every path (block nesting). */
+    if(ok) for(int i = 0; i < length * 2; i++) node_of[i] = 0;
+    for(int pc = 0; ok && pc < length; pc++) {
+        out[pc] = -1;
+        at[pc] = 0;
+        if(depth[pc] < 0) continue;
+        const int32_t* state = STATE(pc);
+        for(int i = depth[pc] - 1; i >= 0; i--) {
+            if(state[i] & REG_HANDLER_HANDLING) continue;
+            const int h = state[i];
+            if(h < 0 || h >= length || depth[h] != i + 1 || memcmp(STATE(h), state, sizeof(int32_t) * (size_t)(i + 1)) != 0)
+                ok = false;
+            out[pc] = h;
+            break;
+        }
+        int parent = 0;
+        for(int i = 0; ok && i < depth[pc]; i++) {
+            const int h = state[i] & ~REG_HANDLER_HANDLING;
+            const int key = 2 * h + ((state[i] & REG_HANDLER_HANDLING) ? 1 : 0);
+            if(h < 0 || h >= length) { ok = false; break; }
+            if(node_of[key] == 0) {
+                if(node_count >= UINT16_MAX) { ok = false; break; }
+                if(node_count >= node_capacity) {
+                    node_capacity = node_capacity ? node_capacity * 2 : 8;
+                    RegTryNode* grown = py_realloc(nodes, sizeof(RegTryNode) * (size_t)node_capacity);
+                    if(grown == NULL) { ok = false; break; }
+                    nodes = grown;
+                }
+                if(node_count == 1) nodes[0] = (RegTryNode){-1, 0, 0, 0};
+                nodes[node_count] = (RegTryNode){h, (uint16_t)parent, (uint8_t)(i + 1),
+                                                 (uint8_t)((state[i] & REG_HANDLER_HANDLING) ? 1 : 0)};
+                node_of[key] = node_count++;
+            } else if(nodes[node_of[key]].parent != parent) {
+                ok = false;
+                break;
+            }
+            parent = node_of[key];
+        }
+        at[pc] = (uint16_t)parent;
+    }
+    /* A compare-and-branch's second word belongs to it. */
+    for(int pc = 0; ok && pc + 1 < length; pc++) {
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
+        if((op == RBC_CMP_BRANCH || op == RBC_CMP_I8_BRANCH) && depth[pc] >= 0) {
+            out[pc + 1] = out[pc];
+            at[pc + 1] = at[pc];
+        }
+    }
+#undef REACH
+#undef STATE
+    if(depth) py_free(depth);
+    if(entries) py_free(entries);
+    if(work) py_free(work);
+    if(node_of) py_free(node_of);
+    if(ok && nodes == NULL) { /* no try reached: the empty stack alone */
+        nodes = py_malloc(sizeof(RegTryNode));
+        if(nodes == NULL) ok = false;
+        else nodes[0] = (RegTryNode){-1, 0, 0, 0};
+    }
+    if(!ok) {
+        if(out) py_free(out);
+        if(at) py_free(at);
+        if(nodes) py_free(nodes);
+        return;
+    }
+    code->handler_of = out;
+    code->try_at = at;
+    code->try_nodes = nodes;
+}
+
 #if TINYPY_ENABLE_HIR && TINYPY_HIR_GLOBAL_SSA
 #if !TINYPY_HIR_OPTIMIZE
 /* Only construct whole-body SSA when a pass can consume it. The separate
@@ -1876,6 +2104,9 @@ static bool lower_impl(RegCode* out,
     if(ok) {
         out->nregs = b.max_reg_plus_one;
         if(out->nregs < (uint16_t)co->nlocals) out->nregs = (uint16_t)co->nlocals;
+        /* Not compiled while it is prepared: a body with handlers may be once
+         * prepared (below); suspendable code never is. */
+        const bool base_no_jit = out->no_jit;
         out->no_jit = out->no_jit || out->has_handlers || out->suspendable;
         /* Source-to-register maps, CFG and rewrite plans are no longer
          * needed. Do not overlap their lifetime with register allocation. */
@@ -1887,6 +2118,26 @@ static bool lower_impl(RegCode* out,
         FrontendArena__destroy(arena);
         ok = prepare_runtime(out, co, error, arena, hir_rewritten, true, quiet);
         if(quiet) py_free(quiet);
+        /* A body with handlers is compiled when its try entries nest as blocks
+         * (handler_of: the JIT's edges to them), in its final code. */
+        if(out->handler_of) py_free(out->handler_of);
+        if(out->try_at) py_free(out->try_at);
+        if(out->try_nodes) py_free(out->try_nodes);
+        out->handler_of = NULL;
+        out->try_at = NULL;
+        out->try_nodes = NULL;
+        if(ok && !base_no_jit && (out->has_handlers || out->suspendable)) {
+            bool jit = true;
+            if(out->has_handlers) {
+                reg_handler_table(out);
+                jit = out->handler_of != NULL;
+            }
+            /* Suspendable code: when a loop of it never suspends (its back
+             * edges then ask the JIT); one that does stays the interpreter's
+             * (not even its back edges ask). */
+            if(jit && out->suspendable) jit = reg_quiet_loop(out);
+            out->no_jit = !jit;
+        }
     }
     if(!ok) {
         c11_vector__clear(&out->code);

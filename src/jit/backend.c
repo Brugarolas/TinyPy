@@ -944,7 +944,7 @@ static bool lower_mir_to_lir(const JitRegion* region,
     stats.states = (uint32_t)region->states.length;
 
     char verify_error[256];
-    if(!jit_region_verify(region, verify_error, sizeof(verify_error)))
+    if(!jit_region_verify_after(region, "lowering (the MIR as handed to the backend)", verify_error, sizeof(verify_error)))
         return backend_fail(error,
                             JIT_BACKEND_INVALID_MIR,
                             JIT_INVALID_BLOCK,

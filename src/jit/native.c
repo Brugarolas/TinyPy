@@ -588,7 +588,7 @@ static bool optimize_mir(JitRegion* region, char* reason, uint32_t reason_size) 
         (void)jit_opt_licm(region);
         (void)jit_opt_gvn(region);
         (void)jit_opt_dce(region);
-        ok = jit_region_verify(region, reason, reason_size);
+        ok = jit_region_verify_after(region, "divmod-magic (licm, gvn, dce)", reason, reason_size);
     }
     tinyjit_phase_ns[PHASE_OPTIMIZE] += time_monotonic_ns() - t0;
     if(ok && jit_trace_enabled() && getenv("TINYPY_JIT_TRACE_MIR") != NULL) jit_region_dump(region, mir_dump_write, NULL);
@@ -712,6 +712,7 @@ typedef struct TinyJitEmitter {
     const struct TinyInlineSplice* splice; /* a callee spliced into a region: its PCs follow the code's (code_length counts them) */
     const uint8_t* kind; /* TinyJitSiteKind per PC */
     const bool* entry;   /* block starts (branch targets, loop headers) */
+    const uint8_t* handler_code; /* a region's span's handler code (region_reach), or NULL */
     const uint8_t* covered; /* PCs emitted inside an island/region other than its first */
     /*
      * Non-NULL while emitting code whose speculation failures must not resume
@@ -1078,6 +1079,23 @@ static void emit_shl_fits_guard(TinyJitEmitter* out, sljit_s32 lhs, sljit_sw lhs
 
 static TinyJitSiteKind classify_site(const RegCode* code, int pc, RegOpcode op) {
     py_Type numeric_types[2];
+    /* No code: native code leaves the frame's exception entries as it found
+     * them, its exits set those of the pc they resume at (tinyjit_sync_tries).
+     * An END_TRY that drops a handled exception (a handler's) is the
+     * interpreter's, as HANDLE_EXCEPTION is: no entry native code would have
+     * to make holds an exception. */
+    if(op == RBC_BEGIN_TRY) return code->handler_of != NULL ? TINYJIT_SITE_NATIVE : TINYJIT_SITE_EXIT;
+    /* A generator's return finishes the generator: the interpreter's. */
+    if(code->suspendable && (op == RBC_RETURN || op == RBC_RETURN_NONE)) return TINYJIT_SITE_EXIT;
+    /* `with`: __enter__ and the normal __exit__ through the interpreter's own
+     * code; an `async with` (suspendable code) and the __exit__ that gets an
+     * exception (a handler's) are the interpreter's. */
+    if(op == RBC_ASYNC_WITH_ENTER)
+        return RBC_C(c11__getitem(RegBytecode, &code->code, pc)) != 0 ? TINYJIT_SITE_HELPER : TINYJIT_SITE_EXIT;
+    if(op == RBC_ASYNC_WITH_EXIT)
+        return RBC_B(c11__getitem(RegBytecode, &code->code, pc)) == 0 ? TINYJIT_SITE_HELPER : TINYJIT_SITE_EXIT;
+    if(op == RBC_END_TRY)
+        return code->handler_of != NULL && !RegCode__try_handling(code, pc) ? TINYJIT_SITE_NATIVE : TINYJIT_SITE_EXIT;
     if(op == RBC_NEG) {
         const py_Type type = region_neg_type(code, pc);
         if(type == tp_int) return TINYJIT_SITE_ISLAND;
@@ -3178,9 +3196,11 @@ static int branch_targets(const RegCode* code, int pc, int targets[2]) {
         case RBC_JUMP: case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
         case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
         case RBC_SHORTCUT_IF_FALSE_OR_POP: case RBC_JUMP_IF_NOT_MATCH:
-        case RBC_BEGIN_TRY: case RBC_END_ASYNC_FOR:
+        case RBC_END_ASYNC_FOR:
             targets[0] = pc + RBC_SBX(inst);
             return 1;
+        /* BEGIN_TRY goes on to the next instruction; its handler is reached
+         * by an exception from the instructions under it (RegCode::handler_of). */
         case RBC_CMP_BRANCH: case RBC_CMP_I8_BRANCH: {
             if(pc + 1 >= code->code.length) return 0;
             const RegBytecode ext = c11__getitem(RegBytecode, &code->code, pc + 1);
@@ -3239,6 +3259,26 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
     } else {
         switch(op) {
             case RBC_NOP: case RBC_JUMP: case RBC_RETURN_NONE: break;
+            /* The frame's exception entries, not its registers. */
+            case RBC_BEGIN_TRY: case RBC_END_TRY: case RBC_HANDLE_EXCEPTION: case RBC_RE_RAISE: break;
+            case RBC_PUSH_EXCEPTION: WRITE(a); break;
+            case RBC_EXCEPTION_MATCH: READ(b); WRITE(a); break;
+            /* __enter__ / __exit__ run Python code, which may read every named
+             * local (locals(), exec, eval), as a call's callee may. */
+            case RBC_ASYNC_WITH_ENTER: case RBC_ASYNC_WITH_EXIT:
+                if(code->nlocals > nregs) {
+                    *reads_all = true;
+                    break;
+                }
+                for(unsigned r = 0; r < code->nlocals; r++) READ(r);
+                if(op == RBC_ASYNC_WITH_ENTER) {
+                    READ(b);
+                    WRITE(a); WRITE(a + 1u); WRITE(a + 2u);
+                } else {
+                    READ(a); READ(a + 1u);
+                    WRITE(a);
+                }
+                break;
             case RBC_MOVE: case RBC_NOT: case RBC_NEG: case RBC_INVERT: case RBC_POS: READ(b); WRITE(a); break;
             case RBC_LOAD_BOOL:
                 if(c != 0) READ(c - 1u); /* a guard reads the local before it */
@@ -3336,8 +3376,9 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
  * the frame when written (region_write) or at the backedge (region_edge):
  * only a side exit taken while its value is pending writes it (the resume
  * state). Backward liveness over the whole function (instruction_registers);
- * the JIT never sees code with exception handlers or suspension
- * (RegCode::no_jit), so every edge is a branch or a fall-through.
+ * besides the branches and fall-throughs, every instruction under a try has an
+ * edge to the handler its exception lands in (RegCode::handler_of); the JIT
+ * never sees suspension (RegCode::no_jit).
  */
 /* The FOR_* steps: read the iterator in A, write the item into A + 1 when the loop goes on. */
 static bool iter_step_op(RegOpcode op) {
@@ -3348,10 +3389,15 @@ static bool iter_step_op(RegOpcode op) {
 
 /*
  * Backward liveness over the whole function's bytecode (instruction_registers;
- * every edge is a branch or a fall-through: the JIT never sees handlers or
- * suspension, RegCode::no_jit): live[pc] is the set of registers read before
- * written on some path from pc. Returned table of code->code.length entries
- * (free() it), NULL when the code is too large or memory ran out.
+ * the edges are the branches, the fall-throughs and, under a try, the edge
+ * from each instruction to the handler an exception raised there lands in,
+ * RegCode::handler_of; the JIT never sees suspension, RegCode::no_jit):
+ * live[pc] is the set of registers read before written on some path from pc.
+ * What the handler reads is live before the instruction, whatever it writes:
+ * an instruction that raises has not written its result (every one under a
+ * try counts as one that may: a superset). Returned table of
+ * code->code.length entries (free() it), NULL when the code is too large or
+ * memory ran out.
  */
 static uint64_t (*function_liveness(const RegCode* code))[4] {
     const int length = code->code.length;
@@ -3389,6 +3435,9 @@ static uint64_t (*function_liveness(const RegCode* code))[4] {
             bool reads_all;
             instruction_registers(code, pc, reads, writes, &reads_all);
             for(int w = 0; w < 4; w++) in[w] = reads_all ? ~UINT64_C(0) : (reads[w] | (out[w] & ~writes[w]));
+            const int32_t handler = RegCode__handler_of(code, pc);
+            if(handler >= 0 && handler < length)
+                for(int w = 0; w < 4; w++) in[w] |= live[handler][w];
             if(memcmp(in, live[pc], sizeof(in)) != 0) {
                 memcpy(live[pc], in, sizeof(in));
                 changed = true;
@@ -3455,7 +3504,7 @@ static bool iter_register_private(const RegCode* code, int from, unsigned reg) {
     const int length = code->code.length;
     if(length > TINYJIT_MAX_CODE) return false;
     uint8_t* seen = calloc((size_t)length, 1);
-    int* work = malloc(sizeof(int) * (size_t)length * 3u);
+    int* work = malloc(sizeof(int) * (size_t)length * 4u); /* per pc: three targets and a handler */
     if(seen == NULL || work == NULL) {
         free(seen);
         free(work);
@@ -3475,6 +3524,9 @@ static bool iter_register_private(const RegCode* code, int from, unsigned reg) {
         instruction_registers(code, q, reads, writes, &reads_all);
         if(reads_all || rset_test(reads, reg)) ok = !reads_all && iter_step_op(op) && RBC_A(w) == reg;
         if(!ok) break;
+        /* A raise there reaches the handler before the instruction writes. */
+        const int32_t handler = RegCode__handler_of(code, q);
+        if(handler >= 0) work[top++] = handler;
         if(rset_test(writes, reg) || (iter_step_op(op) && RBC_A(w) + 1u == reg)) continue; /* redefined */
         int targets[3];
         int n = branch_targets(code, q, targets);
@@ -3503,7 +3555,8 @@ static bool iter_register_private(const RegCode* code, int from, unsigned reg) {
  */
 static bool get_iter_recycles(const RegCode* code, int pc, unsigned* iter_reg) {
     const int length = code->code.length;
-    if(pc + 1 >= length || length > TINYJIT_MAX_CODE) return false;
+    /* Its reaching definitions follow no edge to a handler: not under one. */
+    if(pc + 1 >= length || length > TINYJIT_MAX_CODE || code->has_handlers) return false;
     const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
     const RegBytecode next = c11__getitem(RegBytecode, &code->code, pc + 1);
     if(RBC_OP(inst) != RBC_GET_ITER || RBC_OP(next) != RBC_MOVE || RBC_B(next) != RBC_A(inst)) return false;
@@ -4917,6 +4970,8 @@ static bool region_capable(const RegCode* code, const CodeObject* source, const 
     if(kind[pc] == TINYJIT_SITE_VIRTUAL || (ea->materialize != NULL && ea->materialize[pc])) return false;
     const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
     const RegOpcode op = RBC_OP(word);
+    /* A try body's entry and end: nothing to do (see classify_site). */
+    if((op == RBC_BEGIN_TRY || op == RBC_END_TRY) && kind[pc] == TINYJIT_SITE_NATIVE) return true;
     if(kind[pc] == TINYJIT_SITE_ISLAND || kind[pc] == TINYJIT_SITE_FLOAT_ISLAND) return true;
     RegionCallPlan plan;
     const TinyInlineSplice* splice = splice_of(code);
@@ -5144,6 +5199,42 @@ static bool region_owns_build(const RegCode* code, const CodeObject* source, con
 }
 
 /*
+ * The pcs of [first, first + TINYJIT_REGION_MAX_CODE) that native code can
+ * reach from `first`: by branches and fall-throughs (BEGIN_TRY falls through).
+ * The rest, in a body with handlers, is a handler's code, which runs after an
+ * exception, in the interpreter: neither a member of the region there nor a
+ * hole (no side entry comes back from it). Without handlers every pc counts
+ * as reached, as it always did.
+ */
+static void region_reach(const RegCode* code, int first, bool* reach) {
+    const int span = code->code.length - first < TINYJIT_REGION_MAX_CODE ? code->code.length - first
+                                                                          : TINYJIT_REGION_MAX_CODE;
+    if(code->handler_of == NULL || span <= 0) {
+        for(int i = 0; i < TINYJIT_REGION_MAX_CODE; i++) reach[i] = true;
+        return;
+    }
+    memset(reach, 0, sizeof(bool) * TINYJIT_REGION_MAX_CODE);
+    int work[TINYJIT_REGION_MAX_CODE], top = 0;
+    reach[0] = true;
+    work[top++] = first;
+    while(top > 0) {
+        const int pc = work[--top];
+        const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
+        const int width = instruction_width(code, pc);
+        if(width == 2 && pc + 1 - first < span) reach[pc + 1 - first] = true; /* a compare-branch's payload */
+        int targets[3];
+        int n = branch_targets(code, pc, targets);
+        if(falls_through(op)) targets[n++] = pc + width;
+        for(int k = 0; k < n; k++) {
+            const int t = targets[k] - first;
+            if(t < 0 || t >= span || reach[t]) continue;
+            reach[t] = true;
+            work[top++] = targets[k];
+        }
+    }
+}
+
+/*
  * Shrink [first, last) until every member is reached from inside only
  * through region edges or side entries; every interior backward edge to a
  * member either targets `first` or closes an inner loop whose whole span
@@ -5152,6 +5243,8 @@ static bool region_owns_build(const RegCode* code, const CodeObject* source, con
  * payload word. Trailing holes are dropped.
  */
 static int region_constrain(const RegCode* code, int first, int last, const bool* member) {
+    bool reach[TINYJIT_REGION_MAX_CODE];
+    region_reach(code, first, reach);
     bool changed = true;
     while(changed && last > first) {
         changed = false;
@@ -5164,7 +5257,7 @@ static int region_constrain(const RegCode* code, int first, int last, const bool
                 const int t = targets[i];
                 if(t <= first || t >= last || t > pc || !member[t - first]) continue;
                 bool whole = src_member;
-                for(int p = t; p <= pc && whole; p++) whole = member[p - first];
+                for(int p = t; p <= pc && whole; p++) whole = member[p - first] || !reach[p - first];
                 if(whole) {
                     inner[t - first] = true;
                 } else {
@@ -5207,9 +5300,15 @@ static int region_form(const RegCode* code, const CodeObject* source, const uint
     memset(member, 0, sizeof(bool) * TINYJIT_REGION_MAX_CODE);
     *useful = false;
     if(!region_capable(code, source, kind, ea, true, first)) return first;
+    bool reach[TINYJIT_REGION_MAX_CODE];
+    region_reach(code, first, reach);
     while(pc < code->code.length) {
         const int width = instruction_width(code, pc);
         if(pc + width - first > TINYJIT_REGION_MAX_CODE) break;
+        if(!reach[pc - first]) { /* a handler's code: not the region's (region_reach) */
+            pc += width;
+            continue;
+        }
         const bool header = pc == first || loop_targets[pc];
         const RegOpcode op = RBC_OP(c11__getitem(RegBytecode, &code->code, pc));
         const bool capable = region_capable(code, source, kind, ea, header, pc);
@@ -5406,8 +5505,12 @@ static void region_store(RegionBuild* rb, unsigned reg, const RegionReg* st) {
              * this iterator being read. */
             const RegBytecode head = c11__getitem(RegBytecode, &rb->code->code, rng->header_pc);
             const int exit_pc = rng->header_pc + RBC_SBX(head);
+            /* (An edge into the loop's own body, a hole that never comes back
+             * (a raise under a try), goes on with this loop when a handler
+             * takes it: what is live there is this iterator.) */
+            const bool inside = rb->flush_target > rng->header_pc && rb->flush_target < exit_pc;
             if(rb->flush_target >= 0 && !region_live_at(rb, rb->flush_target, (unsigned)rng->reg)) return;
-            if(rb->flush_target != rng->header_pc && !region_live_at(rb, exit_pc, (unsigned)rng->reg)) return;
+            if(rb->flush_target != rng->header_pc && !inside && !region_live_at(rb, exit_pc, (unsigned)rng->reg)) return;
             JitImmediate zero = {0};
             JitValueId operands[3];
             uint32_t noperands = 2;
@@ -9119,6 +9222,7 @@ static int region_instruction(RegionBuild* rb, RegionBlock* blk, int pc) {
     }
     switch(op) {
         case RBC_NOP: return 0;
+        case RBC_BEGIN_TRY: case RBC_END_TRY: return 0; /* region_capable: a try body's, no code */
         case RBC_LOAD_NIL:
             if(rb->window_start != pc - 1 || a != RBC_A(c11__getitem(RegBytecode, &code->code, pc - 1)) + 1u) return -1;
             region_forget(rb, a);
@@ -9360,10 +9464,14 @@ static bool region_find_blocks(RegionBuild* rb) {
     const RegCode* code = rb->code;
     bool leader[TINYJIT_REGION_MAX_CODE] = {false};
     bool side[TINYJIT_REGION_MAX_CODE] = {false};
+    bool reach[TINYJIT_REGION_MAX_CODE];
+    region_reach(code, rb->first, reach);
     leader[0] = true;
     rb->loop = false;
     for(int pc = 0; pc < code->code.length; pc += instruction_width(code, pc)) {
         int targets[2];
+        /* A handler's code (region_reach) comes back through the interpreter. */
+        if(pc >= rb->first && pc < rb->last && !reach[pc - rb->first]) continue;
         const int count = branch_targets(code, pc, targets);
         const bool src_member = pc >= rb->first && pc < rb->last && rb->member[pc - rb->first];
         for(int i = 0; i < count; i++) {
@@ -9382,9 +9490,10 @@ static bool region_find_blocks(RegionBuild* rb) {
         if(!rb->member[at]) continue;
         if(rb->entry[pc]) leader[at] = true;
         if(prev >= 0 && !rb->member[prev - rb->first]) {
-            /* Coming back from a hole. */
+            /* Coming back from a hole (not from a handler's code: region_reach). */
             leader[at] = true;
-            if(falls_through(RBC_OP(c11__getitem(RegBytecode, &code->code, prev)))) side[at] = true;
+            if(falls_through(RBC_OP(c11__getitem(RegBytecode, &code->code, prev))) && reach[prev - rb->first])
+                side[at] = true;
         }
         int targets[2];
         const int width = instruction_width(code, pc);
@@ -11779,6 +11888,10 @@ static bool native_entry_points(const RegCode* code, bool* entry) {
         const RegOpcode op = RBC_OP(word);
         int target = -1;
         switch(op) {
+            /* A generator resumed after its yield (reg_jit_resume). */
+            case RBC_YIELD_RESUME:
+                if(pc + 1 < code->code.length) entry[pc + 1] = true;
+                break;
             case RBC_JUMP:
             case RBC_JUMP_IF_FALSE: case RBC_JUMP_IF_TRUE:
             case RBC_JUMP_IF_TRUE_OR_POP: case RBC_JUMP_IF_FALSE_OR_POP:
@@ -11824,8 +11937,10 @@ static bool try_region(TinyJitIsland* island, const RegCode* code, const CodeObj
     bool member[TINYJIT_REGION_MAX_CODE];
     if(loop_targets == NULL) return false;
     *last = region_form(code, source, kind, ea, loop_targets, first, true, member, &useful);
+    bool reach[TINYJIT_REGION_MAX_CODE];
+    region_reach(code, first, reach);
     bool holes = false;
-    for(int pc = first; pc < *last; pc++) holes |= !member[pc - first];
+    for(int pc = first; pc < *last; pc++) holes |= !member[pc - first] && reach[pc - first];
     if(useful && *last > first && build_region(island, code, source, entry, kind, ea, member, holes, first, last, pro_call))
         return true;
     if(!holes) return false;
@@ -12009,7 +12124,9 @@ static TinyInlineSplice* splice_build(const RegCode* code, const CodeObject* sou
     FuncDecl* decl = (FuncDecl*)cache->guard1;
     if(decl->type != FuncType_SIMPLE || decl->args.length != (int)argc || &decl->code == source) return NULL;
     const RegCode* rc = RegVM__ensure_code(decl);
-    if(rc == NULL || rc->no_jit || rc->nregs == 0 || rc->code.length < 2 || rc->source_ip.length != rc->code.length ||
+    /* The callee runs in the caller's frame: none of its own for a handler. */
+    if(rc == NULL || rc->no_jit || rc->has_handlers || rc->suspendable || rc->nregs == 0 || rc->code.length < 2 ||
+       rc->source_ip.length != rc->code.length ||
        rc->runtime_sites.length != rc->code.length || argc > (unsigned)rc->nregs)
         return NULL;
     const unsigned shift = (unsigned)code->nregs + 2u;
@@ -17886,16 +18003,19 @@ static TINYPY_INLINE int native_call_from(VM* vm, py_Ref callable, int argc, py_
     bool entered = native_enter_at(vm, &frame, code, 0, &exit, vm->regjit_userdata);
     FrameResult result;
     if(entered && exit.kind == REG_JIT_EXIT_RETURN) {
-        /* No exception handler opcode is native: this vector is still empty. */
-        c11__rtassert(frame.exc_stack.data == NULL);
         if(vm->trace_info.func != NULL) VM__pop_frame(vm);
         else {
+            /* Returned from inside a try (native BEGIN_TRY): its entries go. */
+            if(frame.exc_stack.data != NULL) Frame__delete(&frame);
             vm->top_frame = frame.f_back;
             vm->recursion_depth--;
         }
         result = RES_RETURN;
     } else if(entered && exit.kind == REG_JIT_EXIT_ERROR) {
-        result = RegVM__slow_error(vm, &frame, frame.ip);
+        /* Entered at its start, below every BEGIN_TRY (a side exit): no
+         * handler is open yet, but the same path as every native error. */
+        const int32_t handler = RegVM__jit_error(vm, &frame, code);
+        result = handler >= 0 ? RegVM__resume_frame(vm, code, handler) : RES_ERROR;
     } else {
         c11__rtassert(!entered || exit.kind == REG_JIT_EXIT_RESUME);
         result = RegVM__resume_frame(vm, code, entered ? exit.resume_pc : 0);
@@ -22460,7 +22580,8 @@ static bool fast_bodies_enabled(void) {
 static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, const RegCode* const_code) {
     FuncDecl* decl = (FuncDecl*)const_decl;
     RegCode* rc = (RegCode*)const_code;
-    if(!fast_bodies_enabled() || decl->type != FuncType_SIMPLE || decl->memo_state != MEMO_OFF ||
+    /* A body with handlers needs its frame's exception entries. */
+    if(!fast_bodies_enabled() || decl->type != FuncType_SIMPLE || decl->memo_state != MEMO_OFF || rc->has_handlers ||
        rc->code.length > TINYJIT_INLINE_CODE || rc->nregs > TINYJIT_INLINE_REGS || rc->nregs == 0 ||
        decl->args.length > rc->nregs || rc->source_ip.length != rc->code.length)
         return;
@@ -23343,6 +23464,42 @@ static void emit_helper_call_raw(TinyJitEmitter* out, int pc, bool guarded) {
 #define TINYJIT_DIRECT_FRAME ((sljit_sw)((sizeof(py_Frame) + 15u) & ~(size_t)15u))
 #define TINYJIT_DIRECT_AREA ((uint32_t)(TINYJIT_DIRECT_FRAME + ((sizeof(TinyJitRun) + 15u) & ~(size_t)15u)))
 
+/*
+ * Native code never touches the frame's exception entries (BEGIN_TRY and a
+ * try body's END_TRY are no-ops): the frame has those open at `from`, where
+ * native code entered it. Leaving it to the interpreter at `to` (a resume, or
+ * the instruction that raised), it gets those open there: the entries above
+ * the common part of the two stacks go (a try body's: they hold no
+ * exception), the ones open at `to` above it are pushed (try bodies' too:
+ * native code never runs HANDLE_EXCEPTION, and never leaves a handler but
+ * by an exit in it, a return or an exception). RegCode::try_nodes.
+ */
+static void tinyjit_sync_tries(const RegCode* code, py_Frame* frame, int from, int to) {
+    if(code->try_at == NULL || from < 0 || to < 0 || from >= code->code.length || to >= code->code.length) return;
+    const uint16_t a = code->try_at[from], b = code->try_at[to];
+    if(a == b) return;
+    const RegTryNode* nodes = code->try_nodes;
+    uint16_t x = a, y = b;
+    while(nodes[x].depth > nodes[y].depth) x = nodes[x].parent;
+    while(nodes[y].depth > nodes[x].depth) y = nodes[y].parent;
+    while(x != y) {
+        x = nodes[x].parent;
+        y = nodes[y].parent;
+    }
+    c11__rtassert(frame->exc_stack.length == (int)nodes[a].depth);
+    for(int i = nodes[x].depth; i < frame->exc_stack.length; i++)
+        c11__rtassert(py_isnil(&c11__at(FrameExcInfo, &frame->exc_stack, i)->exc));
+    frame->exc_stack.length = nodes[x].depth;
+    uint16_t path[32];
+    int n = 0;
+    for(uint16_t z = b; z != x && n < 32; z = nodes[z].parent) path[n++] = z;
+    while(n > 0) {
+        const RegTryNode* node = &nodes[path[--n]];
+        c11__rtassert(!node->handling);
+        Frame__begin_try(frame, node->handler);
+    }
+}
+
 /* The callee left through a side exit or an error (or never entered): the
  * interpreter finishes its frame. 1: returned (the value is VM::last_retval). */
 static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw result) {
@@ -23357,7 +23514,10 @@ static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw re
         /* A helper raised: unwind exactly like the interpreter's REG_FAIL. */
         frame->ip = c11__getitem(int32_t, &code->source_ip, (int)(result - TINYJIT_ERROR_BASE));
         context->helper_errors++;
-        res = RegVM__slow_error(vm, frame, frame->ip);
+        /* Or a handler of the callee takes it: the interpreter goes on there. */
+        tinyjit_sync_tries(code, frame, 0, (int)(result - TINYJIT_ERROR_BASE));
+        const int32_t handler = RegVM__jit_error(vm, frame, code);
+        res = handler >= 0 ? RegVM__resume_frame(vm, code, handler) : RES_ERROR;
     } else {
         int pc = 0;
         if(result >= TINYJIT_RESUME_BASE && result - TINYJIT_RESUME_BASE < code->code.length)
@@ -23368,6 +23528,7 @@ static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw re
         /* Stale guards leave at once, every time: the next call takes the
          * path that compiles the function again. */
         if(code_is_stale(compiled, vm) || result < 0) compiled->direct_entry = NULL;
+        tinyjit_sync_tries(code, frame, 0, pc);
         res = RegVM__resume_frame(vm, code, pc);
     }
     vm->stack.sp = p0;
@@ -25359,21 +25520,30 @@ static bool emit_instructions(TinyJitEmitter* out,
     struct sljit_compiler* c = out->compiler;
     int island_index = 0;
     bool falls_into = false; /* the previous PC was emitted here and may fall through */
+    int last_emitted = -1;   /* that PC */
     for(int pc = 0; pc < code->code.length; pc++) {
         if(island_index < island_count && islands[island_index].first_pc == pc) {
             const TinyJitIsland* island = &islands[island_index];
             if(!emit_lir_island(out, island)) return false;
             island_index++;
             falls_into = island->hole_island;
+            last_emitted = -1; /* an island: never a handler's code */
             continue;
         }
         if(out->covered != NULL && out->covered[pc]) {
-            /* A region hole falling back into the region: its side entry. */
-            if(falls_into) remember(out, sljit_emit_jump(c, SLJIT_JUMP), pc, false);
+            /* A region hole falling back into the region: its side entry. A
+             * handler's code in the region's span (region_reach) has none:
+             * the interpreter goes on there (it runs that code anyway). */
+            if(falls_into && out->handler_code != NULL && last_emitted >= 0 && out->handler_code[last_emitted]) {
+                if(falls_through(RBC_OP(c11__getitem(RegBytecode, &code->code, last_emitted)))) emit_side_exit(out, pc);
+            } else if(falls_into) {
+                remember(out, sljit_emit_jump(c, SLJIT_JUMP), pc, false);
+            }
             falls_into = false;
             continue;
         }
         falls_into = true;
+        last_emitted = pc;
         const RegBytecode inst = c11__getitem(RegBytecode, &code->code, pc);
         const RegOpcode op = RBC_OP(inst);
         const unsigned a = RBC_A(inst);
@@ -25540,6 +25710,9 @@ static bool emit_instructions(TinyJitEmitter* out,
                 break;
             case RBC_RETURN: emit_native_return(c, (sljit_sw)a); break;
             case RBC_RETURN_NONE: emit_native_return(c, TINYJIT_RETURN_NONE); break;
+            /* The frame's exception entries are left as they were on the way
+             * in; every way out sets them (tinyjit_sync_tries). */
+            case RBC_BEGIN_TRY: case RBC_END_TRY: break;
             default:
                 /* No native implementation: let the interpreter execute it. */
                 emit_side_exit(out, pc);
@@ -25806,6 +25979,7 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     out.arena = arena;
     out.island_exits.arena = arena;
     uint8_t* covered = NULL;
+    uint8_t* handler_code = NULL; /* a region span's handler code (region_reach) */
     bool* entry = FrontendArena__calloc(arena, (size_t)code->code.length, sizeof(bool));
     if(entry == NULL || !native_entry_points(code, entry)) {
         jit_trace(decl, "rejected: invalid control flow");
@@ -25829,7 +26003,23 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     for(int i = 0; i < island_count; i++) {
         const TinyJitIsland* island = &islands[i];
         for(int pc = island->first_pc + 1; pc < island->last_pc; pc++) {
-            if(island->member != NULL && !island->member[pc - island->first_pc]) continue;
+            if(island->member != NULL && !island->member[pc - island->first_pc]) {
+                /* A handler's code in the region's span (region_reach): no
+                 * island of its own; it runs in the interpreter. */
+                bool reach[TINYJIT_REGION_MAX_CODE];
+                region_reach(code, island->first_pc, reach);
+                if(pc - island->first_pc < TINYJIT_REGION_MAX_CODE && !reach[pc - island->first_pc]) {
+                    if(handler_code == NULL) handler_code = FrontendArena__calloc(arena, (size_t)code->code.length, 1);
+                    if(handler_code == NULL) goto failure;
+                    handler_code[pc] = 1;
+                    bool own = false;
+                    for(int j = 0; j < island_count && !own; j++)
+                        own = j != i && islands[j].first_pc <= pc && pc < islands[j].last_pc;
+                    if(!own && (kind[pc] == TINYJIT_SITE_ISLAND || kind[pc] == TINYJIT_SITE_FLOAT_ISLAND))
+                        kind[pc] = TINYJIT_SITE_EXIT;
+                }
+                continue;
+            }
             covered[pc] = 1;
             bool side = false;
             for(uint32_t k = 0; k < island->entry_count; k++) side |= island->entry_pcs[k] == pc;
@@ -25863,6 +26053,7 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     out.target = result;
     out.entry = entry;
     out.covered = covered;
+    out.handler_code = handler_code;
     out.splice = tinyjit_spliced;
     out.code_length = code->code.length + (out.splice != NULL ? out.splice->callee->code.length : 0);
     out.fix_capacity = (size_t)out.code_length * 16u;
@@ -25958,9 +26149,15 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     _Static_assert(sizeof(TinyJitEntry) == sizeof(void*), "Incompatible native code pointer");
     memcpy(&result->entry, &executable, sizeof(result->entry));
     /* The scalar tier recurses natively, past the memo table of a memoized function. */
-    result->scalar = decl->memo_state != MEMO_OFF ? NULL : JitScalar__compile_with_arena(decl, code, arena);
-    result->factory = analyze_factory(decl, code);
-    result->direct_entry = result->valid_entry_pc[0] && result->ea.virtual_count == 0 && result->ea.save_count == 0 &&
+    /* Neither has a frame: a body with handlers has neither. */
+    result->scalar = decl->memo_state != MEMO_OFF || code->has_handlers || code->suspendable
+                         ? NULL
+                         : JitScalar__compile_with_arena(decl, code, arena);
+    result->factory = code->has_handlers || code->suspendable ? NULL : analyze_factory(decl, code);
+    /* (A body with handlers too: native code gives its frame no exception
+     * entry, tinyjit_direct_finish the ones its exit needs.) */
+    result->direct_entry = result->valid_entry_pc[0] && result->ea.virtual_count == 0 &&
+                                   result->ea.save_count == 0 &&
                                    result->scalar == NULL && result->factory == NULL && decl->type == FuncType_SIMPLE
                                ? executable
                                : NULL;
@@ -26358,6 +26555,39 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     return fresh;
 }
 
+/*
+ * A generator's registers are its object's slots (FRAME_STORAGE_DETACHED).
+ * Native code takes registers to be on the value stack (a call lays its
+ * callee's frame past them, an inlined callee its own, a spliced one its
+ * window): it runs on a copy there, the frame a native one meanwhile, and the
+ * copy goes back to the slots on every way out. Its calls go above the copy,
+ * as above whoever resumed it. Apart from native_enter_at, whose frame on the
+ * C stack every native call nests (a deep recursion pays for every byte).
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#define TINYJIT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define TINYJIT_NOINLINE __declspec(noinline)
+#else
+#define TINYJIT_NOINLINE
+#endif
+static TINYJIT_NOINLINE bool native_enter_detached(VM* vm, py_Frame* frame, RegCode* code, int32_t start_pc,
+                                                  RegJitExit* exit, void* userdata) {
+    py_TValue* const slots = frame->locals;
+    py_TValue* const sp_in = vm->stack.sp;
+    if(sp_in + code->nregs > vm->stack.end) return false;
+    memcpy(sp_in, slots, sizeof(py_TValue) * (size_t)code->nregs);
+    frame->locals = sp_in;
+    frame->storage_kind = (uint8_t)FRAME_STORAGE_NATIVE;
+    vm->stack.sp = sp_in + code->nregs;
+    const bool ran = native_enter_at(vm, frame, code, start_pc, exit, userdata);
+    memcpy(slots, frame->locals, sizeof(py_TValue) * (size_t)code->nregs);
+    frame->locals = slots;
+    frame->storage_kind = (uint8_t)FRAME_STORAGE_DETACHED;
+    vm->stack.sp = sp_in;
+    return ran;
+}
+
 static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
                             int32_t start_pc, RegJitExit* exit, void* userdata) {
     TinyJitContext* context = userdata;
@@ -26387,6 +26617,8 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
         return true;
     }
 
+    if(frame->storage_kind == FRAME_STORAGE_DETACHED)
+        return native_enter_detached(vm, frame, code, start_pc, exit, userdata);
     /*
      * Native code works in place on the frame's registers, which are always
      * precise, so the GC may run inside helper calls without seeing a
@@ -26435,6 +26667,7 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
         /* A helper raised: unwind exactly like the interpreter's REG_FAIL. */
         const int pc = (int)(result - TINYJIT_ERROR_BASE);
         frame->ip = c11__getitem(int32_t, &code->source_ip, pc);
+        tinyjit_sync_tries(code, frame, start_pc, pc);
         exit->kind = REG_JIT_EXIT_ERROR;
         context->helper_errors++;
         note_entry_outcome(context, compiled, start_pc, true);
@@ -26458,11 +26691,15 @@ static bool native_enter_at(VM* vm, py_Frame* frame, RegCode* code,
        result - TINYJIT_RESUME_BASE < code->code.length) {
         const int pc = (int)(result - TINYJIT_RESUME_BASE);
         frame->ip = c11__getitem(int32_t, &code->source_ip, pc);
+        tinyjit_sync_tries(code, frame, start_pc, pc);
         exit->kind = REG_JIT_EXIT_RESUME;
         exit->resume_pc = pc;
         context->resumed++;
         context->resumed_at[RBC_OP(c11__getitem(RegBytecode, &code->code, pc))]++;
-        note_entry_outcome(context, compiled, start_pc, did_backedge);
+        /* A generator's trip ends at its yield: that is no futile entry (its
+         * code is compiled only with work enough per trip, RegCode::no_jit). */
+        note_entry_outcome(context, compiled, start_pc,
+                           did_backedge || RBC_OP(c11__getitem(RegBytecode, &code->code, pc)) == RBC_YIELD);
         return true;
     }
     return false;

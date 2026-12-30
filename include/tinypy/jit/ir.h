@@ -678,6 +678,12 @@ void jit_region_recompute_uses(JitRegion* region);
 bool jit_region_replace_all_uses(JitRegion* region, JitValueId from, JitValueId to);
 
 bool jit_region_verify(const JitRegion* region, char* error, uint32_t error_size);
+/* The same, `phase` (the pass that ran last) named when the deep checks fail:
+ * dominance from every entry, phi operands, resume states, phi types (debug
+ * builds by default, TINYPY_JIT_VERIFY=1 in any build, =0 off). A failure of
+ * any check aborts when they are on. */
+bool jit_region_verify_after(const JitRegion* region, const char* phase, char* error, uint32_t error_size);
+bool jit_region_verify_deep_enabled(void);
 void jit_region_dump(const JitRegion* region, void (*write)(const char* text, void* ctx), void* ctx);
 
 #ifdef __cplusplus

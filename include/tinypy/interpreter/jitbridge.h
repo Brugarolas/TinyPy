@@ -109,6 +109,9 @@ bool RegJit__enter_function(VM* vm,
                             py_Frame* frame,
                             RegCode* code,
                             RegJitExit* exit);
+/* Native code of `code` entered at `pc`, any pc it has an entry at (a
+ * generator's resumption after YIELD_RESUME): as RegJit__enter_loop. */
+bool RegJit__enter_at(VM* vm, py_Frame* frame, RegCode* code, int32_t pc, RegJitExit* exit);
 bool RegJit__enter_loop(VM* vm,
                         py_Frame* frame,
                         RegCode* code,

@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static JitImmediate jit_imm_zero(void) {
@@ -875,6 +876,8 @@ bool jit_region_replace_all_uses(JitRegion* region, JitValueId from, JitValueId 
     return changed;
 }
 
+static const char* type_name(JitType type);
+
 static bool verify_fail(char* error, uint32_t error_size, const char* fmt, ...) {
     if(error != NULL && error_size != 0) {
         va_list args;
@@ -886,7 +889,7 @@ static bool verify_fail(char* error, uint32_t error_size, const char* fmt, ...) 
     return false;
 }
 
-bool jit_region_verify(const JitRegion* region, char* error, uint32_t error_size) {
+static bool verify_structure(const JitRegion* region, char* error, uint32_t error_size) {
     if(region->blocks.length == 0) return verify_fail(error, error_size, "region has no blocks");
     if(region->entry_block >= (JitBlockId)region->blocks.length)
         return verify_fail(error, error_size, "invalid entry block %u", region->entry_block);
@@ -990,6 +993,423 @@ bool jit_region_verify(const JitRegion* region, char* error, uint32_t error_size
 
     if(error != NULL && error_size != 0) error[0] = '\0';
     return true;
+}
+
+/*
+ * Deep checks (debug builds by default; TINYPY_JIT_VERIFY=1 in any build, =0
+ * off): every value used is defined by a live instruction placed in a block,
+ * and that definition dominates the use, the region's entries all counted (a
+ * virtual root above the entry block and every JIT_BLOCK_ENTRY block: the
+ * side entries native code jumps into). A phi's operand is used at the end of
+ * the predecessor it comes from (operand i: predecessors[i]); the values of a
+ * resume state are used where the instruction it is attached to leaves. A
+ * phi is defined on entry to its block wherever it sits (the backend makes it
+ * copies on the incoming edges; SCCP leaves constants among phis), and its
+ * operands have its representation.
+ * Integer constants are exempt from dominance: native code makes them
+ * immediates in every block (island_immediates), but for those kept in a
+ * register (aux 2, region_divmod_magic). Unreachable blocks are not checked.
+ * A failure aborts, naming the phase (the pass that ran last), the block and
+ * the value, after the region's dump.
+ */
+static int jit_verify_mode = -1;
+
+bool jit_region_verify_deep_enabled(void) {
+    if(jit_verify_mode < 0) {
+        const char* knob = getenv("TINYPY_JIT_VERIFY");
+        const bool set = knob != NULL && knob[0] != '\0';
+#ifndef NDEBUG
+        jit_verify_mode = !set || strcmp(knob, "0") != 0;
+#else
+        jit_verify_mode = set && strcmp(knob, "0") != 0;
+#endif
+    }
+    return jit_verify_mode != 0;
+}
+
+typedef struct VerifyDom {
+    uint32_t n;            /* blocks; node n is the virtual root */
+    uint32_t* succ_offset; /* n + 2 */
+    uint32_t* succ;
+    uint32_t* pred_offset; /* n + 2 */
+    uint32_t* pred;
+    uint32_t* rpo;         /* reachable nodes, root first */
+    uint32_t* order;       /* node -> position in rpo, UINT32_MAX unreachable */
+    uint32_t* idom;
+    uint32_t* pre;         /* dominator tree intervals */
+    uint32_t* post;
+    uint32_t reachable;
+    uint32_t* inst_block;  /* inst -> block, UINT32_MAX when in none */
+    uint32_t* inst_index;
+} VerifyDom;
+
+static JitInstId verify_terminator(const JitRegion* region, const JitBlock* block) {
+    for(int i = block->insts.length - 1; i >= 0; i--) {
+        const JitInstId id = c11__getitem(JitInstId, &block->insts, i);
+        if(!jit_region_inst_const(region, id)->removed) return id;
+    }
+    return JIT_INVALID_INST;
+}
+
+static uint32_t verify_successors(const JitRegion* region, const JitBlock* block, uint32_t out[2]) {
+    const JitInstId id = verify_terminator(region, block);
+    if(id == JIT_INVALID_INST) return 0;
+    const JitInst* inst = jit_region_inst_const(region, id);
+    if(inst->op == JIT_OP_JUMP) {
+        out[0] = inst->aux;
+        return 1;
+    }
+    if(inst->op == JIT_OP_BRANCH) {
+        out[0] = inst->imm.u32;
+        if(inst->aux == inst->imm.u32) return 1;
+        out[1] = inst->aux;
+        return 2;
+    }
+    return 0;
+}
+
+static bool verify_is_root(const JitRegion* region, uint32_t b) {
+    return b == region->entry_block ||
+           (jit_region_block_const(region, b)->flags & JIT_BLOCK_ENTRY) != 0;
+}
+
+static uint32_t dom_intersect(const VerifyDom* d, uint32_t a, uint32_t b) {
+    while(a != b) {
+        while(d->order[a] > d->order[b]) a = d->idom[a];
+        while(d->order[b] > d->order[a]) b = d->idom[b];
+    }
+    return a;
+}
+
+static bool dom_dominates(const VerifyDom* d, uint32_t a, uint32_t b) {
+    return d->pre[a] <= d->pre[b] && d->post[b] <= d->post[a];
+}
+
+static void dom_free(VerifyDom* d) {
+    free(d->succ_offset);
+    free(d->succ);
+    free(d->pred_offset);
+    free(d->pred);
+    free(d->rpo);
+    free(d->order);
+    free(d->idom);
+    free(d->pre);
+    free(d->post);
+    free(d->inst_block);
+    free(d->inst_index);
+}
+
+static bool dom_build(const JitRegion* region, VerifyDom* d) {
+    const uint32_t n = (uint32_t)region->blocks.length, root = n, nodes = n + 1;
+    const uint32_t ninsts = (uint32_t)region->insts.length;
+    memset(d, 0, sizeof(*d));
+    d->n = n;
+    d->succ_offset = calloc(nodes + 1, sizeof(uint32_t));
+    d->pred_offset = calloc(nodes + 1, sizeof(uint32_t));
+    d->succ = calloc(2 * nodes + 1, sizeof(uint32_t));
+    d->pred = calloc(2 * nodes + 1, sizeof(uint32_t));
+    d->rpo = calloc(nodes, sizeof(uint32_t));
+    d->order = malloc(nodes * sizeof(uint32_t));
+    d->idom = malloc(nodes * sizeof(uint32_t));
+    d->pre = calloc(nodes, sizeof(uint32_t));
+    d->post = calloc(nodes, sizeof(uint32_t));
+    d->inst_block = malloc((ninsts + 1) * sizeof(uint32_t));
+    d->inst_index = malloc((ninsts + 1) * sizeof(uint32_t));
+    uint32_t* stack = malloc(nodes * sizeof(uint32_t));
+    uint32_t* cursor = calloc(nodes, sizeof(uint32_t));
+    uint32_t* child = calloc(nodes, sizeof(uint32_t));
+    uint32_t* sibling = calloc(nodes, sizeof(uint32_t));
+    if(!d->succ_offset || !d->pred_offset || !d->succ || !d->pred || !d->rpo || !d->order || !d->idom ||
+       !d->pre || !d->post || !d->inst_block || !d->inst_index || !stack || !cursor || !child || !sibling) {
+        free(stack);
+        free(cursor);
+        free(child);
+        free(sibling);
+        return false;
+    }
+    /* Edges from the terminators; the root's to every entry. */
+    uint32_t count = 0;
+    for(uint32_t b = 0; b < nodes; b++) {
+        d->succ_offset[b] = count;
+        if(b == root) {
+            for(uint32_t e = 0; e < n; e++)
+                if(verify_is_root(region, e)) d->succ[count++] = e;
+            continue;
+        }
+        uint32_t out[2];
+        const uint32_t k = verify_successors(region, jit_region_block_const(region, b), out);
+        for(uint32_t i = 0; i < k; i++) d->succ[count++] = out[i];
+    }
+    d->succ_offset[nodes] = count;
+    for(uint32_t e = 0; e < count; e++) d->pred_offset[d->succ[e] + 1]++;
+    for(uint32_t b = 0; b < nodes; b++) d->pred_offset[b + 1] += d->pred_offset[b];
+    memcpy(cursor, d->pred_offset, nodes * sizeof(uint32_t));
+    for(uint32_t b = 0; b < nodes; b++)
+        for(uint32_t e = d->succ_offset[b]; e < d->succ_offset[b + 1]; e++) d->pred[cursor[d->succ[e]]++] = b;
+    /* Reverse postorder from the root. */
+    for(uint32_t b = 0; b < nodes; b++) d->order[b] = UINT32_MAX;
+    memset(cursor, 0, nodes * sizeof(uint32_t));
+    uint32_t sp = 0, post_count = 0;
+    stack[sp++] = root;
+    d->order[root] = 0; /* visited mark until numbered */
+    uint32_t* postorder = d->rpo; /* filled backwards below */
+    while(sp) {
+        const uint32_t b = stack[sp - 1];
+        const uint32_t e = d->succ_offset[b] + cursor[b];
+        if(e < d->succ_offset[b + 1]) {
+            cursor[b]++;
+            const uint32_t s = d->succ[e];
+            if(d->order[s] == UINT32_MAX) {
+                d->order[s] = 0;
+                stack[sp++] = s;
+            }
+            continue;
+        }
+        sp--;
+        postorder[post_count++] = b;
+    }
+    d->reachable = post_count;
+    for(uint32_t i = 0; i < post_count / 2; i++) {
+        const uint32_t t = postorder[i];
+        postorder[i] = postorder[post_count - 1 - i];
+        postorder[post_count - 1 - i] = t;
+    }
+    for(uint32_t i = 0; i < post_count; i++) d->order[d->rpo[i]] = i;
+    /* Cooper, Harvey and Kennedy. */
+    for(uint32_t b = 0; b < nodes; b++) d->idom[b] = UINT32_MAX;
+    d->idom[root] = root;
+    for(bool changed = true; changed;) {
+        changed = false;
+        for(uint32_t i = 1; i < post_count; i++) {
+            const uint32_t b = d->rpo[i];
+            uint32_t chosen = UINT32_MAX;
+            for(uint32_t e = d->pred_offset[b]; e < d->pred_offset[b + 1]; e++) {
+                const uint32_t p = d->pred[e];
+                if(d->order[p] == UINT32_MAX || d->idom[p] == UINT32_MAX) continue;
+                chosen = chosen == UINT32_MAX ? p : dom_intersect(d, p, chosen);
+            }
+            if(chosen != d->idom[b]) {
+                d->idom[b] = chosen;
+                changed = true;
+            }
+        }
+    }
+    /* The tree's intervals: a dominates b when b's lies inside a's. */
+    for(uint32_t i = post_count; i-- > 1;) {
+        const uint32_t b = d->rpo[i], p = d->idom[b];
+        sibling[b] = child[p];
+        child[p] = b + 1;
+    }
+    uint32_t clock = 0;
+    sp = 0;
+    stack[sp++] = root;
+    d->pre[root] = ++clock;
+    memset(cursor, 0, nodes * sizeof(uint32_t));
+    for(uint32_t b = 0; b < nodes; b++) cursor[b] = child[b];
+    while(sp) {
+        const uint32_t b = stack[sp - 1];
+        if(cursor[b] == 0) {
+            d->post[b] = ++clock;
+            sp--;
+            continue;
+        }
+        const uint32_t c = cursor[b] - 1;
+        cursor[b] = sibling[c];
+        d->pre[c] = ++clock;
+        stack[sp++] = c;
+    }
+    /* Where each live instruction is. */
+    for(uint32_t i = 0; i <= ninsts; i++) d->inst_block[i] = UINT32_MAX;
+    for(uint32_t b = 0; b < n; b++) {
+        const JitBlock* block = jit_region_block_const(region, b);
+        for(int i = 0; i < block->insts.length; i++) {
+            const JitInstId id = c11__getitem(JitInstId, &block->insts, i);
+            if(jit_region_inst_const(region, id)->removed) continue;
+            d->inst_block[id] = b;
+            d->inst_index[id] = (uint32_t)i;
+        }
+    }
+    free(stack);
+    free(cursor);
+    free(child);
+    free(sibling);
+    return true;
+}
+
+static bool dom_reachable(const VerifyDom* d, uint32_t b) { return d->order[b] != UINT32_MAX; }
+
+/* The definition of `value` must be live, placed, and before the use at
+ * (block, index) on every path from an entry; index UINT32_MAX: the end of
+ * the block (a phi operand). */
+static bool verify_use(const JitRegion* region, const VerifyDom* d, JitValueId value, uint32_t block,
+                       uint32_t index, const char* what, char* error, uint32_t error_size) {
+    const JitValue* v = jit_region_value_const(region, value);
+    if(v->def >= (JitInstId)region->insts.length)
+        return verify_fail(error, error_size, "B%u: %s uses v%u, which has no defining instruction", block, what, value);
+    const JitInst* def = jit_region_inst_const(region, v->def);
+    if(def->removed || def->result != value)
+        return verify_fail(error, error_size, "B%u: %s uses v%u, whose definition I%u was removed", block, what,
+                           value, v->def);
+    const uint32_t home = d->inst_block[v->def];
+    if(home == UINT32_MAX)
+        return verify_fail(error, error_size, "B%u: %s uses v%u, defined by I%u (%s), which is in no block", block,
+                           what, value, v->def, jit_opcode_name(def->op));
+    if((def->op == JIT_OP_CONST_I64 && def->aux != 2u) || def->op == JIT_OP_CONST_BOOL) return true;
+    if(home == block) {
+        /* A phi is its block's entry value wherever it sits (edge copies). */
+        if(index == UINT32_MAX || def->op == JIT_OP_PHI || d->inst_index[v->def] < index) return true;
+        return verify_fail(error, error_size, "B%u: %s uses v%u before its definition I%u (%s) in the same block",
+                           block, what, value, v->def, jit_opcode_name(def->op));
+    }
+    if(dom_reachable(d, home) && dom_dominates(d, home, block)) return true;
+    /* Name an entry that reaches the use without passing the definition. */
+    int entry = -1;
+    uint8_t* seen = calloc(d->n + 1, 1);
+    uint32_t* work = malloc((d->n + 1) * sizeof(uint32_t));
+    for(uint32_t e = d->succ_offset[d->n]; seen != NULL && work != NULL && e < d->succ_offset[d->n + 1] && entry < 0;
+        e++) {
+        const uint32_t start = d->succ[e];
+        if(start == home) continue;
+        memset(seen, 0, d->n + 1);
+        uint32_t top = 0;
+        work[top++] = start;
+        seen[start] = 1;
+        while(top && entry < 0) {
+            const uint32_t x = work[--top];
+            if(x == block) entry = (int)start;
+            for(uint32_t k = d->succ_offset[x]; k < d->succ_offset[x + 1]; k++) {
+                const uint32_t y = d->succ[k];
+                if(y != home && !seen[y]) {
+                    seen[y] = 1;
+                    work[top++] = y;
+                }
+            }
+        }
+    }
+    free(seen);
+    free(work);
+    if(entry >= 0)
+        return verify_fail(error, error_size,
+                           "B%u: %s uses v%u, defined by I%u (%s) in B%u, which does not dominate B%u "
+                           "(the entry B%u reaches it without B%u)",
+                           block, what, value, v->def, jit_opcode_name(def->op), home, block, (uint32_t)entry, home);
+    return verify_fail(error, error_size,
+                       "B%u: %s uses v%u, defined by I%u (%s) in B%u, which does not dominate B%u", block, what,
+                       value, v->def, jit_opcode_name(def->op), home, block);
+}
+
+static bool verify_state_uses(const JitRegion* region, const VerifyDom* d, JitStateId state_id, uint32_t block,
+                              uint32_t index, JitInstId at, char* error, uint32_t error_size) {
+    const JitState* state = c11__at(JitState, &region->states, state_id);
+    const JitValueId* locals = jit_state_locals(region, state);
+    const JitValueId* stack = jit_state_stack(region, state);
+    char what[128];
+    for(uint32_t i = 0; i < state->locals.count; i++) {
+        snprintf(what, sizeof(what), "the resume state S%u (pc %d, local %u) of I%u (%s)", state_id,
+                 state->bytecode_ip, i, at, jit_opcode_name(jit_region_inst_const(region, at)->op));
+        if(!verify_use(region, d, locals[i], block, index, what, error, error_size)) return false;
+    }
+    for(uint32_t i = 0; i < state->stack.count; i++) {
+        snprintf(what, sizeof(what), "the resume state S%u (pc %d, stack %u) of I%u (%s)", state_id,
+                 state->bytecode_ip, i, at, jit_opcode_name(jit_region_inst_const(region, at)->op));
+        if(!verify_use(region, d, stack[i], block, index, what, error, error_size)) return false;
+    }
+    return true;
+}
+
+static bool verify_deep(const JitRegion* region, char* error, uint32_t error_size) {
+    VerifyDom d;
+    if(!dom_build(region, &d)) {
+        dom_free(&d);
+        return true; /* out of memory: nothing checked */
+    }
+    bool ok = true;
+    char what[128];
+    for(uint32_t b = 0; b < d.n && ok; b++) {
+        const JitBlock* block = jit_region_block_const(region, b);
+        /* The stored predecessors (the phis' operand order) are the edges. */
+        const uint32_t stored = (uint32_t)block->predecessors.length;
+        uint32_t edges = 0;
+        for(uint32_t e = d.pred_offset[b]; e < d.pred_offset[b + 1]; e++)
+            if(d.pred[e] != d.n) edges++;
+        bool same = stored == edges;
+        for(uint32_t e = d.pred_offset[b]; e < d.pred_offset[b + 1] && same; e++) {
+            if(d.pred[e] == d.n) continue;
+            same = block_has_id(&block->predecessors, d.pred[e]);
+        }
+        if(!same) {
+            ok = verify_fail(error, error_size, "B%u: its predecessors (%u) are not its incoming edges (%u)", b,
+                             stored, edges);
+            break;
+        }
+        if(!dom_reachable(&d, b)) continue;
+        for(int i = 0; i < block->insts.length && ok; i++) {
+            const JitInstId id = c11__getitem(JitInstId, &block->insts, i);
+            const JitInst* inst = jit_region_inst_const(region, id);
+            if(inst->removed) continue;
+            const JitValueId* operands = jit_inst_operands(region, inst);
+            if(inst->op == JIT_OP_PHI) {
+                if(inst->operands.count != stored) {
+                    ok = verify_fail(error, error_size, "B%u: phi I%u (v%u) has %u operands for %u predecessors", b,
+                                     id, inst->result, inst->operands.count, stored);
+                    break;
+                }
+                for(uint32_t k = 0; k < inst->operands.count && ok; k++) {
+                    const JitBlockId from = c11__getitem(JitBlockId, &block->predecessors, (int)k);
+                    const JitValue* v = jit_region_value_const(region, operands[k]);
+                    if(v->type.representation != inst->type.representation) {
+                        ok = verify_fail(error, error_size,
+                                         "B%u: phi I%u (v%u, %s) takes v%u (%s) from B%u, of another type", b, id,
+                                         inst->result, type_name(inst->type.representation), operands[k],
+                                         type_name(v->type.representation), from);
+                        break;
+                    }
+                    if(!dom_reachable(&d, from)) continue;
+                    snprintf(what, sizeof(what), "the phi I%u (v%u) of B%u, its operand %u (from here),", id,
+                             inst->result, b, k);
+                    ok = verify_use(region, &d, operands[k], from, UINT32_MAX, what, error, error_size);
+                }
+                continue;
+            }
+            for(uint32_t k = 0; k < inst->operands.count && ok; k++) {
+                snprintf(what, sizeof(what), "I%u (%s), operand %u,", id, jit_opcode_name(inst->op), k);
+                ok = verify_use(region, &d, operands[k], b, (uint32_t)i, what, error, error_size);
+            }
+            if(ok && inst->resume_state != JIT_INVALID_STATE)
+                ok = verify_state_uses(region, &d, inst->resume_state, b, (uint32_t)i, id, error, error_size);
+            if(ok && inst->op == JIT_OP_EXIT_INTERPRETER)
+                ok = verify_state_uses(region, &d, inst->aux, b, (uint32_t)i, id, error, error_size);
+        }
+    }
+    dom_free(&d);
+    return ok;
+}
+
+static void verify_dump_write(const char* text, void* ctx) {
+    (void)ctx;
+    fputs(text, stderr);
+}
+
+bool jit_region_verify_after(const JitRegion* region, const char* phase, char* error, uint32_t error_size) {
+    if(!jit_region_verify_deep_enabled()) return verify_structure(region, error, error_size);
+    char message[768];
+    bool ok = verify_structure(region, message, sizeof(message));
+    if(ok) ok = verify_deep(region, message, sizeof(message));
+    if(ok) {
+        if(error != NULL && error_size != 0) error[0] = '\0';
+        return true;
+    }
+    /* The region's dump between two copies of the message: the first for a
+     * reader at the top, the last for one at the tail of the output. */
+    fprintf(stderr, "TinyPy JIT verifier: after %s: %s\n", phase != NULL ? phase : "building", message);
+    jit_region_dump(region, verify_dump_write, NULL);
+    fprintf(stderr, "TinyPy JIT verifier: after %s: %s\n", phase != NULL ? phase : "building", message);
+    fflush(stderr);
+    abort();
+}
+
+bool jit_region_verify(const JitRegion* region, char* error, uint32_t error_size) {
+    return jit_region_verify_after(region, NULL, error, error_size);
 }
 
 static const char* type_name(JitType type) {

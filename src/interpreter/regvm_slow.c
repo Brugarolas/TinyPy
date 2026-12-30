@@ -486,6 +486,27 @@ TINYPY_CEVAL_COLD FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame) {
     return RES_ERROR;
 }
 
+TINYPY_CEVAL_COLD int32_t RegVM__jit_error(VM* self, py_Frame* frame, const RegCode* code) {
+    assert(!py_isnil(&self->unhandled_exc));
+    py_BaseException__stpush(frame,
+                             &self->unhandled_exc,
+                             frame->co->src,
+                             Frame__lineno(frame),
+                             !frame->is_locals_special ? frame->co->name->data : NULL);
+    self->curr_function = NULL;
+    if(frame->exc_stack.length > 0) {
+        const int32_t handler = Frame__find_handler(frame, &self->unhandled_exc);
+        if(handler >= 0 && handler < code->code.length) {
+            /* A generator's registers are its object's slots: the stack top
+             * is whoever resumed it, left alone. */
+            if(frame->storage_kind != FRAME_STORAGE_DETACHED) self->stack.sp = frame->locals + code->nregs;
+            return handler;
+        }
+    }
+    (void)RegVM__unwind_frame(self, frame);
+    return -1;
+}
+
 TINYPY_CEVAL_COLD FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip) {
     frame->ip = source_ip;
     assert(!py_isnil(&self->unhandled_exc));

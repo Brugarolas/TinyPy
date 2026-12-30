@@ -132,11 +132,8 @@ static bool replace_and_remove(JitRegion* region, JitInst* inst, JitValueId repl
 
 void jit_optimizer_init(JitOptimizer* optimizer) {
     c11_vector__ctor(&optimizer->passes, sizeof(JitOptimizationPass));
-#ifndef NDEBUG
-    optimizer->verify_after_each_pass = true;
-#else
-    optimizer->verify_after_each_pass = false;
-#endif
+    /* Debug builds and TINYPY_JIT_VERIFY=1: the deep checks after every pass. */
+    optimizer->verify_after_each_pass = jit_region_verify_deep_enabled();
     optimizer->max_rounds = 2;
 }
 
@@ -178,7 +175,7 @@ void jit_optimizer_add_default_pipeline(JitOptimizer* optimizer) {
 
 static bool optimizer_run(const JitOptimizationPass* passes, int pass_count, bool verify_after_each_pass,
                           uint32_t max_rounds, JitRegion* region, char* error, uint32_t error_size) {
-    if(!jit_region_verify(region, error, error_size)) return false;
+    if(!jit_region_verify_after(region, "building (before the passes)", error, error_size)) return false;
 
     if(max_rounds == 0) max_rounds = 1;
     for(uint32_t round = 0; round < max_rounds; round++) {
@@ -190,7 +187,7 @@ static bool optimizer_run(const JitOptimizationPass* passes, int pass_count, boo
             if(verify_after_each_pass) {
                 jit_region_rebuild_cfg(region);
                 jit_region_recompute_uses(region);
-                if(!jit_region_verify(region, error, error_size)) {
+                if(!jit_region_verify_after(region, pass->name, error, error_size)) {
                     if(error != NULL && error_size > 32) {
                         char original[256];
                         strncpy(original, error, sizeof(original) - 1);
@@ -207,7 +204,7 @@ static bool optimizer_run(const JitOptimizationPass* passes, int pass_count, boo
 
     jit_region_rebuild_cfg(region);
     jit_region_recompute_uses(region);
-    return jit_region_verify(region, error, error_size);
+    return jit_region_verify_after(region, "the passes", error, error_size);
 }
 
 bool jit_optimizer_run(JitOptimizer* optimizer, JitRegion* region, char* error, uint32_t error_size) {
@@ -225,7 +222,7 @@ bool jit_optimizer_run_default(JitRegion* region, char* error, uint32_t error_si
     if(!jit_opt_thread_headers(region)) return true;
     jit_region_rebuild_cfg(region);
     jit_region_recompute_uses(region);
-    return jit_region_verify(region, error, error_size);
+    return jit_region_verify_after(region, "thread-headers", error, error_size);
 }
 
 bool jit_opt_canonicalize(JitRegion* region) {

@@ -1690,9 +1690,16 @@ static bool reg_apply_jit_exit(VM* self,
             VM__pop_frame(self);
             *result = RES_RETURN;
             return true;
-        case REG_JIT_EXIT_ERROR:
-            *result = RegVM__slow_error(self, frame, frame->ip);
+        case REG_JIT_EXIT_ERROR: {
+            /* A handler of this frame takes it: the interpreter goes on there. */
+            const int32_t handler = RegVM__jit_error(self, frame, code);
+            if(handler >= 0) {
+                *pc = handler;
+                return false;
+            }
+            *result = RES_ERROR;
             return true;
+        }
         case REG_JIT_EXIT_YIELD:
             *result = RES_YIELD;
             return true;
@@ -1700,6 +1707,31 @@ static bool reg_apply_jit_exit(VM* self,
     }
 }
 
+/* A compiled generator resumed after its yield: native code goes on from
+ * `entry_pc` when it has an entry there (its region's side entry). */
+static TINYPY_REGVM_NOINLINE bool reg_jit_resume(VM* self, py_Frame* frame, RegCode* code, int32_t entry_pc,
+                                                 int32_t* pc, FrameResult* result) {
+    if(entry_pc >= code->code.length) return false;
+    RegJitExit exit;
+    frame->ip = c11__getitem(int32_t, &code->source_ip, entry_pc);
+    if(!RegJit__enter_at(self, frame, code, entry_pc, &exit)) return false;
+    return reg_apply_jit_exit(self, frame, code, &exit, pc, result);
+}
+
+/* Every loop of `code` has lost its native entry (REG_JIT_DISABLED). */
+static TINYPY_REGVM_NOINLINE bool reg_loops_disabled(const RegCode* code) {
+    c11__foreach(RegLoopProfile, &code->loop_profiles, loop) {
+        if(loop->state != REG_JIT_DISABLED) return false;
+    }
+    return true;
+}
+
+/*
+ * *exhausted: the back edge's loop has lost its native entry, and so has
+ * every other loop of the code: nothing is left for this activation to enter
+ * (a loop that raises on every trip, under a try), and its back edges may stop
+ * asking (they cost a call each).
+ */
 static bool reg_handle_backedge(VM* self,
                                 py_Frame* frame,
                                 FuncDecl* decl,
@@ -1707,15 +1739,18 @@ static bool reg_handle_backedge(VM* self,
                                 int32_t from_pc,
                                 int32_t target_pc,
                                 int32_t* pc,
-                                FrameResult* result) {
+                                FrameResult* result,
+                                bool* exhausted) {
     if(self->regjit_hooks == NULL || target_pc >= from_pc) return false;
 
     /* Fast path: a loop whose native entry was disabled costs one load. */
     const RegRuntimeSite* branch = c11__at(RegRuntimeSite, &code->runtime_sites, from_pc);
     if(branch->loop_index != REG_PROFILE_NONE &&
        branch->loop_index < (uint32_t)code->loop_profiles.length &&
-       c11__at(RegLoopProfile, &code->loop_profiles, branch->loop_index)->state == REG_JIT_DISABLED)
+       c11__at(RegLoopProfile, &code->loop_profiles, branch->loop_index)->state == REG_JIT_DISABLED) {
+        *exhausted = reg_loops_disabled(code);
         return false;
+    }
 
     int32_t source_ip = target_pc < code->source_ip.length
                             ? c11__getitem(int32_t, &code->source_ip, target_pc)
@@ -1869,9 +1904,11 @@ static TINYPY_REGVM_NOINLINE bool reg_enter_native(VM* self, py_Frame* frame, Re
             VM__pop_frame(self);
             *result = RES_RETURN;
             return true;
-        case REG_JIT_EXIT_ERROR:
-            *result = RegVM__slow_error(self, frame, frame->ip);
+        case REG_JIT_EXIT_ERROR: {
+            const int32_t handler = RegVM__jit_error(self, frame, rc);
+            *result = handler >= 0 ? reg_run(self, rc, handler, NULL) : RES_ERROR;
             return true;
+        }
         case REG_JIT_EXIT_YIELD:
             *result = RES_YIELD;
             return true;
@@ -2617,6 +2654,33 @@ static TINYPY_REGVM_NOINLINE bool reg_async_with_exit(VM* self, py_Frame* frame,
         py_pushnone();
     }
     py_TValue exit_fn = base[0];
+    /* A __exit__ whose body only returns a constant or an argument
+     * (RegCode::trivial_return; most return None or False) runs no frame, as
+     * a call's cache takes it: nothing in it can observe one. */
+    if(exit_fn.type == tp_function) {
+        const Function* fn = py_touserdata(&exit_fn);
+        const FuncDecl* decl = fn->decl;
+        if(fn->cfunc == NULL && decl != NULL && decl->type == FuncType_SIMPLE && decl->args.length == 4 &&
+           decl->regcode_state == REGCODE_READY && decl->regcode->trivial_return != 0 && !reg_slow_checks(self) &&
+           self->recursion_depth + 1 < self->max_recursion_depth &&
+           (RBC_OP(decl->regcode->trivial_return) != RBC_RETURN || RBC_A(decl->regcode->trivial_return) < 4u)) {
+            const RegBytecode inst = decl->regcode->trivial_return;
+            py_TValue value;
+            switch(RBC_OP(inst)) {
+                case RBC_RETURN: value = args[RBC_A(inst)]; break;
+                case RBC_RETURN_NONE:
+                case RBC_LOAD_NONE: py_newnone(&value); break;
+                case RBC_LOAD_CONST: value = c11__getitem(py_TValue, &decl->code.consts, RBC_BX(inst)); break;
+                case RBC_LOAD_BOOL: py_newbool(&value, RBC_B(inst) != 0); break;
+                case RBC_LOAD_I16: py_newint(&value, RBC_SBX(inst)); break;
+                case RBC_LOAD_ELLIPSIS: py_newellipsis(&value); break;
+                default: c11__unreachable();
+            }
+            self->stack.sp = frame_limit;
+            base[0] = value;
+            return true;
+        }
+    }
     bool ok = py_call(&exit_fn, 4, args);
     self->stack.sp = frame_limit;
     if(!ok) return false;
@@ -3172,6 +3236,10 @@ static TINYPY_REGVM_NOINLINE bool reg_jit_simple(VM* self, py_Frame* frame, RegC
             return true;
         }
         case RBC_DELETE_SUBSCR: return reg_exec_delete_subscr(self, &R[A], &R[B]);
+        /* A `with` entered and left normally (native code never runs the
+         * exceptional exit: it is a handler's). */
+        case RBC_ASYNC_WITH_ENTER: return reg_async_with_enter(self, &R[A], &R[B], C != 0);
+        case RBC_ASYNC_WITH_EXIT: return reg_async_with_exit(self, frame, frame->locals + rc->nregs, &R[A], B != 0);
         default: c11__unreachable();
     }
 }
@@ -3334,6 +3402,7 @@ RegJitStepFn RegVM__jit_step_fn(RegOpcode op) {
         case RBC_NEG: case RBC_INVERT: case RBC_POS: case RBC_UNPACK_EX:
         case RBC_MATCH_PATTERN:
         case RBC_BUILD_STRING: case RBC_FORMAT_STRING: case RBC_DELETE_SUBSCR:
+        case RBC_ASYNC_WITH_ENTER: case RBC_ASYNC_WITH_EXIT:
             return reg_jit_simple;
         default: return NULL;
     }
@@ -3789,8 +3858,10 @@ static bool reg_async_for_step(const RegBytecode* words, int32_t n, int32_t pc) 
     return after >= 0 && after < n;
 }
 REG_TC_FUNC(reg_h_async_for);
+REG_TC_FUNC(reg_h_yield_resume_jit);
 #if TINYPY_REGVM_PROFILED_SET
 REG_TC_FUNC(reg_hp_async_for);
+REG_TC_FUNC(reg_hp_yield_resume_jit);
 #endif
 static RegEntry* reg_tc_entries_build(RegCode* body, int kind) {
     const int32_t n = body->code.length;
@@ -3814,6 +3885,14 @@ static RegEntry* reg_tc_entries_build(RegCode* body, int kind) {
             entries[i].fn = kind == REG_ENTRIES_PROFILED ? reg_hp_async_for : reg_h_async_for;
 #else
             entries[i].fn = reg_h_async_for;
+#endif
+        }
+        /* A generator's resumption asks the JIT only in code it may compile. */
+        if(kind != REG_ENTRIES_SLOW && RBC_OP(words[i]) == RBC_YIELD_RESUME && !body->no_jit) {
+#if TINYPY_REGVM_PROFILED_SET
+            entries[i].fn = kind == REG_ENTRIES_PROFILED ? reg_hp_yield_resume_jit : reg_h_yield_resume_jit;
+#else
+            entries[i].fn = reg_h_yield_resume_jit;
 #endif
         }
     }
@@ -3859,7 +3938,10 @@ static TINYPY_REGVM_NOINLINE bool reg_gen_prepare(Generator* gen, PyObject* obj)
     gx->ex.length = code->code.length;
     gx->ex.next_ip = NULL;
     gx->ex.branch_here = 0;
-    gx->ex.jit = false; /* suspendable code is never compiled */
+    /* Compiled when the JIT may (RegCode::no_jit): its back edges ask it, and
+     * the first of them in a resumption moves to the profiling entries while
+     * the code is cold (REG_REFRESH_PROFILE). */
+    gx->ex.jit = !code->no_jit && tinypy_current_vm->regjit_hooks != NULL;
     gx->ex.profile = false;
     gx->ex.gen_back = 0;
     gx->ex.inner = NULL;
@@ -4123,7 +4205,9 @@ static TINYPY_INLINE int reg_loop_gen_outcome(int8_t* gen_back) {
             runtime_sites = reg_code_sites(rc);                                                    \
             source_ip = reg_code_ips(rc);                                                          \
             code_length = rc->code.length;                                                         \
-            jit_enabled = profile_enabled = false; /* suspendable code is never compiled */        \
+            /* compiled when a loop of it never suspends (RegCode::no_jit) */                      \
+            jit_enabled = self->regjit_hooks != NULL && !rc->no_jit && !slow_checks;              \
+            profile_enabled = jit_enabled && rc->function_jit_state == (uint8_t)REG_JIT_COLD;    \
             pc_limit = code_length;                                                                \
             pc = _gen->resume_pc;                                                                  \
             goto reg_loop;                                                                         \

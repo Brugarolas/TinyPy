@@ -101,6 +101,16 @@ bool RegJit__enter_function(VM* vm,
     return ran;
 }
 
+bool RegJit__enter_at(VM* vm, py_Frame* frame, RegCode* code, int32_t pc, RegJitExit* exit) {
+    if(vm == NULL || frame == NULL || code == NULL || exit == NULL || vm->regjit_hooks == NULL ||
+       vm->regjit_hooks->enter_loop == NULL || code->function_jit_state != (uint8_t)REG_JIT_COMPILED)
+        return false;
+    exit->kind = REG_JIT_EXIT_RESUME;
+    exit->resume_pc = pc;
+    exit->disable = false;
+    return vm->regjit_hooks->enter_loop(vm, frame, code, pc, exit, vm->regjit_userdata);
+}
+
 bool RegJit__enter_loop(VM* vm,
                         py_Frame* frame,
                         RegCode* code,

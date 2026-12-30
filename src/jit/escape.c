@@ -345,7 +345,7 @@ bool JitEa__analyze_init(FuncDecl* decl, int argc, JitEaVirtual* v) {
     if(decl == NULL || argc < 0 || argc > JIT_EA_MAX_COMPONENTS ||
        decl->type != FuncType_SIMPLE || decl->args.length != argc + 1) return false;
     RegCode* init = RegVM__ensure_code(decl);
-    if(init == NULL || init->nregs == 0) return false;
+    if(init == NULL || init->nregs == 0 || init->has_handlers || init->suspendable) return false;
     FrontendArena scratch = {0};
     scratch.minimum_capacity = 2048;
     EaValue* regs = FrontendArena__calloc(&scratch, init->nregs, sizeof(EaValue));
@@ -882,6 +882,10 @@ void JitEa__analyze_except(const RegCode* code, const CodeObject* co, JitEaResul
     out->live = calloc((size_t)code->code.length + 1, 1);
     out->materialize = calloc((size_t)code->code.length + 1, sizeof(uint16_t));
     if(out->sites == NULL || out->live == NULL || out->materialize == NULL) return;
+    /* Its flow knows no edge to a handler, and an error exit materializes
+     * nothing (the frame used to die with the exception): no virtual object
+     * in a body with handlers. */
+    if(code->has_handlers) return;
     py_Ref len = tinypy_current_vm != NULL && tinypy_current_vm->builtins != NULL
                      ? py_getdict(tinypy_current_vm->builtins, py_name("len"))
                      : NULL;

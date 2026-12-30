@@ -1,5 +1,335 @@
 # TinyPy lightweight tracing-region JIT
 
+## Hot loops in functions with try, with and yield (2026-12-30)
+
+A function with a `try`, a `with`, a `yield` or an `await` was never handed
+to the JIT (`RegCode::no_jit`), not even its hot loops. Now a loop under a
+try, a try inside a loop, a `with` either way, a generator's loop without a
+yield and one with a yield and work enough per trip run natively; the
+handlers' code stays the interpreter's.
+
+### The distance (benchmarks, f0f9bac)
+
+Twenty new rows in `benchmarks/`, each with a `_plain` twin without the try,
+the with or the generator (min of 5, ms):
+
+| benchmark | f0f9bac | its pair | gap |
+|---|---|---|---|
+| try_loop (an int loop inside a try) | 260.9 | 18.5 | x14.1 |
+| try_body (try/except in the loop, never raising) | 178.0 | 15.1 | x11.8 |
+| try_raise_1k (raising on one trip in 1000) | 170.0 | 23.1 | x7.4 |
+| try_raise_all (raising on every trip; pair: an if) | 143.6 | 0.6 | x224 |
+| with_body (a with in the loop; pair: the calls by hand) | 222.5 | 32.3 | x6.9 |
+| with_loop (the loop inside a with) | 261.2 | 18.6 | x14.1 |
+| gen_heavy (an inner loop of 300 trips between yields) | 210.5 | 10.0 | x21.2 |
+| gen_light (one multiply per yield) | 219.7 | 5.7 | x38.3 |
+| gen_sum (`sum(x * x for x in range(n))`) | 180.3 | 7.7 | x23.5 |
+| gen_hot_loop (a hot loop without a yield inside) | 209.2 | 18.3 | x11.4 |
+
+### A verifier of the MIR's dominance
+
+`jit_region_verify` checked structure only. `jit_region_verify_after(region,
+phase, ...)` (ir.c; `jit_region_verify` is it without a phase) now also
+checks, in debug builds by default and with `TINYPY_JIT_VERIFY=1` in any
+build (`=0` off), that every value used is defined by a live instruction in
+some block and that the definition dominates the use, every entry of the
+region counted: a virtual root above the entry block and every
+`JIT_BLOCK_ENTRY` block (the side entries). A phi's operand is used at the end
+of the predecessor it comes from, the values of a resume state where its
+instruction leaves; phis' operands have the phi's representation. A failure
+aborts with the phase (the pass that ran last: the optimizer names each),
+the block and the value, between two copies of the message around the
+region's dump. Integer constants are exempt from dominance (native code makes
+them immediates in every block, `island_immediates`), but for those kept in a
+register (aux 2). A phi is defined on entry to its block wherever it sits
+there (the backend makes it copies on the incoming edges; SCCP turns a phi
+into a constant in place, among the others).
+
+It finds the side-entry fault fixed in 699e9a3 the moment the region is
+built (`tests/jit/side_entry_inner_values.py` with that fix taken out: "B23:
+the phi I31 (v22) of B3, its operand 1 (from here), uses v22, defined by I31
+(PHI) in B3, which does not dominate B23 (the entry B14 reaches it without
+B3)"), on 4fb2b0e itself, and also on 598d0d1, c370da0 and 985b5f6, which
+gave right results on that test: the MIR was already wrong there, a value
+of the middle loop read after the side entry without being computed on its
+path; the register allocator happened to give it the register of the value
+that came in (the inner header's phi), which 4fb2b0e changed. It does not
+see the second fault fixed then (a raw list item reaching an int phi as its
+header word): both words are i64. Cost: the debug suite +16% user time (wall
++1%); with the knob in a release build MIR optimization goes 0.76 -> 13 ms
+on nbody; without it, nothing.
+
+### Loops under a try: the edge to the handler
+
+`RegCode::handler_of` (regbytecode.c, `reg_handler_table`): per pc, the
+handler an exception raised there lands in, from a walk that carries the try
+entries open at each pc (BEGIN_TRY pushes one, also at its handler;
+HANDLE_EXCEPTION marks it handling; END_TRY pops it) and requires the same
+stack on every path to a pc (block nesting; otherwise the body stays
+interpreted). With it `try_at`/`try_nodes`: those stacks as a tree, one node
+per entry and state. Computed after `prepare_runtime`, which moves code:
+computed before it, a handler came out one pc off and the interpreter, given
+the entry, jumped into the middle of the handler (a crash; found by
+`tests/jit/try_loops.py`). `no_jit` stays set while the code is prepared (its
+verifier admits the HIR's guard words only in code the JIT never sees).
+
+`function_liveness` gives every instruction under a try an edge to its
+handler: what the handler reads is live before the instruction, whatever it
+writes (every instruction under a try counts as one that may raise).
+`instruction_registers` describes BEGIN_TRY, END_TRY, HANDLE_EXCEPTION,
+RE_RAISE, PUSH_EXCEPTION, EXCEPTION_MATCH and the with opcodes (a with reads
+every named local, as a call does); unknown, each read every register and
+made the whole try body live. `iter_register_private` follows the edge too.
+In regions a named local is always written at an exit, so what the edge
+changes is the late locals (`late_last` in the test: an inner range loop's
+local, read after it and written on every trip before being read, which the
+loop writes to the frame only when it ends: the handler read the value of
+the trip before) and what is dead where paths join. Off for code with
+handlers: the escape analysis (its flow knows no edge to a handler, and an
+error exit materializes nothing), iterator recycling (its reaching
+definitions), splicing, fast bodies, the scalar tier and factories (none has
+a frame for the exception entries).
+
+An exception raised in native code used to unwind the frame
+(`RegVM__slow_error`): native code only ran in frames without handlers.
+`RegVM__jit_error` does what REG_FAIL does (the traceback entry, then a
+handler of the frame, the interpreter going on there) at all four ways out:
+`reg_apply_jit_exit`, `reg_enter_native`, `native_call_from`,
+`tinyjit_direct_finish`.
+
+### A try inside the compiled loop: lazy exception entries
+
+First as the interpreter does it: BEGIN_TRY and END_TRY natively, the first
+a call to `Frame__begin_try`, a direct call's frame cleaned on return. That
+loop could not be a region (a helper call), and `try_body` went from 178 to
+107 ms. Then: native code never touches the frame's exception entries.
+BEGIN_TRY and a try body's END_TRY are no code, in regions too; the frame
+keeps the entries open at the pc where native code entered it, and every way
+out to the interpreter (a guard or side exit, the poll, an error, through
+`native_enter_at` and `tinyjit_direct_finish`) turns them into those open
+where it leaves (`tinyjit_sync_tries`: the entries above the common part of
+the two stacks go, the ones above it at the exit are pushed). Native code
+never runs HANDLE_EXCEPTION, nor the END_TRY that drops a handled exception
+(both side exits), so no entry it has to make holds an exception; while it
+runs, what reads exception entries (`sys.exc_info()`, implicit chaining, the
+GC) reads only handling ones. A return from inside a try leaves them to
+`Frame__delete`, as before; direct calls work again for code with handlers
+(their frame never gets an entry).
+
+In a region the handler's code is neither a member nor a hole
+(`region_reach`: what native code reaches from the region's first pc; a
+handler is reached by an exception, in the interpreter); `branch_targets` no
+longer gives BEGIN_TRY its handler. Its island sites become side exits (no
+island is made for them), and its fall-through into the region resumes the
+interpreter (no side entry comes back from it). Two faults found by the
+suite on the way: after a hole island the emitter took the island for the
+handler's last instruction (a stale pc) and left out the jump back into the
+region: the code fell into whatever came next, a module loop's
+`RETURN_NONE` (`tests/266_call_windows.py`, `tests/jit/leaf_calls.py`); and
+a virtual range iterator was not made at an edge into a hole inside its own
+loop (a raise under a try, which a handler takes back into that loop): it was
+checked live past the loop's exit only (`tests/hir_direct_extended.py`, a
+crash).
+
+A `with`: `__enter__` and the normal `__exit__` through the interpreter's
+own code (helper steps); the `__exit__` that gets an exception is a
+handler's. Both are calls from C, which the interpreter paid as well; an
+`__exit__` whose body only returns a constant or an argument (most return
+None or False) now runs no frame (`RegCode::trivial_return`, as a call's
+cache takes it), in the interpreter too.
+
+A loop that raises on many trips leaves native code at each raise. Measured
+(1M trips, `d = i % k`, 100000 // d under a try): k=1 123.5 ms against
+121.1 interpreted (the entries become futile and are disabled after 32),
+k=2 71.8 / 66.7, k=3 48.3 / 47.4, k=5 29.8 / 32.0, k=10 15.7 / 21.9, k=100
+3.7 / 9.9. An exception costs about 120 ns, leaving and entering native code
+about 5: kept as it is.
+
+### Generators: loops without a yield inside
+
+Suspendable code stays `no_jit` unless a loop of it never suspends (or see
+below); then its activations ask the JIT at their back edges (the tail-call
+generator switch, the loop modes' REG_GEN_ENTER) and profile while the code
+is cold (the profiling entries from the first back edge of a resumption on,
+REG_REFRESH_PROFILE). A generator's registers are its object's slots
+(FRAME_STORAGE_DETACHED); native code takes registers to be on the value
+stack (calls, inlined and spliced callees lay their frames past them), so it
+runs on a copy there, the frame a native one meanwhile, and the copy goes
+back to the slots on every way out (`native_enter_detached`). A generator's
+return is the interpreter's. Two pitfalls: choosing the profiling entries at
+every generator switch cost the coroutine sieve 1.9% of its instructions
+(gone: the first back edge does it); and the locals the copy needed in
+`native_enter_at`, whose frame on the C stack every native call nests, made
+`tests/768_reversed_recursion.py` fail in the debug build (its frame 816 ->
+880 bytes; a recursion of 2500 after one stopped by the C stack): the copy is
+a function of its own, and the frame is 848 bytes (debug; release 656 -> 672).
+
+### Generators: a yield inside the compiled loop
+
+A loop whose only suspension is `yield` (no await: an async generator's or
+coroutine's steps stay the interpreter's), with work enough per trip, makes
+its code compiled too. A yield is a side exit: the exit stub writes what is
+pending, the interpreter suspends as it always does. A resumption enters
+native code after the YIELD_RESUME (`reg_jit_resume`, `RegJit__enter_at`;
+the pc after it is an entry): the tail-call entries of code that may be
+compiled run the cold handler `yield_resume_jit` in place of YIELD_RESUME
+(`reg_tc_entries_build`), the loop modes jump to it while the JIT is on, so
+code the JIT never sees resumes as before. A native entry that ends at a
+yield is no futile one. Every resumption is a new native entry: the region's
+entry checks every register, global, field epoch and hoisted check again,
+nothing native (the run, slot addresses) outlives the suspension, the fuel
+is per entry; `send`, `throw` and `close` go through the interpreter.
+
+Per resumption native code costs about 16 ns more than the interpreter's
+resumption (1M yields, ms):
+
+| generator | interpreted | resumed in native code |
+|---|---|---|
+| one multiply per yield | 11.7 | 28.2 |
+| 9 operations per trip | 34.4 | 29.5 |
+| about 20 | 69.0 | 34.1 |
+| a send()-driven consumer, about 12 | 55.0 | 45.3 |
+
+So `TINYPY_JIT_RESUME_WORK` (8): a loop with a yield is compiled when its
+span has at least 8 arithmetic, compare, subscript or attribute operations.
+
+### Numbers
+
+Min of 9 (benchmark_compare, alternating), ms:
+
+| benchmark | f0f9bac | now | its pair |
+|---|---|---|---|
+| try_loop | 262.8 | 20.0 | 19.6 |
+| try_body | 178.3 | 15.9 | 16.0 |
+| try_raise_1k | 168.5 | 23.6 | 23.8 |
+| try_raise_all | 148.5 | 148.9 | 0.7 |
+| with_body | 220.1 | 129.9 | 33.6 |
+| with_loop | 262.6 | 20.0 | 19.9 |
+| gen_heavy | 222.7 | 20.4 | 10.0 |
+| gen_light | 218.0 | 216.5 | 5.8 |
+| gen_sum | 181.4 | 182.3 | 7.8 |
+| gen_hot_loop | 210.9 | 20.9 | 19.5 |
+
+gen_light and gen_sum stay interpreted (one operation per yield: below the
+resumption's cost); gen_heavy pays a native entry per resumption into the
+inner loop (300 trips). The 44 rows that were there before: geomean 0.9994;
+those that moved more than 2% (recursive, descriptors, sum, list_sroa, sort,
+comprehension_build, dumps_loads_json) have the same instructions and
+measure within 2% again (11 alternating runs); sort's data is random (its
+instructions vary 180-230M on either build). competitive/ (min of 9): spectral
+1.004, nbody 1.000, primes 1.006, coro-prime-sieve (N=2000) 0.990,
+binarytrees 1.003, merkletrees 0.989; the sieve runs the same instructions
+(549.1M / 549.3M) and memory (6.4 MB).
+
+A loop that raises on every trip had its native entry disabled after 32
+futile entries, and then paid the JIT's back edge on every trip (a call:
++3.3% of try_raise_all's instructions, as any disabled loop of code the JIT
+compiles does). An activation whose code has no loop left with a native entry
+now stops asking (`reg_loops_disabled`): the same instructions as f0f9bac
+(3356.6M / 3350.0M), 1.003 in time.
+
+Compilation time and memory of the programs that were compiled before: the
+same (nbody 3.6 / 3.5 ms, spectral 1.87 / 1.84, merkletrees 0.80 / 0.80;
+resident memory equal within 0.1 MB). The programs compiled now that were
+not: 0.2-0.44 ms of compilation, 1 MB more resident (the JIT's first code).
+
+### Tests
+
+`tests/jit/try_loops.py` (loops under, before and after a try; the `last`
+example with ints, floats, objects, list items and fields written just before
+the raise; raised by a division, an index, a key, an attribute, a call, next(),
+a callee inlined and one called frameless, a finalizer (never seen); on the
+first trip, the last, just after the loop is compiled; nested tries, else,
+finally, raise from, a raise in a handler, a bare raise, sys.exc_info(),
+tracebacks; an int that leaves int64; late locals; a callee with a handler of
+its own), `tests/jit/try_in_loops.py` (a try in the loop raising never, on
+one trip in 1000, in 7, 2 and every trip; else; break, continue and return
+crossing a finally and a with; nested tries in the loop; inner loops; what the
+handler reads; a with suppressing and propagating; a raise in a handler that
+an outer one takes, in a loop with a virtual iterator; a module loop),
+`tests/jit/generator_loops.py` (hot loops in generators and a coroutine;
+between two yields a global's type, a field's type and an object's shape, a
+list's length change; send, throw, close; a generator dropped half way inside
+a try; exceptions out of and caught in the loop; allocations with
+collections; values after the loop; calls), `tests/jit/generator_resume.py`
+(loops with a yield, compiled: the same changes between two yields, and the
+value sent changing type; send, throw and close at each yield; a yield
+inside a try, the generator dropped there). The values are CPython's.
+
+Mutants, each failing a test: the edge to the handler taken out of the
+liveness; what an exit under a try leaves pending not written; the exception
+entries not set at a resume exit, or at an error exit; the value sent into a
+generator used without its type check (the first use of it one that cannot
+overflow: a float's bits read as an int leave by the overflow check of a
+multiply); a generator's registers used in place; the virtual iterator left
+unmade at an edge into its loop; the stale pc after a hole island. A check of
+a hoisted register taken out of entries after a YIELD_RESUME, and of the
+side entries' checks there, survive: no region keeps a yield inside (it
+carries nothing across that hole), a resumption enters by the loop's header,
+whose entry checks everything.
+
+### Found, not changed
+
+TinyPy keeps the innermost 7 entries of a traceback (`max_frame_dumps`,
+PyException.c), CPython all of them. `sum()` of floats adds them in order;
+CPython 3.12+ compensates the rounding (Neumaier): different last digits.
+A dropped generator stays alive while a dead register of a frame holds it
+(known; the tests overwrite them before collecting). A `with` inside a hot
+loop still makes two calls from C a trip (with_body: 4x its pair, which
+inlines the methods): inlining `__enter__`/`__exit__` in regions would need
+a plan of its own (the manager's type from the frame, its version).
+
+### What next (a proposal, not done)
+
+1. Fuse a generator that does not escape into the loop consuming it
+   (`sum(x * x for x in range(n))`, `list(...)`, `any(...)`, `for x in
+   g(...)` over a local one). Gain: the largest left. These are exactly the
+   generators that stay interpreted (too little work per yield to pay a
+   native resumption): gen_sum x23 and gen_light x38 against their pairs; a
+   fused loop is the pair. Cost: high. An escape analysis of the generator
+   object (made, iterated, dropped in one frame; never stored, never
+   `gi_frame`, never `locals()`), then the generator's body inlined at the
+   consumer's FOR step (each `yield v` the consumer's body with v; its
+   return the consumer's exit), in the HIR or in the region builder (where a
+   callee is spliced today). Risk: medium-high. What CPython guarantees on
+   the way out: a consumer that breaks early closes the generator (its
+   `finally` runs then); an exception inside the generator's body has the
+   generator's frame in the traceback; `StopIteration` inside it becomes a
+   RuntimeError. Each needs a resume state that rebuilds a real generator
+   object at the exit. Recommended first, for genexprs into builtins, whose
+   consumer is C and never breaks.
+
+2. Let the HIR optimizer see functions with handlers
+   (`PyHirSsa__has_opaque_control`, hir_ssa.c, gives up on the whole
+   function). Gain: modest now. The JIT already brings a compiled loop under
+   a try to its pair (try_body x0.98, try_loop x1.01); what is left is the
+   interpreter's share: code outside hot loops in such functions, which the
+   HIR's rewrites (superinstructions, scalar banks, removed stores) speed up
+   by 1.2-2x elsewhere. Cost: medium. hir_dominance.c already models the
+   exception arcs (PY_HIR_ARC_EXCEPTION, HANDLER_ENTRY); the SSA builder would
+   need phis at each handler's entry with an input from every protected
+   point, and every pass a review (a store a handler reads is not dead; no
+   code moves across an instruction that may raise when the handler sees the
+   difference). Risk: medium-high: the interpreter runs HIR-rewritten code
+   directly, so a wrong rewrite breaks interpreted code too, not just native
+   code.
+
+3. Compile the except bodies. Gain: small. A loop that raises on every trip
+   (try_raise_all, x210) pays the exception itself, about 120 ns, in native
+   code as in the interpreter: making the exception object and its
+   traceback entry; leaving and re-entering native code is about 5 ns of it.
+   Cost: high. Raising in native code (the object, the traceback, the frame's
+   entries made eagerly, since a handling entry holds the exception and
+   cannot be rebuilt at an exit), HANDLE_EXCEPTION, EXCEPTION_MATCH and the
+   END_TRY that drops it natively, `__context__` and `sys.exc_info()` while it
+   runs. Risk: high. Not worth it before 1.
+
+A cheaper item than any of them: `with` in hot loops (with_body x4 against
+its pair, the two calls from C each trip): a region plan for
+`__enter__`/`__exit__` as for a method call, from the manager's type in the
+compiling frame, guarded by that type and its version. Medium cost, low
+risk; it brings with_body to its pair.
+
 ## Side entries below an inner header; range() of any int; a range loop's indexes checked on the way in; one exit test a trip (2026-12-29)
 
 ### Wrong results after a side entry inside nested loops (since 4fb2b0e)

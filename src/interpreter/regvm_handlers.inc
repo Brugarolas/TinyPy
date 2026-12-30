@@ -1383,12 +1383,49 @@ REG_HANDLER_END
 REG_HANDLER_BEGIN(YIELD_RESUME)
 REG_HANDLES(RBC_YIELD_RESUME)
 REG_HANDLER_BODY
+#if !TINYPY_REGVM_DISPATCH_TAILCALL
+    /* (The tail-call entries of code the JIT may compile run yield_resume_jit
+     * in its place: reg_tc_entries_build.) */
+    if(TINYPY_REGVM_UNLIKELY(REG_JIT_ACTIVE)) REG_GOTO(yield_resume_jit);
+#endif
     R[A] = *resume->sent;
     py_newnone(resume->sent);
 #if TINYPY_REGVM_DISPATCH_TAILCALL
     /* A `yield` that ends a loop body is followed by the jump back: taken
      * here, one dispatch less on every resumption (not when every
      * instruction is stepped: the jump is one). */
+    if(RBC_OP(nip->inst) == RBC_JUMP && !slow_checks) {
+        ip = nip;
+        inst = ip->inst;
+        here++;
+        REG_BRANCH_REL(RBC_SBX(inst));
+    }
+#endif
+    REG_DISPATCH_NEXT();
+REG_HANDLER_END
+
+/*
+ * YIELD_RESUME of code the JIT may compile (RegCode::no_jit): the tail-call
+ * entries run it in place of YIELD_RESUME (reg_tc_entries_build), the loop
+ * modes come here from it while the JIT is on, so that code the JIT never
+ * sees resumes without asking. A compiled generator goes on in native code
+ * where the yield left it, when that is an entry of its code (reg_jit_resume),
+ * else as YIELD_RESUME does.
+ */
+REG_COLD_BEGIN(yield_resume_jit)
+REG_HANDLER_BODY
+    R[A] = *resume->sent;
+    py_newnone(resume->sent);
+    if(REG_JIT_ACTIVE && rc->function_jit_state == (uint8_t)REG_JIT_COMPILED) {
+        FrameResult _jit_result;
+        int32_t _target = here + 1;
+        if(reg_jit_resume(self, frame, rc, here + 1, &_target, &_jit_result)) return _jit_result;
+        if(_target != here + 1) {
+            REG_JUMP_ABS(_target);
+            REG_DISPATCH_NEXT();
+        }
+    }
+#if TINYPY_REGVM_DISPATCH_TAILCALL
     if(RBC_OP(nip->inst) == RBC_JUMP && !slow_checks) {
         ip = nip;
         inst = ip->inst;
@@ -1884,9 +1921,11 @@ REG_HANDLER_BODY
     if(REG_JIT_ACTIVE) {
         FrameResult _jit_result;
         int32_t _target = REG_NEXT_INDEX();
-        if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target, &_target, &_jit_result))
+        bool _exhausted = false;
+        if(reg_handle_backedge(self, frame, REG_DECL, rc, here, _target, &_target, &_jit_result, &_exhausted))
             return _jit_result;
         REG_JUMP_ABS(_target);
+        if(TINYPY_REGVM_UNLIKELY(_exhausted)) REG_JIT_OFF(); /* nothing left to enter natively here */
         if(TINYPY_REGVM_UNLIKELY(reg_slow_checks(self))) {
             REG_ENTER_SLOW_MODE();
         } else REG_REFRESH_PROFILE();

@@ -495,6 +495,14 @@ typedef struct RegTraceStores {
     RegTraceStore entries[];
 } RegTraceStores;
 
+/* A try entry open at some pc (RegCode::try_nodes). */
+typedef struct RegTryNode {
+    int32_t handler;  /* its handler's pc */
+    uint16_t parent;  /* the entry below it, 0 for none */
+    uint8_t depth;    /* the entries open with it, itself included */
+    uint8_t handling; /* its HANDLE_EXCEPTION has run: it holds the exception being handled */
+} RegTryNode;
+
 typedef struct RegCode {
     /* The body contains a try region (BEGIN_TRY). */
     bool has_handlers;
@@ -541,6 +549,24 @@ typedef struct RegCode {
      */
     void* jit_code;
     RegTraceStores* trace_stores;
+    /*
+     * has_handlers bodies: per pc, the handler an exception raised there lands
+     * in (the innermost try entry open at that pc, one whose HANDLE_EXCEPTION
+     * has not run), -1 for none (RegCode__handler_of). The try entries open at
+     * a pc are the same on every path to it; NULL when they are not, and such
+     * a body is never compiled (no_jit). The native JIT reads it as the
+     * implicit edge from every instruction that may raise to its handler.
+     */
+    int32_t* handler_of;
+    /*
+     * With handler_of: the try entries open at each pc, as a node of a tree
+     * whose paths are those stacks (try_nodes[try_at[pc]] is the innermost,
+     * node 0 none). Native code never touches the frame's exception entries:
+     * it leaves the frame with the stack of the pc where it was entered,
+     * which its exits turn into the stack of the pc they resume at.
+     */
+    uint16_t* try_at;
+    struct RegTryNode* try_nodes;
     /* Scalar banks that may be virtual across calls (hir_opt.h PyHirBanks),
      * for RegVM__force_frame; NULL if none. */
     struct RegFrameState* frame_state;
@@ -555,6 +581,24 @@ typedef struct RegCode {
     void* slow_handlers;
     void* prof_handlers; /* JIT builds: the profiling handler set (reg_hp_*) */
 } RegCode;
+
+/* The pc of the handler an exception raised at `pc` lands in, or -1. */
+static inline int32_t RegCode__handler_of(const RegCode* code, int pc) {
+    return code->handler_of != NULL && pc >= 0 && pc < code->code.length ? code->handler_of[pc] : -1;
+}
+
+/* The innermost try entry open at `pc` (RegCode::try_nodes), or NULL for none. */
+static inline const RegTryNode* RegCode__try_top(const RegCode* code, int pc) {
+    if(code->try_at == NULL || pc < 0 || pc >= code->code.length || code->try_at[pc] == 0) return NULL;
+    return &code->try_nodes[code->try_at[pc]];
+}
+
+/* The innermost try entry open at `pc` is a handler's: an END_TRY there drops
+ * the exception it handled. */
+static inline bool RegCode__try_handling(const RegCode* code, int pc) {
+    const RegTryNode* top = RegCode__try_top(code, pc);
+    return top != NULL && top->handling;
+}
 
 /* Frame state of a body with scalar banks: register numbers in its frame. */
 typedef struct RegFrameState {

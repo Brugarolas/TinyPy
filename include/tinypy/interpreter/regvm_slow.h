@@ -24,6 +24,15 @@ bool RegVM__slow_match_pattern(py_Ref subject, py_Ref recipe, py_Ref out);
 FrameResult RegVM__slow_error(VM* self, py_Frame* frame, int32_t source_ip);
 /* Pop the top frame `frame` with an exception in flight (already in its traceback). */
 FrameResult RegVM__unwind_frame(VM* self, py_Frame* frame);
+/*
+ * Native code left `frame` with an exception raised at frame->ip
+ * (REG_JIT_EXIT_ERROR, its registers as the interpreter has them there):
+ * what REG_FAIL does. The traceback entry, then the handler of this frame
+ * that takes it: its pc (>= 0; the interpreter goes on there, the value
+ * stack back at the frame's registers), or -1 with the frame unwound
+ * (RES_ERROR).
+ */
+int32_t RegVM__jit_error(VM* self, py_Frame* frame, const RegCode* code);
 
 #ifdef __cplusplus
 }  // extern "C"
