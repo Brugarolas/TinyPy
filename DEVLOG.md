@@ -1,5 +1,214 @@
 # TinyPy lightweight tracing-region JIT
 
+## More generator expressions inline; try statements inside versioned range loops; a fused region's exits (2026-12-30)
+
+What the previous section left: generator expressions in parentheses with
+the arguments the builtins take after them, generator expressions inside
+others, without the JIT range loops with a try statement in their body, and
+fused generator loops that call. Of the last, calls inlined in the region;
+and on the way a bug of the fused regions, fixed (values written in the
+consumer's body read stale after the loop).
+
+| benchmark (min of 7, ms; 1000 items) | JIT 6cece72 | JIT now | no JIT 6cece72 | no JIT now |
+|---|---|---|---|---|
+| `sum((x * 2 for x in xs), k)`, 200 calls | 2.54 | 0.14 | 2.49 | 0.91 |
+| `max((x + k for x in xs), key=lambda v: -v)`, 200 | 7.13 | 1.28 | 8.68 | 5.47 |
+| `min((x for x in xs if x > k), default=0)`, 200 | 1.74 | 0.40 | 1.59 | 0.91 |
+| `sorted((x ^ k for x in xs), reverse=True)`, 20 | 2.18 | 2.05 | 2.19 | 2.04 |
+| `sum((x + k for x in xs))`, 200 | 3.06 | 0.12 | 3.17 | 0.64 |
+
+The 64 rows of the suite: JIT geomean 1.0001, competitive/ within
+0.998-1.014; no JIT 0.9990. Every row that moved more than 2% (JIT
+loop_0_if, sort, function_1, comprehension_build; no-JIT dict_0,
+descriptors, inline_expressions) retires the same instructions (or fewer)
+on both binaries; dict_0 without the JIT, timed again alternating 21 times,
+is 1.1% slower by its minimum, layout (it was so in the middle of the round
+too).
+
+### `sum((g), start)`, `min((g), key=, default=)`, `sorted((g), key=, reverse=)`
+
+The fusion now happens once the whole call is parsed (exprCall), for a
+first argument that is a generator expression, bare or in parentheses
+(GeneratorExpr keeps the range of its tokens, parsed again inline as
+before). The arguments after it must be the ones the builtin takes that
+way, by position or keyword as CPython allows them: sum()'s start; min()'s
+and max()'s key= and default=; sorted()'s key= and reverse=. Anything else
+(another positional argument, an unknown keyword, `*args`, `**kwargs`) is
+the call as written, and its error. They are evaluated where CPython does,
+after the generator is made (the outer iterable's iter()) and before any
+item, in their order, in the calling scope, into hidden locals, cleared after
+the call.
+
+* sum(): the start is the first sum. Unless it is a numeric literal, it
+  goes through the builtin first, `sum((), start)`, which returns it or
+  raises what sum() raises for it before taking any item.
+* min()/max(): key(item) for each item unless key is None (checked like
+  the builtin, for each item), compared with the best key so far; an empty
+  generator gives the default, or the builtin's own error.
+* sorted(): the list it makes, then the builtin with the keywords as given.
+
+Found and fixed on the way, both differences from CPython: sum() took a
+str, bytes or bytearray start (CPython raises TypeError before taking any
+item: builtins_native.c); a keyword given twice by name in a call was
+accepted, the last one winning (CPython: SyntaxError "keyword argument
+repeated", compiler.c exprCall; tests/167_repeated_keywords.py).
+
+### Generator expressions inside others
+
+The outer one runs inline too when what it holds is safe in this scope
+(fusable_region, over its tokens). A generator expression inside it, or a
+comprehension with one inside (a scope of its own), is a function: its
+first iterable is evaluated where it stands, and may read the outer one's
+targets; the rest of it (element, targets, filters, later clauses) must not
+read them, since they are hidden locals here that the function could not
+capture (capturing them properly would need cells, which make the function
+opaque to the optimizer). `sum(sum(x for x in row) for row in m)` runs
+inline at both levels; `any(all(x > row[0] for x in row) for row in m)`
+keeps its outer generator (and runs the inner one inline in it). At most
+two levels inside a fused one: each level inlined doubles the code of what
+it holds (the call as written keeps its generator function).
+
+Tracebacks: an entry `<genexpr>` for each generator expression the
+exception crosses, from the innermost (traceback_inline_genexpr walks every
+enclosing INLINE_GENEXPR block). Code of an INLINE_CONSUMER block runs in
+the code around its own generator expression, which may itself be inline in
+an outer one: the walk skips its own and goes on. A StopIteration becomes a
+RuntimeError at the first generator it leaves, as in CPython.
+
+| (min of 7, ms; 300 calls, 50 rows of 20) | JIT 6cece72 | JIT now | no JIT 6cece72 | no JIT now |
+|---|---|---|---|---|
+| `sum(sum(x + k for x in row) for row in m)` | 4.43 | 0.92 | 2.72 | 1.62 |
+| `any(all(x > k for x in row) for row in m)` | 1.01 | 0.25 | 0.68 | 0.47 |
+| `list(max(x ^ k for x in row) for row in m)` | 5.43 | 2.37 | 4.24 | 3.14 |
+
+### The HIR: try statements inside a range loop, without the JIT
+
+A range loop whose body holds try statements now gets its fast copy
+(hir_version.c version_handlers). Each copy keeps its own try statements,
+with their handlers; but where the code only a handler entry reaches goes
+back to the rest of the body (the jump after an except clause, a `continue`
+in it), the fast copy's goes to the same point of the generic copy, so the
+state of a handler (its entry is unknown and traced) never joins the fast
+copy's. After an exception the loop goes on in the generic copy. That point
+must be outside every try statement of the body, and so must every guard of
+the fast copy (a guard jumps to its point in the generic copy): there both
+copies are in the same try state, since the control model (hir_control.c)
+tells try entries apart by their BEGIN_TRY. So no resume guard and no
+construction guard inside a try statement or a handler; a handler that goes
+on into a finally clause keeps the loop as it was. The planning walk skips
+the handlers' code, which the fast copy never runs to its end.
+
+SCCP takes BEGIN_TRY and END_TRY for what they are (a handler entry pushed
+or popped, no Python code: sccp_effects, and written back for escape
+analysis in functions whose only special control is try statements): they
+no longer forget the locals' facts nor make the frame traced, so a tuple or
+list bound in a try body can stay in registers (hir_ea.c plan_scalars; the
+handler entry materializes it when something after may read it).
+
+When the versioned code fails the checks after it (the control model, the
+CFG), the original is lowered, as before: the rules above decide only
+whether the loop gets its fast copy. tools/hir_version_verify.py (run by
+tests_c/run_hir_tests.sh with an executable) checks on RegVM dumps which
+loops of tests/hir_try_in_loops.py get one, and that the fast copy keeps
+its tuples virtual.
+
+| (min of 7, ms; 300000 trips, no JIT) | 6cece72 | now |
+|---|---|---|
+| a tuple bound and read in the try body | 5.35 | 2.07 |
+| a list bound, stored into and read | 9.13 | 2.12 |
+| arithmetic only | 1.90 | 1.96 (the same instructions: 423.3 M both) |
+| `p = P(i, i + 1)` in the try body | 15.68 | 15.52 |
+
+With the JIT the four were already compiled (0.11-0.20 ms, unchanged).
+
+Not done: a construction (`p = P(...)`) inside a try body keeps its
+allocation (its guard would jump into the generic copy's try body); an
+integer division that may raise keeps a tuple real, with or without a try
+(the escape analysis, as before).
+
+### A fused generator's region: a bug of the previous section, and calls inlined
+
+The bug (in 6cece72): what the consumer's body writes and only the code
+after its loop reads could be stale after the loop, when the generator
+ended. `f = x * 0.5` in the body gave the value of some earlier trip, and
+`last = (x, x + 1)` the first tuple. The fused code ends where the generator
+does with a RETURN_NONE that reads nothing, so to the region builder such a
+register was dead at the loop's header (RegionBuild::header_dead): its value
+never reached the frame, nor did a tuple, list or instance kept virtual get
+materialized. But an exit there resumes the consumer at its FOR, which leaves
+the loop and reads it. Fixed: that RETURN_NONE reads the consumer's registers
+live where its FOR leaves the loop (TinyInlineSplice::after_loop, from the
+consumer's own liveness; instruction_registers). A virtual object live after
+the loop now makes the region materialize it, which a fused region does not
+do yet (it allocates): such loops are not fused, as before 6cece72. An int is
+not affected (written back anyway). tests/jit/fused_generators.py has the
+cases (after_loop_*), which fail on 6cece72.
+
+Calls inlined in the region (`yield square(i)`, `total += square(x)` in the
+consumer's body) no longer keep the region from being fused: a region checks
+its inlined callees once, at its entry (the globals that hold them, and
+INLINE_CHECK, which now counts the generator's registers too), and nothing
+of theirs is found by PC, so the fused code's numbering does not matter. An
+inlined call that would raise leaves the region before the call (the
+interpreter makes it, with the generator's frame in the traceback when the
+call is the generator's). A method's inlined call is still refused: its
+guard (CHECK_METHOD) reads the consumer's inline caches at the PC it was
+built for. tools/jit_fusion_verify.py checks on the JIT's trace that the
+loops of tests/jit/fused_generators.py with such calls are fused.
+
+| (min of 7, ms; 300000 items, JIT) | 6cece72 | now |
+|---|---|---|
+| `for x in evens(n): total += square(x) % 1009` | 4.70 | 0.22 |
+| `for x in squares(n)`, each `yield square(i) + offset(i, 3)` | 21.00 | 1.07 |
+
+Tried and dropped: letting a fused region allocate (constructions,
+materializations): an instance escaping the loop came out with its fields
+zero, and BUILD_TUPLE/BUILD_LIST in the generator cannot be spliced yet.
+Not done: calls the region makes for real. In the consumer's body they would
+need the generator given back to its object before the call and taken again
+after (the call may resume it); in the generator's own loop, a frame for it
+that the callee could see (sys._getframe, logging, tracebacks), as CPython
+has one.
+
+### Parity gaps seen and left
+
+sum() of floats adds with `+` (CPython 3.12 and later compensate:
+`sum([0.1] * 10) == 1.0`); `f(a=1, **{'a': 2})` is accepted (CPython: a
+TypeError); a SyntaxError has no `.msg`; the messages of `[] + 1`, of a
+failed comparison and of an unknown keyword argument are not CPython's.
+
+### Validation
+
+Clank builds release, no JIT, debug (verifier), debug without the JIT and
+switch dispatch with asserts: tests/ and tests/jit clean on all five; fuel
+1/3/5 (debug tests/jit, release everything); TINYPY_JIT_NOFUSE; GC stress
+(collect at every safepoint, verify, evacuate, young copy) on the six tests
+of the round on debug, debug without the JIT and switch; the C runners (and
+run_hir_tests.sh with the no-JIT executable, which runs the verify tools);
+tools/hir_version_verify.py on both no-JIT builds, tools/jit_fusion_verify.py
+on the three JIT ones.
+
+Mutants. Caught by the tests: the key ignored, best_key not updated, `key
+is None` not checked, no default, sum()'s start not checked (or literals
+checked too), sorted()'s keywords dropped, extras accepted for other
+builtins or other keywords, an extra positional for sum(); for nested
+expressions, one `<genexpr>` entry only, the consumer's code stopping the
+walk, the target check off, comprehensions with a function inside taken as
+inline, the element, the later clauses or the second clause's targets not
+checked (the last three need the inner builtin rebound: only then does its
+generator run); the fused exit's liveness off or taken at the loop header.
+Caught by the shape tools only (the code stays right: the original is
+lowered, or the loop runs unfused): the handler's exits not redirected or
+redirected off by one, resume or construction guards in a try or a handler,
+the planning walk reading handlers, BEGIN_TRY's effects not refined or not
+written back; the refusal of inlined calls kept. Survived, as expected: a
+handler's exit into a try statement accepted (the control model rejects the
+view the same), an iterable of an inner generator taken as nested, no cap on
+nesting (both only fuse less or more), the after-loop reads at every
+RETURN_NONE (only more registers live), the hidden locals not cleared
+after the call (dead there: a collection finalizes the key's object either
+way, which extras_released checks).
+
 ## Generators fused into the loops consuming them; the HIR under a try (2026-12-31)
 
 The first two items of the proposal at the end of the next section. A

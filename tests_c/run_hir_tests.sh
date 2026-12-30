@@ -50,6 +50,7 @@ if [ "$#" -gt 0 ]; then
             python3 "$ROOT/tools/hir_ssa_verify.py" "$1"
             python3 "$ROOT/tools/hir_opt_verify.py" "$1"
             python3 "$ROOT/tools/hir_ea_verify.py" "$1"
+            python3 "$ROOT/tools/hir_version_verify.py" "$1"
             ;;
     esac
 fi

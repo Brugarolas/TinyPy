@@ -90,6 +90,7 @@ static bool version_inert(uint16_t op) {
         case OP_DUP_TOP_TWO: case OP_ROT_TWO: case OP_ROT_THREE: case OP_BUILD_TUPLE: case OP_BUILD_LIST:
         case OP_IS_OP: case OP_JUMP_FORWARD: case OP_LOOP_CONTINUE: case OP_LOOP_BREAK: case OP_STORE_GLOBAL:
         case OP_LOAD_GLOBAL: case OP_LOAD_NONLOCAL:
+        case OP_BEGIN_TRY: case OP_END_TRY: /* a handler entry pushed or popped */
             return true;
         default: return false;
     }
@@ -133,7 +134,7 @@ static int version_field(const CodeObject* co, const PyHirClass* cls, const Vers
  * nothing (the loop gets resume guards after them, which keep the facts). */
 static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
                          uint64_t self, uint64_t guarded, uint64_t carried, uint64_t* dirty, uint64_t* used,
-                         uint8_t* calls, bool keep, const VersionCtors* ctors) {
+                         uint8_t* calls, bool keep, const VersionCtors* ctors, const uint8_t* handler) {
     enum { DEPTH = 64, NONE = 0xff };
     /* Per operand: derived scalar, tuple/list (or instance) of derived
      * values, numeric literal, the local it was loaded from, an instance of a
@@ -157,6 +158,12 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
     for(unsigned i = 0; i < 64; ++i) local_deps[i] = (guarded >> i) & 1u ? UINT64_C(1) << i : 0;
     for(int32_t ip = h + 2; ip < end; ++ip) {
         const VersionOp* op = &ops[ip];
+        /* A handler's code is left to the generic copy (version_handlers). */
+        if(handler[ip - h]) {
+            if(calls) calls[ip - h] = 0;
+            falls = false;
+            continue;
+        }
         PyHirFlow flow;
         if(!version_flow(co, op, &flow) || flow.required_depth > DEPTH) return false;
         if(at_set[ip - h]) {
@@ -327,7 +334,7 @@ static bool version_walk(const CodeObject* co, const VersionOp* ops, int32_t h, 
 }
 
 static bool version_resume(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
-                           const uint8_t* calls, uint8_t* resume, uint64_t bound);
+                           const uint8_t* calls, uint8_t* resume, uint64_t bound, const uint8_t* blocked);
 
 /* What the entry of a versioned loop checks, and where its fast copy resumes. */
 typedef struct VersionPlan {
@@ -336,7 +343,82 @@ typedef struct VersionPlan {
     uint8_t width[64];        /* their widths */
     uint8_t resume[VERSION_MAX_BODY];
     VersionCtors ctors;       /* constructor guards */
+    /* [ip - h]: code only a handler entry reaches; no guard may go there
+     * (version_handlers). */
+    uint8_t handler[VERSION_MAX_BODY], blocked[VERSION_MAX_BODY];
 } VersionPlan;
+
+/*
+ * Try statements in the body. Each copy keeps its own (a BEGIN_TRY, its
+ * handlers), but what follows a handler is left to the generic copy: where
+ * the code only a handler entry reaches (handler[]) goes back to the rest of
+ * the body, the fast copy's goes to the same point of the generic copy, so no
+ * state a handler knows nothing of (its entry is unknown and traced) joins
+ * the fast copy's. Such a point must lie outside every try statement of the
+ * body, and so must every guard of the fast copy (blocked[]: a guard jumps
+ * to its point in the generic copy): there both copies are in the same try
+ * state (the control model tells try entries apart by their BEGIN_TRY).
+ */
+static bool version_handlers(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end, VersionPlan* plan) {
+    const int32_t body = end - h;
+    uint8_t normal[VERSION_MAX_BODY];
+    int32_t work[VERSION_MAX_BODY];
+    memset(normal, 0, (size_t)body);
+    memset(plan->handler, 0, (size_t)body);
+    memset(plan->blocked, 0, (size_t)body);
+    bool tries = false;
+    for(int32_t ip = h; ip < end; ++ip) {
+        if(ops[ip].opcode != OP_BEGIN_TRY) continue;
+        const int32_t handler = ops[ip].target;
+        if(handler <= ip || handler >= end) return false;
+        for(int32_t j = ip + 1; j < handler; ++j) plan->blocked[j - h] = 1;
+        tries = true;
+    }
+    if(!tries) return true;
+    /* What the loop reaches without entering a handler. */
+    int32_t count = 0;
+    work[count++] = h;
+    normal[0] = 1;
+    while(count) {
+        const int32_t ip = work[--count];
+        PyHirFlow flow;
+        if(!version_flow(co, &ops[ip], &flow)) return false;
+        const int32_t next[2] = {flow.has_fallthrough ? ip + 1 : -1,
+                                 flow.has_branch && ops[ip].opcode != OP_BEGIN_TRY ? ops[ip].target : -1};
+        for(int k = 0; k < 2; ++k) {
+            if(next[k] < h || next[k] >= end || normal[next[k] - h]) continue;
+            normal[next[k] - h] = 1;
+            work[count++] = next[k];
+        }
+    }
+    /* What only handler entries reach (a try inside a handler included). */
+    for(int32_t ip = h; ip < end; ++ip) {
+        if(!normal[ip - h] || ops[ip].opcode != OP_BEGIN_TRY) continue;
+        const int32_t handler = ops[ip].target;
+        if(normal[handler - h] || plan->handler[handler - h]) continue;
+        plan->handler[handler - h] = 1;
+        work[count++] = handler;
+    }
+    while(count) {
+        const int32_t ip = work[--count];
+        PyHirFlow flow;
+        if(!version_flow(co, &ops[ip], &flow)) return false;
+        const int32_t next[2] = {flow.has_fallthrough ? ip + 1 : -1, flow.has_branch ? ops[ip].target : -1};
+        for(int k = 0; k < 2; ++k) {
+            const int32_t t = next[k];
+            if(t < h || t >= end || plan->handler[t - h]) continue; /* leaving the loop, or seen */
+            if(normal[t - h]) {
+                /* Back to the rest of the body: by a jump, to a point outside its try statements. */
+                if(k == 0 || plan->blocked[t - h]) return false;
+                continue;
+            }
+            plan->handler[t - h] = 1;
+            work[count++] = t;
+        }
+    }
+    for(int32_t i = 0; i < body; ++i) plan->blocked[i] |= plan->handler[i];
+    return true;
+}
 
 /* The operand depth before each body operation (forward jumps carry theirs),
  * or false if the walk fails. */
@@ -366,7 +448,7 @@ static bool version_depths(const CodeObject* co, const VersionOp* ops, int32_t h
 /* The body's virtual constructions (VersionCtors), speculating on the
  * classes their globals hold now (PyHirClass__speculate). */
 static void version_ctors(const CodeObject* co, const VersionOp* ops, const uint8_t* targeted,
-                          int32_t h, int32_t end, VersionCtors* c) {
+                          int32_t h, int32_t end, VersionCtors* c, const uint8_t* blocked) {
     memset(c, 0, sizeof(*c));
     int32_t depth_at[VERSION_MAX_BODY];
     if(!version_depths(co, ops, h, end, depth_at)) return;
@@ -376,7 +458,7 @@ static void version_ctors(const CodeObject* co, const VersionOp* ops, const uint
         if(call->opcode != OP_CALL || (call->immediate >> 8) || (call->immediate & 255u) > PY_HIR_CLASS_MAX_ARGS ||
            ops[ip + 1].opcode != OP_STORE_FAST || ops[ip + 1].immediate >= 64) continue;
         const int32_t callee = version_callee(co, ops, targeted, ip);
-        if(callee <= h + 1 || depth_at[callee - h] != 0 || ops[callee + 1].opcode != OP_LOAD_NULL ||
+        if(callee <= h + 1 || blocked[callee - h] || depth_at[callee - h] != 0 || ops[callee + 1].opcode != OP_LOAD_NULL ||
            (ops[callee].opcode != OP_LOAD_GLOBAL && ops[callee].opcode != OP_LOAD_NONLOCAL)) continue;
         const unsigned slot = ops[ip + 1].immediate;
         const uint8_t id = PyHirClass__speculate(co, ops[callee].opcode, ops[callee].immediate, call->immediate & 255u);
@@ -482,7 +564,7 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8
     plan->carried = version_carried(co, ops, h, end, before, plan->width) & ~self;
     const uint64_t candidates = loaded & ~self & ~deleted & ~(stored & ~before) & ~plan->carried;
     VersionCtors* ctors = &plan->ctors;
-    version_ctors(co, ops, targeted, h, end, ctors);
+    version_ctors(co, ops, targeted, h, end, ctors, plan->blocked);
     /* Until the constructions left all have quiet arguments (each round drops one at least). */
     for(;;) {
         /* A loop that binds a tuple, list or instance to a local gets resume
@@ -497,7 +579,7 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8
         for(;;) {
             uint64_t dirty, used;
             const bool profitable = version_walk(co, ops, h, end, self, guarded, plan->carried, &dirty, &used, NULL,
-                                                 keep, ctors);
+                                                 keep, ctors, plan->handler);
             uint64_t next = guarded & ~dirty & used;
             if(next == guarded) {
                 if(popcount64(guarded) <= VERSION_MAX_GUARDS) {
@@ -512,7 +594,8 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8
         uint8_t calls[VERSION_MAX_BODY];
         uint64_t ignored_dirty, ignored_used;
         memset(calls, 0, sizeof(calls));
-        if(!version_walk(co, ops, h, end, self, guarded, plan->carried, &ignored_dirty, &ignored_used, calls, keep, ctors))
+        if(!version_walk(co, ops, h, end, self, guarded, plan->carried, &ignored_dirty, &ignored_used, calls, keep, ctors,
+                         plan->handler))
             return false;
         if(version_ctors_check(co, ops, targeted, h, end, calls, ctors)) continue;
         /* Quiet: nothing in the body runs code or rebinds a class's global. */
@@ -527,7 +610,7 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8
                 ctors->quiet = callee < 0 || ops[callee].immediate != op->immediate;
             }
         }
-        return version_resume(co, ops, h, end, calls, plan->resume, ctors->bound);
+        return version_resume(co, ops, h, end, calls, plan->resume, ctors->bound, plan->blocked);
     }
 }
 
@@ -544,7 +627,7 @@ static bool version_plan(const CodeObject* co, const VersionOp* ops, const uint8
  * (jumps to it land on the guard).
  */
 static bool version_resume(const CodeObject* co, const VersionOp* ops, int32_t h, int32_t end,
-                           const uint8_t* calls, uint8_t* resume, uint64_t bound) {
+                           const uint8_t* calls, uint8_t* resume, uint64_t bound, const uint8_t* blocked) {
     const int32_t body = end - h;
     memset(resume, 0, (size_t)body);
     uint64_t binds = bound; /* by constructions; at their guards (depth 0) too */
@@ -576,7 +659,7 @@ static bool version_resume(const CodeObject* co, const VersionOp* ops, int32_t h
             (((op->opcode == OP_BUILD_TUPLE || op->opcode == OP_BUILD_LIST) && ops[ip + 1].opcode == OP_STORE_FAST &&
               ops[ip + 1].immediate < 64 && ((binds >> ops[ip + 1].immediate) & 1u)) ||
              (op->opcode == OP_LOAD_FAST && op->immediate < 64 && ((binds >> op->immediate) & 1u)));
-        if(dirty && (depth == 0 || wants)) {
+        if(dirty && (depth == 0 || wants) && !blocked[ip - h]) {
             resume[ip - h] = 1;
             dirty = false;
         }
@@ -608,10 +691,7 @@ static int32_t version_candidate(const CodeObject* co, const VersionOp* ops, int
     const VersionOp* last = &ops[end - 1];
     if((last->opcode != OP_JUMP_FORWARD && last->opcode != OP_LOOP_CONTINUE) || last->target != h) return -1;
     if(ops[h + 1].opcode != OP_STORE_FAST) return -1;
-    /* A try may hold the loop, not be in it: a guard of the fast copy would
-     * land under another try entry, in the generic copy. */
-    for(int32_t ip = h; ip < end; ++ip)
-        if(PyHirCfg__handler_opcode((Opcode)ops[ip].opcode)) return -1;
+    if(!version_handlers(co, ops, h, end, plan)) return -1;
     const int32_t callee = version_callee(co, ops, targeted, h - 2);
     if(callee < 0 || ops[callee + 1].opcode != OP_LOAD_NULL) return -1;
     const uint16_t kind = ops[callee].opcode;
@@ -693,6 +773,8 @@ static VersionOp* version_loop(FrontendArena* arena, const VersionOp* ops, int32
             const bool inside = t >= h && t < end;
             f.target = inside ? land[t - h] : SHIFT(t);
             g.target = inside ? generic + (t - h) : SHIFT(t);
+            /* A handler's way back to the rest of the body: the generic copy's. */
+            if(inside && plan->handler[i] && !plan->handler[t - h]) f.target = generic + (t - h);
         }
         g.generic = true;
         if(resume[i])

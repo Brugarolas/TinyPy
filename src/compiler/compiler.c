@@ -981,6 +981,10 @@ typedef struct GeneratorExpr {
     int index;
     Expr* outer_iter;
     bool asynchronous;
+    /* A generator expression (not a comprehension of its own scope), in
+     * tokens [first, end): what fuse_generator_call parses again. */
+    bool generator;
+    int first, end;
 } GeneratorExpr;
 
 static void GeneratorExpr__emit_(Expr* self_, Ctx* ctx) {
@@ -991,6 +995,8 @@ static void GeneratorExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, self->asynchronous ? OP_GET_AITER : OP_GET_ITER, 0, self->line);
     Ctx__emit_(ctx, OP_CALL, 1, self->line);
 }
+
+static const ExprVt GeneratorExpr__vt = {.emit_ = GeneratorExpr__emit_};
 
 static void LambdaExpr__emit_(Expr* self_, Ctx* ctx) {
     LambdaExpr* self = (LambdaExpr*)self_;
@@ -1446,9 +1452,8 @@ typedef struct CallExpr {
     c11_vector /*T=CallExprKwArg */ kwargs;
 } CallExpr;
 
-void CallExpr__emit_(Expr* self_, Ctx* ctx) {
-    CallExpr* self = (CallExpr*)self_;
-
+/* The arguments and the CALL, the callee and its self slot on the stack. */
+static void CallExpr__emit_arguments(CallExpr* self, Ctx* ctx) {
     bool vargs = false;    // whether there is *args as input
     bool vkwargs = false;  // whether there is **kwargs as input
     c11__foreach(Expr*, &self->args, e) {
@@ -1456,16 +1461,6 @@ void CallExpr__emit_(Expr* self_, Ctx* ctx) {
     }
     c11__foreach(CallExprKwArg, &self->kwargs, e) {
         if(e->val->vt->is_starred) vkwargs = true;
-    }
-
-    // if callable is a AttrExpr, we should try to use `fast_call` instead of use `boundmethod`
-    if(self->callable->vt->is_attrib) {
-        AttribExpr* p = (AttribExpr*)self->callable;
-        vtemit_(p->child, ctx);
-        Ctx__emit_(ctx, OP_LOAD_METHOD, Ctx__add_name(ctx, p->name), p->line);
-    } else {
-        vtemit_(self->callable, ctx);
-        Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
     }
 
     Opcode opcode = OP_CALL;
@@ -1489,6 +1484,20 @@ void CallExpr__emit_(Expr* self_, Ctx* ctx) {
     int ARGC = self->args.length;
     assert(KWARGC < 256 && ARGC < 256);
     Ctx__emit_(ctx, opcode, (KWARGC << 8) | ARGC, self->line);
+}
+
+void CallExpr__emit_(Expr* self_, Ctx* ctx) {
+    CallExpr* self = (CallExpr*)self_;
+    // if callable is a AttrExpr, we should try to use `fast_call` instead of use `boundmethod`
+    if(self->callable->vt->is_attrib) {
+        AttribExpr* p = (AttribExpr*)self->callable;
+        vtemit_(p->child, ctx);
+        Ctx__emit_(ctx, OP_LOAD_METHOD, Ctx__add_name(ctx, p->name), p->line);
+    } else {
+        vtemit_(self->callable, ctx);
+        Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
+    }
+    CallExpr__emit_arguments(self, ctx);
 }
 
 CallExpr* CallExpr__new(FrontendArena* arena, int line, Expr* callable) {
@@ -1547,11 +1556,28 @@ typedef struct FusedCallExpr {
     c11_vector /*T=GeneratorClause, arena-owned*/ clauses;
     FusedKind kind;
     py_Name builtin; /* `@=sum` */
+    /* The arguments after the generator expression: sum()'s start (name 0),
+     * min()/max()'s key= and default=, sorted()'s key= and reverse=. The
+     * caller evaluates them once the generator is made (after the outer
+     * iterable's iter()), in their order, into hidden locals. */
+    struct FusedExtra {
+        Expr* expr;
+        py_Name name;
+        int slot;
+    } extras[2];
+    int extra_count;
     /* While emitting: hidden locals (or -1), and the jumps of any()/all() to
      * their early result. */
-    int acc, best, item, seen;
+    int acc, best, item, seen, item_key, best_key;
     c11_vector /*T=int, arena-owned*/ found;
 } FusedCallExpr;
+
+/* The hidden local holding the extra argument `name`, or -1. */
+static int fused_extra(const FusedCallExpr* self, const char* name) {
+    for(int i = 0; i < self->extra_count; i++)
+        if(self->extras[i].name == (name ? py_name(name) : 0)) return self->extras[i].slot;
+    return -1;
+}
 
 /* What the builtin does with one item, `iterators` loops deep. */
 static void fused_item(Ctx* ctx, FusedCallExpr* self, int iterators) {
@@ -1585,18 +1611,45 @@ static void fused_item(Ctx* ctx, FusedCallExpr* self, int iterators) {
             vtemit_(self->element, ctx);
             Ctx__enter_block(ctx, CodeBlockType_INLINE_CONSUMER);
             Ctx__emit_(ctx, OP_STORE_FAST, self->item, line);
+            const int key = fused_extra(self, "key");
+            if(key >= 0) {
+                /* key(item), unless key= was None */
+                Ctx__emit_(ctx, OP_LOAD_FAST, key, line);
+                Ctx__emit_(ctx, OP_LOAD_NONE, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_IS_OP, 0, line);
+                const int plain = Ctx__emit_(ctx, OP_POP_JUMP_IF_TRUE, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_LOAD_FAST, key, line);
+                Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
+                Ctx__emit_(ctx, OP_CALL, 1, line);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->item_key, line);
+                const int keyed = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
+                Ctx__patch_jump(ctx, plain);
+                Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->item_key, line);
+                Ctx__patch_jump(ctx, keyed);
+            }
+            const int item_key = key >= 0 ? self->item_key : self->item, best_key = key >= 0 ? self->best_key : self->best;
             Ctx__emit_(ctx, OP_LOAD_FAST, self->seen, line);
             const int first = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);
-            Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
-            Ctx__emit_(ctx, OP_LOAD_FAST, self->best, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, item_key, line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, best_key, line);
             Ctx__emit_(ctx, self->kind == FUSED_MAX ? OP_COMPARE_GT : OP_COMPARE_LT, BC_NOARG, line);
             const int keep = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);
             Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
             Ctx__emit_(ctx, OP_STORE_FAST, self->best, line);
+            if(key >= 0) {
+                Ctx__emit_(ctx, OP_LOAD_FAST, self->item_key, line);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->best_key, line);
+            }
             const int done = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
             Ctx__patch_jump(ctx, first);
             Ctx__emit_(ctx, OP_LOAD_FAST, self->item, line);
             Ctx__emit_(ctx, OP_STORE_FAST, self->best, line);
+            if(key >= 0) {
+                Ctx__emit_(ctx, OP_LOAD_FAST, self->item_key, line);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->best_key, line);
+            }
             Ctx__emit_(ctx, OP_LOAD_TRUE, BC_NOARG, line);
             Ctx__emit_(ctx, OP_STORE_FAST, self->seen, line);
             Ctx__patch_jump(ctx, keep);
@@ -1631,8 +1684,24 @@ static void fused_clause(Ctx* ctx, FusedCallExpr* self, int index) {
     vtemit_(clause->iter, ctx);
     Ctx__emit_(ctx, OP_GET_ITER, BC_NOARG, BC_KEEPLINE);
     /* The caller calls iter() on the outer iterable, to make the generator
-     * with it: everything after runs in the generator. */
+     * with it, then evaluates the arguments after it: everything after runs
+     * in the generator. */
     if(index == 0) {
+        for(int i = 0; i < self->extra_count; i++) {
+            vtemit_(self->extras[i].expr, ctx);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->extras[i].slot, BC_KEEPLINE);
+        }
+        const Expr* start = self->kind == FUSED_SUM && self->extra_count ? self->extras[0].expr : NULL;
+        if(start && !(start->vt->is_literal && ((const LiteralExpr*)start)->value->index != TokenValue_STR)) {
+            /* sum((), start): start itself, or the error sum() gives for it
+             * (a str) before it takes any item */
+            Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, self->builtin), self->line);
+            Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, self->line);
+            Ctx__emit_(ctx, OP_BUILD_TUPLE, 0, self->line);
+            Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, self->line);
+            Ctx__emit_(ctx, OP_CALL, 2, self->line);
+            Ctx__emit_(ctx, OP_STORE_FAST, self->acc, self->line);
+        }
         const int scope = Ctx__enter_block(ctx, CodeBlockType_INLINE_GENEXPR);
         c11__at(CodeBlock, &ctx->co->blocks, scope)->end2 = self->line;
         ctx->co->has_inline_genexpr = true;
@@ -1673,19 +1742,28 @@ static void FusedCallExpr__emit_(Expr* self_, Ctx* ctx) {
     Ctx__emit_(ctx, OP_LOAD_GLOBAL, Ctx__add_name(ctx, self->builtin), line);  // [.., builtin]
     Ctx__emit_(ctx, OP_IS_OP, 0, line);
     const int generic = Ctx__emit_(ctx, OP_POP_JUMP_IF_FALSE, BC_NOARG, line);  // [f] or [func, self]
-    self->acc = self->best = self->item = self->seen = -1;
+    self->acc = self->best = self->item = self->seen = self->item_key = self->best_key = -1;
     self->found = Ctx__patches();
     switch(self->kind) {
         case FUSED_SUM:
             self->acc = comp_acc_slot(ctx);
-            Ctx__emit_int(ctx, 0, line);
-            Ctx__emit_(ctx, OP_STORE_FAST, self->acc, line);
+            if(self->extra_count) {
+                self->extras[0].slot = self->acc; /* start: the sum so far */
+            } else {
+                Ctx__emit_int(ctx, 0, line);
+                Ctx__emit_(ctx, OP_STORE_FAST, self->acc, line);
+            }
             break;
         case FUSED_MIN:
         case FUSED_MAX:
             self->best = comp_acc_slot(ctx);
             self->item = comp_acc_slot(ctx);
             self->seen = comp_acc_slot(ctx);
+            for(int i = 0; i < self->extra_count; i++) self->extras[i].slot = comp_acc_slot(ctx);
+            if(fused_extra(self, "key") >= 0) {
+                self->item_key = comp_acc_slot(ctx);
+                self->best_key = comp_acc_slot(ctx);
+            }
             Ctx__emit_(ctx, OP_LOAD_FALSE, BC_NOARG, line);
             Ctx__emit_(ctx, OP_STORE_FAST, self->seen, line);
             break;
@@ -1693,6 +1771,7 @@ static void FusedCallExpr__emit_(Expr* self_, Ctx* ctx) {
         case FUSED_ALL: break;
         default:
             /* tuple() and sorted() are called with the list */
+            for(int i = 0; i < self->extra_count; i++) self->extras[i].slot = comp_acc_slot(ctx);
             if(self->kind == FUSED_TUPLE || self->kind == FUSED_SORTED) {
                 Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);
                 Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
@@ -1724,23 +1803,36 @@ static void FusedCallExpr__emit_(Expr* self_, Ctx* ctx) {
             Ctx__emit_(ctx, OP_LOAD_FAST, self->best, line);
             const int done = Ctx__emit_(ctx, OP_JUMP_FORWARD, BC_NOARG, line);
             Ctx__patch_jump(ctx, empty);
-            /* No item: the builtin's own error, given an empty iterable. */
-            Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);
-            Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
-            Ctx__emit_(ctx, OP_BUILD_TUPLE, 0, line);
-            Ctx__emit_(ctx, OP_CALL, 1, line);
+            const int fallback = fused_extra(self, "default");
+            if(fallback >= 0) {
+                Ctx__emit_(ctx, OP_LOAD_FAST, fallback, line);
+            } else {
+                /* No item: the builtin's own error, given an empty iterable. */
+                Ctx__emit_(ctx, OP_DUP_TOP, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, line);
+                Ctx__emit_(ctx, OP_BUILD_TUPLE, 0, line);
+                Ctx__emit_(ctx, OP_CALL, 1, line);
+            }
             Ctx__patch_jump(ctx, done);
             break;
         }
         default:
             if(self->acc >= 0) Ctx__emit_(ctx, OP_LOAD_FAST, self->acc, line);
-            if(self->kind == FUSED_TUPLE || self->kind == FUSED_SORTED || method) Ctx__emit_(ctx, OP_CALL, 1, line);
+            if(self->kind == FUSED_TUPLE || self->kind == FUSED_SORTED || method) {
+                /* sorted()'s keywords as they were given */
+                for(int i = 0; i < self->extra_count; i++) {
+                    Ctx__emit_name(ctx, self->extras[i].name, line);
+                    Ctx__emit_(ctx, OP_LOAD_FAST, self->extras[i].slot, line);
+                }
+                Ctx__emit_(ctx, OP_CALL, (uint16_t)((self->extra_count << 8) | 1), line);
+            }
             break;
     }
     /* The hidden locals keep nothing alive. */
-    const int held[] = {self->acc, self->best, self->item};
-    for(int i = 0; i < 3; i++) {
-        if(held[i] < 0) continue;
+    int held[8] = {self->acc, self->best, self->item, self->item_key, self->best_key, -1, -1, -1};
+    for(int i = 0; i < self->extra_count; i++) held[5 + i] = self->extras[i].slot;
+    for(int i = 0; i < 8; i++) {
+        if(held[i] < 0 || (i >= 5 && held[i] == self->acc)) continue;
         Ctx__emit_(ctx, OP_LOAD_NONE, BC_NOARG, line);
         Ctx__emit_(ctx, OP_STORE_FAST, held[i], line);
     }
@@ -1753,8 +1845,7 @@ static void FusedCallExpr__emit_(Expr* self_, Ctx* ctx) {
     /* The call as written, the callee already evaluated (CallExpr__emit_). */
     Ctx__patch_jump(ctx, generic);
     if(!method) Ctx__emit_(ctx, OP_LOAD_NULL, BC_NOARG, BC_KEEPLINE);
-    vtemit_(c11__getitem(Expr*, &self->call->args, 0), ctx);
-    Ctx__emit_(ctx, OP_CALL, 1, line);
+    CallExpr__emit_arguments(self->call, ctx);
     Ctx__patch_jump(ctx, end);
 }
 
@@ -1768,7 +1859,8 @@ static FusedCallExpr* FusedCallExpr__new(FrontendArena* arena, CallExpr* call, F
     c11_vector__ctor(&self->clauses, sizeof(GeneratorClause));
     self->kind = kind;
     self->builtin = builtin;
-    self->acc = self->best = self->item = self->seen = -1;
+    self->acc = self->best = self->item = self->seen = self->item_key = self->best_key = -1;
+    self->extra_count = 0;
     c11_vector__ctor(&self->found, sizeof(int));
     return self;
 }
@@ -3014,6 +3106,7 @@ static Error* compile_scoped_comp(Compiler* self, int line, Opcode build, bool a
     ctx()->genexpr_await = awaitable;
     if(asynchronous) decl->type = FuncType_COROUTINE;
     FuncDecl__add_arg(decl, py_name(".0"));
+    const int first = self->i;
     check(EXPR(self));
     Expr* element = Ctx__s_popx(ctx());
     if(element->vt->is_starred)
@@ -3089,11 +3182,12 @@ static Error* compile_scoped_comp(Compiler* self, int line, Opcode build, bool a
         if(e.acc >= 0) Ctx__emit_(ctx(), OP_LOAD_FAST, e.acc, BC_KEEPLINE);
         Ctx__emit_(ctx(), OP_RETURN_VALUE, BC_NOARG, BC_KEEPLINE);
     }
+    const int end = self->i;
     check(pop_context(self, false));
-    static const ExprVt vt = {.emit_ = GeneratorExpr__emit_};
     GeneratorExpr* result = FrontendArena__alloc_or_abort(self->arena, sizeof(*result));
-    *result = (GeneratorExpr){.vt=&vt,.line=line,.index=decl_index,
-                             .outer_iter=outer_iter,.asynchronous=outer_async};
+    *result = (GeneratorExpr){.vt=&GeneratorExpr__vt,.line=line,.index=decl_index,
+                             .outer_iter=outer_iter,.asynchronous=outer_async,
+                             .generator=generator,.first=first,.end=end};
     Expr* value = (Expr*)result;
     if(!generator && decl->type == FuncType_COROUTINE) value = AwaitExpr__new(self->arena, line, value);
     Ctx__s_push(ctx(), value);
@@ -3146,61 +3240,192 @@ static Error* compile_inline_comp(Compiler* self, int line, Opcode build) {
     return NULL;
 }
 
-/*
- * May the generator expression in tokens [first, end) run inline in this
- * scope? Not when it makes functions (a lambda, a generator expression of its
- * own: they would capture its targets, which are hidden locals here), binds
- * names of this scope (`:=`), suspends, or uses what depends on the frame it
- * runs in (eval, exec, locals, vars, dir, super).
- */
-static bool fusable_tokens(Compiler* self, int first, int end) {
-    TokenIndex open[32];
+/* The bracket closing the one opened at token `i`, before `end`, or -1. */
+static int closing_bracket(Compiler* self, int i, int end) {
     int depth = 0;
-    for(int i = first; i < end; i++) {
-        const Token* t = tk(i);
-        switch(t->type) {
+    for(; i < end; i++) {
+        switch(tk(i)->type) {
             case TK_LPAREN:
             case TK_LBRACKET:
-            case TK_LBRACE:
-                if(depth >= 32) return false;
-                open[depth++] = t->type;
-                break;
+            case TK_LBRACE: depth++; break;
             case TK_RPAREN:
             case TK_RBRACKET:
             case TK_RBRACE:
-                if(depth == 0) return false;
-                depth--;
+                if(--depth == 0) return i;
                 break;
-            case TK_FOR:
-                if(depth > 0 && open[depth - 1] == TK_LPAREN) return false;
-                break;
+            default: break;
+        }
+    }
+    return -1;
+}
+
+/* The first token in [lo, hi), outside brackets, of type `a` or `b`; or hi. */
+static int top_level_token(Compiler* self, int lo, int hi, TokenIndex a, TokenIndex b) {
+    int depth = 0;
+    for(int i = lo; i < hi; i++) {
+        const TokenIndex type = tk(i)->type;
+        if(depth == 0 && (type == a || type == b)) return i;
+        if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) depth++;
+        else if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) depth--;
+    }
+    return hi;
+}
+
+/* Is a function made in [lo, hi): a lambda or a generator expression? Then a
+ * comprehension around it has a scope of its own (comprehension_ahead). */
+static bool makes_function(Compiler* self, int lo, int hi) {
+    TokenIndex open[32];
+    int depth = 0;
+    for(int i = lo; i < hi; i++) {
+        const TokenIndex type = tk(i)->type;
+        if(type == TK_LPAREN || type == TK_LBRACKET || type == TK_LBRACE) {
+            if(depth >= 32) return true;
+            open[depth++] = type;
+        } else if(type == TK_RPAREN || type == TK_RBRACKET || type == TK_RBRACE) {
+            if(depth == 0) return true;
+            depth--;
+        } else if(type == TK_LAMBDA || (type == TK_FOR && depth > 0 && open[depth - 1] == TK_LPAREN)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What the generator expression to run inline binds: the names among its
+ * targets (the tokens between each `for` of its own and the `in` after it). */
+typedef struct FusedTargets {
+    py_Name names[16];
+    int count;
+} FusedTargets;
+
+/*
+ * May tokens [lo, hi) of a generator expression to run inline stay as they
+ * are? Not when they bind names of this scope (`:=`), suspend, or use what
+ * depends on the frame they run in (eval, exec, locals, vars, dir, super);
+ * nor a lambda. A generator expression inside (or a comprehension with one
+ * inside, a scope of its own) is a function: its first iterable is evaluated
+ * here, but the rest of it (`nested`) must not read a target of the inline
+ * one, a hidden local here that the function could not capture. `depth`
+ * counts the functions around: each level inlined doubles the code of what it
+ * holds, so two are enough.
+ */
+static bool fusable_region(Compiler* self, const FusedTargets* targets, int lo, int hi, bool nested, int depth) {
+    for(int i = lo; i < hi; i++) {
+        const Token* t = tk(i);
+        switch(t->type) {
             case TK_LAMBDA:
             case TK_WALRUS:
             case TK_AWAIT:
             case TK_ASYNC:
             case TK_YIELD:
-            case TK_YIELD_FROM: return false;
+            case TK_YIELD_FROM:
+            case TK_RPAREN:
+            case TK_RBRACKET:
+            case TK_RBRACE: return false;
             case TK_ID: {
                 static const char* const frame_names[] = {"eval", "exec", "locals", "vars", "dir", "super"};
                 const c11_sv name = Token__sv(t);
                 for(size_t k = 0; k < sizeof(frame_names) / sizeof(frame_names[0]); k++) {
                     if(c11__sveq2(name, frame_names[k])) return false;
                 }
+                if(nested) {
+                    const py_Name n = py_namev(name);
+                    for(int k = 0; k < targets->count; k++) {
+                        if(targets->names[k] == n) return false;
+                    }
+                }
+                break;
+            }
+            case TK_LPAREN:
+            case TK_LBRACKET:
+            case TK_LBRACE: {
+                const int close = closing_bracket(self, i, hi);
+                if(close < 0) return false;
+                const int loop = top_level_token(self, i + 1, close, TK_FOR, TK_FOR);
+                const bool function = loop < close && (t->type == TK_LPAREN || makes_function(self, i + 1, close));
+                if(!function) {
+                    if(!fusable_region(self, targets, i + 1, close, nested, depth)) return false;
+                } else {
+                    if(depth >= 2) return false;
+                    const int in = top_level_token(self, loop + 1, close, TK_IN, TK_IN);
+                    if(in == close) return false;
+                    const int iter_end = top_level_token(self, in + 1, close, TK_FOR, TK_IF);
+                    if(!fusable_region(self, targets, i + 1, loop, true, depth + 1) ||
+                       !fusable_region(self, targets, loop + 1, in, true, depth + 1) ||
+                       !fusable_region(self, targets, in + 1, iter_end, nested, depth) ||
+                       !fusable_region(self, targets, iter_end, close, true, depth + 1))
+                        return false;
+                }
+                i = close;
                 break;
             }
             default: break;
         }
     }
-    return depth == 0;
+    return true;
 }
 
-/* `call` (at the top of the expression stack) is a call of a builtin consumer
- * whose generator expression starts at token `first`: parse the expression
- * again, inline, and stand for the call with both (FusedCallExpr). */
-static Error* fuse_generator_call(Compiler* self, CallExpr* call, int first) {
+/* May the generator expression in tokens [first, end) run inline in this
+ * scope? (fusable_region) */
+static bool fusable_tokens(Compiler* self, int first, int end) {
+    FusedTargets targets = {.count = 0};
+    for(int i = first; i < end;) {
+        const int loop = top_level_token(self, i, end, TK_FOR, TK_FOR);
+        if(loop == end) break;
+        const int in = top_level_token(self, loop + 1, end, TK_IN, TK_IN);
+        for(int k = loop + 1; k < in; k++) {
+            if(tk(k)->type != TK_ID) continue;
+            if(targets.count == 16) return false;
+            targets.names[targets.count++] = py_namev(Token__sv(tk(k)));
+        }
+        i = in + 1;
+    }
+    return fusable_region(self, &targets, first, end, false, 0);
+}
+
+/* The arguments of `call` after its generator expression, as a fused call of
+ * `kind` takes them (into fused->extras), or false. */
+static bool fused_extras(FusedCallExpr* fused, const CallExpr* call, FusedKind kind) {
+    for(int i = 1; i < call->args.length; i++) {
+        if(c11__getitem(Expr*, &call->args, i)->vt->is_starred) return false;
+    }
+    const int positional = call->args.length - 1;
+    if(positional > 1 || positional + call->kwargs.length > 2) return false;
+    if(positional > 0 && kind != FUSED_SUM) return false;
+    if(positional == 1) {
+        if(call->kwargs.length) return false; /* sum(g, s, start=t): its own error */
+        fused->extras[fused->extra_count++] = (struct FusedExtra){c11__getitem(Expr*, &call->args, 1), 0, -1};
+        return true;
+    }
+    const char* allowed[2] = {NULL, NULL};
+    switch(kind) {
+        case FUSED_SUM: allowed[0] = "start"; break;
+        case FUSED_MIN:
+        case FUSED_MAX: allowed[0] = "key", allowed[1] = "default"; break;
+        case FUSED_SORTED: allowed[0] = "key", allowed[1] = "reverse"; break;
+        default: break;
+    }
+    c11__foreach(CallExprKwArg, &call->kwargs, kw) {
+        if(kw->key == 0 || kw->val->vt->is_starred) return false; /* **kwargs */
+        const bool known = (allowed[0] && kw->key == py_name(allowed[0])) ||
+                           (allowed[1] && kw->key == py_name(allowed[1]));
+        if(!known) return false; /* (exprCall refuses a repeated one) */
+        /* sum() names its start 0 here, as when it is positional */
+        const py_Name name = kind == FUSED_SUM ? 0 : kw->key;
+        fused->extras[fused->extra_count++] = (struct FusedExtra){kw->val, name, -1};
+    }
+    return true;
+}
+
+/* `call` (at the top of the expression stack, its arguments all parsed) is a
+ * call of a builtin consumer whose first argument is a generator expression:
+ * parse the expression again, inline, and stand for the call with both
+ * (FusedCallExpr). */
+static Error* fuse_generator_call(Compiler* self, CallExpr* call) {
     Error* err;
     /* Where a comprehension may run inline (compile_comprehension). */
     if(ctx()->func == NULL || ctx()->is_compiling_class) return NULL;
+    const GeneratorExpr* generator = (const GeneratorExpr*)c11__getitem(Expr*, &call->args, 0);
     FusedKind kind;
     char hidden[16];
     if(call->callable->vt->is_name) {
@@ -3218,9 +3443,11 @@ static Error* fuse_generator_call(Compiler* self, CallExpr* call, int first) {
     } else {
         return NULL;
     }
-    const int end = self->i;
+    const int first = generator->first, end = generator->end;
     if(!fusable_tokens(self, first, end)) return NULL;
     FusedCallExpr* fused = FusedCallExpr__new(self->arena, call, kind, py_name(hidden));
+    if(!fused_extras(fused, call, kind)) return NULL;
+    const int resume = self->i;
     self->i = first;
     check(EXPR(self));
     fused->element = Ctx__s_popx(ctx());
@@ -3244,6 +3471,7 @@ static Error* fuse_generator_call(Compiler* self, CallExpr* call, int first) {
         FrontendArena__push(GeneratorClause, self->arena, &fused->clauses, clause);
     } while(curr()->type == TK_FOR);
     if(self->i != end) return SyntaxError(self, "generator expression parsed differently inline");
+    self->i = resume;
     Expr* top = Ctx__s_popx(ctx());
     assert(top == (Expr*)call);
     (void)top;
@@ -3400,18 +3628,19 @@ static Error* exprCall(Compiler* self) {
         if(generator_ahead(self, &asynchronous)) {
             if(e->args.length || e->kwargs.length)
                 return SyntaxError(self, "generator expression must be parenthesized");
-            const int first = self->i;
             check(compile_generator_expr(self, line, asynchronous));
             FrontendArena__push(Expr*, self->arena, &e->args, Ctx__s_popx(ctx()));
             if(curr()->type != TK_RPAREN)
                 return SyntaxError(self, "generator expression must be parenthesized");
-            if(!asynchronous) check(fuse_generator_call(self, e, first));
             break;
         }
         if(curr()->type == TK_ID && next()->type == TK_ASSIGN) {
             consume(TK_ID);
             py_Name key = py_namev(Token__sv(prev()));
             consume(TK_ASSIGN);
+            c11__foreach(CallExprKwArg, &e->kwargs, other) {
+                if(other->key == key) return SyntaxError(self, "keyword argument repeated: %s", py_name2str(key));
+            }
             check(EXPR(self));
             CallExprKwArg kw = {key, Ctx__s_popx(ctx())};
             FrontendArena__push(CallExprKwArg, self->arena, &e->kwargs, kw);
@@ -3434,6 +3663,13 @@ static Error* exprCall(Compiler* self) {
         }
     } while(match(TK_COMMA));
     consume(TK_RPAREN);
+    /* f(<genexpr>) and f((<genexpr>), ...) */
+    if(e->args.length) {
+        const Expr* first = c11__getitem(Expr*, &e->args, 0);
+        if(first->vt == &GeneratorExpr__vt && ((const GeneratorExpr*)first)->generator &&
+           !((const GeneratorExpr*)first)->asynchronous)
+            check(fuse_generator_call(self, e));
+    }
     return NULL;
 }
 

@@ -3157,6 +3157,10 @@ struct TinyInlineSplice {
     int header, loop_end;   /* the consumer's FOR and the pc after its loop */
     int entry_at;           /* where `code` is entered: the YIELD_RESUME's place */
     int region_first, region_last; /* the generator's loop around the yield, in `code` */
+    /* The consumer's registers live after its loop: read where the generator
+     * ends in `code` (instruction_registers), since an exit there resumes the
+     * consumer at its FOR, which leaves the loop. */
+    uint64_t after_loop[4];
     /* The frame being compiled as `code` sees it: the consumer's registers,
      * then the generator's as they are now (compile_frame_of). */
     py_Frame snapshot;
@@ -3288,10 +3292,15 @@ static void instruction_registers(const RegCode* code, int pc, uint64_t reads[4]
 #define READ(r) do { if((r) < nregs && (r) < TINYJIT_MAX_REGS) rset_add(reads, (r)); } while(0)
 #define WRITE(r) do { if((r) < nregs && (r) < TINYJIT_MAX_REGS) rset_add(writes, (r)); } while(0)
     const TinyInlineSplice* splice = splice_of(code);
-    if(splice != NULL && pc == splice->call_pc) {
+    if(splice != NULL && !splice->fused && pc == splice->call_pc) {
         /* The spliced callee is entered: its frame starts anew (every register nil). */
         READ(splice->result);
         for(unsigned r = splice->shift - 2u; r < nregs; r++) WRITE(r);
+        return;
+    }
+    if(splice != NULL && splice->fused && op == RBC_RETURN_NONE && splice_inner(splice, pc)) {
+        /* Where a fused generator ends (gfuse_build): the consumer goes on after its loop. */
+        memcpy(reads, splice->after_loop, 4 * sizeof(uint64_t));
         return;
     }
     if(is_island_op(op) || op == RBC_TRUEDIV || op == RBC_POW || op == RBC_IS || op == RBC_IS_NOT ||
@@ -12738,6 +12747,16 @@ static TinyInlineSplice* gfuse_build(const RegCode* code, const CodeObject* sour
     sp->iterator = it;
     sp->header = header;
     sp->loop_end = back + 1;
+    /* The consumer's registers live where its FOR leaves the loop (an exit
+     * where the generator ends gets there). */
+    uint64_t(*clive)[4] = function_liveness(code);
+    const int after = header + RBC_SBX(head);
+    if(clive == NULL || after < 0 || after >= length) {
+        free(clive);
+        return NULL;
+    }
+    memcpy(sp->after_loop, clive[after], sizeof(sp->after_loop));
+    free(clive);
     sp->entry_at = rbase;
     sp->region_first = gmap[hg];
     sp->region_last = gmap[jb] + instruction_width(rc, jb);
@@ -12914,14 +12933,17 @@ static bool try_fused_region(TinyJitIsland* island, const RegCode* code, const C
     if(built && why == NULL && (island->entry_count != 1 || island->entry_pcs[0] != sp->entry_at))
         why = "entered elsewhere than where the generator resumes";
     if(built && why == NULL && island->region != NULL && island->region->allocates) why = "the region allocates";
-    for(int pc = first; built && why == NULL && island->inline_decls != NULL && pc < fused_last; pc++)
-        if(island->inline_decls[pc - first] != NULL) why = "a call is inlined in the region";
+    /* Calls inlined in the region are checked at its entry (their globals,
+     * INLINE_CHECK): nothing of theirs is found by PC. A method's is
+     * (CHECK_METHOD reads the consumer's caches at the PC it was built for,
+     * one of the fused code's): not that. */
     c11__foreach(JitLirBlock, &island->lir.blocks, block) {
         c11__foreach(JitLirInst, &block->insts, inst) {
             if(!built || why != NULL) break;
             if(inst->op == JIT_LIR_RUNTIME &&
                (inst->aux3 == (uint32_t)JIT_OP_CONSTRUCT || inst->aux3 == (uint32_t)JIT_OP_MATERIALIZE))
                 why = "the region makes objects";
+            if(inst->op == JIT_LIR_RUNTIME && inst->aux3 == (uint32_t)JIT_OP_CHECK_METHOD) why = "a method is inlined";
         }
     }
     if(why != NULL) {
@@ -14260,8 +14282,11 @@ static bool emit_region_inline_check(TinyJitEmitter* out, const JitLirInst* inst
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 1);
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL | SLJIT_32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
                                         offsetof(VM, max_recursion_depth)), pc);
+    /* A fused generator's registers follow the consumer's (TinyInlineSplice::fused): a
+     * callee's frame would come after both, as after the generator's frame on the stack. */
+    const unsigned nregs = out->splice != NULL && out->splice->fused ? out->splice->code.nregs : out->code->nregs;
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_S0, 0, SLJIT_IMM,
-                   (sljit_sw)((out->code->nregs + 2 + inst->imm.u32) * sizeof(py_TValue)));
+                   (sljit_sw)((nregs + 2 + inst->imm.u32) * sizeof(py_TValue)));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), offsetof(VM, stack.end)),
                     pc);
 #if TINYPY_ENABLE_WATCHDOG

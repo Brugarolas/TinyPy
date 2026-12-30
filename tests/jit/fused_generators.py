@@ -359,6 +359,243 @@ def sent_sum(n):
     return total
 
 
+
+# Calls inlined in the fused region: their guards leave it (the generator
+# given back where it was) when the global no longer holds the function.
+
+def square(x):
+    return x * x
+
+
+def offset(x, k):
+    return x + k
+
+
+def body_calls(n):
+    total = 0
+    for x in evens(n):
+        total += square(x) % 1009
+    return total
+
+
+def squares(n):
+    for i in range(n):
+        yield square(i) + offset(i, 3)
+
+
+def gen_calls(n):
+    total = 0
+    for x in squares(n):
+        total = total * 3 % 1000003 + x
+    return total
+
+
+def both_call(n):
+    total = 0
+    for x in squares(n):
+        total += offset(x, 1) % 101
+    return total
+
+
+BACKUP_SQUARE = square
+
+
+def rebound_between(n):
+    # The regions of gen_calls and body_calls inlined square: rebound, their
+    # guards leave (in the generator's part, in the consumer's).
+    global square
+    first = gen_calls(n), body_calls(n)
+    square = lambda v: -v
+    try:
+        second = gen_calls(n), body_calls(n)
+    finally:
+        square = BACKUP_SQUARE
+    return first, second, gen_calls(n), body_calls(n)
+
+
+def fragile(x):
+    return 1000 // x
+
+
+def countdown_calls(n):
+    for i in range(n + 1):
+        yield fragile(n - i)
+
+
+def shifted_calls(n, k):
+    for i in range(n):
+        yield fragile(i - k) + i
+
+
+def raises_in_inlined(n):
+    total = 0
+    try:
+        for x in countdown_calls(n):
+            total += x
+    except ZeroDivisionError as e:
+        tb = e.__traceback__
+        names = []
+        while tb is not None:
+            names.append(tb.tb_frame.f_code.co_name)
+            tb = tb.tb_next
+        return 'zero', total, names
+    return total
+
+
+
+def body_divides(n, k):
+    total = 0
+    for x in evens(n):
+        total += fragile(x - k) % 7
+    return total
+
+
+def gen_divides(n, k):
+    total = 0
+    for x in countdown_calls(n - k):
+        total += x
+    return total
+
+
+def gen_divides_shifted(n, k):
+    total = 0
+    for x in shifted_calls(n, k):
+        total += x % 11
+    return total
+
+
+def catches(fn, n, k):
+    # The inlined call divides by zero once x == k: in the consumer's body,
+    # in the generator's loop. The region has no try; the caller has.
+    try:
+        return fn(n, k)
+    except ZeroDivisionError as e:
+        tb = e.__traceback__
+        names = []
+        while tb is not None:
+            names.append(tb.tb_frame.f_code.co_name)
+            tb = tb.tb_next
+        return 'zero', names
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        return self.v
+
+
+BOX = Box(5)
+
+
+def method_local(box, n):
+    # A method inlined in the consumer's body: not fused.
+    total = 0
+    for x in evens(n):
+        total += box.get() + x
+    return total
+
+
+def method_calls(n):
+    total = 0
+    for x in evens(n):
+        total += BOX.get() + x
+    return total
+
+
+def deep(x):
+    return square(x) + 1
+
+
+def nested_inlined(n):
+    total = 0
+    for x in evens(n):
+        total += deep(x) % 997
+    return total
+
+
+
+# What the consumer's body writes and only the code after its loop reads:
+# an exit where the generator ends resumes the consumer at its FOR, which
+# leaves the loop, so it must be in the frame (a float kept raw, a tuple, a
+# list or an instance kept virtual included).
+
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+
+def points(n):
+    for i in range(n):
+        yield Point(i, -i)
+
+
+def after_loop_float(n):
+    f = 0.0
+    for x in evens(n):
+        f = x * 0.5
+    return f
+
+
+def after_loop_ints(n):
+    last = -1
+    a = b = 0
+    for x in evens(n):
+        last = x + 1
+        a = x
+        b = a * 3
+    return last, a, b
+
+
+def after_loop_tuple(n):
+    total = 0
+    last = None
+    for x in evens(n):
+        t = (x, x + 1)
+        total += t[0] + t[1]
+        last = t
+    return total, last
+
+
+def after_loop_list(n):
+    total = 0
+    last = None
+    for x in evens(n):
+        lst = [x, 1]
+        lst[1] = x * 3
+        total += lst[1]
+        last = lst
+    return total, last
+
+
+def after_loop_instance(n):
+    total = 0
+    last = None
+    for p in points(n):
+        total += p.x
+        last = p
+    return total, last.x, last.y
+
+
+def after_break_tuple(n, k):
+    total = 0
+    t = None
+    for x in evens(n):
+        t = (x, -x)
+        total += t[1]
+        if x == k:
+            break
+    return total, t
+
+
+def read_fields(n):
+    total = 0
+    for p in points(n):
+        total += p.x * 2 + p.y
+    return total
+
+
 ROUND = [
     'sum_evens(1000)', 'count_odd_squares(1000)', 'sum_countdown(1000)', 'break_then_rest(1000, 500)',
     'break_then_rest(10, 100)', 'continue_some(1000)', 'setup_and_tail(500, 4)', 'nested_sum(300)',
@@ -367,9 +604,13 @@ ROUND = [
     'manual_then_loop(500)', 'closure_gen(500)', 'try_sum(500)', 'two_sum(500)', 'float_sum(500)',
     'per_call(300)', 'pair_loop(500)', 'sum_loop(evens(700))', 'sum_loop(countdown(700))',
     'alternate(1)', 'alternate(2)', 'alternate(3)', 'alternate(4)', 'sent_sum(800)', 'sent_truth_sum(800)', 'twins(1)', 'twins(2)', 'twins(3)', 'twins(4)', 'twins(5)', 'twins(6)',
+    'body_calls(1000)', 'gen_calls(1000)', 'both_call(1000)', 'rebound_between(500)',
+    'after_loop_float(1000)', 'after_loop_ints(1000)', 'after_loop_ints(0)', 'after_loop_tuple(1000)', 'after_loop_list(1000)',
+    'after_loop_instance(1000)', 'after_break_tuple(1000, 500)', 'read_fields(1000)',
+    'raises_in_inlined(300)', 'catches(body_divides, 500, 600)', 'catches(body_divides, 500, 2000)', 'catches(gen_divides, 500, 100)', 'catches(gen_divides, 500, 600)', 'catches(gen_divides_shifted, 500, 300)', 'catches(gen_divides_shifted, 500, 900)', 'method_calls(500)', 'method_local(Box(3), 500)', 'nested_inlined(800)',
 ]
 
-CALLS = ROUND + [c for c in ROUND for _ in range(4)] + ['sum_evens(100000)', 'chunk_sum(3000, 40)', 'nested_sum(20000)'] + ROUND
+CALLS = ROUND + [c for c in ROUND for _ in range(4)] + ['sum_evens(100000)', 'chunk_sum(3000, 40)', 'nested_sum(20000)', 'gen_calls(30000)', 'body_calls(30000)'] + ROUND
 
 
 # The value of each call under CPython 3.15.3, in order.
@@ -411,6 +652,28 @@ EXPECTED = [
     972598,
     972598,
     458894,
+    507396,
+    1413739,
+    47100,
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    999.0,
+    (1999, 1998, 5994),
+    (-1, 0, 0),
+    (1999000, (1998, 1999)),
+    (2997000, [1998, 5994]),
+    (499500, 999, -999),
+    (-62750, (500, -500)),
+    499500,
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    3000,
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    0,
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    2497,
+    252000,
+    251000,
+    393132,
     999000,
     999000,
     999000,
@@ -559,9 +822,99 @@ EXPECTED = [
     458894,
     458894,
     458894,
+    507396,
+    507396,
+    507396,
+    507396,
+    1413739,
+    1413739,
+    1413739,
+    1413739,
+    47100,
+    47100,
+    47100,
+    47100,
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    999.0,
+    999.0,
+    999.0,
+    999.0,
+    (1999, 1998, 5994),
+    (1999, 1998, 5994),
+    (1999, 1998, 5994),
+    (1999, 1998, 5994),
+    (-1, 0, 0),
+    (-1, 0, 0),
+    (-1, 0, 0),
+    (-1, 0, 0),
+    (1999000, (1998, 1999)),
+    (1999000, (1998, 1999)),
+    (1999000, (1998, 1999)),
+    (1999000, (1998, 1999)),
+    (2997000, [1998, 5994]),
+    (2997000, [1998, 5994]),
+    (2997000, [1998, 5994]),
+    (2997000, [1998, 5994]),
+    (499500, 999, -999),
+    (499500, 999, -999),
+    (499500, 999, -999),
+    (499500, 999, -999),
+    (-62750, (500, -500)),
+    (-62750, (500, -500)),
+    (-62750, (500, -500)),
+    (-62750, (500, -500)),
+    499500,
+    499500,
+    499500,
+    499500,
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    3000,
+    3000,
+    3000,
+    3000,
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    0,
+    0,
+    0,
+    0,
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    2497,
+    2497,
+    2497,
+    2497,
+    252000,
+    252000,
+    252000,
+    252000,
+    251000,
+    251000,
+    251000,
+    251000,
+    393132,
+    393132,
+    393132,
+    393132,
     9999900000,
     420000,
     420993,
+    900386456,
+    15120280,
     999000,
     (166666500, 500),
     839589,
@@ -599,6 +952,28 @@ EXPECTED = [
     972598,
     972598,
     458894,
+    507396,
+    1413739,
+    47100,
+    ((1097022, 254103), (148346, 253991), 1097022, 254103),
+    999.0,
+    (1999, 1998, 5994),
+    (-1, 0, 0),
+    (1999000, (1998, 1999)),
+    (2997000, [1998, 5994]),
+    (499500, 999, -999),
+    (-62750, (500, -500)),
+    499500,
+    ('zero', 6136, ['raises_in_inlined', 'countdown_calls', 'fragile']),
+    ('zero', ['catches', 'body_divides', 'fragile']),
+    3000,
+    ('zero', ['catches', 'gen_divides', 'countdown_calls', 'fragile']),
+    0,
+    ('zero', ['catches', 'gen_divides_shifted', 'shifted_calls', 'fragile']),
+    2497,
+    252000,
+    251000,
+    393132,
 ]
 assert len(EXPECTED) == len(CALLS)
 for call, want in zip(CALLS, EXPECTED):

@@ -181,6 +181,10 @@ static uint16_t sccp_effects(const PyHirSsa* s, const PyHirSsaOp* op, const uint
             /* The same lookups (Frame__getglobal, then builtins; or a closure
              * cell): no Python code, at most a NameError. */
             return PY_HIR_EFFECT_READ_HEAP | PY_HIR_EFFECT_RAISE;
+        case OP_BEGIN_TRY: case OP_END_TRY:
+            /* A handler entry pushed or popped (Frame__begin_try,
+             * VM__pop_exc_info): no Python code. */
+            return PY_HIR_EFFECT_CONTROL;
         default: break;
     }
     return op->effects;
@@ -1031,7 +1035,8 @@ static bool sccp(PyHirSsa* s, FrontendArena* arena, FrontendArena* keep) {
             } else if(op->opcode == OP_UNARY_INVERT) {
                 PyHirFact f = PyHirSsa__fact(s, s->operands[op->operand_base]);
                 if(f.exact && f.type == tp_int) op->effects = 0;
-            } else if(sccp_binary_opcode((Opcode)op->opcode) || op->opcode == OP_FOR_ITER) {
+            } else if(sccp_binary_opcode((Opcode)op->opcode) || op->opcode == OP_FOR_ITER ||
+                      (cfg->handlers_only && (op->opcode == OP_BEGIN_TRY || op->opcode == OP_END_TRY))) {
                 op->effects = sccp_effects(s, op, NULL);
             } else if(op->opcode == OP_GUARD_CTOR) {
                 /* Proven covered: emits nothing (its branch never runs). */

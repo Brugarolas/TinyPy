@@ -15,9 +15,12 @@
  * Inside a generator expression run inline (compiler.c FusedCallExpr) an
  * exception was raised in the generator CPython would have run: its
  * `<genexpr>` entry comes first, at the line raised; a StopIteration becomes
- * the RuntimeError a generator makes of it; and the frame's own entry is at
- * the line of the call (returned). Not inside what the consumer does with an
- * item (CodeBlockType_INLINE_CONSUMER), which CPython runs in the builtin.
+ * the RuntimeError a generator makes of it; and the code around it is at the
+ * line of the call. Not inside what the consumer does with an item
+ * (CodeBlockType_INLINE_CONSUMER), which CPython runs in the builtin, called
+ * by the code around that generator. That code may be a generator expression
+ * run inline too (one in the element of another): an entry for each, from
+ * the innermost. Returns the line of the frame's own entry.
  */
 static int traceback_inline_genexpr(py_Frame* frame, py_Ref exc, int lineno) {
     const CodeObject* co = frame->co;
@@ -25,11 +28,17 @@ static int traceback_inline_genexpr(py_Frame* frame, py_Ref exc, int lineno) {
     int index = PyHirSource__location(co, frame->ip).iblock;
     while(index > 0) {
         const CodeBlock* block = c11__at(CodeBlock, &co->blocks, index);
-        if(block->type == CodeBlockType_INLINE_CONSUMER) return lineno;
+        if(block->type == CodeBlockType_INLINE_CONSUMER) {
+            /* the builtin runs in the code around its generator */
+            while(index > 0 && c11__at(CodeBlock, &co->blocks, index)->type != CodeBlockType_INLINE_GENEXPR)
+                index = c11__at(CodeBlock, &co->blocks, index)->parent;
+            if(index > 0) index = c11__at(CodeBlock, &co->blocks, index)->parent;
+            continue;
+        }
         if(block->type == CodeBlockType_INLINE_GENEXPR) {
             py_BaseException__stpush(NULL, exc, co->src, lineno, "<genexpr>");
             tinypy_generator_stop_escaped(tp_generator, tinypy_current_vm->stack.sp);
-            return block->end2;
+            lineno = block->end2;
         }
         index = block->parent;
     }

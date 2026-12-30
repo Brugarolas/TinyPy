@@ -107,6 +107,14 @@ static bool sum_step(py_StackRef acc, py_Ref item) {
 /* sum(iterable, start=0) */
 static bool builtins_sum(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
+    /* CPython refuses these (and their subclasses) before it takes any item */
+    const py_Type start = py_arg(1)->type;
+    if(start != tp_int && start != tp_float) {
+        if(py_issubclass(start, tp_str)) return TypeError("sum() can't sum strings [use ''.join(seq) instead]");
+        if(py_issubclass(start, tp_bytes)) return TypeError("sum() can't sum bytes [use b''.join(seq) instead]");
+        if(py_issubclass(start, tp_bytearray))
+            return TypeError("sum() can't sum bytearray [use b''.join(seq) instead]");
+    }
     py_StackRef acc = py_pushtmp();
     *acc = *py_arg(1);
     if(argv->type == tp_list || argv->type == tp_tuple) {

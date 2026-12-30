@@ -6,8 +6,15 @@ evaluated in, early exits, which of equal items min/max return, the
 `<genexpr>` frame in tracebacks (and its absence for errors of the builtin
 itself), a StopIteration raised inside becoming a RuntimeError, and names
 rebound before, during or after. Every function runs hot too (CALLS repeats
-them). The values are CPython's."""
+them). The parenthesized forms with the arguments these builtins take after
+it (sum's start, min/max's key= and default=, sorted's key= and reverse=)
+run inline too: those arguments are evaluated after the generator is made,
+in their order, in the calling scope. A generator expression inside another
+runs inline in it when it reads none of the outer one's targets but in its
+first iterable (evaluated where it stands); the outer then runs inline too,
+with an entry in tracebacks for each. The values are CPython's."""
 import builtins
+import gc
 
 
 def tb_of(e):
@@ -437,6 +444,388 @@ def in_loop(n):
     return acc
 
 
+# The generator expression in parentheses, with more arguments.
+
+def sum_start(xs, k):
+    return (sum((x * 2 for x in xs), 10), sum((x for x in xs if x % 3), start=k), sum((x for x in xs), 0.5),
+            sum((x for x in xs), -7), sum(([x] for x in xs if x < 4), []), sum((x for x in xs)))
+
+
+def sum_start_order(xs):
+    log = []
+
+    def note(v):
+        log.append(v)
+        return v
+
+    def source():
+        log.append('iter')
+        return iter(xs)
+
+    total = sum((note(x) for x in source()), note(100))
+    return total, log
+
+
+def sum_start_scope(xs):
+    # The start is evaluated where the call is: `x` there is this x.
+    x = 1000
+    return sum((x for x in xs), x), x
+
+
+def sum_start_walrus(xs):
+    total = sum((x * x for x in xs), (s := len(xs)))
+    return total, s
+
+
+def sum_start_types(xs):
+    out = []
+    for start in ['', b'', bytearray(b''), 'abc']:
+        try:
+            out.append(sum((x for x in xs), start))
+        except TypeError as e:
+            out.append((str(e), tb_of(e)))
+    try:
+        out.append(sum((str(x) for x in xs), start=''))
+    except TypeError as e:
+        out.append(str(e))
+    return out
+
+
+def sum_start_add_error(xs):
+    try:
+        return sum((x for x in xs), [])
+    except TypeError as e:
+        return type(e).__name__, tb_of(e)
+
+
+def sum_start_rebinds(xs):
+    # `sum` was looked up before the arguments: rebinding it in one is too late.
+    def rebind():
+        builtins.sum = lambda it, start: ('mine', start)
+        return 5
+
+    try:
+        first = sum((x for x in xs), rebind())
+        second = sum((x for x in xs), 5)
+        return first, second
+    finally:
+        builtins.sum = BUILTIN_SUM
+
+
+def keyed(xs):
+    return (max((x for x in xs), key=lambda v: -v), min((x for x in xs), key=lambda v: (v % 3, -v)),
+            max((x for x in xs), key=None), min((x for x in xs if x > 1000), default='none'),
+            max((x for x in xs if x > 1000), key=abs, default=-1), min((x for x in xs), default=-1, key=lambda v: -abs(v)),
+            max((x % 4 for x in xs), key=lambda v: v % 2), min((x for x in xs), key=len if False else None))
+
+
+def keyed_ties(n):
+    # Equal keys: the first item wins, for min and for max.
+    items = [(i % 3, i) for i in range(n)]
+    return (max((p for p in items), key=lambda p: p[0]), min((p for p in items), key=lambda p: p[0]),
+            max(((i, -i) for i in range(n)), key=lambda p: p[0] // 4))
+
+
+def keyed_order(xs):
+    log = []
+
+    def note(v):
+        log.append(v)
+        return v
+
+    def key(v):
+        log.append(('key', v))
+        return -v
+
+    best = max((note(x) for x in xs), key=note(key), default=note('d'))
+    least = min((note(x) for x in xs), default=note('e'), key=note(key))
+    return best, least, [entry if isinstance(entry, (int, str, tuple)) else 'function' for entry in log]
+
+
+def keyed_errors(xs):
+    out = []
+    try:
+        max((x for x in xs), key=1)
+    except TypeError as e:
+        out.append(('not callable', str(e), tb_of(e)))
+    out.append(max((x for x in xs if x > 1000), key=1, default='never called'))
+    try:
+        min((x for x in xs), key=lambda v: 1 // (v - 3))
+    except ZeroDivisionError as e:
+        out.append(('key raises', tb_of(e)))
+    try:
+        max((10 // (x - 2) for x in xs), key=abs)
+    except ZeroDivisionError as e:
+        out.append(('element raises', tb_of(e)))
+    try:
+        max((x for x in xs), key=lambda v: 'a' if v % 2 else 1)
+    except TypeError as e:
+        out.append(('compare', type(e).__name__))
+    try:
+        min((x for x in xs if x > 1000), key=abs)
+    except ValueError as e:
+        out.append(('empty', str(e)))
+    return out
+
+
+def keyed_nested(m):
+    return (max((x for row in m for x in row), key=lambda v: (v % 3, v)),
+            min((x for row in m if row for x in row if x), default=None, key=lambda v: -v))
+
+
+def sorted_kw(xs):
+    return (sorted((x for x in xs), key=lambda v: v % 4), sorted((x for x in xs), reverse=True),
+            sorted((x * 3 for x in xs), reverse=True, key=lambda v: v % 5),
+            sorted(((x % 3, x) for x in xs), key=lambda p: p[0], reverse=True), sorted((x for x in xs), key=None))
+
+
+def sorted_kw_errors(xs):
+    out = []
+    log = []
+    try:
+        sorted((log.append(x) or x for x in xs), key=lambda v: 1 // (v - 2))
+    except ZeroDivisionError as e:
+        # sorted() takes every item before it calls the key.
+        out.append(('key raises', len(log), tb_of(e)))
+    try:
+        sorted((x for x in xs), key=7)
+    except TypeError as e:
+        out.append(('not callable', type(e).__name__))
+    return out
+
+
+def parenthesized(xs, sep):
+    return (sum((x for x in xs)), any((x > 3 for x in xs)), all((x > 0 for x in xs)), list((x + 1 for x in xs)),
+            tuple((x for x in xs if x % 2)), set((x % 3 for x in xs)), sorted((-x for x in xs)),
+            min((x for x in xs)), max((x for x in xs)), sep.join((str(x) for x in xs)))
+
+
+def extras_with_generators(xs, ys):
+    return (max((x for x in xs if x > 1000), default=sum(y for y in ys)),
+            sum((x for x in xs), max(y for y in ys)), sorted((x for x in xs), key=lambda v: sum(1 for y in ys if y < v)))
+
+
+def not_fused_forms(xs):
+    # Arguments the builtin does not take this way, or not alone: its own error.
+    out = []
+    for call in [lambda: max((x for x in xs), 3), lambda: sum((x for x in xs), 1, 2),
+                 lambda: sorted((x for x in xs), 1), lambda: list((x for x in xs), 1), lambda: any((x for x in xs), 0),
+                 lambda: max((x for x in xs), foo=1), lambda: sum((x for x in xs), 1, start=2),
+                 lambda: sorted((x for x in xs), cmp=None), lambda: ''.join((str(x) for x in xs), 1)]:
+        try:
+            out.append(call())
+        except TypeError as e:
+            out.append(type(e).__name__)
+    kw = {'key': lambda v: -v}
+    out.append(max((x for x in xs), **kw))
+    args = [10]
+    out.append(sum((x for x in xs), *args))
+    return out
+
+
+def extras_released(n):
+    # The hidden local holding key= is cleared after the call: a collection
+    # then finalizes what only it held. (Whether the default's object is
+    # finalized too depends on what dead registers still hold, fused or not.)
+    log = []
+
+    class Key:
+        def __call__(self, v):
+            return -v
+
+        def __del__(self):
+            log.append('key')
+
+    class Default:
+        def __del__(self):
+            log.append('default')
+
+    best = max((x for x in range(n)), key=Key())
+    least = min((x for x in range(n)), default=Default())
+    gc.collect()
+    return best, least, 'key' in log
+
+
+def extras_in_loop(n):
+    acc = 0
+    for i in range(n):
+        acc += sum((j for j in range(i % 7)), i) + max((j * 3 % 5 for j in range(1, 4)), key=lambda v: -v)
+        acc += min((j for j in range(i % 3)), default=i)
+    return acc
+
+
+# Generator expressions inside others.
+
+def nested_sums(m):
+    return sum(sum(x for x in row) for row in m), max(min(x for x in row) for row in m)
+
+
+def nested_any_all(m, t):
+    return any(all(x > t for x in row) for row in m), all(any(x == t for x in row) for row in m)
+
+
+def nested_reads_target(m):
+    # The inner one reads `row` beyond its iterable: the outer stays a generator.
+    return (any(all(x >= row[0] for x in row) for row in m), sum(sum(x * len(row) for x in row) for row in m),
+            sum(sum(x for x in row if x != row[0]) for row in m), sum(sum(x * y for x in row) for row in m for y in range(3)),
+            sum(sum(x for x in row for _ in range(y)) for row in m for y in range(3)))
+
+
+def nested_three(m3):
+    return sum(sum(sum(z for z in y) for y in x) for x in m3)
+
+
+def nested_four(m4):
+    return sum(sum(sum(sum(w for w in z) for z in y) for y in x) for x in m4)
+
+
+def nested_local(m, k):
+    return sum(sum(x * k for x in row) for row in m), list(tuple(x + k for x in row if x) for row in m)
+
+
+def nested_local_rebound(m):
+    k = 2
+    first = sum(sum(x * k for x in row) for row in m)
+    k = 3
+    return first, sum(sum(x * k for x in row) for row in m)
+
+
+def nested_in_iterables(m):
+    return (sum(x for x in (y * 2 for y in m[0])), sum(x + y for x in m[0] for y in (z for z in range(x))),
+            list(sorted(x for x in row) for row in (r for r in m if r)))
+
+
+def nested_shadowing(m):
+    return sum(sum(x for x in x) for x in m)
+
+
+def nested_listcomps(m):
+    return (sum(len([y for y in row if y > 1]) for row in m), sum(len([sum(z for z in y) for y in row]) for row in m3_of(m)),
+            sum(len([sum(z for z in y) + row[0][0] for y in row]) for row in m3_of(m)))
+
+
+def m3_of(m):
+    return [[row, row] for row in m]
+
+
+def nested_tb_inner(m):
+    try:
+        return sum(sum(10 // x for x in row) for row in m)
+    except ZeroDivisionError as e:
+        return tb_of(e)
+
+
+def nested_tb_inner_consumer(m):
+    try:
+        return sum(sum(x for x in row) for row in m)
+    except TypeError as e:
+        return type(e).__name__, tb_of(e)
+
+
+def nested_tb_outer_consumer(m):
+    try:
+        return sum(max(x for x in row) for row in m)
+    except TypeError as e:
+        return type(e).__name__, tb_of(e)
+
+
+def nested_tb_inner_empty(m):
+    try:
+        return sum(max(x for x in row) for row in m)
+    except ValueError as e:
+        return str(e), tb_of(e)
+
+
+def nested_tb_inner_iter(m):
+    try:
+        return sum(sum(x for x in row) for row in m)
+    except TypeError as e:
+        return type(e).__name__, tb_of(e)
+
+
+def stopper(v):
+    if v == 2:
+        raise StopIteration
+    return v
+
+
+def nested_stop_inner(m):
+    try:
+        return sum(sum(stopper(x) for x in row) for row in m)
+    except RuntimeError as e:
+        return str(e), type(e.__cause__).__name__, tb_of(e), tb_of(e.__cause__)
+
+
+def nested_stop_inner_key(m):
+    try:
+        return sum(max((x for x in row), key=stopper) for row in m)
+    except RuntimeError as e:
+        return str(e), type(e.__cause__).__name__, tb_of(e), tb_of(e.__cause__)
+
+
+def nested_stop_outer(m):
+    try:
+        return sum(stopper(sum(x for x in row)) for row in m)
+    except RuntimeError as e:
+        return str(e), tb_of(e)
+
+
+BUILTIN_ALL = builtins.all
+
+
+def nested_rebound_inner(m):
+    builtins.all = lambda it: ('mine', list(it))
+    try:
+        return list(all(x for x in row) for row in m)
+    finally:
+        builtins.all = BUILTIN_ALL
+
+
+def nested_reads_target_rebound(m):
+    # The same with the inner builtin rebound: its generator runs, reading
+    # the outer one's targets.
+    builtins.sum = lambda it: ('mine', BUILTIN_SUM(it))
+    try:
+        return (list(sum(x for x in row if x != row[0]) for row in m), list(sum(x * y for x in row) for row in m for y in range(3)),
+                list(sum(x for x in row for _ in range(y)) for row in m for y in range(3)),
+                list(sum(x * len(row) for x in row) for row in m))
+    finally:
+        builtins.sum = BUILTIN_SUM
+
+def nested_rebound_deferred(m):
+    # The inner generators are kept, and consumed after the outer one is done.
+    saved = []
+    builtins.sum = lambda it: saved.append(it) or 0
+    try:
+        first = list(sum(x * 2 for x in row) for row in m)
+    finally:
+        builtins.sum = BUILTIN_SUM
+    return first, [list(g) for g in saved]
+
+
+def nested_rebound_midway(m):
+    # The inner builtin is rebound by the outer's element, half way.
+    count = [0]
+
+    def touch(row):
+        count[0] += 1
+        if count[0] == 2:
+            builtins.all = lambda it: 'mine'
+        return row
+
+    try:
+        return list(all(x for x in touch(row)) for row in m)
+    finally:
+        builtins.all = BUILTIN_ALL
+
+
+def nested_in_loop(n):
+    acc = 0
+    for i in range(n):
+        acc += sum(sum(j for j in range(k)) for k in range(i % 5)) + any(all(j < k for j in range(k)) for k in range(i % 3))
+    return acc
+
+
 # Module level: the loop runs as a function of its own (an outlined loop),
 # where comprehensions run inline too.
 MODULE_TOTALS = []
@@ -469,10 +858,23 @@ ROUND = [
     'filter_raises([2, 5, 20, 1])', 'stop_in_element(5)', 'stop_in_element(2)', 'stop_in_filter(5)',
     'stop_in_add()', 'caught_inside([1, 2, 3])', 'nested_calls(M)', 'uses_eval([1, 2])', 'walrus([4, 5, 6])',
     'strings(WORDS)', 'in_loop(50)', 'joins([1, 2, 3, 4], "/")', 'other_joins([1, 2, 3])', 'join_error(5)', 'MODULE_TOTALS', 'MODULE_TB',
+    'sum_start(XS, 3)', 'sum_start_order([3, 1, 2])', 'sum_start_scope([1, 2, 3])', 'sum_start_walrus([1, 2, 3])',
+    'sum_start_types([1, 2])', 'sum_start_types([])', 'sum_start_add_error([1, 2])', 'sum_start_rebinds([1, 2])',
+    'keyed(XS)', 'keyed([-5, 3, -2, 4])', 'keyed_ties(10)', 'keyed_order([3, 1, 2])', 'keyed_order([])',
+    'keyed_errors([1, 2, 3, 4])', 'keyed_nested(M)', 'sorted_kw([5, 3, 9, 1, 3, 8])', 'sorted_kw_errors([5, 2, 1])',
+    'parenthesized([3, 1, 2], "-")', 'extras_with_generators([1, 2, 3], [4, 5])', 'not_fused_forms([1, 2])',
+    'extras_in_loop(50)', 'extras_released(3)',
+    'nested_sums(M)', 'nested_any_all(M, 0)', 'nested_any_all(M, 3)', 'nested_reads_target(M)',
+    'nested_three([M, M[:2]])', 'nested_four([[M]])', 'nested_local(M, 3)', 'nested_local_rebound(M)',
+    'nested_in_iterables(M)', 'nested_shadowing(M)', 'nested_listcomps(M)', 'nested_tb_inner([[1, 2], [3, 0]])',
+    'nested_tb_inner_consumer([[1], [2, "a"]])', 'nested_tb_outer_consumer([[1], ["a"]])', 'nested_tb_inner_empty([[1], []])',
+    'nested_tb_inner_iter([[1], 5])', 'nested_stop_inner([[1], [3, 2]])', 'nested_stop_inner_key([[1], [3, 2]])',
+    'nested_stop_outer([[1], [2]])', 'nested_rebound_inner([[1, 0], [2]])', 'nested_reads_target_rebound(M)', 'nested_rebound_deferred([[1, 2], [3]])',
+    'nested_rebound_midway([[1, 0], [2], [0]])', 'nested_in_loop(40)',
 ]
 
 # Once cold, then often enough for the functions to be compiled, then again.
-CALLS = ROUND + [c for c in ROUND for _ in range(3)] + ['in_loop(3000)'] * 3 + ROUND
+CALLS = ROUND + [c for c in ROUND for _ in range(3)] + ['in_loop(3000)', 'extras_in_loop(3000)', 'nested_in_loop(3000)'] * 3 + ROUND
 
 
 # The value of each call under CPython 3.15.3, in order.
@@ -502,14 +904,14 @@ EXPECTED = [
     (0, 2),
     ('3.0', 'nan', '1.0'),
     ('GAMMA', ''),
-    ('ValueError', 'min() iterable argument is empty', [('min_empty', 135)]),
-    ('TypeError', [('max_type_error', 142)]),
+    ('ValueError', 'min() iterable argument is empty', [('min_empty', 142)]),
+    ('TypeError', [('max_type_error', 149)]),
     ('list', [-6, -4, -2, 2, 4, 6]),
     ('tuple', (1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3)),
     ('set', [0, 1, 2, 3, 4]),
     ([-9, -5, -3, -3, -1], [(0, 1), (0, 2), (0, 4), (1, 3), (2, 0)]),
     ([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 3, 3, 4, 4, 5, 1, 2, 3, 4, 5, 6, 2, 3, 1, 2, 4, 5, 2, 3, 5, 6, 1, 2, 5, 6, 4, 5, 3, 4, 1, 2, 1, 2, 1, 2, 1, 2], (3, 4, 3, 4, 4, 3)),
-    ('TypeError', [('to_set_unhashable', 172)]),
+    ('TypeError', [('to_set_unhashable', 179)]),
     (6, [('make', 0), ('use', 0), ('make', 1), ('use', 1), ('make', 2), ('use', 2), ('make', 3), ('use', 3)]),
     (10, 1, [0, 1, 2, 3, 4], 2),
     (6, 'replaced'),
@@ -518,18 +920,18 @@ EXPECTED = [
     ('mine', [2, 3]),
     5,
     ('closure', [1, 0]),
-    ('ZeroDivisionError', [('zero_division', 269), ('<genexpr>', 269)]),
-    ('ZeroDivisionError', [('multiline', 276), ('<genexpr>', 277)]),
-    ('KeyError', [('outer_next_raises', 303), ('<genexpr>', 303), ('__next__', 295)]),
-    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 310)]),
-    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 317), ('<genexpr>', 317)]),
-    ('TypeError', [('add_raises', 324)]),
-    ('ValueError', [('truth_raises', 336), ('__bool__', 331)]),
+    ('ZeroDivisionError', [('zero_division', 276), ('<genexpr>', 276)]),
+    ('ZeroDivisionError', [('multiline', 283), ('<genexpr>', 284)]),
+    ('KeyError', [('outer_next_raises', 310), ('<genexpr>', 310), ('__next__', 302)]),
+    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 317)]),
+    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 324), ('<genexpr>', 324)]),
+    ('TypeError', [('add_raises', 331)]),
+    ('ValueError', [('truth_raises', 343), ('__bool__', 338)]),
     [2, 5, 1],
-    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 351)], [('<genexpr>', 351)]),
+    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 358)], [('<genexpr>', 358)]),
     1,
     ('RuntimeError', 'generator raised StopIteration'),
-    ('StopIteration', [('stop_in_add', 374), ('__radd__', 369)]),
+    ('StopIteration', [('stop_in_add', 381), ('__radd__', 376)]),
     [None, None, None],
     (30, 4),
     5,
@@ -538,9 +940,55 @@ EXPECTED = [
     447,
     ('1, 2, 3, 4', 'ABC', '2/6'),
     (('Joiner', 3), ('Joiner', 3)),
-    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 427)]),
+    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 434)]),
     [1, 2, 5, 13, 28, 54, 94, 151, 228, 328, 454, 609, 796, 1018, 1278, 1579, 1924, 2316, 2758, 3253, 3804, 4414, 5086, 5823, 6628, 7504, 8454, 9481, 10588, 11778, 13054, 14419, 15876, 17428, 19078, 20829, 22684, 24646, 26718, 28903],
-    [('<module>', 448), ('<genexpr>', 448)],
+    [('<module>', 837), ('<genexpr>', 837)],
+    (3550, 1203, 1770.5, 1763, [1, 2, 3], 1770),
+    (106, ['iter', 100, 3, 1, 2]),
+    (1006, 1000),
+    (17, 3),
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    ('TypeError', [('sum_start_add_error', 496)]),
+    (8, ('mine', 5)),
+    (1, 57, 59, 'none', -1, 59, 1, 1),
+    (-5, 3, 4, 'none', -1, -5, 3, -5),
+    ((2, 2), (0, 0), (8, -8)),
+    (1, 3, ['function', 'd', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2), 'e', 'function', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2)]),
+    ('d', 'e', ['function', 'd', 'e', 'function']),
+    [('not callable', "'int' object is not callable", [('keyed_errors', 548)]), 'never called', ('key raises', [('keyed_errors', 553), ('<lambda>', 553)]), ('element raises', [('keyed_errors', 557), ('<genexpr>', 557)]), ('compare', 'TypeError'), ('empty', 'min() iterable argument is empty')],
+    (2, 4),
+    ([8, 5, 9, 1, 3, 3], [9, 8, 5, 3, 3, 1], [9, 9, 24, 3, 27, 15], [(2, 5), (2, 8), (1, 1), (0, 3), (0, 9), (0, 3)], [1, 3, 3, 5, 8, 9]),
+    [('key raises', 3, [('sorted_kw_errors', 586), ('<lambda>', 586)]), ('not callable', 'TypeError')],
+    (6, False, True, [4, 2, 3], (3, 1), {0, 1, 2}, [-3, -2, -1], 1, 3, '3-1-2'),
+    (9, 11, [1, 2, 3]),
+    ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 1, 13],
+    1928,
+    (0, 0, True),
+    (30, 0),
+    (False, True),
+    (False, False),
+    (True, 120, 30, 90, 90),
+    36,
+    30,
+    (90, [(), (4, 5, 6), (5, 7, 4), (6, 4, 7), (7, 6, 5), ()]),
+    (60, 90),
+    (0, 0, [[0, 0, 0, 0], [0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 3, 4], [0, 2, 3, 4], [0, 0, 0, 0]]),
+    30,
+    (9, 12, 12),
+    [('nested_tb_inner', 713), ('<genexpr>', 713), ('<genexpr>', 713)],
+    ('TypeError', [('nested_tb_inner_consumer', 720), ('<genexpr>', 720)]),
+    ('TypeError', [('nested_tb_outer_consumer', 727)]),
+    ('max() iterable argument is empty', [('nested_tb_inner_empty', 734), ('<genexpr>', 734)]),
+    ('TypeError', [('nested_tb_inner_iter', 741), ('<genexpr>', 741)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner', 754), ('<genexpr>', 754)], [('<genexpr>', 754), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner_key', 761)], [('<genexpr>', 761), ('stopper', 748)]),
+    ('generator raised StopIteration', [('nested_stop_outer', 768)]),
+    [('mine', [1, 0]), ('mine', [2])],
+    ([('mine', 0), ('mine', 6), ('mine', 7), ('mine', 8), ('mine', 9), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 24), ('mine', 28), ('mine', 32), ('mine', 36), ('mine', 0)]),
+    ([0, 0], [[2, 4], [6]]),
+    [False, True, 'mine'],
+    66,
     70210,
     70210,
     70210,
@@ -616,12 +1064,12 @@ EXPECTED = [
     ('GAMMA', ''),
     ('GAMMA', ''),
     ('GAMMA', ''),
-    ('ValueError', 'min() iterable argument is empty', [('min_empty', 135)]),
-    ('ValueError', 'min() iterable argument is empty', [('min_empty', 135)]),
-    ('ValueError', 'min() iterable argument is empty', [('min_empty', 135)]),
-    ('TypeError', [('max_type_error', 142)]),
-    ('TypeError', [('max_type_error', 142)]),
-    ('TypeError', [('max_type_error', 142)]),
+    ('ValueError', 'min() iterable argument is empty', [('min_empty', 142)]),
+    ('ValueError', 'min() iterable argument is empty', [('min_empty', 142)]),
+    ('ValueError', 'min() iterable argument is empty', [('min_empty', 142)]),
+    ('TypeError', [('max_type_error', 149)]),
+    ('TypeError', [('max_type_error', 149)]),
+    ('TypeError', [('max_type_error', 149)]),
     ('list', [-6, -4, -2, 2, 4, 6]),
     ('list', [-6, -4, -2, 2, 4, 6]),
     ('list', [-6, -4, -2, 2, 4, 6]),
@@ -637,9 +1085,9 @@ EXPECTED = [
     ([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 3, 3, 4, 4, 5, 1, 2, 3, 4, 5, 6, 2, 3, 1, 2, 4, 5, 2, 3, 5, 6, 1, 2, 5, 6, 4, 5, 3, 4, 1, 2, 1, 2, 1, 2, 1, 2], (3, 4, 3, 4, 4, 3)),
     ([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 3, 3, 4, 4, 5, 1, 2, 3, 4, 5, 6, 2, 3, 1, 2, 4, 5, 2, 3, 5, 6, 1, 2, 5, 6, 4, 5, 3, 4, 1, 2, 1, 2, 1, 2, 1, 2], (3, 4, 3, 4, 4, 3)),
     ([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 3, 3, 4, 4, 5, 1, 2, 3, 4, 5, 6, 2, 3, 1, 2, 4, 5, 2, 3, 5, 6, 1, 2, 5, 6, 4, 5, 3, 4, 1, 2, 1, 2, 1, 2, 1, 2], (3, 4, 3, 4, 4, 3)),
-    ('TypeError', [('to_set_unhashable', 172)]),
-    ('TypeError', [('to_set_unhashable', 172)]),
-    ('TypeError', [('to_set_unhashable', 172)]),
+    ('TypeError', [('to_set_unhashable', 179)]),
+    ('TypeError', [('to_set_unhashable', 179)]),
+    ('TypeError', [('to_set_unhashable', 179)]),
     (6, [('make', 0), ('use', 0), ('make', 1), ('use', 1), ('make', 2), ('use', 2), ('make', 3), ('use', 3)]),
     (6, [('make', 0), ('use', 0), ('make', 1), ('use', 1), ('make', 2), ('use', 2), ('make', 3), ('use', 3)]),
     (6, [('make', 0), ('use', 0), ('make', 1), ('use', 1), ('make', 2), ('use', 2), ('make', 3), ('use', 3)]),
@@ -664,42 +1112,42 @@ EXPECTED = [
     ('closure', [1, 0]),
     ('closure', [1, 0]),
     ('closure', [1, 0]),
-    ('ZeroDivisionError', [('zero_division', 269), ('<genexpr>', 269)]),
-    ('ZeroDivisionError', [('zero_division', 269), ('<genexpr>', 269)]),
-    ('ZeroDivisionError', [('zero_division', 269), ('<genexpr>', 269)]),
-    ('ZeroDivisionError', [('multiline', 276), ('<genexpr>', 277)]),
-    ('ZeroDivisionError', [('multiline', 276), ('<genexpr>', 277)]),
-    ('ZeroDivisionError', [('multiline', 276), ('<genexpr>', 277)]),
-    ('KeyError', [('outer_next_raises', 303), ('<genexpr>', 303), ('__next__', 295)]),
-    ('KeyError', [('outer_next_raises', 303), ('<genexpr>', 303), ('__next__', 295)]),
-    ('KeyError', [('outer_next_raises', 303), ('<genexpr>', 303), ('__next__', 295)]),
-    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 310)]),
-    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 310)]),
-    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 310)]),
-    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 317), ('<genexpr>', 317)]),
-    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 317), ('<genexpr>', 317)]),
-    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 317), ('<genexpr>', 317)]),
-    ('TypeError', [('add_raises', 324)]),
-    ('TypeError', [('add_raises', 324)]),
-    ('TypeError', [('add_raises', 324)]),
-    ('ValueError', [('truth_raises', 336), ('__bool__', 331)]),
-    ('ValueError', [('truth_raises', 336), ('__bool__', 331)]),
-    ('ValueError', [('truth_raises', 336), ('__bool__', 331)]),
+    ('ZeroDivisionError', [('zero_division', 276), ('<genexpr>', 276)]),
+    ('ZeroDivisionError', [('zero_division', 276), ('<genexpr>', 276)]),
+    ('ZeroDivisionError', [('zero_division', 276), ('<genexpr>', 276)]),
+    ('ZeroDivisionError', [('multiline', 283), ('<genexpr>', 284)]),
+    ('ZeroDivisionError', [('multiline', 283), ('<genexpr>', 284)]),
+    ('ZeroDivisionError', [('multiline', 283), ('<genexpr>', 284)]),
+    ('KeyError', [('outer_next_raises', 310), ('<genexpr>', 310), ('__next__', 302)]),
+    ('KeyError', [('outer_next_raises', 310), ('<genexpr>', 310), ('__next__', 302)]),
+    ('KeyError', [('outer_next_raises', 310), ('<genexpr>', 310), ('__next__', 302)]),
+    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 317)]),
+    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 317)]),
+    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 317)]),
+    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 324), ('<genexpr>', 324)]),
+    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 324), ('<genexpr>', 324)]),
+    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 324), ('<genexpr>', 324)]),
+    ('TypeError', [('add_raises', 331)]),
+    ('TypeError', [('add_raises', 331)]),
+    ('TypeError', [('add_raises', 331)]),
+    ('ValueError', [('truth_raises', 343), ('__bool__', 338)]),
+    ('ValueError', [('truth_raises', 343), ('__bool__', 338)]),
+    ('ValueError', [('truth_raises', 343), ('__bool__', 338)]),
     [2, 5, 1],
     [2, 5, 1],
     [2, 5, 1],
-    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 351)], [('<genexpr>', 351)]),
-    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 351)], [('<genexpr>', 351)]),
-    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 351)], [('<genexpr>', 351)]),
+    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 358)], [('<genexpr>', 358)]),
+    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 358)], [('<genexpr>', 358)]),
+    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 358)], [('<genexpr>', 358)]),
     1,
     1,
     1,
     ('RuntimeError', 'generator raised StopIteration'),
     ('RuntimeError', 'generator raised StopIteration'),
     ('RuntimeError', 'generator raised StopIteration'),
-    ('StopIteration', [('stop_in_add', 374), ('__radd__', 369)]),
-    ('StopIteration', [('stop_in_add', 374), ('__radd__', 369)]),
-    ('StopIteration', [('stop_in_add', 374), ('__radd__', 369)]),
+    ('StopIteration', [('stop_in_add', 381), ('__radd__', 376)]),
+    ('StopIteration', [('stop_in_add', 381), ('__radd__', 376)]),
+    ('StopIteration', [('stop_in_add', 381), ('__radd__', 376)]),
     [None, None, None],
     [None, None, None],
     [None, None, None],
@@ -724,18 +1172,162 @@ EXPECTED = [
     (('Joiner', 3), ('Joiner', 3)),
     (('Joiner', 3), ('Joiner', 3)),
     (('Joiner', 3), ('Joiner', 3)),
-    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 427)]),
-    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 427)]),
-    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 427)]),
+    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 434)]),
+    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 434)]),
+    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 434)]),
     [1, 2, 5, 13, 28, 54, 94, 151, 228, 328, 454, 609, 796, 1018, 1278, 1579, 1924, 2316, 2758, 3253, 3804, 4414, 5086, 5823, 6628, 7504, 8454, 9481, 10588, 11778, 13054, 14419, 15876, 17428, 19078, 20829, 22684, 24646, 26718, 28903],
     [1, 2, 5, 13, 28, 54, 94, 151, 228, 328, 454, 609, 796, 1018, 1278, 1579, 1924, 2316, 2758, 3253, 3804, 4414, 5086, 5823, 6628, 7504, 8454, 9481, 10588, 11778, 13054, 14419, 15876, 17428, 19078, 20829, 22684, 24646, 26718, 28903],
     [1, 2, 5, 13, 28, 54, 94, 151, 228, 328, 454, 609, 796, 1018, 1278, 1579, 1924, 2316, 2758, 3253, 3804, 4414, 5086, 5823, 6628, 7504, 8454, 9481, 10588, 11778, 13054, 14419, 15876, 17428, 19078, 20829, 22684, 24646, 26718, 28903],
-    [('<module>', 448), ('<genexpr>', 448)],
-    [('<module>', 448), ('<genexpr>', 448)],
-    [('<module>', 448), ('<genexpr>', 448)],
+    [('<module>', 837), ('<genexpr>', 837)],
+    [('<module>', 837), ('<genexpr>', 837)],
+    [('<module>', 837), ('<genexpr>', 837)],
+    (3550, 1203, 1770.5, 1763, [1, 2, 3], 1770),
+    (3550, 1203, 1770.5, 1763, [1, 2, 3], 1770),
+    (3550, 1203, 1770.5, 1763, [1, 2, 3], 1770),
+    (106, ['iter', 100, 3, 1, 2]),
+    (106, ['iter', 100, 3, 1, 2]),
+    (106, ['iter', 100, 3, 1, 2]),
+    (1006, 1000),
+    (1006, 1000),
+    (1006, 1000),
+    (17, 3),
+    (17, 3),
+    (17, 3),
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    ('TypeError', [('sum_start_add_error', 496)]),
+    ('TypeError', [('sum_start_add_error', 496)]),
+    ('TypeError', [('sum_start_add_error', 496)]),
+    (8, ('mine', 5)),
+    (8, ('mine', 5)),
+    (8, ('mine', 5)),
+    (1, 57, 59, 'none', -1, 59, 1, 1),
+    (1, 57, 59, 'none', -1, 59, 1, 1),
+    (1, 57, 59, 'none', -1, 59, 1, 1),
+    (-5, 3, 4, 'none', -1, -5, 3, -5),
+    (-5, 3, 4, 'none', -1, -5, 3, -5),
+    (-5, 3, 4, 'none', -1, -5, 3, -5),
+    ((2, 2), (0, 0), (8, -8)),
+    ((2, 2), (0, 0), (8, -8)),
+    ((2, 2), (0, 0), (8, -8)),
+    (1, 3, ['function', 'd', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2), 'e', 'function', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2)]),
+    (1, 3, ['function', 'd', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2), 'e', 'function', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2)]),
+    (1, 3, ['function', 'd', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2), 'e', 'function', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2)]),
+    ('d', 'e', ['function', 'd', 'e', 'function']),
+    ('d', 'e', ['function', 'd', 'e', 'function']),
+    ('d', 'e', ['function', 'd', 'e', 'function']),
+    [('not callable', "'int' object is not callable", [('keyed_errors', 548)]), 'never called', ('key raises', [('keyed_errors', 553), ('<lambda>', 553)]), ('element raises', [('keyed_errors', 557), ('<genexpr>', 557)]), ('compare', 'TypeError'), ('empty', 'min() iterable argument is empty')],
+    [('not callable', "'int' object is not callable", [('keyed_errors', 548)]), 'never called', ('key raises', [('keyed_errors', 553), ('<lambda>', 553)]), ('element raises', [('keyed_errors', 557), ('<genexpr>', 557)]), ('compare', 'TypeError'), ('empty', 'min() iterable argument is empty')],
+    [('not callable', "'int' object is not callable", [('keyed_errors', 548)]), 'never called', ('key raises', [('keyed_errors', 553), ('<lambda>', 553)]), ('element raises', [('keyed_errors', 557), ('<genexpr>', 557)]), ('compare', 'TypeError'), ('empty', 'min() iterable argument is empty')],
+    (2, 4),
+    (2, 4),
+    (2, 4),
+    ([8, 5, 9, 1, 3, 3], [9, 8, 5, 3, 3, 1], [9, 9, 24, 3, 27, 15], [(2, 5), (2, 8), (1, 1), (0, 3), (0, 9), (0, 3)], [1, 3, 3, 5, 8, 9]),
+    ([8, 5, 9, 1, 3, 3], [9, 8, 5, 3, 3, 1], [9, 9, 24, 3, 27, 15], [(2, 5), (2, 8), (1, 1), (0, 3), (0, 9), (0, 3)], [1, 3, 3, 5, 8, 9]),
+    ([8, 5, 9, 1, 3, 3], [9, 8, 5, 3, 3, 1], [9, 9, 24, 3, 27, 15], [(2, 5), (2, 8), (1, 1), (0, 3), (0, 9), (0, 3)], [1, 3, 3, 5, 8, 9]),
+    [('key raises', 3, [('sorted_kw_errors', 586), ('<lambda>', 586)]), ('not callable', 'TypeError')],
+    [('key raises', 3, [('sorted_kw_errors', 586), ('<lambda>', 586)]), ('not callable', 'TypeError')],
+    [('key raises', 3, [('sorted_kw_errors', 586), ('<lambda>', 586)]), ('not callable', 'TypeError')],
+    (6, False, True, [4, 2, 3], (3, 1), {0, 1, 2}, [-3, -2, -1], 1, 3, '3-1-2'),
+    (6, False, True, [4, 2, 3], (3, 1), {0, 1, 2}, [-3, -2, -1], 1, 3, '3-1-2'),
+    (6, False, True, [4, 2, 3], (3, 1), {0, 1, 2}, [-3, -2, -1], 1, 3, '3-1-2'),
+    (9, 11, [1, 2, 3]),
+    (9, 11, [1, 2, 3]),
+    (9, 11, [1, 2, 3]),
+    ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 1, 13],
+    ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 1, 13],
+    ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 1, 13],
+    1928,
+    1928,
+    1928,
+    (0, 0, True),
+    (0, 0, True),
+    (0, 0, True),
+    (30, 0),
+    (30, 0),
+    (30, 0),
+    (False, True),
+    (False, True),
+    (False, True),
+    (False, False),
+    (False, False),
+    (False, False),
+    (True, 120, 30, 90, 90),
+    (True, 120, 30, 90, 90),
+    (True, 120, 30, 90, 90),
+    36,
+    36,
+    36,
+    30,
+    30,
+    30,
+    (90, [(), (4, 5, 6), (5, 7, 4), (6, 4, 7), (7, 6, 5), ()]),
+    (90, [(), (4, 5, 6), (5, 7, 4), (6, 4, 7), (7, 6, 5), ()]),
+    (90, [(), (4, 5, 6), (5, 7, 4), (6, 4, 7), (7, 6, 5), ()]),
+    (60, 90),
+    (60, 90),
+    (60, 90),
+    (0, 0, [[0, 0, 0, 0], [0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 3, 4], [0, 2, 3, 4], [0, 0, 0, 0]]),
+    (0, 0, [[0, 0, 0, 0], [0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 3, 4], [0, 2, 3, 4], [0, 0, 0, 0]]),
+    (0, 0, [[0, 0, 0, 0], [0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 3, 4], [0, 2, 3, 4], [0, 0, 0, 0]]),
+    30,
+    30,
+    30,
+    (9, 12, 12),
+    (9, 12, 12),
+    (9, 12, 12),
+    [('nested_tb_inner', 713), ('<genexpr>', 713), ('<genexpr>', 713)],
+    [('nested_tb_inner', 713), ('<genexpr>', 713), ('<genexpr>', 713)],
+    [('nested_tb_inner', 713), ('<genexpr>', 713), ('<genexpr>', 713)],
+    ('TypeError', [('nested_tb_inner_consumer', 720), ('<genexpr>', 720)]),
+    ('TypeError', [('nested_tb_inner_consumer', 720), ('<genexpr>', 720)]),
+    ('TypeError', [('nested_tb_inner_consumer', 720), ('<genexpr>', 720)]),
+    ('TypeError', [('nested_tb_outer_consumer', 727)]),
+    ('TypeError', [('nested_tb_outer_consumer', 727)]),
+    ('TypeError', [('nested_tb_outer_consumer', 727)]),
+    ('max() iterable argument is empty', [('nested_tb_inner_empty', 734), ('<genexpr>', 734)]),
+    ('max() iterable argument is empty', [('nested_tb_inner_empty', 734), ('<genexpr>', 734)]),
+    ('max() iterable argument is empty', [('nested_tb_inner_empty', 734), ('<genexpr>', 734)]),
+    ('TypeError', [('nested_tb_inner_iter', 741), ('<genexpr>', 741)]),
+    ('TypeError', [('nested_tb_inner_iter', 741), ('<genexpr>', 741)]),
+    ('TypeError', [('nested_tb_inner_iter', 741), ('<genexpr>', 741)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner', 754), ('<genexpr>', 754)], [('<genexpr>', 754), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner', 754), ('<genexpr>', 754)], [('<genexpr>', 754), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner', 754), ('<genexpr>', 754)], [('<genexpr>', 754), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner_key', 761)], [('<genexpr>', 761), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner_key', 761)], [('<genexpr>', 761), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner_key', 761)], [('<genexpr>', 761), ('stopper', 748)]),
+    ('generator raised StopIteration', [('nested_stop_outer', 768)]),
+    ('generator raised StopIteration', [('nested_stop_outer', 768)]),
+    ('generator raised StopIteration', [('nested_stop_outer', 768)]),
+    [('mine', [1, 0]), ('mine', [2])],
+    [('mine', [1, 0]), ('mine', [2])],
+    [('mine', [1, 0]), ('mine', [2])],
+    ([('mine', 0), ('mine', 6), ('mine', 7), ('mine', 8), ('mine', 9), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 24), ('mine', 28), ('mine', 32), ('mine', 36), ('mine', 0)]),
+    ([('mine', 0), ('mine', 6), ('mine', 7), ('mine', 8), ('mine', 9), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 24), ('mine', 28), ('mine', 32), ('mine', 36), ('mine', 0)]),
+    ([('mine', 0), ('mine', 6), ('mine', 7), ('mine', 8), ('mine', 9), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 24), ('mine', 28), ('mine', 32), ('mine', 36), ('mine', 0)]),
+    ([0, 0], [[2, 4], [6]]),
+    ([0, 0], [[2, 4], [6]]),
+    ([0, 0], [[2, 4], [6]]),
+    [False, True, 'mine'],
+    [False, True, 'mine'],
+    [False, True, 'mine'],
+    66,
+    66,
+    66,
     26986,
+    6014984,
+    5000,
     26986,
+    6014984,
+    5000,
     26986,
+    6014984,
+    5000,
     70210,
     1280,
     230,
@@ -761,14 +1353,14 @@ EXPECTED = [
     (0, 2),
     ('3.0', 'nan', '1.0'),
     ('GAMMA', ''),
-    ('ValueError', 'min() iterable argument is empty', [('min_empty', 135)]),
-    ('TypeError', [('max_type_error', 142)]),
+    ('ValueError', 'min() iterable argument is empty', [('min_empty', 142)]),
+    ('TypeError', [('max_type_error', 149)]),
     ('list', [-6, -4, -2, 2, 4, 6]),
     ('tuple', (1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3)),
     ('set', [0, 1, 2, 3, 4]),
     ([-9, -5, -3, -3, -1], [(0, 1), (0, 2), (0, 4), (1, 3), (2, 0)]),
     ([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 3, 3, 4, 4, 5, 1, 2, 3, 4, 5, 6, 2, 3, 1, 2, 4, 5, 2, 3, 5, 6, 1, 2, 5, 6, 4, 5, 3, 4, 1, 2, 1, 2, 1, 2, 1, 2], (3, 4, 3, 4, 4, 3)),
-    ('TypeError', [('to_set_unhashable', 172)]),
+    ('TypeError', [('to_set_unhashable', 179)]),
     (6, [('make', 0), ('use', 0), ('make', 1), ('use', 1), ('make', 2), ('use', 2), ('make', 3), ('use', 3)]),
     (10, 1, [0, 1, 2, 3, 4], 2),
     (6, 'replaced'),
@@ -777,18 +1369,18 @@ EXPECTED = [
     ('mine', [2, 3]),
     5,
     ('closure', [1, 0]),
-    ('ZeroDivisionError', [('zero_division', 269), ('<genexpr>', 269)]),
-    ('ZeroDivisionError', [('multiline', 276), ('<genexpr>', 277)]),
-    ('KeyError', [('outer_next_raises', 303), ('<genexpr>', 303), ('__next__', 295)]),
-    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 310)]),
-    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 317), ('<genexpr>', 317)]),
-    ('TypeError', [('add_raises', 324)]),
-    ('ValueError', [('truth_raises', 336), ('__bool__', 331)]),
+    ('ZeroDivisionError', [('zero_division', 276), ('<genexpr>', 276)]),
+    ('ZeroDivisionError', [('multiline', 283), ('<genexpr>', 284)]),
+    ('KeyError', [('outer_next_raises', 310), ('<genexpr>', 310), ('__next__', 302)]),
+    ('TypeError', "'int' object is not iterable", [('outer_iter_raises', 317)]),
+    ('TypeError', "'int' object is not iterable", [('inner_iter_raises', 324), ('<genexpr>', 324)]),
+    ('TypeError', [('add_raises', 331)]),
+    ('ValueError', [('truth_raises', 343), ('__bool__', 338)]),
     [2, 5, 1],
-    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 351)], [('<genexpr>', 351)]),
+    ('RuntimeError', 'generator raised StopIteration', 'StopIteration', [('stop_in_element', 358)], [('<genexpr>', 358)]),
     1,
     ('RuntimeError', 'generator raised StopIteration'),
-    ('StopIteration', [('stop_in_add', 374), ('__radd__', 369)]),
+    ('StopIteration', [('stop_in_add', 381), ('__radd__', 376)]),
     [None, None, None],
     (30, 4),
     5,
@@ -797,9 +1389,55 @@ EXPECTED = [
     447,
     ('1, 2, 3, 4', 'ABC', '2/6'),
     (('Joiner', 3), ('Joiner', 3)),
-    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 427)]),
+    ('TypeError', 'sequence item 2: expected str instance, int found', 5, [('join_error', 434)]),
     [1, 2, 5, 13, 28, 54, 94, 151, 228, 328, 454, 609, 796, 1018, 1278, 1579, 1924, 2316, 2758, 3253, 3804, 4414, 5086, 5823, 6628, 7504, 8454, 9481, 10588, 11778, 13054, 14419, 15876, 17428, 19078, 20829, 22684, 24646, 26718, 28903],
-    [('<module>', 448), ('<genexpr>', 448)],
+    [('<module>', 837), ('<genexpr>', 837)],
+    (3550, 1203, 1770.5, 1763, [1, 2, 3], 1770),
+    (106, ['iter', 100, 3, 1, 2]),
+    (1006, 1000),
+    (17, 3),
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    [("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytes [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum bytearray [use b''.join(seq) instead]", [('sum_start_types', 484)]), ("sum() can't sum strings [use ''.join(seq) instead]", [('sum_start_types', 484)]), "sum() can't sum strings [use ''.join(seq) instead]"],
+    ('TypeError', [('sum_start_add_error', 496)]),
+    (8, ('mine', 5)),
+    (1, 57, 59, 'none', -1, 59, 1, 1),
+    (-5, 3, 4, 'none', -1, -5, 3, -5),
+    ((2, 2), (0, 0), (8, -8)),
+    (1, 3, ['function', 'd', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2), 'e', 'function', 3, ('key', 3), 1, ('key', 1), 2, ('key', 2)]),
+    ('d', 'e', ['function', 'd', 'e', 'function']),
+    [('not callable', "'int' object is not callable", [('keyed_errors', 548)]), 'never called', ('key raises', [('keyed_errors', 553), ('<lambda>', 553)]), ('element raises', [('keyed_errors', 557), ('<genexpr>', 557)]), ('compare', 'TypeError'), ('empty', 'min() iterable argument is empty')],
+    (2, 4),
+    ([8, 5, 9, 1, 3, 3], [9, 8, 5, 3, 3, 1], [9, 9, 24, 3, 27, 15], [(2, 5), (2, 8), (1, 1), (0, 3), (0, 9), (0, 3)], [1, 3, 3, 5, 8, 9]),
+    [('key raises', 3, [('sorted_kw_errors', 586), ('<lambda>', 586)]), ('not callable', 'TypeError')],
+    (6, False, True, [4, 2, 3], (3, 1), {0, 1, 2}, [-3, -2, -1], 1, 3, '3-1-2'),
+    (9, 11, [1, 2, 3]),
+    ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 1, 13],
+    1928,
+    (0, 0, True),
+    (30, 0),
+    (False, True),
+    (False, False),
+    (True, 120, 30, 90, 90),
+    36,
+    30,
+    (90, [(), (4, 5, 6), (5, 7, 4), (6, 4, 7), (7, 6, 5), ()]),
+    (60, 90),
+    (0, 0, [[0, 0, 0, 0], [0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 3, 4], [0, 2, 3, 4], [0, 0, 0, 0]]),
+    30,
+    (9, 12, 12),
+    [('nested_tb_inner', 713), ('<genexpr>', 713), ('<genexpr>', 713)],
+    ('TypeError', [('nested_tb_inner_consumer', 720), ('<genexpr>', 720)]),
+    ('TypeError', [('nested_tb_outer_consumer', 727)]),
+    ('max() iterable argument is empty', [('nested_tb_inner_empty', 734), ('<genexpr>', 734)]),
+    ('TypeError', [('nested_tb_inner_iter', 741), ('<genexpr>', 741)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner', 754), ('<genexpr>', 754)], [('<genexpr>', 754), ('stopper', 748)]),
+    ('generator raised StopIteration', 'StopIteration', [('nested_stop_inner_key', 761)], [('<genexpr>', 761), ('stopper', 748)]),
+    ('generator raised StopIteration', [('nested_stop_outer', 768)]),
+    [('mine', [1, 0]), ('mine', [2])],
+    ([('mine', 0), ('mine', 6), ('mine', 7), ('mine', 8), ('mine', 9), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 0), ('mine', 0), ('mine', 0), ('mine', 6), ('mine', 12), ('mine', 0), ('mine', 7), ('mine', 14), ('mine', 0), ('mine', 8), ('mine', 16), ('mine', 0), ('mine', 9), ('mine', 18), ('mine', 0), ('mine', 0), ('mine', 0)], [('mine', 0), ('mine', 24), ('mine', 28), ('mine', 32), ('mine', 36), ('mine', 0)]),
+    ([0, 0], [[2, 4], [6]]),
+    [False, True, 'mine'],
+    66,
 ]
 assert len(EXPECTED) == len(CALLS)
 for call, want in zip(CALLS, EXPECTED):
