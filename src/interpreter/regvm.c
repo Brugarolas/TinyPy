@@ -4553,8 +4553,7 @@ static TINYPY_REGVM_HOT TINYPY_REGVM_ALIGN64 FrameResult reg_run(VM* self, RegCo
     }
 
     if(REG_JIT_ACTIVE && start_pc < 0) {
-        if(REG_PROFILING_RUNTIME && RegProfile__function_entry(rc))
-            (void)RegJit__request_function(self, REG_DECL, rc);
+        if(REG_PROFILING_RUNTIME) RegJit__profiled_entry(self, REG_DECL, rc);
         if(rc->function_jit_state == (uint8_t)REG_JIT_COMPILED) {
             RegJitExit exit;
             if(source_ip != NULL && reg_code_has_ips(rc)) frame->ip = source_ip[0];

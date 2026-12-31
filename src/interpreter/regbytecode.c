@@ -95,6 +95,13 @@ void RegCode__ctor(RegCode* self) {
     self->handlers = NULL;
     self->slow_handlers = NULL;
     self->prof_handlers = NULL;
+    self->jit_profile_kind = 0;
+    self->jit_profile_skip = NULL;
+    self->jit_profile_others = 0;
+    self->jit_profile_switches = 0;
+    self->jit_profile_asks = 0;
+    self->jit_profile_fixed = 0;
+    self->jit_profile_asked = -1;
     c11_vector__ctor(&self->code, sizeof(RegBytecode));
     c11_vector__ctor(&self->source_ip, sizeof(int32_t));
     c11_vector__ctor(&self->runtime_sites, sizeof(RegRuntimeSite));

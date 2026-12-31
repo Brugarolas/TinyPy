@@ -1,4 +1,5 @@
 #include "tinypy/interpreter/regprofile.h"
+#include "tinypy/interpreter/vm.h"
 
 #include <limits.h>
 #include <string.h>
@@ -27,16 +28,27 @@ static const RegRuntimeSite* runtime_site_const(const RegCode* code, int32_t pc)
     return c11__at(RegRuntimeSite, &code->runtime_sites, pc);
 }
 
+static bool profile_skips(const RegCode* code) {
+    return code->jit_profile_skip != NULL && code->function_jit_state == (uint8_t)REG_JIT_COLD &&
+           code->jit_profile_skip == (const void*)tinypy_current_vm->top_frame;
+}
+
 static RegProfileSite* get_site(RegCode* code, int32_t pc, bool create) {
     RegRuntimeSite* runtime = runtime_site(code, pc);
     if(runtime == NULL) return NULL;
 
     if(runtime->feedback_index != REG_PROFILE_NONE) {
+        /* A call of another kind than the profile is of (RegCode::jit_profile_skip)
+         * puts nothing down, while the function is profiled. (Compiled, the
+         * mark may be an old one, of a frame long gone: its helpers' records
+         * are its own.) */
+        if(create && profile_skips(code)) return NULL;
         if(runtime->feedback_index >= (uint32_t)code->profile_sites.length) return NULL;
         return c11__at(RegProfileSite, &code->profile_sites, runtime->feedback_index);
     }
 
     if(!create || code->profile_sites.length >= (int)UINT16_MAX) return NULL;
+    if(profile_skips(code)) return NULL;
 
     RegProfileSite* site = c11_vector__emplace(&code->profile_sites);
     memset(site, 0, sizeof(*site));
@@ -122,6 +134,11 @@ bool RegProfile__function_entry(RegCode* code) {
     if(code->function_jit_state != (uint8_t)REG_JIT_COLD) return false;
     code->function_hotness = sat_inc_u16(code->function_hotness);
     return code->function_hotness >= TINYPY_JIT_FUNCTION_THRESHOLD;
+}
+
+void RegProfile__forget_sites(RegCode* code) {
+    c11_vector__clear(&code->profile_sites);
+    c11__foreach(RegRuntimeSite, &code->runtime_sites, site) site->feedback_index = REG_PROFILE_NONE;
 }
 
 RegLoopProfile* RegProfile__loop_backedge(RegCode* code,

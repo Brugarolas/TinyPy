@@ -99,6 +99,10 @@ void RegProfile__reset(RegCode* code);
 /* Returns true while the function is hot and still eligible for JIT compilation. */
 bool RegProfile__function_entry(RegCode* code);
 
+/* What the sites have seen is forgotten; the counts that make the function
+ * and its loops hot stay. */
+void RegProfile__forget_sites(RegCode* code);
+
 /* Records a taken backedge and returns the stable loop profile for this edge. */
 RegLoopProfile* RegProfile__loop_backedge(RegCode* code,
                                           int32_t branch_pc,

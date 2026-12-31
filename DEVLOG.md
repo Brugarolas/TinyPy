@@ -1,5 +1,402 @@
 # TinyPy lightweight tracing-region JIT
 
+## A profile of one kind of call; no code compiled again from another kind's call; the codes a function was left with (2026-12-31)
+
+What the section below left "found, not changed". Two of its five points
+were not there, and a third was a hundred times what it said. Looking at the
+first one showed a cliff larger than all of them together: a function with
+two loops called with two kinds of lists ends in the interpreter, the second
+codes of the two sections below notwithstanding. And the chain that
+validated those two sections never looked at what its runs under GC stress
+returned (at the end).
+
+### Two that were not there
+
+* "An INT_BOUND that takes an int for one not below zero": there is none.
+  `ranges_bound_invariants` places an int's bound on both sides only (the
+  form from zero is the range's); `loop_bound_failures.py` has had negative
+  factors under the bound from the start. What is true is what the comment
+  there says: an int's bound that fails drops the code's int bounds.
+* "A branch on a comparison and a unary minus leave as before": neither
+  leaves. Nothing having run them, they are compiled for whatever comes (the
+  types are told apart in line), not taken for ints as arithmetic is: 34
+  exits to the interpreter in 3000 calls of floats, the tail's arithmetic
+  among them. A case pins it.
+
+### A function with two loops, called with two kinds: a cliff
+
+```python
+def two(xs, ys):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s
+    for y in ys:
+        t += y * 2
+    return t + xs[1]
+```
+
+ns a call from a compiled loop: a call with lists of ints and one with lists
+of floats in turn, then ints alone, then floats alone. (One kind alone from
+the start: 32 and 31 ns with 8 items, 110 and 144 with 100.)
+
+| in turn / ints / floats | 4ba36ba | 9a6c313 | 3582009 | now |
+|---|---|---|---|---|
+| 8 items, in turn from the first call | 227 / 177 / 200 | 172 / 189 / 143 | 170 / 193 / 142 | 50 / 32 / 32 |
+| 8 items, after 2000 turns of ints | 228 / 180 / 201 | 198 / 190 / 143 | 180 / 194 / 156 | 50 / 33 / 31 |
+| 100 items, from the first call | 452 / 142 / 774 | 456 / 125 / 774 | 483 / 125 / 829 | 147 / 111 / 145 |
+| 100 items, after ints | 867 / 742 / 760 | 863 / 118 / 829 | 848 / 118 / 828 | 149 / 110 / 143 |
+
+(0.7.1: 229 / 184 / 201 with 8 items, 1725 / 1682 / 1465 with 100: there the
+first change of kind cost the loop its code for good. Since 9a6c313 a
+function may have a code for each kind, and this one was left with none.)
+
+A code is compiled again when a loop of it gets hot and the bytecode has
+been quickened since ("a later loop it did not know"). It takes the profile
+for what its sites see, and the frame at hand for what its loops step and
+its subscripts index. The second loop got hot in a call of floats, which the
+interpreter was running because the code was for ints: the code came out
+with a list of floats under a loop that adds ints, for neither kind, in the
+place of the one that ran ints. Its entries left for both, the second code
+was made from what the interpreter then put down for both, came out as
+useless as the first, and the function's entries were given up.
+
+No code is compiled again from a call that is not of its kind:
+
+* `frame_other_kind`: the types of the frame's arguments are not the ones
+  the function's profile is of (`RegCode::jit_profile_kind`, below).
+* `retype_loop` (the function's only code, a loop's request): the code
+  stays, and a second one is wanted, as when its entries leave.
+  `retype_refresh` (the younger of two codes): not compiled again for a loop
+  of a call of the other kind.
+* `reprofile_code` (compiled again with what its helpers saw, at an entry):
+  no hints from a frame of another kind, when that frame is a call that
+  begins, or one the code left at its start, or the one whose entries asked
+  for a second code (`RegCode::jit_profile_skip`).
+* What the code that is replaced had taken its lists for is kept where
+  neither the profile nor a frame says (`TinyJitCode::site_storage`,
+  `storage_kept`: a loop the profile never saw had its list from the frame
+  the first compilation ran on), and so is the arithmetic it took for ints
+  and nothing has put down since (`tinyjit_prior_kinds`): the bytecode may
+  say floats there by now, quickened by the other kind's calls, and a helper
+  call was all the code got for being compiled again.
+* `profile_expects_int`: a site the profiled calls brought nothing but ints
+  to is an int site whatever the bytecode was quickened for since (the
+  calls of the other kind run the same bytecode).
+* A helper step of a subscript puts the list's storage down next to the
+  types, as the interpreter's own does (`helper_step_counted`): a code
+  compiled from that profile without a frame took the list for a boxed one.
+* `TinyJitCode::made_kind`: the kind of call the profile was of that a code
+  was made from. A code is not compiled again from its helpers' profile
+  when the profile is another kind's by now (a second code was asked for
+  and did not come).
+
+### A profile of one kind of call
+
+The first point: a function called by the interpreter with ints and with
+floats in turn, its loops under ten trips. The loop is hot in the second
+call, and the profile is of both. It was worse than the note said: with
+eight items the function ended in the interpreter for good.
+
+ns a call, `s = xs[0] - xs[0]`, the loop, `return s`; a call of each kind in
+turn made by the module's own loop, from the first call ("after ints": 300
+calls of ints first):
+
+| items | 4ba36ba | 9a6c313 | 3582009 | now |
+|---|---|---|---|---|
+| 4 | 47.8 | 48.2 | 50.1 | 47.9 |
+| 8 | 101.6 | 101.2 | 111.0 | 50.1 |
+| 8, after ints | 55.1 | 55.6 | 48.6 | 49.1 |
+| 9 | 108.0 | 108.2 | 114.1 | 50.2 |
+| 9, after ints | 56.5 | 56.7 | 73.0 | 49.7 |
+| 12 | 62.1 | 135.4 | 50.1 | 51.0 |
+| 100 | 224.6 | 213.9 | 93.3 | 94.3 |
+| 100, after ints | 224.5 | 211.8 | 92.8 | 92.0 |
+
+A profile is of calls of one kind: the first that comes. The kind is the
+types of the arguments (`RegJit__args_kind`, the number second codes have
+had since 9a6c313: a list by its storage, a tuple by its first item), and
+the interpreter's bridge looks at every call of a function that is profiled
+(`RegJit__profiled_entry`, called by the interpreter's entry where
+`RegProfile__function_entry` was; ten calls of a function at most, and the
+calls while it is profiled again):
+
+* A call of another kind is not put down: its frame is
+  `RegCode::jit_profile_skip`, which the profile's records look at
+  (`regprofile.c`, `get_site`). Its loops do not ask for the code either;
+  one that asks twice (ten trips later: a long loop) has the call profiled
+  after all, as it always was.
+* When only others come, three in a row, the profile begins again with
+  theirs (`REG_PROFILE_OTHERS`; the counts that make things hot stay).
+  Twice (`REG_PROFILE_SWITCHES`); after that the function is one called
+  with anything, and its profile is of whatever comes, as before.
+* While a function is profiled again for a second code the kind is that of
+  the call that began it, and stays (`jit_profile_fixed`). A call of
+  another kind that begins in the interpreter is the first code's: the
+  backend lets it in (`native_profiled_call`, what `call_while_profiled`
+  does for the calls machine code makes).
+* A frame native code left for the interpreter while the function is
+  profiled (an inlined callee's, a direct call's, a frameless one's) is of
+  the profile's kind or is not, by its arguments (`RegJit__resumed`,
+  through `tinyjit_resume_frame`). Those never passed the interpreter's
+  entry: the caller's copy in line of a function, compiled for ints, left
+  every call of floats to the interpreter in the middle of the callee, and
+  every call of ints too while the callee was profiled again.
+* The profile of the activation a second code was made in went on until
+  the function had counted ten more calls, each run by the interpreter and
+  put down. It ends at the function's next call.
+
+### An entry where the two kinds part
+
+With one kind to a profile the second code no longer has, by accident, a
+helper call at the instruction the first one leaves at (both kinds had been
+seen there), and with it the entry that let it take a call over after an
+effect (`LOG.append(1); s = xs[0] * 2`: 72 ns a call in turn became 80). It
+has that entry on purpose now. `TinyJitTypes::part_pc` is where the call a
+retype began with left the first code; the code compiled from then on has
+an entry there (`native_entry_points`), when the place is outside every
+loop and an instruction types make a code leave at (arithmetic, a
+subscript; not a call). A block begins where no temporary is alive
+(`temp_read_later` stops at one): at the place itself, or up to eight loads
+before it, which the code entered there runs again (`range_replays`: what
+`prefix_replays` checks, from any place). `direct_rescue` enters it.
+
+ns a call in turn, the append first: 8 items 61.3 on 3582009 and 55.0 now;
+60 items 76.6 and 78.3; 100 items 91.9 and 95.3. The two larger ones are a
+little slower than the accident was: the first code stays the one in use,
+and every call of floats is taken over at the entry, two loads run again;
+before, the code in use changed every 16 calls and half the calls of each
+kind found it theirs. (The first code has no such entry: it was made before
+anyone knew of two kinds. Compiled again with one when the second is asked
+for, each could take the other's calls over: not done.)
+
+### The first code's helpers, and the loops it never ran
+
+The second point. A code asked for by its first hot loop calls helpers at
+the subscripts after the loop; their profile compiles it again after 1024
+steps, unless a second code froze it first, when it kept them for good.
+`retype_start`: when the code has helper steps nothing was compiled from,
+their profile would type something (`typed_site_count`) and no callee is
+expanded in it (each would be expanded again from what its own profile is of
+by now), the code is compiled again first (`helpers_first`), and the retype
+begins at the next call the code leaves. `s + xs[1] * xs[2]` after the loop,
+three calls of ints before floats come, ints: 41.9 ns a call on 3582009 (56
+on 4ba36ba), 27.0 now, as when the code had had 3000 calls first (27.2).
+
+And what no helper profiles: a loop no call had reached when the second code
+froze the first (`for j in range(n)` with n zero so far). A frozen code is
+not compiled again, its profile is gone, and the interpreter ran that loop
+for good in every call of the kind. `retype_older`: a loop of the kind the
+older code is for (`TinyJitTypes::older_args`), which that code has no entry
+at, or whose entry both codes have had their fill of: the older code goes,
+and the function waits for a call its other code leaves, to be profiled for
+that kind again (as often as a function may be: `TINYJIT_RETYPES`). The
+code made then knows the loop. `two(xs, ys, n)`, sixty calls with n zero,
+floats, then ints with the loop; ns a call, ints / floats / ints: 8 items
+154 / 51 / 154 on 3582009, 54 / 51 / 51 now; 40 items 411 / 89 / 423 and
+108 / 83 / 79 (the first of the three has the change in it).
+
+### A recursion called with ints and with floats
+
+The fifth point, and it was a hundred times what the note said: 121426
+exits to the interpreter in the first run of ints after floats, 11 ms where
+7.4 were due (the note had the numbers of a run of six short calls). The
+compilation of the second code asks for the fast bodies of the callees it
+does not inline, the function itself among them, and the function's code in
+use was still the first one: it got a body made from the floats' profile,
+which took ints through its comparison and its subtractions and left at the
+sum of every activation. `retype_finish`: no body for the first code out of
+that compilation. And a call the code in use leaves at its first
+instruction, having done nothing, makes the other one the code in use at
+once (`entry_done_slow`), not when the call returns: what the call calls
+from machine code is most likely its own kind.
+fibc(27) after fibc(20.0): 11.5 ms to 7.8 (7.7 when no floats came before); 35
+exits. `tests/jit/second_code_types.py`'s two recursions: 266 exits to 35,
+and 1766 entries to 776 (as with TINYPY_JIT_NOFAST).
+
+### Measured
+
+The suite against 3582009 (9 alternating runs), the 66 rows the two have in
+common and that are not about this: geometric mean 1.0013; with call_types
+(34.0 ms to 31.6) 1.0001. The rows over 1% (recursive 7.0%, try_raise_all_plain
+6.3, function_0 4.0, try_raise_all 2.7, gen_light_plain 2.4, ldtk_json 2.3,
+string_build 1.6, fib 1.2; merkletrees 2.1) read one by one, instructions
+retired and time alone: recursive 22.75 and 22.85 M, 3.06 and 3.09 ms;
+try_raise_all_plain 33.43 and 33.50, 3.70 and 3.71; function_0 102.98 and
+103.01, 5.73 and 6.00; try_raise_all 3365.8 and 3366.4, 153.9 and 156.2;
+gen_light_plain 157.74 and 157.73; ldtk_json 657.6 and 651.8; string_build
+190.05 and 190.64; fib 21.33 and 21.42; merkletrees 8816 and 8759, 407.8 and
+407.3 ms. The same instructions, but for what every program pays now: the
+interpreter's entry calls the bridge for each call of a function that is
+profiled (ten a function) where it called `RegProfile__function_entry`,
+some 90000 instructions in a program of 22 M (0.3% to 0.4% in sum, fib,
+recursive; an empty program 20.99 and 21.01 M). function_0 and try_raise_all
+move in time with their instructions level (the interpreter's layout: they
+are the rows that did so in the sections below too). string_search 966.45 and
+968.23 M, inline_builtins 508.55 and 509.34: a helper step's test is one
+branch more (the storage it puts down for a subscript is in a function of
+its own, and only until the code is compiled again).
+nbody 28.8 and 28.9 ms, spectral-norm 38.9 and 38.8, primes 208.2 and 210.0
+(4059.4 and 4059.9 M), binarytrees 26.5 and 26.5, the sieve 38.7 and 38.2.
+
+Slower than on 3582009, and left so: the calls in turn after an effect at 60
+and 100 items (above), and the `__getitem__` of the next section's list at
+12 items (109 to 118 ns; at 100 items 320 to 159).
+
+The binary without the JIT has the new fields of `RegCode` and the entry's
+call (compiled out) and is not the same file.
+
+### Tests, and the chain that validated the two sections below
+
+`tests/jit/second_code_types.py`: 50 programs (36). The fourteen new ones:
+in turn from the start with a short loop (through a site of several
+callees, and from the module's own loop, eight and nine items), two loops
+in turn (from the start, after a while, a hundred items), the subscripts
+after the first hot loop, a later loop of the first kind, a callee in line
+in a caller compiled again, a branch and a unary minus after the last loop,
+three kinds from the start, one call of a kind and then the other for good,
+a long loop in a call of another kind, a recursion of two kinds from the
+start. Eleven of them fail on 3582009. The runner adds up the helper calls
+the statistics list (`helper_calls`). Two bounds are tighter ("a recursion,
+a kind for a while", 500 exits to 120; "a recursion with a list", 2500
+entries to 1100, and 120 exits).
+
+Two things in the runner are other than they were, and neither is a bound:
+
+* Under TINYPY_JIT_FUEL it required no second code at all (no entry is ever
+  given up there). One is asked for now by a loop that gets hot in a call of
+  another kind, fuel or not: it requires no more than the case has.
+* Under TINYPY_GC_STRESS it looks at the values only (a probe tells such a
+  run, as for fuel: objects made in a compiled loop). The file has been
+  failing under GC stress since 9a6c313: a collection that is due makes
+  native code leave where it allocates, and no count of exits holds. Its
+  values were right (all of them, on 3582009 and now).
+
+That went unseen because the chain's line was
+`timeout ... $b $t; echo "... $(basename ...) rc=$?"`, and `$?` there is the
+command substitution's: always 0. The "GC stress on eleven tests" of the two
+sections below reported nothing. The line is fixed; the other ten tests do
+pass under GC stress, debug and switch, on this source.
+
+`benchmarks/call_kinds.py` (new: the shapes above): 107.0 ms on 4ba36ba, 95.9
+on 9a6c313, 95.6 on 3582009, 31.1 now (CPython 177); two entries given up,
+none now; 433000 exits to the interpreter, 160. `benchmarks/call_types.py`:
+33.4 ms to 31.1.
+
+Writing the cases found three regressions of this round before it was one.
+The mark of a call a code left at its start is a frame's address, and in a
+recursion an old one is some other call's frame: the code compiled again
+"from another kind's frame" was compiled without one, took its list for a
+boxed one, and was no code for its own kind (the mark is asked together with
+the arguments now). The kind the older code is for was taken from the
+profile, which after a second code that did not come is another kind's: the
+code for ints was thrown away for strings. And the first code compiled
+again before a retype had its callee in line as the callee's profile was by
+then.
+
+Validation, on the final source: release, release without the JIT, debug,
+debug without the JIT, switch dispatch with asserts (all built with Clank);
+the test suite on the five; the MIR verifier on tests/jit; TINYPY_JIT_FUEL 1,
+3 and 5; NOFUSE, NOFAST, FAST_STRESS, FAST_LEAVE; GC stress with
+verification and full evacuation on eleven tests, debug and switch, their
+exit status looked at this time (none of the collector's own tests, which
+are no part of this); the bound and type tests under six fuels; 422
+sequences of types and 712 programs of the second fuzz, which now also has
+the module's own loop making the calls and two more shapes (release, switch,
+debug, fuel, the fast-body knobs, NOFAST, GC stress), against CPython; the
+shape tools; the C runners; every benchmark, with the entries given up it
+has (string_index's two, try_raise_all's).
+
+Mutants (the source changed in one place, built whole, a test has to fail):
+36 for this round, of which 25 fail a test. The eleven that pass:
+
+* The first kind's calls that begin in the interpreter are not let into
+  the first code while the function is profiled again (two mutants, the
+  bridge's call and the backend's answer): the interpreter runs them, not
+  put down, for the few calls a retype lasts.
+* The profile of the activation the second code was made in ends ten calls
+  later, as it did.
+* The mark of a call a code left at its start is never set; or the frame
+  whose entries asked for the second code is not marked: each alone changes
+  nothing (either mark keeps that frame out of the hints), the two together
+  fail "two loops of a hundred". Likewise the code with a callee in line
+  compiled again before a retype, next to that second mark: the two
+  together fail the case of that name.
+* The mark asked without the arguments: an old mark only makes a
+  compilation do without its frame, which is right since the storage a code
+  took its lists for is kept.
+* A code compiled again from a profile of another kind than its own; the
+  younger code compiled again for a loop of the other kind; the retype for
+  the older code's kind not armed when that code goes (it comes 32 calls
+  later); a callee with two codes expanded in a caller with one (time
+  only): no case tells (below).
+
+Of the round before, the 27 whose place in the source is as it was: the five
+that passed then pass now, and two more. A call from machine code with the
+other kind of arguments is never run in the old code while the function is
+profiled again (`call_while_profiled`): such a call now begins in the
+interpreter, where the bridge sees its kind and has the old code run it. And
+a code leaving after work at a site that had a profile counts for the tail:
+the code is not compiled again from a profile of another kind than its own.
+
+### Tried and dropped
+
+* Waiting for a call of the code's own kind before compiling it again with
+  its helpers' profile, sixteen entries at most: the entries of a long loop
+  are its polls, sixteen of them were the whole run (750000 helper calls of
+  a store), and after them the frame of the other kind was taken anyway.
+* An entry in the second code at the very instruction the first one left
+  at, whatever is alive there: the temporaries of a block are not stored
+  at its end (`temp_read_later` stops at the next one), and the code
+  entered there read one nobody had written (a crash in
+  `tests/jit/fast_calls.py`). And one at a call: the call a loop's code is
+  entered by, or a callee expanded for other arguments, does nothing when
+  entered at the instruction itself.
+* Clearing the profile whenever the kind of call changes: the calls of a
+  recursion are of both kinds at once, and a function called with many
+  kinds would have a profile of its last call.
+* The mark of a call that is not the profile's kind looked at by the
+  profile's records while the function is compiled too: the mark is an
+  address, and a later call at the same address had its helpers' records
+  dropped. And asked of every frame native code leaves, compiled or not:
+  every call C makes of a function native code does not run comes that way
+  (1% more instructions in inline_builtins).
+* `RegProfile__function_entry` answering "profiled" for every call, so that
+  the bridge saw them: `tests_c/profile_smoke.c` has its contract (true when
+  hot). The interpreter's entry calls the bridge instead.
+* Profiling the function again from the middle of the call whose loop the
+  older code could not run: the code made there knows that loop and nothing
+  of what a call does before it. The function waits for the next call.
+
+### Found, not changed
+
+* Instances that differ by the type of a field are one kind of call (the
+  kind is the arguments' types, and a class's shapes do not multiply by
+  what its fields hold): `Box(3)` and `Box(1.5)` through `__getitem__`
+  (`self.n + i`), `Vec` through `__add__`. The method's second code is made
+  from both and refused, its entry paused and tried again in turns. A call
+  of each in turn costs 118 ns where one kind costs 67 (12 items; 109 on
+  3582009, 138 on 4ba36ba), and 195 where 79 (`__add__`; 216, 179).
+* The first code has no entry where the two kinds part: after an effect
+  only its own calls that leave can go on in the other code, not the other
+  way round (above).
+* A callee expanded in a caller is expanded from the callee's profile as it
+  is at that moment, whatever the caller's site brings: a caller compiled
+  again later may get the other kind's copy. Kept away from the two places
+  that showed it (a callee with two codes in a caller with one; the first
+  code compiled again before a retype), not solved.
+* A function's hotness counts the calls the first code runs while the
+  function is profiled again: with one call in twenty of the new kind the
+  second code is asked for after ten calls, from a profile of one.
+* The inliner's subscript of a list is for boxed lists only: a function
+  that indexes a list of ints is never expanded in its caller.
+* `tests/jit/second_code_types.py` has no case a statistic could tell for:
+  the first kind's calls let into the first code while the function is
+  profiled again when they begin in the interpreter; the end of the grown
+  profile at the next call; the younger code not compiled again for a loop
+  of the other kind; a code not compiled again from another kind's profile;
+  a callee with two codes not expanded (time only: 94 ns and 99).
+
 ## Calls from machine code between a function's two codes; what a code had not seen when it was compiled; a write lost before a construction (2026-12-31)
 
 The regression the section below reported and the limits it left "found, not

@@ -77,6 +77,16 @@ typedef bool (*RegJitConstructFn)(VM* vm, py_Type type, int argc, py_Ref argv);
  * Arguments/callable may be unrooted C values on entry. */
 typedef int (*RegJitCallFn)(VM* vm, py_Ref callable, int argc, py_Ref argv);
 
+/*
+ * A call of `code`, a function that has native code and is profiled (again),
+ * begins in the interpreter. `other`: its arguments are not of the kind the
+ * profile is of (RegCode::jit_profile_fixed). The backend may let the call
+ * into the code there is: it sets function_jit_state to REG_JIT_COMPILED,
+ * for good (the profile is over) or for this entry, and then back when the
+ * entry is made.
+ */
+typedef void (*RegJitProfiledCallFn)(VM* vm, RegCode* code, bool other, void* userdata);
+
 typedef struct RegJitHooks {
     RegJitCompileFn compile;
     RegJitEnterFunctionFn enter_function;
@@ -85,7 +95,29 @@ typedef struct RegJitHooks {
     RegJitForceFn force;
     RegJitConstructFn construct;
     RegJitCallFn call;
+    RegJitProfiledCallFn profiled_call;
 } RegJitHooks;
+
+/* Calls of other kinds in a row before a profile begins again with theirs,
+ * and how often it may: after that the function is one called with anything,
+ * and its profile is of whatever comes, as it always was. */
+#define REG_PROFILE_OTHERS 3
+#define REG_PROFILE_SWITCHES 2
+/* How often a loop of a call that is not profiled asks for code before the
+ * call is profiled after all (ten trips between two: a long loop). */
+#define REG_PROFILE_ASKS 2
+
+/* The types of a call's arguments: one number, never 0. A list of ints and
+ * one of floats are two kinds to the code that steps them (its storage); a
+ * tuple, by its first item. */
+uint64_t RegJit__args_kind(const py_TValue* args, unsigned argc);
+
+/* Native code left the frame on top, of `code`, and the interpreter is about
+ * to run it from there: profiled or not, by what its call brought, as a call
+ * that begins in the interpreter is (RegCode::jit_profile_skip). Only while
+ * the function is profiled: every call C makes of a function that native
+ * code does not run comes through here. */
+void RegJit__resumed(VM* vm, RegCode* code);
 
 bool RegJit__construct(VM* vm, py_Type type, int argc, py_Ref argv);
 
@@ -102,6 +134,11 @@ void RegJit__release_code(VM* vm, RegCode* code);
 void RegJit__force_frame(VM* vm, py_Frame* frame);
 
 bool RegJit__request_function(VM* vm, FuncDecl* decl, RegCode* code);
+/* A call of `code` begins in the interpreter while the function is profiled:
+ * counted (RegProfile__function_entry), put down or not by the kind of call
+ * it is (RegCode::jit_profile_kind), and the code asked for when the function
+ * is hot. */
+void RegJit__profiled_entry(VM* vm, FuncDecl* decl, RegCode* code);
 bool RegJit__request_loop(VM* vm, FuncDecl* decl, RegCode* code, RegLoopProfile* loop);
 
 /* Returns true only when native code actually ran and filled exit. */

@@ -24,7 +24,9 @@ or paused (disabled_entries), that a bound was not taken for failed
 how many entries of native code at most it took (entered), how many times
 at most native code left a function to the interpreter (resumes), and how
 many calls made by machine code at least the function's other code ran when
-the one in use left them (rescued_calls). The cases also run here, by exec,
+the one in use left them (rescued_calls), and how many times at most native
+code called a helper for an instruction (helper_calls, the sum of the lines
+the statistics have for them). The cases also run here, by exec,
 for their values alone."""
 
 CASES = [
@@ -541,7 +543,7 @@ def main():
     out.append(drive(FS, 3000, 0.5))
     return out
 '''),
-    ('a recursion, a kind for a while', {'type_versions': 1, 'disabled_entries': 0, 'resumes': (0, 500, 1650)}, '''
+    ('a recursion, a kind for a while', {'type_versions': 1, 'disabled_entries': 0, 'resumes': (0, 120, 1650)}, '''
 def walk(n, acc):
     if n < 2:
         acc[0] += 1
@@ -899,7 +901,8 @@ FS = [v * 0.5 for v in range(100)]
 def main():
     return [drive(IS, 3, 600), drive(FS, 1.5, 3000), drive(IS, 3, 600), drive(FS, 1.5, 600)]
 '''),
-    ('a recursion with a list', {'type_versions': 1, 'disabled_entries': 0, 'entered': (0, 2500, 8000)}, '''
+    ('a recursion with a list', {'type_versions': 1, 'disabled_entries': 0, 'entered': (0, 1100, 8000),
+                                 'resumes': (0, 120, 8000)}, '''
 def fibc(n, acc):
     if n < 2:                               # a plan for calls of ints only (the scalar tier) that a list
         acc[0] += 1                         # among the arguments declines every time: it kept the function
@@ -1050,6 +1053,357 @@ def once():
 def main():
     return [once() for k in range(4)]
 '''),
+    ('in turn from the start, a short loop', {'type_versions': 1,
+                                              'disabled_entries': 0, 'resumes': (0, 400), 'helper_calls': (0, 600)}, '''
+def total(xs):
+    s = xs[0] - xs[0]                       # eight items: the loop is hot in the second call, which brings the
+    for x in xs:                            # other kind. A profile of both was a code for neither, the second
+        s += x                              # code was made from the same two, and the function was the
+    return s                                # interpreter's for good
+
+def first(xs):
+    return xs[0]
+
+def last(xs):
+    return xs[-1]
+
+def through_c(f, a, b, rep, out):
+    for r in range(rep):                    # (a site that calls three functions: each call begins in the
+        out.append(f(a))                    # interpreter)
+        out.append(f(b))
+
+IS = list(range(8))
+FS = [v * 0.5 for v in range(8)]
+
+def main():
+    out = []
+    through_c(first, IS, FS, 20, out)
+    through_c(last, IS, FS, 20, out)
+    through_c(total, IS, FS, 3000, out)
+    return [out[-2], out[-1], len(out), sum(out)]
+'''),
+    ('in turn after a while, a loop of nine, called by the module', {'type_versions': 1,
+                                                                     'disabled_entries': 0, 'resumes': (0, 200)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:                            # the second code's profile: the calls of the first kind that come
+        s += x                              # in between are the first code's to run, not the interpreter's to
+    return s                                # put down next to the others
+
+IS = list(range(9))
+FS = [v * 0.5 for v in range(9)]
+OUT = []
+r = 0
+while r < 300:
+    OUT.append(total(IS))
+    r += 1
+r = 0
+while r < 3000:
+    OUT.append(total(IS))
+    OUT.append(total(FS))
+    r += 1
+
+def main():
+    return [OUT[-2], OUT[-1], len(OUT), sum(OUT)]
+'''),
+    ('in turn from the start, a loop of eight, called by the module', {'type_versions': 1,
+                                                                       'disabled_entries': 0, 'native_returns': (2500, None)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    return s
+
+IS = list(range(8))
+FS = [v * 0.5 for v in range(8)]
+OUT = []
+r = 0
+while r < 3000:
+    OUT.append(total(IS))
+    OUT.append(total(FS))
+    r += 1
+
+def main():
+    return [OUT[-2], OUT[-1], len(OUT), sum(OUT)]
+'''),
+    ('two short loops, in turn from the start', {'type_versions': 1,
+                                                 'disabled_entries': 0, 'resumes': (0, 150), 'helper_calls': (0, 3000)}, '''
+def two(xs, ys):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s
+    for y in ys:                            # the second loop is hot in a call of the other kind too: its
+        t += y * 2                          # request is not that call's to make
+    return t + xs[1]
+
+def turn(a, b, rep, out):
+    for r in range(rep):
+        out[0] = two(a, a)
+        out[1] = two(b, b)
+    return out
+
+IS = list(range(8))
+FS = [v * 0.5 for v in range(8)]
+
+def main():
+    out = [0, 0]
+    turn(IS, FS, 3000, out)
+    res = out[:]
+    turn(IS, IS, 1000, out)
+    res += out
+    turn(FS, FS, 1000, out)
+    return res + out
+'''),
+    ('two short loops, a kind for a while and then in turn', {'type_versions': 1,
+                                                              'disabled_entries': 0, 'resumes': (0, 150), 'helper_calls': (0, 3000)}, '''
+def two(xs, ys):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s
+    for y in ys:                            # hot for the first time in a call of floats (the caller ran the
+        t += y * 2                          # ints in line): the code for ints was compiled again there, with a
+    return t + xs[1]                        # list of floats for its loop and the ints' profile for its sums
+
+def turn(a, b, rep, out):
+    for r in range(rep):
+        out[0] = two(a, a)
+        out[1] = two(b, b)
+    return out
+
+IS = list(range(8))
+FS = [v * 0.5 for v in range(8)]
+
+def main():
+    out = [0, 0]
+    turn(IS, IS, 2000, out)
+    res = out[:]
+    turn(IS, FS, 3000, out)
+    res += out
+    turn(IS, IS, 1000, out)
+    res += out
+    turn(FS, FS, 1000, out)
+    return res + out
+'''),
+    ('two loops of a hundred, in turn from the start', {'type_versions': 1,
+                                                        'disabled_entries': 0, 'resumes': (0, 300)}, '''
+def two(xs, ys):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s
+    for y in ys:
+        t += y * 2
+    return t + xs[1]
+
+def turn(a, b, rep, out):
+    for r in range(rep):
+        out[0] = two(a, a)
+        out[1] = two(b, b)
+    return out
+
+IS = list(range(100))
+FS = [v * 0.5 for v in range(100)]
+
+def main():
+    out = [0, 0]
+    turn(IS, FS, 600, out)
+    res = out[:]
+    turn(IS, IS, 300, out)
+    res += out
+    turn(FS, FS, 300, out)
+    return res + out
+'''),
+    ('subscripts nothing had run when the first code was made', {'type_versions': 1,
+                                                                 'disabled_entries': 0, 'resumes': (0, 120), 'helper_calls': (0, 3000)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:                            # the code is asked for here, in the first call: the subscripts
+        s += x                              # below call helpers in it, and when floats came before those
+    return s + xs[1] * xs[2]                # had it compiled again it kept them, a helper call each, for good
+
+def drive(a, rep):
+    r = 0
+    for i in range(rep):
+        r = total(a)
+    return r
+
+def few(a, k):
+    for i in range(k):
+        total(a)
+
+IS = list(range(12))
+FS = [v * 0.5 for v in range(12)]
+
+def main():
+    few(IS, 3)
+    few(FS, 200)
+    return [drive(IS, 3000), drive(FS, 3000), drive(IS, 3000)]
+'''),
+    ('a branch and a unary minus after the last loop', {'type_versions': 0,
+                                                        'disabled_entries': 0, 'resumes': (0, 100)}, '''
+def branch(xs, k):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    if s > k:                               # nothing has run these when the loop asks for the code: a
+        return s - k                        # comparison that branches and a minus are compiled for whatever
+    return s + k                            # comes, and nothing leaves at them
+
+def minus(xs, k):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = -s
+    return t + k
+
+def drive(f, a, k, rep):
+    r = 0
+    for i in range(rep):
+        r = f(a, k)
+    return r
+
+FS = [v * 0.5 for v in range(100)]
+
+def main():
+    return [drive(branch, FS, 1.5, 3000), drive(branch, FS, 1e9, 300), drive(minus, FS, 1.5, 3000)]
+'''),
+    ('three kinds from the start', {'type_versions': 1,
+                                    'disabled_entries': 1, 'resumes': (0, 2700), 'native_returns': (3500, None)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:                            # a profile of one kind while the others come in between; the code
+        s += x                              # for a second; the third is the interpreter's
+    return s
+
+def first(xs):
+    return xs[0]
+
+def last(xs):
+    return xs[-1]
+
+def through_c(f, a, b, c, rep, out):
+    for r in range(rep):
+        out.append(f(a))
+        out.append(f(b))
+        out.append(f(c))
+
+IS = list(range(8))
+FS = [v * 0.5 for v in range(8)]
+TS = tuple(range(8))
+
+def main():
+    out = []
+    through_c(first, IS, FS, TS, 20, out)
+    through_c(last, IS, FS, TS, 20, out)
+    through_c(total, IS, FS, TS, 2000, out)
+    return [out[-3], out[-2], out[-1], len(out), sum(out)]
+'''),
+    ('one call of a kind, then the other for good', {'type_versions': 0,
+                                                     'disabled_entries': 0, 'resumes': (0, 40), 'helper_calls': (0, 300)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:                            # the profile began with a call that never came again: it begins
+        s += x                              # again with the kind that does
+    return s
+
+def first(xs):
+    return xs[0]
+
+def last(xs):
+    return xs[-1]
+
+def through_c(f, a, rep, out):
+    for r in range(rep):
+        out.append(f(a))
+
+IS = list(range(4))
+FS = [v * 0.5 for v in range(4)]
+
+def main():
+    out = []
+    through_c(first, IS, 20, out)
+    through_c(last, FS, 20, out)
+    out.append(total(IS))
+    through_c(total, FS, 3000, out)
+    return [out[-1], len(out), sum(out)]
+'''),
+    ('a long loop in a call of another kind', {'type_versions': 0, 'disabled_entries': 0, 'compiled': (2, None)}, '''
+def total(xs):
+    s = xs[0] - xs[0]
+    for x in xs:                            # the profile is of the short calls; this loop asks, and asks again
+        s += x                              # ten trips later: the call is profiled after all, and the loop
+    return s                                # gets its code while it runs
+
+def main():
+    a = total([1, 2, 3])
+    b = total([v * 0.5 for v in range(200000)])
+    return [a, b]
+'''),
+    ('a recursion of two kinds from the start', {'type_versions': 1,
+                                                 'disabled_entries': 0, 'resumes': (0, 400, 2500)}, '''
+def walk(n, acc):
+    if n < 2:
+        acc[0] += 1
+        return n
+    return walk(n - 1, acc) + walk(n - 2, acc)
+
+def main():
+    out = []
+    for r in range(6):                      # (each call from here begins in the interpreter)
+        a, b = [0], [0]
+        out.append((walk(13, a), a[0], walk(11.0, b), b[0]))
+    return out
+'''),
+    ('a later loop of the first kind, when there are two codes', {'type_versions': 1, 'disabled_entries': 0,
+                                                                  'resumes': (0, 250), 'helper_calls': (0, 3000)}, '''
+def two(xs, ys, n):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s
+    for j in range(n):                      # no trip of it while the first code is the only one: hot for the
+        t += ys[j] * 2                      # first time in a call of ints when the younger code is the floats'
+    return t
+
+def first(xs, ys, n):
+    return xs[0]
+
+def last(xs, ys, n):
+    return xs[-1]
+
+def through_c(f, a, n, rep, out):
+    for r in range(rep):
+        out.append(f(a, a, n))
+
+IS = list(range(40))
+FS = [v * 0.5 for v in range(40)]
+
+def main():
+    out = []
+    through_c(first, IS, 0, 20, out)
+    through_c(last, IS, 0, 20, out)
+    through_c(two, IS, 0, 60, out)
+    through_c(two, FS, 40, 300, out)
+    through_c(two, IS, 40, 300, out)
+    through_c(two, FS, 40, 600, out)
+    return [out[-1], len(out), sum(out)]
+'''),
+    ('a callee in line, and the caller compiled again on the way to its second code',
+     {'type_versions': 2, 'resumes': (0, 600)}, '''
+def scale(a, b):
+    return a * b + a
+
+def scales(x, y, rep, out):
+    for r in range(rep):                    # one long call of each kind: the caller's second code is asked for
+        out[0] = scale(x, y)                # inside it, and its first one, compiled again there, would have
+    return out[0]                           # the callee in line as the callee's profile has it by then
+
+def main():
+    out = [0, 0]
+    return [scales(3, 2, 20000, out), scales(1.5, 0.5, 20000, out), scales(3, 2, 20000, out), scales(1.5, 0.5, 2000, out)]
+'''),
 ]
 
 
@@ -1091,6 +1445,20 @@ EXPECTED = {
     'an effect, then the typed instruction, a call of each in turn': [[1770, 1770], [1770, 885.0], 6600],
     'floats after two loops': [19814.0, 19814.0],
     'a callee the caller inlines, four times over': [[6000, 6001, 6002, 6003, 300, 301, 302, 6000, 6001, 6002, 6003, 3000.5, 3001.5, 3002.5, 3003.5, 3004.5, 3005.5, 3000, 250.5, 3001, 251.5, 3002, 252.5, 3003, 253.5], [6000, 6001, 6002, 6003, 300, 301, 302, 6000, 6001, 6002, 6003, 3000.5, 3001.5, 3002.5, 3003.5, 3004.5, 3005.5, 3000, 250.5, 3001, 251.5, 3002, 252.5, 3003, 253.5], [6000, 6001, 6002, 6003, 300, 301, 302, 6000, 6001, 6002, 6003, 3000.5, 3001.5, 3002.5, 3003.5, 3004.5, 3005.5, 3000, 250.5, 3001, 251.5, 3002, 252.5, 3003, 253.5], [6000, 6001, 6002, 6003, 300, 301, 302, 6000, 6001, 6002, 6003, 3000.5, 3001.5, 3002.5, 3003.5, 3004.5, 3005.5, 3000, 250.5, 3001, 251.5, 3002, 252.5, 3003, 253.5]],
+    'in turn from the start, a short loop': [28, 14.0, 6080, 126210.0],
+    'in turn after a while, a loop of nine, called by the module': [36, 18.0, 6300, 172800.0],
+    'in turn from the start, a loop of eight, called by the module': [28, 14.0, 6000, 126000.0],
+    'two short loops, in turn from the start': [85, 42.5, 85, 85, 42.5, 42.5],
+    'two short loops, a kind for a while and then in turn': [85, 85, 85, 42.5, 85, 85, 42.5, 42.5],
+    'two loops of a hundred, in turn from the start': [14851, 7425.5, 14851, 14851, 7425.5, 7425.5],
+    'subscripts nothing had run when the first code was made': [68, 33.5, 68],
+    'a branch and a unary minus after the last loop': [2473.5, 1000002475.0, -2473.5],
+    'three kinds from the start': [28, 14.0, 28, 6120, 140350.0],
+    'one call of a kind, then the other for good': [3.0, 3041, 9036.0],
+    'a long loop in a call of another kind': [6, 9999950000.0],
+    'a recursion of two kinds from the start': [(233, 377, 89.0, 144), (233, 377, 89.0, 144), (233, 377, 89.0, 144), (233, 377, 89.0, 144), (233, 377, 89.0, 144), (233, 377, 89.0, 144)],
+    'a later loop of the first kind, when there are two codes': [1170.0, 1300, 1802580.0],
+    'a callee in line, and the caller compiled again on the way to its second code': [9, 2.25, 9, 2.25],
 }
 
 
@@ -1129,6 +1497,10 @@ def run_child(source):
         for word in ('compiled=' + report.split('] compiled=')[1].split('\n')[0]).split():
             key, value = word.split('=')
             stats[key] = int(value)
+        stats['helper_calls'] = 0
+        for line in report.split('\n'):
+            if '] helper calls ' in line:
+                stats['helper_calls'] += int(line.split()[-1])
     return code, printed, stats, report
 
 
@@ -1161,7 +1533,26 @@ acc = [0]
 print(walk(17, acc), acc[0])
 """
 
+# A run that collects at every chance (TINYPY_GC_STRESS, which this process
+# cannot see either) has native code leave wherever a collection is due
+# before an allocation: the counts are no longer the cases', and only their
+# values are looked at. Objects made in a compiled loop tell: no exit to the
+# interpreter, or hundreds.
+COLLECTING = """
+class Cell:
+    def __init__(self, v):
+        self.v = v
+
+def pile(n):
+    cells = [Cell(v) for v in range(n)]
+    return len(cells)
+print(pile(600))
+"""
+
 if os is not None and sys.executable != '':
+    code, printed, stats, report = run_child(COLLECTING)
+    assert code == 0 and printed.strip() == '600', (printed, report)
+    quiet = stats is None or stats['resumes'] < 16
     code, printed, stats, report = run_child(PROBE)
     assert code == 0 and printed.strip() == '0', (printed, report)
     counted = stats is not None and stats['compiled'] != 0 and stats['resumes'] < 16
@@ -1174,8 +1565,14 @@ if os is not None and sys.executable != '':
         assert printed.strip() == repr(EXPECTED[name]), (name, printed)
         if stats is None or stats['compiled'] == 0:
             continue    # nor does a mode that keeps native code out compile anything
+        if counted and not quiet:
+            continue
         if not counted:
-            assert stats['disabled_entries'] == 0 and stats.get('type_versions', 0) == 0, (name, report)
+            # (...no second code for an entry that left: one is still asked for by a loop that gets hot in a
+            # call of another kind than the function's code is for, never more than the case has.)
+            most = wanted.get('type_versions', 0)
+            most = most[1] if type(most) is tuple else most
+            assert stats['disabled_entries'] == 0 and stats.get('type_versions', 0) <= most, (name, report)
             wanted = {'bound_recompiles': wanted['bound_recompiles']} if name == 'an empty range past the end' else {}
         for key in wanted:
             want = wanted[key]

@@ -71,6 +71,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TINYJIT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define TINYJIT_NOINLINE __declspec(noinline)
+#else
+#define TINYJIT_NOINLINE
+#endif
+
+/* The interpreter goes on with the frame on top, which native code left (a
+ * call it began: one made from machine code, an inlined callee's, a frameless
+ * one's). While the function is profiled, that frame is of the profile's
+ * kind of call or it is not (RegJit__resumed). */
+static FrameResult tinyjit_resume_frame(VM* vm, RegCode* code, int32_t pc) {
+    RegJit__resumed(vm, code);
+    return RegVM__resume_frame(vm, code, pc);
+}
+
 /*
  * Code that compares VM::type_version with the value it had at compile time,
  * as an immediate, stops passing that guard for good once the version moves
@@ -128,6 +145,14 @@ static uint8_t small_without(uint8_t off, uint8_t due) {
  * ints, as a site nothing is known of is, each would be the next place the
  * code leaves at for good. */
 static int32_t tinyjit_tail_from = -1;
+/* TinyJitCode::site_kind of the code this compilation takes the place of
+ * (reprofile_code), or NULL. Arithmetic that one took for ints, nothing
+ * having run it, and that has no profile now either, is its ints still: its
+ * calls ran it so (a code that leaves there after work puts the types down,
+ * tail_left). The bytecode may say floats meanwhile, quickened by the calls
+ * of another kind the interpreter runs, and a helper call there would be
+ * all this code got for being compiled again. */
+static const uint8_t* tinyjit_prior_kinds;
 /* False: no room to watch this class too (its fields are read with their checks). */
 static bool jit_bake_field_epoch(ShapeArena* arena) {
     for(uint32_t i = 0; i < tinyjit_baked_epoch_count; i++)
@@ -602,6 +627,27 @@ typedef struct TinyJitTypes {
      * calls (version_ready; put off TINYJIT_REPROFILE_WAITS times at most). */
     uint64_t made_args;
     uint8_t reprofile_waits;
+    /* Where the call the last retype began with left the first code (0:
+     * nowhere to speak of): the place the two kinds part. The code made for
+     * the other kind has an entry there, when that is outside every loop
+     * (native_entry_points): a call the first one leaves there goes on in
+     * it at once, also after an effect, which a second run from the start
+     * would do twice (direct_rescue). `part_entry`: where that entry is,
+     * in the code compiled last: at the place itself, or some loads before
+     * it, at the nearest instruction no temporary is alive at (a temporary
+     * is its block's, and an entry begins a block); the code that left ran
+     * those loads, and the other one runs them again (range_replays). 0:
+     * no such entry. */
+    int32_t part_pc;
+    int32_t part_entry;
+    /* The function's code was compiled again from what its helpers had seen
+     * before it was profiled for a second code, or was asked to be
+     * (retype_start): once. */
+    uint8_t helpers_first; /* 1: asked for; 2: done, or nothing to do */
+    /* What the older of the function's two codes is for
+     * (TinyJitCode::made_kind of it when the other one was made; 0: not
+     * known): retype_older. */
+    uint64_t older_args;
 } TinyJitTypes;
 
 static void types_drop(TinyJitTypes* types) {
@@ -692,6 +738,10 @@ typedef struct TinyJitCode {
     /* prefix_replays: the pc it last said yes for by the bytecode alone (0:
      * none), and the registers whose items the instructions before it load. */
     int32_t replay_pc;
+    int32_t replay_from;
+    /* The kind of call (RegCode::jit_profile_kind) the profile was of that
+     * this code was made from, 0 when it was of none: what it is for. */
+    uint64_t made_kind;
     uint8_t replay_count;
     uint16_t replay_regs[TINYJIT_REPLAY_ITEMS];
     /* TinyJitSiteKind per PC as this code was compiled (in valid_entry_pc's
@@ -699,6 +749,7 @@ typedef struct TinyJitCode {
      * site that would be compiled otherwise now, whether it is to be compiled
      * again for that, and how often its function has been. */
     const uint8_t* site_kind;
+    const uint8_t* site_storage; /* tinyjit_storage_now of its compilation, in the same block */
     uint8_t tail_leaves;
     uint8_t tail_due;
     uint8_t tail_recompiles;
@@ -1273,9 +1324,16 @@ static uint16_t site_cache_index(const RegCode* code, int pc) {
  * helpers rather than int guards that would deoptimize on every execution.
  */
 static bool profile_expects_int(const RegCode* code, int pc, RegOpcode op) {
-    if((op >= RBC_ADD_NUM && op <= RBC_MUL_NUM) || (op >= RBC_CMP_LT_NUM && op <= RBC_CMP_GE_NUM))
-        return false; /* quickened for floats */
     const RegProfileSite* site = RegProfile__site(code, pc);
+    if((op >= RBC_ADD_NUM && op <= RBC_MUL_NUM) || (op >= RBC_CMP_LT_NUM && op <= RBC_CMP_GE_NUM)) {
+        /* Quickened for floats. By a call of another kind than the profile
+         * is of, which puts nothing down but runs the same bytecode
+         * (RegCode::jit_profile_skip), when the calls profiled brought
+         * nothing but ints here: theirs is the code. */
+        const uint32_t ints = (uint32_t)(uint16_t)tp_int | ((uint32_t)(uint16_t)tp_int << 16);
+        return code->jit_profile_kind != 0 && site != NULL && site->types.first_count != 0 &&
+               site->types.first_pair == ints && site->types.second_count == 0 && site->types.other_count == 0;
+    }
     if(site == NULL || site->types.first_count == 0) return true;
     uint32_t pair = 0;
     const uint32_t confidence = RegProfile__type_pair_confidence_16(&site->types, &pair);
@@ -2071,6 +2129,8 @@ static void island_immediates(JitLirFunction* lir) {
  * register operands are not modelled here (call windows, builders, ...) count
  * as reads, which keeps the answer conservative.
  */
+static bool tinyjit_part_scan; /* native_entry_points asking: GET_ITER is told apart too */
+
 static bool temp_read_later(const RegCode* code, const bool* entry, int pc, unsigned reg) {
     for(int p = pc; p < code->code.length; p++) {
         if(p > pc && entry[p]) return false;
@@ -2119,6 +2179,13 @@ static bool temp_read_later(const RegCode* code, const bool* entry, int pc, unsi
                     break;
                 case RBC_JUMP: case RBC_RETURN_NONE:
                     ends = true;
+                    break;
+                case RBC_GET_ITER:
+                    /* (For the callers that decide what an island stores, an
+                     * instruction they do not expand is a read, as it was.) */
+                    if(!tinyjit_part_scan) return true;
+                    reads = b == reg;
+                    writes = a == reg;
                     break;
                 default: return true;
             }
@@ -3091,6 +3158,31 @@ _Static_assert(RANGE_ITER_RANGE == JIT_IMM_RANGE_KIND_RANGE, "the optimizer reco
  * (type and flags) or the payload word, I64 values (region_raw_field). */
 #define TINYJIT_ITEM_RAW_HEADER 0x400000u
 #define TINYJIT_ITEM_RAW_PAYLOAD 0x800000u
+
+/*
+ * What the list a loop steps or a subscript indexes is taken to store, per
+ * pc of the function being compiled (1: bools, 2: ints, 3: floats; 0: boxed,
+ * or not known), and what the code this compilation takes the place of took
+ * it for (reprofile_code; NULL: none). A code compiled at a loop's request
+ * has its frame to tell (the loops the profile has not seen, the lists
+ * nothing has indexed); compiled again with no frame of its own kind of
+ * call at hand, it would know less than it did, and a loop it ran was the
+ * interpreter's from then on.
+ */
+#define TINYJIT_STORAGE_PCS 1024
+static uint8_t tinyjit_storage_now[TINYJIT_STORAGE_PCS];
+static const uint8_t* tinyjit_prior_storage;
+static const RegCode* tinyjit_storage_code;
+static _Thread_local const py_Frame* tinyjit_compile_frame;
+
+/* `known`: the profile or the frame said so (a boxed list too); else what
+ * the code before this one took the list for. */
+static uint32_t storage_kept(const RegCode* code, int pc, uint32_t storage, bool known) {
+    if(code != tinyjit_storage_code || pc < 0 || pc >= TINYJIT_STORAGE_PCS) return storage;
+    if(storage == 0 && !known && tinyjit_prior_storage != NULL) storage = (uint32_t)tinyjit_prior_storage[pc] << 20;
+    tinyjit_storage_now[pc] = (uint8_t)((storage >> 20) & 3u);
+    return storage;
+}
 
 static uint32_t list_storage_flags(py_Ref value) {
     List* list = py_touserdata(value);
@@ -4160,7 +4252,7 @@ static _Thread_local int32_t tinyjit_compile_header = -1;
  * nothing: what the interpreter saw the loop step, when it saw one storage
  * (its profile, FOR_LIST's handler), and only failing that the frame.
  */
-static uint32_t region_loop_storage(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
+static uint32_t region_loop_storage_now(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
     uint32_t storage = 0;
     const bool running = pc == tinyjit_compile_header;
     if(!running && profile_list_iterator(code, pc, &storage)) return storage;
@@ -4172,6 +4264,16 @@ static uint32_t region_loop_storage(const RegCode* code, const CodeObject* sourc
             return list_storage_flags(PyObject__slots(iterator));
     }
     return running && profile_list_iterator(code, pc, &storage) ? storage : 0;
+}
+
+static uint32_t region_loop_storage(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
+    const uint32_t storage = region_loop_storage_now(code, source, pc, reg);
+    uint32_t seen = 0;
+    /* (The frame knows the loop it is running; its register is another
+     * loop's iterator, or none yet, for the others.) */
+    const bool known = storage != 0 || profile_list_iterator(code, pc, &seen) ||
+                       (pc == tinyjit_compile_header && tinyjit_compile_frame != NULL);
+    return storage_kept(code, pc, storage, known);
 }
 
 /* The FOR_UNPACK at `pc` steps a list iterator: by profile, else in the frame
@@ -5333,8 +5435,7 @@ static py_TValue* frame_origin_value(const CodeObject* source, unsigned local, i
     return py_getdict(value, c11__getitem(py_Name, &source->names, name));
 }
 
-static uint32_t
-    region_list_storage(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
+static uint32_t region_list_storage_now(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
     unsigned local;
     int name;
     uint32_t storage = 0;
@@ -5354,6 +5455,16 @@ static uint32_t
             return storage;
     }
     return 0;
+}
+
+static uint32_t region_list_storage(const RegCode* code, const CodeObject* source, int pc, unsigned reg) {
+    const uint32_t storage = region_list_storage_now(code, source, pc, reg);
+    unsigned local;
+    int name;
+    uint32_t seen = 0;
+    const bool known = storage != 0 || profile_list_storage(code, pc, &seen) ||
+                       (subscript_origin(code, pc, reg, &local, &name) && frame_origin_value(source, local, name) != NULL);
+    return storage_kept(code, pc, storage, known);
 }
 
 /*
@@ -12430,8 +12541,19 @@ static void free_lir_islands(TinyJitIsland* islands, int count) {
     }
 }
 
-/* Block starts: PC 0, every branch target and every profiled loop header. */
+/* TinyJitTypes::part_pc of the function being compiled, 0 for none; and the
+ * entry made for it (TinyJitTypes::part_entry). */
+static int32_t tinyjit_part_entry;
+static int32_t tinyjit_part_made;
+#define TINYJIT_PART_LOADS 8 /* loads run again before the place two kinds of calls part, at most */
+
+static bool temp_read_later(const RegCode* code, const bool* entry, int pc, unsigned reg);
+
+/* Block starts: PC 0, every branch target and every profiled loop header;
+ * and the place a function's two kinds of calls part, outside its loops. */
 static bool native_entry_points(const RegCode* code, bool* entry) {
+    const int part = tinyjit_part_entry > 0 && tinyjit_part_entry < code->code.length ? tinyjit_part_entry : -1;
+    bool part_in_loop = false;
     entry[0] = true;
     for(int pc = 0; pc < code->code.length; ++pc) {
         const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
@@ -12464,11 +12586,50 @@ static bool native_entry_points(const RegCode* code, bool* entry) {
         if(target != -1) {
             if(target < 0 || target >= code->code.length) return false;
             entry[target] = true;
+            if(target <= pc && target <= part && part <= pc) part_in_loop = true; /* (a jump back over it) */
         }
     }
     c11__foreach(RegLoopProfile, &code->loop_profiles, loop) {
         if(loop->header_pc < 0 || loop->header_pc >= code->code.length) return false;
         entry[loop->header_pc] = true;
+    }
+    /* At an instruction types make a code leave at, which the code for the
+     * other types then runs (not a call: the range() a loop's code is
+     * entered by, or a callee expanded for other arguments, is left at the
+     * instruction the code before it belongs to). A block starts where no
+     * temporary is alive (temp_read_later stops at one): at the place
+     * itself, or before the loads of its operands, which the code entered
+     * there runs again (range_replays has the same list). */
+    tinyjit_part_made = 0;
+    const RegOpcode part_op = part > 0 && !part_in_loop ? RBC_OP(c11__getitem(RegBytecode, &code->code, part)) : RBC_NOP;
+    if(is_region_numeric_op(part_op) || part_op == RBC_LOAD_SUBSCR || part_op == RBC_LOAD_SUBSCR_OP) {
+        for(int p = part; p > 0 && part - p <= TINYJIT_PART_LOADS; p--) {
+            if(p < part) {
+                const RegBytecode word = c11__getitem(RegBytecode, &code->code, p);
+                bool load = false;
+                switch((RegOpcode)RBC_OP(word)) {
+                    case RBC_NOP: load = true; break;
+                    case RBC_MOVE: case RBC_LOAD_CONST: case RBC_LOAD_NONE: case RBC_LOAD_BOOL: case RBC_LOAD_I16:
+                    case RBC_LOAD_GLOBAL: case RBC_LOAD_GLOBAL_IC: case RBC_LOAD_NONLOCAL: case RBC_LOAD_NONLOCAL_IC:
+                    case RBC_LOAD_SUBSCR: case RBC_LOAD_SUBSCR_OP:
+                        load = RBC_A(word) >= code->temp_base;
+                        break;
+                    default: break;
+                }
+                if(!load) break;
+            }
+            bool alive = false;
+            tinyjit_part_scan = true;
+            for(unsigned reg = code->temp_base; reg < code->nregs && !alive; reg++)
+                alive = temp_read_later(code, entry, p, reg);
+            tinyjit_part_scan = false;
+            if(!alive) {
+                entry[p] = true;
+                tinyjit_part_made = p;
+                break;
+            }
+            if(entry[p]) break; /* a block's start: what is before it is another's */
+        }
     }
     return true;
 }
@@ -16902,7 +17063,7 @@ static sljit_sw SLJIT_FUNC tinyjit_splice_finish(TinyJitRun* run, sljit_sw calle
         context->resumed++;
         context->resumed_at[RBC_OP(c11__getitem(RegBytecode, &rc->code, (int)callee_pc))]++;
     }
-    const FrameResult res = RegVM__resume_frame(vm, rc, (int32_t)callee_pc);
+    const FrameResult res = tinyjit_resume_frame(vm, rc, (int32_t)callee_pc);
     vm->stack.sp = p0;
     run->caches = (RegInlineCache*)run->code->inline_caches.data;
     run->type_version = vm->type_version;
@@ -18880,14 +19041,24 @@ static uint32_t typed_site_count(const RegCode* code) {
 /* After a helper ran the instruction at `pc`: the caches and type version it
  * may have changed, and the count of type-dependent steps that asks for one
  * recompile with the profile they recorded (reprofile_code). */
-static void helper_step_done(TinyJitRun* run, sljit_sw pc) {
-    run->caches = (RegInlineCache*)run->code->inline_caches.data;
-    run->type_version = run->vm->type_version;
-    run->helper_calls++;
-    TinyJitCode* compiled = (TinyJitCode*)run->compiled;
-    if(compiled != NULL && !compiled->reprofiled &&
-       type_dependent_helper(RBC_OP(c11__getitem(RegBytecode, &run->code->code, pc))) &&
-       ++compiled->helper_steps == TINYJIT_REPROFILE_STEPS) {
+/* The step was a type-dependent one of a code its helpers' profile has not
+ * compiled again yet. (Apart from helper_step_done, which every helper call
+ * runs: that one stays as small as it was.) */
+static TINYJIT_NOINLINE void helper_step_counted(TinyJitRun* run, TinyJitCode* compiled, sljit_sw pc) {
+    const RegBytecode word = c11__getitem(RegBytecode, &run->code->code, pc);
+    const RegOpcode op = RBC_OP(word);
+    /* What the interpreter's own subscript puts down next to the types (its
+     * profiling handler): the storage of the list indexed. The code compiled
+     * from this profile with no frame of its own kind at hand has it from
+     * here only, and took the list for a boxed one. */
+    if((op == RBC_LOAD_SUBSCR || op == RBC_LOAD_SUBSCR_OP || op == RBC_LOAD_SUBSCR_BRANCH) && RBC_A(word) != RBC_B(word) &&
+       RBC_B(word) < run->code->nregs) {
+        const py_TValue* container = &run->frame->locals[RBC_B(word)];
+        if(container->type == tp_list)
+            RegProfile__record_shape(run->code, (int32_t)pc, tp_list,
+                                     (uintptr_t)(uint16_t)((const List*)py_touserdata((py_Ref)container))->item_type | 0x10000u);
+    }
+    if(++compiled->helper_steps == TINYJIT_REPROFILE_STEPS) {
         /* Recompile at the next entry: this activation leaves at its next
          * backedge poll (the wrappers hand the fuel through memory around the
          * call) instead of running helpers for up to TINYJIT_LOOP_FUEL more
@@ -18896,6 +19067,16 @@ static void helper_step_done(TinyJitRun* run, sljit_sw pc) {
         compiled->direct_entry = NULL; /* the next call goes where it is recompiled */
         run->fuel = 1;
     }
+}
+
+static void helper_step_done(TinyJitRun* run, sljit_sw pc) {
+    run->caches = (RegInlineCache*)run->code->inline_caches.data;
+    run->type_version = run->vm->type_version;
+    run->helper_calls++;
+    TinyJitCode* compiled = (TinyJitCode*)run->compiled;
+    if(compiled != NULL && !compiled->reprofiled &&
+       type_dependent_helper(RBC_OP(c11__getitem(RegBytecode, &run->code->code, pc))))
+        helper_step_counted(run, compiled, pc);
 }
 
 static sljit_sw SLJIT_FUNC tinyjit_helper_step(TinyJitRun* run, sljit_sw pc, RegJitStepFn step) {
@@ -19221,11 +19402,11 @@ static TINYPY_INLINE int native_call_from(VM* vm, py_Ref callable, int argc, py_
         /* Entered at its start, below every BEGIN_TRY (a side exit): no
          * handler is open yet, but the same path as every native error. */
         const int32_t handler = RegVM__jit_error(vm, &frame, code);
-        result = handler >= 0 ? RegVM__resume_frame(vm, code, handler) : RES_ERROR;
+        result = handler >= 0 ? tinyjit_resume_frame(vm, code, handler) : RES_ERROR;
     } else {
         c11__rtassert(!entered || exit.kind == REG_JIT_EXIT_RESUME);
         if(entered) entered_left(code, &frame, &exit);
-        result = RegVM__resume_frame(vm, code, entered ? exit.resume_pc : 0);
+        result = tinyjit_resume_frame(vm, code, entered ? exit.resume_pc : 0);
     }
     vm->stack.sp = p0;
     return result == RES_RETURN;
@@ -22757,7 +22938,7 @@ static sljit_sw SLJIT_FUNC tinyjit_resume_inlined(TinyJitRun* run, py_TValue* va
     c11_vector__ctor(&frame.exc_stack, sizeof(FrameExcInfo));
     vm->top_frame = &frame;
     vm->recursion_depth++;
-    const FrameResult result = RegVM__resume_frame(vm, callee, callee_pc);
+    const FrameResult result = tinyjit_resume_frame(vm, callee, callee_pc);
     vm->stack.sp = p0;
     if(result == RES_RETURN) *callbase = vm->last_retval;
     run->caches = (RegInlineCache*)code->inline_caches.data;
@@ -23441,6 +23622,22 @@ static bool emit_trivial_call_untimed(TinyJitEmitter* out, RegBytecode inst, int
            decl->args.length > TINYJIT_INLINE_REGS || out->inline_stack_size == 0)
             return false;
         x.rc = rc;
+        {
+            /* A callee that has a code for each of two kinds of call is
+             * called, not expanded here: the copy would be made from the
+             * profile there is, which is of one of them, whatever this site
+             * brings (a site of ints and one of floats in the same caller:
+             * one of the two left its copy at every call). Unless the caller
+             * has two codes itself, or is getting its second: one for each. */
+            const TinyJitCode* theirs = (const TinyJitCode*)rc->jit_code;
+            const TinyJitCode* own = (const TinyJitCode*)code->jit_code;
+            if(theirs != NULL && theirs->regcode == rc && theirs->twin != NULL &&
+               (own == NULL || own->regcode != code || own->types == NULL ||
+                (own->twin == NULL && !own->types->rewarming))) {
+                jit_trace(decl, "not inlined at caller pc=%d: it has a code for each of two kinds of call", pc);
+                return false;
+            }
+        }
         env = inline_temp_env(&x, 0);
         if(env == NULL) {
             FrontendArena__destroy(&x.env_arena);
@@ -23617,6 +23814,8 @@ static void jit_perfmap_fast(const FuncDecl* decl, void* executable, size_t size
  * reason). The old code stays until the function's code is released: the
  * activation asking is running it.
  */
+static const FuncDecl* code_decl(const TinyJitCode* compiled);
+
 static void fast_withdraw(TinyJitCode* compiled) {
     compiled->fast_entry = NULL;
     RegCode* code = (RegCode*)compiled->regcode;
@@ -23647,8 +23846,8 @@ static void fast_count_resume(VM* vm, RegCode* code) {
     compiled->fast_resume_mark += forgiven * TINYJIT_FAST_RESUME_CALLS;
     compiled->fast_resumes = compiled->fast_resumes > forgiven ? compiled->fast_resumes - forgiven : 0;
     if(++compiled->fast_resumes > TINYJIT_FAST_RESUMES && fast_stress() == 0 && fast_leave_stress() == 0) {
-        jit_trace(NULL, "a fast body withdrawn: the interpreter finished %u of its activations",
-                  (unsigned)compiled->fast_resumes);
+        jit_trace(code_decl(compiled), "a fast body withdrawn: the interpreter finished %u of its activations%s",
+                  (unsigned)compiled->fast_resumes, compiled->frozen ? " (its first code's)" : "");
         fast_withdraw(compiled);
     }
 }
@@ -23661,8 +23860,8 @@ static void SLJIT_FUNC tinyjit_fast_review(TinyJitCode* compiled) {
     compiled->fast_decline_mark = compiled->fast_calls;
     if(calls < 2u * TINYJIT_FAST_DECLINE_WINDOW && compiled->fast_entry != NULL && fast_stress() == 0 &&
        fast_leave_stress() == 0) {
-        jit_trace(NULL, "a fast body withdrawn: it declined %u of %u calls", TINYJIT_FAST_DECLINE_WINDOW,
-                  (unsigned)calls);
+        jit_trace(code_decl(compiled), "a fast body withdrawn: it declined %u of %u calls%s", TINYJIT_FAST_DECLINE_WINDOW,
+                  (unsigned)calls, compiled->frozen ? " (its first code's)" : "");
         fast_withdraw(compiled);
     }
 }
@@ -23708,7 +23907,7 @@ static sljit_sw SLJIT_FUNC tinyjit_fast_resume(TinyJitRun* run, py_TValue* windo
     /* A collection that is due is why a body that allocates declines: that
      * is the plan, not a body that keeps failing. */
     if(!(vm->heap.gc_enabled && vm->heap.gc_counter >= vm->heap.gc_threshold)) fast_count_resume(vm, code);
-    const FrameResult result = RegVM__resume_frame(vm, code, (int)pc);
+    const FrameResult result = tinyjit_resume_frame(vm, code, (int)pc);
     vm->recursion_depth++; /* the pop counted one call less; the routine's epilogue does that */
     vm->stack.sp = sp;
     run->type_version = vm->type_version;
@@ -24037,9 +24236,11 @@ static void compile_fast_body(TinyJitCode* result, const FuncDecl* const_decl, c
     result->fast_entry = (void*)(uintptr_t)sljit_get_label_addr(x.fast_entry);
     result->executable_bytes += result->fast_bytes;
     jit_perfmap_fast(decl, executable, result->fast_bytes);
-    jit_trace(decl, "fast body: %u bytes, %u instructions expanded, %u resume points, %u nested callees%s",
+    jit_trace(decl, "fast body: %u bytes, %u instructions expanded, %u resume points, %u nested callees%s%s",
               (unsigned)result->fast_bytes, x.visits, x.resume_count, x.nested_count,
-              x.always_none ? ", returns None" : "");
+              x.always_none ? ", returns None" : "",
+              result->types == NULL || (result->twin == NULL && !result->frozen) ? ""
+              : result->frozen ? " (its first code's)" : " (its second code's)");
 done:
     jump_list_free(&x.fails);
     jump_list_free(&x.dones);
@@ -24751,7 +24952,7 @@ static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw re
         /* Or a handler of the callee takes it: the interpreter goes on there. */
         tinyjit_sync_tries(code, frame, 0, (int)(result - TINYJIT_ERROR_BASE));
         const int32_t handler = RegVM__jit_error(vm, frame, code);
-        res = handler >= 0 ? RegVM__resume_frame(vm, code, handler) : RES_ERROR;
+        res = handler >= 0 ? tinyjit_resume_frame(vm, code, handler) : RES_ERROR;
     } else {
         int pc = 0;
         if(result >= TINYJIT_RESUME_BASE && result - TINYJIT_RESUME_BASE < code->code.length)
@@ -24766,7 +24967,7 @@ static sljit_sw SLJIT_FUNC tinyjit_direct_finish(TinyJitRun* callee, sljit_sw re
         if(result < 0 || !direct_rescue(callee, compiled, pc, &res)) {
             if(result >= 0) direct_left(callee, compiled, pc);
             if(pc != 0 && code->function_jit_state == (uint8_t)REG_JIT_COLD) pc = replay_pc(code, frame, pc);
-            res = RegVM__resume_frame(vm, code, pc);
+            res = tinyjit_resume_frame(vm, code, pc);
         }
     }
     vm->stack.sp = p0;
@@ -27099,6 +27300,11 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
         const RegBytecode word = c11__getitem(RegBytecode, &code->code, pc);
         const RegOpcode op = RBC_OP(word);
         kind[pc] = (uint8_t)classify_site(code, pc, op);
+        if(tinyjit_prior_kinds != NULL && kind[pc] == TINYJIT_SITE_HELPER && is_island_op(op) &&
+           tinyjit_prior_kinds[pc] == (uint8_t)(TINYJIT_SITE_ISLAND | TINYJIT_SITE_UNSEEN)) {
+            const RegProfileSite* site = RegProfile__site(code, pc);
+            if(site == NULL || site->types.first_count == 0) kind[pc] = (uint8_t)TINYJIT_SITE_ISLAND;
+        }
         if(tinyjit_tail_from >= 0 && pc > tinyjit_tail_from && kind[pc] == TINYJIT_SITE_ISLAND && is_island_op(op) &&
            !(op >= RBC_ADD_INT && op <= RBC_MUL_INT) && !(op >= RBC_CMP_LT_INT && op <= RBC_CMP_GE_INT) &&
            op != RBC_CMP_BRANCH && op != RBC_CMP_I8_BRANCH && RegVM__jit_step_fn(op) != NULL) {
@@ -27375,7 +27581,7 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
     result->source = &decl->code;
     result->executable = executable;
     result->executable_bytes = (size_t)sljit_get_generated_code_size(out.compiler);
-    result->valid_entry_pc = malloc(2u * (size_t)code->code.length);
+    result->valid_entry_pc = malloc(3u * (size_t)code->code.length);
     result->futile = calloc((size_t)code->code.length, sizeof(uint8_t));
     if(result->valid_entry_pc == NULL || result->futile == NULL) {
         sljit_free_code(executable, NULL);
@@ -27404,6 +27610,9 @@ static TinyJitCode* compile_function_impl(const FuncDecl* decl, const RegCode* c
             (uint8_t)(kind[pc] | (site == NULL || site->types.first_count == 0 ? TINYJIT_SITE_UNSEEN : 0));
     }
     result->site_kind = result->valid_entry_pc + code->code.length;
+    for(int pc = 0; pc < code->code.length; pc++)
+        result->valid_entry_pc[2 * code->code.length + pc] = pc < TINYJIT_STORAGE_PCS ? tinyjit_storage_now[pc] : 0;
+    result->site_storage = result->valid_entry_pc + 2 * code->code.length;
     result->lir_islands = (uint32_t)island_count;
     result->lir_instructions = lir_instructions;
     result->colored_vregs = colored_vregs;
@@ -27533,7 +27742,24 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     tinyjit_baked_epoch_count = 0;
     tinyjit_code_shape = 0;
     tinyjit_nofloat_count = 0;
+    {
+        /* A function that has had a second code asked for: the code compiled
+         * now is entered where the calls of the two kinds part. */
+        const TinyJitCode* head = (const TinyJitCode*)code->jit_code;
+        tinyjit_part_entry = head != NULL && head->regcode == code && head->types != NULL ? head->types->part_pc : 0;
+    }
+    tinyjit_part_made = 0;
+    memset(tinyjit_storage_now, 0, sizeof(tinyjit_storage_now));
+    tinyjit_storage_code = code;
     TinyJitCode* result = compile_function_impl(decl, code, &arena);
+    tinyjit_storage_code = NULL;
+    if(tinyjit_part_entry != 0) {
+        ((TinyJitCode*)code->jit_code)->types->part_entry = result != NULL ? tinyjit_part_made : 0;
+        if(result != NULL && tinyjit_part_made != 0)
+            jit_trace(decl, "an entry at pc=%d for the calls its other code leaves at pc=%d", (int)tinyjit_part_made,
+                      (int)tinyjit_part_entry);
+    }
+    tinyjit_part_entry = 0;
     FrontendArena__destroy(&arena);
     if(result != NULL) {
         result->shape = tinyjit_code_shape;
@@ -27668,6 +27894,9 @@ static bool retype_finish(TinyJitContext* context, VM* vm, const RegJitCompileRe
 static bool retype_grow(TinyJitContext* context, VM* vm, const RegJitCompileRequest* request,
                         struct TinyJitCode* head, uint64_t signature);
 static bool retype_wanted(RegCode* code, struct TinyJitCode* compiled);
+static bool retype_loop(const VM* vm, const RegJitCompileRequest* request, struct TinyJitCode* compiled);
+static bool retype_older(TinyJitContext* context, RegCode* code, struct TinyJitCode* one, int32_t pc,
+                         const py_Frame* frame);
 static void growing_begin(const VM* vm, const RegJitCompileRequest* request, struct TinyJitTypes* types,
                           struct TinyJitCode* made);
 static bool retype_refresh(TinyJitContext* context, VM* vm, const RegJitCompileRequest* request,
@@ -27728,7 +27957,9 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
              * otherwise now: other types. Compiled again in its place, the
              * code for the types it knows would be gone: a second code is
              * wanted instead (retype_wanted). */
-            if(old == (TinyJitCode*)request->code->jit_code && retype_wanted(request->code, old)) return true;
+            if(old == (TinyJitCode*)request->code->jit_code &&
+               (retype_wanted(request->code, old) || retype_loop(vm, request, old)))
+                return true;
             bounds_off = old->bounds_off || old->bounds_due;
             small_off = small_without(old->small_off, old->small_due);
             if(old->types != NULL && old->twin == NULL) {
@@ -27769,6 +28000,7 @@ static bool native_compile(VM* vm, const RegJitCompileRequest* request, void* us
     compiled->bounds_off = bounds_off;
     compiled->small_off = small_off;
     compiled->types = types;
+    compiled->made_kind = request->code->jit_profile_kind;
     compiled->next = context->code;
     context->code = compiled;
     request->code->jit_code = compiled;
@@ -27893,6 +28125,8 @@ static void code_replace(TinyJitContext* context, RegCode* code, TinyJitCode* ol
  * (recompile_now): `old` is retired then, and freed when its last activation
  * returns. Returns the code to enter.
  */
+static bool frame_other_kind(const RegCode* code, const py_Frame* frame);
+
 static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, RegCode* code, TinyJitCode* old,
                                    bool stale) {
     sweep_retired(context);
@@ -27922,10 +28156,30 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     } else if(!relink && !tail && !bounds && small == 0 && typed_site_count(code) <= old->typed_sites) {
         old->reprofiled = 1; /* the helpers are not about types: never again */
         return old;
+    } else if(!relink && !bounds && small == 0 && old->made_kind != 0 && code->jit_profile_kind != 0 &&
+              code->jit_profile_kind != old->made_kind) {
+        /* The profile is of another kind of call than this code was made
+         * for (the function was profiled again for a second code that did
+         * not come): compiled from it, this would be a code for those. */
+        old->reprofiled = 1;
+        return old;
     }
     const FuncDecl* decl = (const FuncDecl*)((const char*)old->source - offsetof(FuncDecl, code));
     RegVM__prepare_jit_caches(code);
-    tinyjit_compile_frame = frame;
+    /* Hints from the frame at hand (what a loop steps, a subscript's list):
+     * not from a call that brought another kind of arguments than the
+     * profile is of, which had the code come out for a list its own calls
+     * never bring. What its arguments are now is asked of a call that
+     * begins (a list it has stored into since may be another kind of list
+     * by now), or of one the code left at its start, or native code left
+     * for the interpreter (RegCode::jit_profile_skip; an old mark, of a
+     * frame long gone, may be this frame's address: its arguments tell). */
+    const bool foreign = frame != NULL && frame_other_kind(code, frame) &&
+                         (code->jit_profile_skip == (const void*)frame ||
+                          (code->source_ip.length != 0 && frame->ip == c11__getitem(int32_t, &code->source_ip, 0)));
+    tinyjit_compile_frame = foreign ? NULL : frame;
+    tinyjit_prior_kinds = stale ? NULL : old->site_kind;
+    tinyjit_prior_storage = stale ? NULL : old->site_storage;
     region_code_liveness_reset();
     const int64_t compile_t0 = time_monotonic_ns();
     /* Its field epochs have moved often enough: no typed fields from now on. */
@@ -27935,6 +28189,8 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     tinyjit_tail_from = tail ? old->tail_pc : -1;
     TinyJitCode* fresh = compile_function(decl, code);
     tinyjit_tail_from = -1;
+    tinyjit_prior_kinds = NULL;
+    tinyjit_prior_storage = NULL;
     tinyjit_typed_fields_off = false;
     tinyjit_loop_bounds_off = false;
     tinyjit_small_off = 0;
@@ -27971,6 +28227,7 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     fresh->bounds_off = old->bounds_off;
     fresh->small_off = old->small_off;
     fresh->relinked = old->relinked;
+    fresh->made_kind = old->made_kind;
     fresh->version_recompiles = old->version_recompiles;
     fresh->epoch_recompiles = old->epoch_recompiles;
     code_replace(context, code, old, fresh);
@@ -27990,13 +28247,6 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
  * as above whoever resumed it. Apart from native_enter_at, whose frame on the
  * C stack every native call nests (a deep recursion pays for every byte).
  */
-#if defined(__GNUC__) || defined(__clang__)
-#define TINYJIT_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define TINYJIT_NOINLINE __declspec(noinline)
-#else
-#define TINYJIT_NOINLINE
-#endif
 
 /* ------------------------------------------------------------------------ */
 /* A second code for other types (TinyJitTypes)                              */
@@ -28063,20 +28313,27 @@ static uint64_t frame_types(const RegCode* code, const py_Frame* frame, int32_t 
     return hash != 0 ? hash : 1;
 }
 
-/* The types of a call's arguments, as frame_types has them: one number. */
-static uint64_t args_types(const py_TValue* args, unsigned argc) {
-    uint64_t hash = UINT64_C(0x9E3779B97F4A7C15);
-    for(unsigned i = 0; i < argc; i++) {
-        const py_TValue* value = &args[i];
-        uint64_t type = (uint64_t)(uint16_t)value->type;
-        if(value->type == tp_list) {
-            type |= (uint64_t)(uint16_t)((const List*)py_touserdata((py_Ref)value))->item_type << 16;
-        } else if(value->type == tp_tuple && py_tuple_len((py_Ref)value) > 0) {
-            type |= (uint64_t)(uint16_t)py_tuple_getitem((py_Ref)value, 0)->type << 16;
-        }
-        hash = (hash ^ type) * UINT64_C(0x100000001B3);
-    }
-    return hash != 0 ? hash : 1;
+/* The types of a call's arguments, as frame_types has them: one number
+ * (the bridge's: the interpreter looks at the calls it profiles with it). */
+static uint64_t args_types(const py_TValue* args, unsigned argc) { return RegJit__args_kind(args, argc); }
+
+/*
+ * `frame` runs a call of `code`'s function: did it bring another kind of
+ * arguments than the calls the function's profile is of
+ * (RegCode::jit_profile_kind)? False when nobody knows. A code compiled
+ * again takes the profile for what its sites see and the frame at hand for
+ * what its loops step: with a frame of another kind it came out for neither
+ * (a list of floats stepped by a loop that adds ints), and the code there
+ * was, which ran its own kind, was gone.
+ */
+static bool frame_other_kind(const RegCode* code, const py_Frame* frame) {
+    if(code->jit_profile_kind == 0 || frame == NULL || frame->locals == NULL || frame->is_locals_special ||
+       frame->p0->type != tp_function || (!code->jit_profile_fixed && code->jit_profile_switches >= REG_PROFILE_SWITCHES))
+        return false;
+    const FuncDecl* decl = ((const Function*)py_touserdata(frame->p0))->decl;
+    if(decl == NULL || &decl->code != frame->co || decl->type != FuncType_SIMPLE || decl->args.length > code->nregs)
+        return false;
+    return args_types(frame->locals, (unsigned)decl->args.length) != code->jit_profile_kind;
 }
 
 /* The function as when it was new: no site has a profile, the function and
@@ -28085,8 +28342,13 @@ static uint64_t args_types(const py_TValue* args, unsigned argc) {
  * that kept what it had seen would add the new types to the old ones, and a
  * code compiled from both is a code for neither.) */
 static void profile_forget(RegCode* code) {
-    c11_vector__clear(&code->profile_sites);
-    c11__foreach(RegRuntimeSite, &code->runtime_sites, site) site->feedback_index = REG_PROFILE_NONE;
+    RegProfile__forget_sites(code);
+    /* Of whatever kind of call comes first (jitbridge.c, profiled_entry). */
+    code->jit_profile_kind = 0;
+    code->jit_profile_skip = NULL;
+    code->jit_profile_others = 0;
+    code->jit_profile_switches = 0;
+    code->jit_profile_fixed = 0;
     code->function_jit_state = (uint8_t)REG_JIT_COLD;
     code->function_hotness = 0;
     c11__foreach(RegLoopProfile, &code->loop_profiles, loop) {
@@ -28135,6 +28397,41 @@ static void retype_profile(RegCode* code, TinyJitCode* compiled, const py_Frame*
 static bool retype_start(RegCode* code, TinyJitCode* compiled, int32_t pc, const py_Frame* frame) {
     TinyJitTypes* types = retype_types(code, compiled);
     if(types == NULL) return false;
+    if(types->helpers_first < 2 && !compiled->reprofiled && !compiled->recompile_failed && compiled->helper_steps != 0) {
+        /* Sites of it call helpers (a subscript nothing had run when its
+         * first hot loop asked for the code), and the profile those have
+         * made is still of its own calls: gone once the function is profiled
+         * again, when this code stays as it is for good, a helper call at
+         * each of those sites. Compiled again from that profile first, at
+         * an entry of its own kind of call (reprofile_code, which lets a few
+         * of the other go by); the entry that asked goes on leaving
+         * meanwhile, and asks again. */
+        /* (Not a code that has callees expanded in it: each would be
+         * expanded again from what its own profile is of by now, the other
+         * kind as likely as not.) */
+        if(types->helpers_first == 0 && compiled->inlined_count == 0 && typed_site_count(code) > compiled->typed_sites) {
+            types->helpers_first = 1;
+            compiled->reprofile_due = 1;
+            compiled->direct_entry = NULL;
+            /* (The function waits for a call its code leaves, as after
+             * retype_arm: the first one once the code is compiled again.) */
+            if(types->armed == 0) {
+                types->armed = 1;
+                types->armed_pc = pc;
+            }
+            /* (The call whose entries asked is not one of this code's: no
+             * hints from its frame, reprofile_code.) */
+            if(frame != NULL) code->jit_profile_skip = frame;
+            jit_trace(code_decl(compiled), "a second code is wanted: its first one is compiled again with what its "
+                                           "helpers saw (%u steps) before that profile is forgotten",
+                      (unsigned)compiled->helper_steps);
+        }
+        if(types->helpers_first == 1 && compiled->reprofile_due) {
+            if(pc >= 0 && pc < code->code.length) compiled->futile[pc] = 0;
+            return true;
+        }
+    }
+    types->helpers_first = 2;
     types->armed = 0;
     types->retypes++;
     types->rewarming = TINYJIT_REWARM_TYPES;
@@ -28142,6 +28439,8 @@ static bool retype_start(RegCode* code, TinyJitCode* compiled, int32_t pc, const
     types->trial = 0;
     types->generic = 0;
     types->retype_pc = pc;
+    types->part_pc = 0;
+    types->part_entry = 0;
     types->probe_level = 0;
     types->probe_left = 0;
     if(types->growing) growing_end(code, compiled);
@@ -28155,8 +28454,14 @@ static bool retype_start(RegCode* code, TinyJitCode* compiled, int32_t pc, const
      * are the ones that bring the same. */
     const FuncDecl* decl = code_decl(compiled);
     if(decl != NULL && frame != NULL && frame->locals != NULL && decl->type == FuncType_SIMPLE &&
-       decl->args.length <= code->nregs)
+       decl->args.length <= code->nregs) {
         types->wanted_args = args_types(frame->locals, (unsigned)decl->args.length);
+        /* ...and the ones the interpreter puts down (profiled_entry): a call
+         * of another kind that begins there is the first code's, when that
+         * can run it (native_other_call), and no part of the profile. */
+        code->jit_profile_kind = types->wanted_args;
+        code->jit_profile_fixed = 1;
+    }
     jit_trace(code_decl(compiled), "the entry at pc=%d kept leaving: profiled again for a second code (%u)", (int)pc,
               (unsigned)types->retypes);
     return true;
@@ -28215,6 +28520,29 @@ static bool retype_wanted(RegCode* code, TinyJitCode* compiled) {
 }
 
 /*
+ * The function's only code is about to be compiled again because a loop got
+ * hot, in a call that brought another kind of arguments than the ones its
+ * profile is of (frame_other_kind): the interpreter ran that call because
+ * the code is not for it. As retype_wanted: the code stays, and a second one
+ * is wanted. (When the function may have none, it is compiled again, as
+ * ever.)
+ */
+static bool retype_loop(const VM* vm, const RegJitCompileRequest* request, TinyJitCode* compiled) {
+    if(request->kind != REG_JIT_COMPILE_LOOP || vm == NULL || !frame_other_kind(request->code, vm->top_frame))
+        return false;
+    TinyJitTypes* types = retype_types(request->code, compiled);
+    if(types == NULL) return false;
+    if(types->armed == 0) {
+        types->armed = 1;
+        types->armed_pc = request->loop_header_pc;
+        jit_trace(code_decl(compiled), "the loop at pc=%d got hot in a call of another kind than its code is for: a "
+                                       "second code is wanted, from the next call this one leaves",
+                  (int)request->loop_header_pc);
+    }
+    return true;
+}
+
+/*
  * A call of a function that waits for one (retype_arm) was entered at its
  * start, by its only code, which left it at `left_pc` without a trip of a
  * loop: the call to profile. (Not where it leaves whatever the types: an
@@ -28229,7 +28557,8 @@ static void retype_call(RegCode* code, TinyJitCode* compiled, int32_t left_pc, c
         return;
     if(classify_site(code, left_pc, RBC_OP(c11__getitem(RegBytecode, &code->code, left_pc))) == TINYJIT_SITE_EXIT)
         return;
-    if(!retype_start(code, compiled, types->armed_pc, frame)) return;
+    if(!retype_start(code, compiled, types->armed_pc, frame) || !types->rewarming) return;
+    types->part_pc = left_pc;
     /* `pristine`: the code called no helper on its way to `left_pc`. */
     if(pristine && prefix_replays(code, compiled, frame, left_pc)) types->replay_frame = frame;
 }
@@ -28301,6 +28630,7 @@ static TinyJitCode* compile_like(TinyJitContext* context, VM* vm, const RegJitCo
     fresh->bounds_off = bounds_off;
     fresh->small_off = small_off;
     fresh->version_recompiles = like->version_recompiles;
+    fresh->made_kind = like->made_kind;
     fresh->epoch_recompiles = like->epoch_recompiles;
     return fresh;
 }
@@ -28346,6 +28676,7 @@ static bool retype_finish(TinyJitContext* context, VM* vm, const RegJitCompileRe
         if(fresh == NULL) return true;
         fresh->reprofiled = head->reprofiled;
         fresh->relinked = head->relinked;
+        fresh->made_kind = code->jit_profile_kind;
         code_replace(context, code, head, fresh);
         growing_begin(vm, request, types, fresh);
         count_compiled(context, fresh);
@@ -28356,7 +28687,14 @@ static bool retype_finish(TinyJitContext* context, VM* vm, const RegJitCompileRe
         return true;
     }
     if(head->twin != NULL) return true;
+    /* (No fast body for the first code out of this compilation, which asks
+     * for the bodies of the callees it does not inline, this function among
+     * them when it calls itself: the profile is of the other types, and a
+     * body made from it for the first code's calls leaves at every one.) */
+    const uint8_t head_fast_tried = head->fast_tried;
+    head->fast_tried = 1;
     TinyJitCode* fresh = compile_like(context, vm, request, head, signature);
+    head->fast_tried = head_fast_tried;
     if(fresh == NULL) {
         types->final = 1;
         return true;
@@ -28392,6 +28730,8 @@ static bool retype_finish(TinyJitContext* context, VM* vm, const RegJitCompileRe
                               (head->fast_rebuilt ? 0u : TINYJIT_FROZEN_FAST_REBUILD) |
                               (head->fast_tried ? 0u : TINYJIT_FROZEN_FAST_TRY));
     head->frozen = 1;
+    types->older_args = head->made_kind;
+    fresh->made_kind = types->wanted_args;
     head->reprofiled = 1;
     head->relinked = 1;
     head->fast_rebuilt = 1;
@@ -28494,6 +28834,16 @@ static bool retype_refresh(TinyJitContext* context, VM* vm, const RegJitCompileR
                            uint64_t signature) {
     TinyJitCode* younger = head->frozen ? head->twin : head;
     if(younger->frozen || younger->signature == signature || younger->active != 0) return true;
+    if(request->kind == REG_JIT_COMPILE_LOOP && vm != NULL && frame_other_kind(request->code, vm->top_frame)) {
+        /* A loop of a call of another kind than this code is for: it stays
+         * as it is. (The older code's kind, and a loop that one has no
+         * entry at: retype_older.) */
+        TinyJitCode* older = younger->twin;
+        const int32_t header = request->loop_header_pc;
+        if(older != NULL && header >= 0 && header < request->code->code.length && older->valid_entry_pc[header] == 0)
+            (void)retype_older(context, request->code, younger, header, vm->top_frame);
+        return true;
+    }
     TinyJitCode* fresh = compile_like(context, vm, request, younger, signature);
     if(fresh == NULL) return true;
     fresh->reprofiled = younger->reprofiled;
@@ -28672,6 +29022,40 @@ static bool version_enterable(TinyJitContext* context, VM* vm, RegCode* code, co
 }
 
 /*
+ * A loop of a function that has two codes, in a call of the kind its older
+ * code is for (TinyJitTypes::older_args), which that code cannot run: it has
+ * no entry there, or the entry has had its fill of leaving, the other code's
+ * too. No call had reached the loop when the code was made (a second loop
+ * behind a count that was zero), or the code was made from too little; and
+ * a frozen code is not compiled again, its profile being gone. The
+ * interpreter ran that loop for good, in every call of the kind. The older
+ * code goes, and the function waits for a call its other code leaves, as
+ * after retype_arm: a call of that kind, profiled from its start, whose
+ * loops ask for the code that takes the place (as often as a function may
+ * be profiled again, TINYJIT_RETYPES). True: done so.
+ */
+static bool retype_older(TinyJitContext* context, RegCode* code, TinyJitCode* one, int32_t pc, const py_Frame* frame) {
+    TinyJitCode* older = one->frozen ? one : one->twin;
+    TinyJitCode* younger = older == one ? one->twin : one;
+    TinyJitTypes* types = one->types;
+    const FuncDecl* decl = code_decl(one);
+    if(older == NULL || younger == NULL || types == NULL || !older->frozen || younger->frozen || older->active != 0 ||
+       younger->regcode != code || types->older_args == 0 || types->final || types->growing || types->rewarming ||
+       types->retypes >= TINYJIT_RETYPES || pc <= 0 || pc >= code->code.length || RegProfile__loop(code, pc) == NULL ||
+       decl == NULL || decl->type != FuncType_SIMPLE || decl->args.length > code->nregs || frame == NULL ||
+       frame->locals == NULL || args_types(frame->locals, (unsigned)decl->args.length) != types->older_args)
+        return false;
+    version_discard(context, older, "a loop of its kind of call it cannot run: the function is profiled again for "
+                                    "that kind, and the code made then takes its place");
+    context->type_versions--;
+    if(types->armed == 0) {
+        types->armed = 1;
+        types->armed_pc = pc;
+    }
+    return true;
+}
+
+/*
  * The entry at `pc` of `compiled` has left TINYJIT_FUTILE_LIMIT times
  * without work (more often than it did work: entry_done_slow).
  * - The function's only code: other types than it was compiled for, most
@@ -28700,7 +29084,7 @@ static void entry_exhausted(TinyJitContext* context, RegCode* code, TinyJitCode*
              * the types: no code would do otherwise. */
             entry_give_up(context, compiled, pc, left_pc);
         } else if(pc == 0 && left_pc > 0 && left_pc < code->code.length && entry_open(compiled, left_pc) &&
-                  compiled->futile[left_pc] == 0) {
+                  compiled->futile[left_pc] == 0 && RegProfile__loop(code, left_pc) != NULL) {
             /* The function's entry leaves at the header of a loop that its
              * own entry there then runs (`s = 0` before a loop that adds
              * floats): types are not why, and the loop's entry is the one
@@ -28710,6 +29094,8 @@ static void entry_exhausted(TinyJitContext* context, RegCode* code, TinyJitCode*
             entry_pause(code, compiled, pc);
         } else if(!retype_arm(code, compiled, pc, frame)) {
             entry_give_up(context, compiled, pc, left_pc);
+        } else if(pc == 0 && compiled->types != NULL && compiled->types->rewarming) {
+            compiled->types->part_pc = left_pc; /* (a call: where its code left it) */
         }
         return;
     }
@@ -28730,6 +29116,7 @@ static void entry_exhausted(TinyJitContext* context, RegCode* code, TinyJitCode*
         entry_give_up(context, kept, pc, left_pc);
         return;
     }
+    if(retype_older(context, code, compiled, pc, frame)) return;
     entry_pause(code, compiled, pc);
 }
 
@@ -28823,6 +29210,12 @@ static TINYJIT_NOINLINE TinyJitCode* entry_done_slow(TinyJitRun* run, int32_t st
     }
     const bool settled = useful && (looped || resume_pc == -1); /* more than a helper call on its way out */
     const bool first = *sequence < 0;
+    /* A call its code left at the start without doing anything: not one of
+     * the calls the code is for, whatever its arguments are by the time
+     * someone asks (RegCode::jit_profile_skip; only ever compared). Unless
+     * the function's other code then runs it. */
+    if(first && start_pc == 0 && !useful && resume_pc >= 0) code->jit_profile_skip = frame;
+    else if(!first && useful && code->jit_profile_skip == (const void*)frame) code->jit_profile_skip = NULL;
     /* The pc the call's first run was entered at. */
     const int32_t first_pc = first ? start_pc : *sequence;
     TinyJitTypes* types = compiled->types;
@@ -28893,6 +29286,15 @@ static TINYJIT_NOINLINE TinyJitCode* entry_done_slow(TinyJitRun* run, int32_t st
      * for the types there are (whatever helper this one called on the way). */
     if(version_enterable(context, vm, code, frame, twin, resume_pc)) {
         *sequence = first_pc;
+        /* A call the code in use left at its first instruction, having done
+         * nothing: the other one's call, as far as anyone can tell, and what
+         * it calls from machine code is most likely its own kind (a
+         * recursion, which would run in the wrong code, down to its last
+         * call, if the change waited for this call to return). */
+        if(start_pc == 0 && resume_pc == 0 && !worked && code->jit_code == compiled) {
+            code->jit_code = twin;
+            jit_trace(code_decl(compiled), "its other code is in use now (this one left the call at its start)");
+        }
         return twin;
     }
     /* It left where the other one has no entry (inside a loop, at an item of
@@ -28989,6 +29391,39 @@ static TINYJIT_NOINLINE bool call_while_profiled(RegCode* code, py_Ref args, int
 }
 
 /*
+ * A call of a function that has code and is profiled begins in the
+ * interpreter (the bridge's profiled_entry).
+ * - The activation its second code was made in was still being profiled
+ *   (TinyJitTypes::growing): the function's next call is this one, and the
+ *   profile is over (the interpreter ran the calls until the function had
+ *   counted its way to a compile request, ten of them, before).
+ * - `other`: the function is profiled again for a second code and the
+ *   call's arguments are of another kind than that profile is of:
+ *   call_while_profiled, for a call from the interpreter, which enters the
+ *   function's code when the function says it is compiled. It says so for
+ *   this entry, and version_ready, which every entry of such a function
+ *   passes, puts that back.
+ */
+static void native_profiled_call(VM* vm, RegCode* code, bool other, void* userdata) {
+    (void)vm;
+    (void)userdata;
+    TinyJitCode* compiled = (TinyJitCode*)code->jit_code;
+    if(compiled == NULL || compiled->regcode != code || code->nregs == 0 || code->nregs > TINYJIT_MAX_REGS) return;
+    TinyJitTypes* types = compiled->types;
+    if(types == NULL) return;
+    if(!other) {
+        if(types->growing && !types->rewarming) growing_end(code, compiled);
+        return;
+    }
+    if(types->rewarming != TINYJIT_REWARM_TYPES || types->wanted_args == 0 || compiled->twin != NULL ||
+       types->passes >= TINYJIT_PROFILE_PASSES)
+        return;
+    types->passes++;
+    types->passing = 1;
+    code->function_jit_state = (uint8_t)REG_JIT_COMPILED;
+}
+
+/*
  * The code in use of a function that has TinyJitTypes is about to be
  * entered at `start_pc`. False: no native entry now (`disable`: and the
  * interpreter is to stop asking). *head: the code to go on with.
@@ -28999,6 +29434,8 @@ static TINYJIT_NOINLINE bool version_ready(TinyJitContext* context, VM* vm, RegC
     TinyJitTypes* types = compiled->types;
     types->replay_frame = NULL; /* (nobody asked: never another frame's) */
     if(types->rewarming) {
+        /* (native_other_call said compiled, for this entry to be made.) */
+        code->function_jit_state = (uint8_t)REG_JIT_COLD;
         if(types->passing) {
             /* (call_while_profiled: a call of the kind this code is for.) */
             types->passing = 0;
@@ -29186,7 +29623,7 @@ static TINYJIT_NOINLINE void direct_left(TinyJitRun* callee, TinyJitCode* compil
     /* At the header of a loop of its own the interpreter comes back in at
      * the first back edge (`s = 0` before a loop that adds floats: every call
      * of it), and that entry tries the other code when there is one. */
-    if(pc != 0 && pc < code->code.length && entry_open(compiled, pc)) return;
+    if(pc != 0 && pc < code->code.length && entry_open(compiled, pc) && RegProfile__loop(code, pc) != NULL) return;
     /* (Two codes, and the other one's entry is paused: calls neither is
      * for. Through C they would only be declined there.) */
     if(compiled->twin != NULL && !entry_open(compiled->twin, 0)) return;
@@ -29207,17 +29644,21 @@ static TINYJIT_NOINLINE void direct_left(TinyJitRun* callee, TinyJitCode* compil
  * nothing else; running them again writes the same. (No arithmetic, no
  * comparison: a region runs an operator method of a class in line.)
  */
-static bool prefix_replays(const RegCode* code, const TinyJitCode* compiled, const py_Frame* frame, int32_t pc) {
-    TinyJitCode* memo = (TinyJitCode*)compiled; /* (what the bytecode says: looked at once for a pc) */
-    if(pc <= 0) return false;
-    if(memo->replay_pc != pc) {
+static bool range_replays(const RegCode* code, const TinyJitCode* compiled, const py_Frame* frame, int32_t from,
+                          int32_t pc) {
+    TinyJitCode* memo = (TinyJitCode*)compiled; /* (what the bytecode says: looked at once for a place) */
+    if(pc <= 0 || from < 0 || from >= pc) return false;
+    if(memo->replay_pc != pc || memo->replay_from != from) {
         const FuncDecl* decl = code_decl(compiled);
-        if(decl == NULL || pc <= 0 || pc >= code->code.length || pc > TINYJIT_REPLAY_PREFIX) return false;
-        if(code->try_at != NULL && code->try_at[pc] != code->try_at[0]) return false;
-        const unsigned argc = (unsigned)decl->args.length;
+        if(decl == NULL || pc >= code->code.length || pc - from > TINYJIT_REPLAY_PREFIX) return false;
+        if(code->try_at != NULL && code->try_at[pc] != code->try_at[from]) return false;
+        /* What the instructions read that they did not write is not theirs
+         * to write: from the start, the arguments; from further on, anything
+         * but a temporary (none is alive where such a run begins). */
+        const unsigned argc = from == 0 ? (unsigned)decl->args.length : (unsigned)code->temp_base;
         uint8_t count = 0;
         uint16_t regs[TINYJIT_REPLAY_ITEMS];
-        for(int32_t at = 0; at < pc; at++) {
+        for(int32_t at = from; at < pc; at++) {
             const RegBytecode word = c11__getitem(RegBytecode, &code->code, at);
             switch((RegOpcode)RBC_OP(word)) {
                 case RBC_NOP: continue;
@@ -29242,12 +29683,17 @@ static bool prefix_replays(const RegCode* code, const TinyJitCode* compiled, con
         memcpy(memo->replay_regs, regs, sizeof(regs));
         memo->replay_count = count;
         memo->replay_pc = pc;
+        memo->replay_from = from;
     }
     for(unsigned i = 0; i < compiled->replay_count; i++) {
         const py_Type type = frame->locals[compiled->replay_regs[i]].type;
         if(type != tp_list && type != tp_tuple && type != tp_str) return false;
     }
     return true;
+}
+
+static bool prefix_replays(const RegCode* code, const TinyJitCode* compiled, const py_Frame* frame, int32_t pc) {
+    return range_replays(code, compiled, frame, 0, pc);
 }
 
 /*
@@ -29283,6 +29729,9 @@ static TINYJIT_NOINLINE bool direct_rescue(TinyJitRun* callee, TinyJitCode* comp
      * neither code is for leave the one in use at once, and that is all.) */
     int32_t at = -1;
     if(entry_open(twin, pc)) at = pc;
+    else if(pc == types->part_pc && types->part_entry > 0 && !twin->frozen && entry_open(twin, types->part_entry) &&
+            range_replays(code, compiled, frame, types->part_entry, pc))
+        at = types->part_entry; /* (whatever came before the loads of its operands: that is done) */
     else if(callee->helper_calls == 0 && entry_open(twin, 0) && prefix_replays(code, compiled, frame, pc)) at = 0;
     if(at >= 0 && (code_is_stale(twin, vm) || (twin->bounds_due | twin->small_due) != 0)) return false;
     if(at < 0) {
@@ -29333,10 +29782,10 @@ static TINYJIT_NOINLINE bool direct_rescue(TinyJitRun* callee, TinyJitCode* comp
         *res = RES_RETURN;
     } else if(exit.kind == REG_JIT_EXIT_ERROR) {
         const int32_t handler = RegVM__jit_error(vm, frame, code);
-        *res = handler >= 0 ? RegVM__resume_frame(vm, code, handler) : RES_ERROR;
+        *res = handler >= 0 ? tinyjit_resume_frame(vm, code, handler) : RES_ERROR;
     } else {
         c11__rtassert(exit.kind == REG_JIT_EXIT_RESUME);
-        *res = RegVM__resume_frame(vm, code, exit.resume_pc);
+        *res = tinyjit_resume_frame(vm, code, exit.resume_pc);
     }
     return true;
 }
@@ -29588,6 +30037,7 @@ static const RegJitHooks kTinyJitHooks = {
     .force = native_force,
     .construct = native_construct,
     .call = native_call,
+    .profiled_call = native_profiled_call,
 };
 
 void TinyJit__attach(VM* vm) {

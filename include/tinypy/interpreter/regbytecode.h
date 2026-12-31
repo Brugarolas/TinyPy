@@ -580,6 +580,24 @@ typedef struct RegCode {
     void* handlers;
     void* slow_handlers;
     void* prof_handlers; /* JIT builds: the profiling handler set (reg_hp_*) */
+    /*
+     * The native JIT, while the body is profiled (jitbridge.c, profiled_entry):
+     * a profile is of calls of one kind, the types of their arguments
+     * (RegJit__args_kind; 0: none yet, or not looked at). A call that brings
+     * another kind is not put down next to them (a code compiled from both is
+     * for neither): `jit_profile_skip` is its frame (only ever compared; the
+     * profile's records look at it, regprofile.c), until the others have
+     * come REG_PROFILE_OTHERS times in a row, when the profile begins again
+     * with theirs. `jit_profile_fixed`: the kind is the one the function's
+     * second code is wanted for, and stays.
+     */
+    uint64_t jit_profile_kind;
+    const void* jit_profile_skip;
+    uint8_t jit_profile_others;   /* calls of other kinds since the last one of the profile's */
+    uint8_t jit_profile_switches; /* how often the profile began again (REG_PROFILE_SWITCHES: any kind from then on) */
+    uint8_t jit_profile_asks;     /* how often a loop of the frame not profiled asked for code... */
+    uint8_t jit_profile_fixed;
+    int32_t jit_profile_asked;    /* ...and that loop's header */
 } RegCode;
 
 /* The pc of the handler an exception raised at `pc` lands in, or -1. */
