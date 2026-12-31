@@ -1,5 +1,329 @@
 # TinyPy lightweight tracing-region JIT
 
+## A second code for other types; an int at a float site stays an int; an empty range passes its index check (2026-12-31)
+
+The two things the section below left "found, not changed", and two more
+met on the way: a wrong result, which 0.7.1 has as well, and a cliff of
+functions with two loops.
+
+### A float site that gets ints: a wrong result (0.7.1 too)
+
+```python
+def two_loops(xs, ys):
+    s = 0
+    for x in xs:
+        s += x
+    t = 0
+    for y in ys:
+        t += y
+    return s + t
+
+two_loops([1, 2, 3, 4, 5], [0.5, 1.5, 2.5, 3.5, 4.5])   # twice
+two_loops(list(range(40)), list(range(40)))              # 1560.0; CPython: 1560
+```
+
+The second loop's `t += y` is a float site (the profile saw floats); the
+function is compiled on the request of the first loop while a list of ints
+is iterated, and the region took the storage of the second list from the
+same register: a list of ints. An item loaded for a float site was loaded "as
+a float, or an int the float operation converts": converted at the load, and
+the loop variable marked as a float. The site's other operand is guarded as
+the float the profile has, so with `t = 0` the guard leaves at the first
+trip, and the exit writes the registers back: `y`, a float. The interpreter
+goes on from there with `0 + 1.0`. The same with a tuple (the boxed form of
+the load converted an int too).
+
+What a region holds for a register is the program's value at every exit, so
+a load may not make a float of an int:
+
+* `item_use_type`: an int out of a list of ints is loaded as an int, whatever
+  its consumer wants; a float operation converts it itself (`region_float`,
+  the F64 view of an int the region holds), and the register stays an int.
+* The loads themselves no longer convert (`emit_region_item_load`): a float
+  asked of a list of ints, or of a boxed item that is an int, leaves like any
+  other type that is not there.
+* `region_floats_sound`, when a region's phis have their operands: a float
+  operation built at a float site (not a true division, not an identity
+  test) must have one operand that is a float of the program, not the F64
+  view of an int (`I64_TO_F64`, a guard or a load that expects an int,
+  through phis). A site with none would give a float where Python gives an
+  int; it is no float site in that region (`region_nofloat`), which is built
+  again. Nothing in the tests gets that far now that the loads are honest; it
+  is there for what a region knows of its registers and the profile does not.
+
+`tests/jit/float_site_int_items.py` (lists, tuples, the item kept after the
+exit, subscripts, dict values, zip pairs, a negation): its first two cases
+fail on 0.7.1 and on 4ba36ba.
+
+### What a type change cost
+
+A function's code is compiled for the types its sites had seen. With other
+types every entry left at a guard, and after 32 of them in a row the entry
+was given up for good, the interpreter marking the loop so that no later code
+of the function could enter it: 3 to 7 ns a trip for 0.4, whatever came
+later, the first types included when the entry given up was the function's.
+
+### Two codes
+
+A function gets a second code for the types that came to stay, and keeps the
+first (`TinyJitTypes`, what the two share; a function that never needed a
+second code has none of it). Two at most: the interpreter runs a third kind.
+
+**The profile.** A second code is as good as the profile it is compiled
+from. Taken where the entry had its fill, in the middle of an activation,
+that profile knows the loop that is running and nothing of what a call does
+before it; the first version of this did that, and its second codes left at
+their first instruction that depended on the type, every call. So:
+
+* An entry of a loop that has left 32 times only says a second code is
+  wanted (`retype_arm`). The function waits for a call its code leaves
+  without a trip of a loop, a call of the new types by that code's own word,
+  and that call is profiled from the place the two kinds part
+  (`retype_call`; a call made by machine code too, `direct_left`). The entry
+  goes on asking meanwhile, once every ten trips; after some two thousand
+  trips of one activation with no such call (`TINYJIT_ARMED_ROUNDS`), the
+  function is profiled from where it is. The function's own entry asks at
+  once: it is a call.
+* The profile is forgotten whole (`profile_forget`): the function as when it
+  was new. A site that kept what it had seen would add the new types to the
+  old ones, and a code compiled from both is a code for neither (tried: what
+  the sites had seen given back to the ones nothing ran meanwhile; a loop
+  that had seen a thousand floats and then ten ints was compiled for floats).
+* The first loop of that activation that gets hot asks for the code
+  (`retype_finish`), compiled on its frame like any loop request. The
+  activation goes on being profiled until the function's next call begins
+  (`TinyJitTypes::growing`), and each later loop of it that gets hot has the
+  code compiled again with what it showed (`retype_grow`): a function with
+  two loops gets both.
+* The first code stays as it was (frozen: nothing compiles it again from a
+  profile that is the other one's). Also before the second exists: a loop
+  that gets hot while the function's calls and an entry of a loop have been
+  leaving, the bytecode quickened otherwise, used to have the only code
+  compiled again in its place, a code for neither kind (`retype_wanted`). A
+  loop that leaves while the calls go on is one the code was compiled before
+  it had seen, and is compiled again with what it shows, as ever.
+
+**Which one runs.** `RegCode::jit_code` is the code in use, the one that did
+work last; machine code calls it directly, as before (both codes keep their
+direct entry and their fast body). Where it leaves without a trip of a loop
+the other one is tried from there, in the same entry, and is the code in use
+when it goes on (`entry_done_slow`). A call that comes with arguments of
+types a code went on with is given to that code first (`version_ready`;
+looked at only for 64 calls after one the code in use left). No
+recompilation in any of this: a call of each kind in turn costs one entry
+that leaves.
+
+**A third kind, or types nothing is specialized for.** No generic compiled
+code: measured, code where every operation is a helper call is 3 to 4 times
+slower than the interpreter (a subscript 11.9 ns for 3.6, a float multiply
+13.1 for 3.2), and it takes every type, the first code's included, which
+would never run again. The entry is paused (`entry_pause`), tried again when
+it comes with other types or after a growing number of occasions
+(`probe_due`), and back when a code runs it again; the two codes are there
+for their types meanwhile.
+
+**Types were not why.** An entry that leaves at an instruction native code
+does not run asks for nothing; a second code that comes out as the first one
+is dropped and the function asks no more (`TinyJitCode::shape`); one that
+never runs the entry it was made for, likewise.
+
+**Stale codes** of a function with two are profiled again as for a second
+code (`retype_stale`) instead of compiled in place from a profile that may be
+the other one's.
+
+`native_enter_at` is left as it was but for one call: what an entry of a
+function with two codes has to tell goes through `entry_done`, a small
+function that answers at once for the ones with nothing to tell. A test in
+`native_enter_at` itself cost gen_hot_loop 5.6% of its cycles, with the same
+machine code at the same address and the same instructions retired (not the
+placement of code, heap, stack or data: found by taking the test out): the
+shape of that function is what every loop of native code runs under.
+
+### The storage of a list loop (a cliff of its own, in 0.7.1 too)
+
+A region steps a list by its storage (compact ints, floats, bools, or
+boxed), which it took from the iterator in the frame being compiled: right
+for the loop that frame is running, a guess for any other (the same
+temporary register holds another loop's iterator), nothing without that
+frame. `for x in floats: ...` and then `for y in ints: ...` in one function
+was compiled again when the second loop got hot, on a frame whose register
+held the second list's iterator: the first loop, taken for one over ints,
+never ran in native code again (3.5 ns a trip). The interpreter records the
+storage while profiling (the FOR_LIST handler, `RegProfile__record_shape`;
+no code without the JIT), and a region takes it from the frame only for the
+loop the compile request came from (`region_loop_storage`,
+`tinyjit_compile_header`), from the profile for the others.
+
+### An empty range passes its index check
+
+`for j in range(i + 2, n): xs[j]`: on the last outer trip the range is empty
+and its first index is out. The cheap forms of ITEM_BOUNDS took that for a
+failure and the loop was compiled again with a check on every trip. They
+look at the count now, on the way out only: 0.51 to 0.39 ns a trip, no
+recompilation.
+
+### Seeing it
+
+`TINYPY_JIT_STATS=1`: `type_versions=` (second codes kept), paused entries
+among `disabled_entries`, with their line. `TINYPY_JIT_TRACE_ENTRIES=1` with
+the trace: every entry of a function with two codes, what it did and where
+it left.
+
+### Measurements
+
+arm64 (M-series), release, tail-call dispatch. ns a trip of the loop, in the
+phase named (20000 trips, best of 3 processes):
+
+| | 0.7.1 | 4ba36ba | now |
+|---|---|---|---|
+| `for j in range(n): s += xs[j]`, a list of ints (the first kind) | 0.55 | 0.40 | 0.40 |
+| ...then a list of floats | 7.15 | 4.30 | 0.65 |
+| ...then ints again | 0.55 | 0.40 | 0.40 |
+| ...a tuple of ints instead of the floats | 6.35 | 3.45 | 0.55 |
+| ...a tuple after both (a third kind) | 6.55 | 3.45 | 3.45 |
+| ...and ints after the tuple | 0.50 | 0.40 | 0.40 |
+| ...and floats after it | 7.15 | 4.25 | 0.65 |
+| `for x in xs: s += x`, floats after ints | 5.50 | 2.90 | 0.65 |
+| ...strings after ints (nothing is specialized for them) | 77.50 | 74.00 | 75.50 |
+| ...ints after the strings | 0.40 | 0.45 | 0.40 |
+| ...floats after those | 5.40 | 2.90 | 0.60 |
+| `s = s + x * k`, a float k after an int k | 6.15 | 3.45 | 0.70 |
+| a while loop, floats after ints | 7.40 | 4.55 | 0.70 |
+| `s = s + p.v`, objects with a float field after an int one | 9.00 | 6.45 | 0.70 |
+| `for row in rows: for x in row: s += x`, floats after ints | 0.65 | 3.45 | 0.65 |
+| `s = add(s, b)` (add inlined), floats after ints | 23.75 | 20.60 | 0.65 |
+| `out[i] = xs[i] * k`, floats after ints | 9.85 | 7.15 | 0.40 |
+| `if x > lim: s += x` / `else: s -= 1`, floats after ints | 7.40 | 5.50 | 0.70 |
+| two loops in a function, floats in one and ints in the other, from the start | 2.93 | 3.65 | 0.50 |
+| two loops, ints after floats | 5.20 | 2.65 | 0.40 |
+
+ns a call, the function called from a compiled loop (`s = xs[0] - xs[0]`,
+then the loop; "two": two loops, the second with `x * 2`), phases ints /
+floats / ints again:
+
+| | 4ba36ba | now |
+|---|---|---|
+| one loop, 4 items | 25.3 / 54.5 / 25.3 | 25.5 / 24.9 / 25.4 |
+| one loop, 16 items | 28.9 / 100.6 / 28.3 | 29.3 / 29.2 / 30.0 |
+| one loop, 100 items | 64.3 / 376 / 62.7 | 63.7 / 84.7 / 62.5 |
+| two loops, 8 items | 31.6 / 190 / 190 | 31.5 / 29.7 / 31.2 |
+| two loops, 100 items | 120.9 / 780 / 118.9 | 122.1 / 157.7 / 120.7 |
+| two loops, 2000 items | 1980 / 14418 / 1944 | 1946 / 2651 / 1922 |
+| two loops, 100 items, floats from the start | 804 | 163 |
+
+`benchmarks/loop_types.py` (new: five loop shapes over ints, floats, both in
+turn, a tuple and back): 221 ms on 0.7.1, 141 on 4ba36ba, 20.5 now; 12
+compilations for 7, 56.8 KB of machine code for 47.6, no entry given up for
+5.
+
+The suite (9 alternating runs): geometric mean of the 65 rows there were
+0.9975; the rows over 1%: leaf_calls 1.74 to 1.80 ms, fib 3.06 to 3.14,
+loop_1 5.65 to 5.77, gen_heavy, gen_light, gen_sum_plain (1.3 to 1.5%),
+primes 1.0%. Read one by one with their instructions retired: leaf_calls
+52.92 and 52.95 M, fib 21.27 and 21.31, loop_1 112.26 and 112.24, gen_heavy
+292.78 and 292.84, gen_light 203.18 and 203.61, level in time when run
+alone; primes 4041.8 and 4052.0 M (0.25%). nbody 28.1 and 28.0 ms,
+spectral-norm 37.4 and 37.4, merkletrees 399.7 and 396.6. The binary without
+the JIT is the same file, byte for byte.
+
+One case is slower: a recursion that has no direct entry (below), called
+with ints, then floats, then ints again: 17.4 ms to 21.6 for the ints (the
+floats 0.63 to 0.48). Before, the floats cost the function its entry, and
+from then on the interpreter ran it, which for this function is faster than
+its machine code called through C (some 19 ms before any float, then and now); it
+keeps its codes now, and an entry of a function with two costs some 3 ns more.
+
+### Tests
+
+`tests/jit/second_code_types.py`: 24 programs, each run for its values
+(CPython's) and as a child for its statistics (second codes, entries given
+up or paused, compilations, exits). `tests/jit/float_site_int_items.py`.
+`benchmarks/loop_types.py`.
+
+Mutants (the source changed in one place, built whole, the test has to
+fail): 41, of which 32 fail it. The nine that pass:
+
+* The item loads converting again (in the emitter, in the builder, in both)
+  and the check of float sites off. The one reproduction there is of the
+  wrong result is stopped three times over: by the loads, which is what
+  fixed it, and since then by the second loop's storage coming from its
+  profile, which no longer takes that list for one of ints. Nothing isolates
+  one of the three.
+* A loop that leaves while the function's calls go on asks for a second code
+  as well (`retype_wanted` without its first line): the cases end in the same
+  codes either way.
+* Leaving at a paused entry after any loop brings it back (not only at its
+  poll): the program that showed it, three loops of which one stayed in the
+  interpreter, has the three in native code now.
+* A code tried first for the arguments and not gone on with is tried first
+  again; a code's failures are forgotten only by its own work; the second
+  code's first entry is not judged; a frozen code whose bound failed is not
+  dropped: each changes how many entries leave by a few, within what the
+  cases allow.
+
+Validation, on the final source: release, release without the JIT, debug,
+debug without the JIT, switch dispatch with asserts (all built with Clank);
+the test suite on the five; the MIR verifier on tests/jit; TINYPY_JIT_FUEL 1,
+3 and 5; NOFUSE, NOFAST, FAST_STRESS, FAST_LEAVE; GC stress with
+verification and full evacuation on nine JIT tests (debug and switch); the
+bound and type tests under six fuels; 422 random sequences of types against
+CPython over 14 loop shapes (release, switch, debug, fuel, fast-body knobs,
+GC stress), which is what found the wrong result above (3 of 422 in the
+round before the fix); the shape tools; the C runners; every benchmark, with
+the entries given up they had (primes' `step1`, string_index's two,
+try_raise_all's). `native_enter_at`'s frame in the debug build: 816 bytes,
+as it was (tests/768_reversed_recursion.py nests 2500 of them).
+
+A bug of this work's own, found by the debug build: `native_release` walked
+the list of codes while releasing one, and releasing a code can free the
+functions it inlined, which comes back for their codes; it starts from the
+list's head each time.
+
+### Tried and dropped
+
+* A generic compiled code for the third kind (above).
+* Functions with two codes called through C only (no direct entry, no fast
+  body), so that every call looked at its arguments: 28 ns a call more for
+  the first types once the second had come (a recursion 18.4 to 24.8 ms).
+* The second code compiled where the entry had its fill: it knew one loop.
+  Calls left at the first typed instruction and came back in at the loop
+  (two entries a call more); the helper calls of the unknown part had it
+  compiled again from a frame that was not in the loop, for a list storage
+  it did not have, and the loop paused (floats 416 ns a call for 356
+  before).
+* The whole call profiled and the code compiled when the next call begins: a
+  function request has no frame in the loop, and the evidence a loop request
+  takes from it is gone (the storage, the range hints, what a JUMP_IF finds).
+* The sites nothing ran since the profile was forgotten given what they had
+  seen before, for the compilation: no case or measurement where it showed,
+  and kept past the compilation it mixed the two kinds at one site.
+* The other code run at once where a direct call left (the first loop entry
+  the interpreter comes to does that, one trip later).
+* Votes for the code in use, the same code entered again where it left,
+  counters to undo a turn: thrash with a third kind.
+
+### Found, not changed
+
+* A function with a scalar plan that never applies (`fibc(n, acc)` with a
+  list: `JitScalar__call` declines every call) has no direct entry because
+  of that plan: every call of it from machine code goes through C, 30 ns,
+  more than the interpreter's 27. The recursion above.
+* A function without loops that only machine code calls never asks for a
+  second code: a direct call that leaves is not counted. The interpreter
+  runs it for the other types, as before.
+* What a function does after its last loop, when it depends on the type
+  (`return s / n`), is known to the second code only if the profiled
+  activation got there before its last compilation; otherwise the
+  interpreter finishes those calls.
+* A call of each kind in turn, with arguments of the same types (a list of
+  ints, a list of floats): one entry that leaves per call (some 50 ns).
+* Loops of fewer than ten trips a call are profiled over several calls: a
+  call of each kind in turn can leave both kinds in one profile, and no
+  second code then.
+* `bytes * int` raises TypeError (CPython repeats the bytes).
+* A range bounded to [0, 2^k) that is later entered from below zero loses
+  its bound altogether (the section below).
+
 ## A bound that fails no longer costs a loop its native code (2026-12-30)
 
 A regression of de88ae5 (in 0.8.0; 0.7.1 and 3e7658e do not have it), in
@@ -213,14 +537,8 @@ tools; every benchmark run to its asserts.
 
 ### Found, not changed
 
-* A loop compiled for a list of ints and later given floats, or a tuple,
-  loses its entry the same way (4.2 and 3.5 ns a trip for 0.4), through a
-  guard of a type; so it did in 3e7658e. The remedy would be the one here
-  (compile again with what the frame holds now, a bounded number of times).
-* `for j in range(i + 2, n): xs[j]` with a list of n items: the inner range
-  is empty on the last outer trip and its first index is out, which the
-  cheap form of ITEM_BOUNDS takes for a failure (as its comment says): the
-  loop is compiled again with a check on every trip (0.42 to 0.51 ns).
+* (A loop compiled for a list of ints and later given floats, and the empty
+  inner range of `for j in range(i + 2, n): xs[j]`: done, the section above.)
 * A range bounded to [0, 2^k) that is later entered from below zero loses
   its bound altogether; compiled again it could take the two-sided one
   (0.50 ns a trip for 0.34).

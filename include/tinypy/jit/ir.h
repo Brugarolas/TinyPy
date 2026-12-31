@@ -40,8 +40,8 @@ typedef uint32_t JitLoopId;
 /* ITEM_BOUNDS aux bits beside the added int's sign (1 added, 2 subtracted):
  * the step is 1 (the indexes are first .. first + count - 1: first <= length
  * and count <= length - first) or -1 (first < length and count <= first + 1).
- * Either fails for an empty range whose first index is out (harmless: no
- * trip indexes anything, the interpreter runs none). */
+ * An empty range whose first index is out fails either compare, and is
+ * looked at then: it passes (no trip indexes anything). */
 #define JIT_ITEM_BOUNDS_UP 4u
 #define JIT_ITEM_BOUNDS_DOWN 8u
 /* The ADD advancing a range loop's current by its step (region_range_body):

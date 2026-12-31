@@ -918,7 +918,11 @@ REG_HANDLER_BODY                                                                
     if(TINYPY_REGVM_LIKELY(R[A].type == tp_list_iterator)) {                                  \
         list_iterator* it = reg_fixed_userdata(&R[A], 1);                                      \
         const bool more = it->index < it->vec->length;                                        \
-        if(REG_PROFILING) RegProfile__record_branch(rc, here, !more);                         \
+        if(REG_PROFILING) {                                                                   \
+            RegProfile__record_branch(rc, here, !more);                                       \
+            /* the list's storage: a region steps it in registers by that */                  \
+            RegProfile__record_shape(rc, here, tp_list_iterator, reg_iter_identity(&R[A]));   \
+        }                                                                                     \
         if(more) {                                                                            \
             List__load((List*)it->vec, it->index++, &R[A + 1]);                               \
             REG_FOR_STORE_ITEM();                                                             \
