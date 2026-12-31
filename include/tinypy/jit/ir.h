@@ -590,6 +590,9 @@ typedef struct JitRegion {
      * a range was not as small as the bound took it to be (jit_opt_integer_ranges). */
     bool int_bounds_off;
     bool range_bounds_off;
+    /* A bound that took a range's values for none below zero has failed: the
+     * range is bounded on both sides, whatever the iterator at hand says. */
+    bool range_nonneg_off;
 } JitRegion;
 
 typedef struct JitBuilder {

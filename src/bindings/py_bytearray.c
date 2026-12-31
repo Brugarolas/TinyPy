@@ -5,6 +5,7 @@
  */
 #include "tinypy/tinypy.h"
 
+#include <limits.h>
 #include <string.h>
 
 #include "tinypy/common/sstream.h"
@@ -409,6 +410,45 @@ static bool bytearray__iadd__(int argc, py_Ref argv) {
     return true;
 }
 
+/* The bytes of `self` `count` times over (count <= 0: none), in a new
+ * bytearray or in `self` itself. NotImplemented for a count that is no int. */
+static bool bytearray_repeat(py_Ref self, py_Ref count, bool in_place) {
+    py_i64 n;
+    if(count->type == tp_int) n = py_toint(count);
+    else if(count->type == tp_bool) n = py_tobool(count) ? 1 : 0;
+    else {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    const int size = ((const ByteArray*)py_touserdata(self))->bytes.length;
+    if(n < 0) n = 0;
+    if(size != 0 && n > INT_MAX / size) return ValueError("repeated bytearray is too long");
+    py_StackRef out = py_pushtmp();
+    ByteArray* result = bytearray_alloc(out, tp_bytearray);
+    for(py_i64 i = 0; i < n && size != 0; i++)
+        bytearray_append_raw(result, ((const ByteArray*)py_touserdata(self))->bytes.data, size);
+    if(in_place) {
+        ByteArray* target = py_touserdata(self);
+        c11_vector__clear(&target->bytes);
+        bytearray_append_raw(target, result->bytes.data, result->bytes.length);
+        py_assign(py_retval(), self);
+    } else {
+        py_assign(py_retval(), out);
+    }
+    py_pop();
+    return true;
+}
+
+static bool bytearray__mul__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    return bytearray_repeat(argv, py_arg(1), false);
+}
+
+static bool bytearray__imul__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    return bytearray_repeat(argv, py_arg(1), true);
+}
+
 /* (bytearray, (bytes,)): what rebuilds it (pickle). */
 static bool bytearray__reduce__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
@@ -462,6 +502,9 @@ py_Type tinypy_bytearray__register() {
     py_bindmagic(type, __ne__, bytearray__ne__);
     py_bindmagic(type, __add__, bytearray__add__);
     py_bindmagic(type, __iadd__, bytearray__iadd__);
+    py_bindmagic(type, __mul__, bytearray__mul__);
+    py_bindmagic(type, __rmul__, bytearray__mul__);
+    py_bindmagic(type, __imul__, bytearray__imul__);
     py_bindmagic(type, __repr__, bytearray__repr__);
     py_bindmagic(type, __reduce__, bytearray__reduce__);
     py_bindmethod(type, "__bytes__", bytearray__bytes__);

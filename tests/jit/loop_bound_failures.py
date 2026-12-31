@@ -191,6 +191,22 @@ def main():
     out.append(work(100000, 5, 0))
     return out
 '''),
+    ('a range from zero, then from below it, then large', 2, '''
+def work(n, base, s):
+    for x in range(base, base + n):
+        s ^= x * 3
+    return s
+
+def main():
+    out = []
+    for r in range(3):                     # compiled while it counts up from 5: bounded to [0, 2^k)
+        out.append(work(100000 + r, 5, 0))
+    out.append(work(100000, -50000, 0))    # below zero: bounded on both sides from here on, not unbounded
+    out.append(work(100000, 5, 0))
+    out.append(work(100000, 2 ** 40, 0))   # which is what the large values then find there, and fail
+    out.append(work(100000, 5, 0))
+    return out
+'''),
     ('outer variable past the bound', 1, '''
 def work(n, a, m):
     s = 0
@@ -323,6 +339,7 @@ EXPECTED = {
     'factor of what nothing bounds': [(964704, 0), (267776, 9), (964711, 10), (964704, 0), (802560, 0)],
     'large range': [233120, 233123, 233135, 233120, 166560, 466240, 466240, 3298535116451, 466245],
     'range below zero later': [466240, 233135, 466269, 952224, 166560, 466240],
+    'a range from zero, then from below it, then large': [466240, 233135, 466269, 166560, 466240, 233120, 466240],
     'outer variable past the bound': [(81616, 4950000.5), (203096, 4952475.5), (117124, 4954950.5), (107374257304, 7425000.5), (19080, 183750.5), (201648, 4950000.5)],
     'a factor, then the range': [400896, 831584, 400904, 0, 200000, 177248, 0, 0],
     'an index check fails afterwards': [0, 399992, 8, 0, 4, 0, 433120],

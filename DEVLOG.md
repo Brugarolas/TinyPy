@@ -1,5 +1,313 @@
 # TinyPy lightweight tracing-region JIT
 
+## Calls from machine code between a function's two codes; what a code had not seen when it was compiled; a write lost before a construction (2026-12-31)
+
+The regression the section below reported and the limits it left "found, not
+changed", and a wrong result met on the way, which 0.8.0 has.
+
+### A write lost before a construction: wrong values (0.8.0)
+
+```python
+class Vec:
+    def __init__(self, v):
+        self.v = v
+        self.adds = 0
+    def __add__(self, other):
+        self.adds += 1
+        return Vec(self.v + other.v)
+
+a = Vec(3)                      # w = a + a, 2000 times, from a compiled loop
+a.adds                          # 125; CPython: 2000
+```
+
+A fast body (a function's code without a frame, for calls from machine code)
+keeps its heap writes pending until it returns, each value where the body
+computed it: a scratch register as likely as not. A construction in line
+(26321cd) puts the body's registers in their slots first, because it uses the
+scratch registers itself, and the allocator it calls when the block it takes
+objects from is used up (once every 505 objects of this size) keeps none of
+them. The pending writes were not among what it put away: the write that
+came after the construction wrote what was left in the register. `adds` was
+0 again every 505 calls; with two writes pending the second one's register
+is one the construction always uses, and that field was wrong throughout.
+The same for a field the body remembers as a number (read or written before
+the construction, read again after it).
+
+`inline_fast_construct`: the pending writes happen before the construction,
+as before a call (`inline_begin_effects`: from there the body does not
+decline, its checks resume the interpreter), and the fields remembered as
+raw numbers are forgotten (read again). `tests/jit/fast_body_pending_writes.py`:
+nine shapes, CPython's values; four of its numbers are wrong on 0.8.0 and on
+9a6c313. Found by the fuzz below (a class whose `__add__` counts its calls).
+
+### The regression: a recursion called through C
+
+`fibc(n, acc)` with a list among its arguments has a plan for the scalar
+tier (calls of ints only), which declines every call; a function with a
+plan had no direct entry, so that the plan got its calls, and every call of
+this one's own recursion went through C: 30 ns, more than the interpreter's
+27. The section below made that visible (the function keeps its codes now).
+
+`scalar_call`: a plan that declines 8 calls in a row is not what the
+function is called for; the function gets the direct entry the plan kept
+from it (`TinyJitCode::scalar_direct_entry`), and the plan still has the
+calls that come from C. On the way: a subscript in a code compiled on a
+function request (no frame to look at) took its list for a boxed one; it
+takes the storage from the profile now (`profile_list_storage`: the
+interpreter's LOAD_SUBSCR records the list's storage; a store, from a read
+of the same container). fibc(27): 18.7 ms to 7.8; with floats and back, the
+ints 17.4 ms on 4ba36ba and 21.4 on 9a6c313, 7.7 now, the floats 0.59 ms to
+0.28.
+
+### A call of each kind in turn, from machine code
+
+Machine code calls the code in use, whatever the call brings. With calls of
+a list of ints and of a list of floats in turn, every other call found the
+wrong code, went on in the interpreter up to its first loop, and came back
+in there through the other code, which became the one in use: wrong for the
+next call. (And where the loop was short, no second code at all: its ten
+trips were of both kinds.)
+
+* `direct_rescue` (in `tinyjit_direct_finish`): when the code in use leaves
+  a direct call without a trip of a loop, the function's other code runs the
+  call at once, on the same frame: from where the first left, if it has an
+  entry there, or from the start, if what the first did a second run does
+  again (`prefix_replays`: the instructions before that place are a straight
+  line of loads of constants, globals and items of a list, a tuple or a str
+  that is in the frame now, none into an argument's register, and no helper
+  was called; no arithmetic, since a region runs an operator method in
+  line). The code in use stays the one it was. After 16 calls rescued the
+  other one is in use (the calls have changed for good, or the two take
+  turns at being the one rescued); when its own calls that leave cannot be
+  rescued, the change is undone and the next one takes twice as many.
+* The profile for a second code is of the calls that bring what the one it
+  began with brought (`call_while_profiled`): a call from machine code with
+  other arguments runs in the code there is, 64 times at most, instead of
+  putting its types next to the others' at every site.
+* That first call runs again from its start in the interpreter, when it may
+  (`replay_pc`, the same condition): a profile that began where the first
+  code left knew nothing of the instructions before, and the second code
+  called helpers there, which then had it compiled again from whatever kind
+  of call was at hand.
+* For that last reason, the younger of two codes waits for a call of its own
+  kind before it is compiled again with its helpers' profile
+  (`TinyJitTypes::made_args`, 16 calls at most).
+* A direct call that leaves before doing anything, where no rescue is
+  possible (an effect before the instruction it leaves at): the function's
+  calls come through C until 16 in a row ran in the same code (`direct_left`,
+  `direct_again`), where each is given to its code by its arguments. Helper
+  calls on the way to an arithmetic operation, a comparison or a call the
+  code leaves at are no work, there and for an entry from C.
+* The types of the arguments tell a list of ints from a list of floats now
+  (`frame_types`: the storage; a tuple by its first item).
+
+ns a call, `s = xs[0] - xs[0]`, the loop, `return s`; a call with ints and
+one with floats in turn, from a compiled loop (after a phase of ints only):
+
+| | 4ba36ba | 9a6c313 | now |
+|---|---|---|---|
+| 8 items | 49.5 | 49.9 | 43.8 |
+| 100 items | 215 | 371 | 89.9 |
+| 8 items, `log.append(1)` first | 64.0 | 62.5 | 61.3 |
+| 100 items, `log.append(1)` first | 231 | 375 | 99.8 |
+
+(The second column is a regression of the section below that it did not
+measure: with two codes, each call of the wrong kind cost two entries.)
+The phases of one kind are as they were (27 ns, 65 ns; 40 and 80 with the
+append).
+
+### A function without loops that only machine code calls
+
+Nobody counted the direct calls that left it: no second code, ever. A direct
+call that leaves before doing anything takes the function's entries away
+(above), its calls come through C, where they count, and the second code is
+made as for any function. `step(acc, x)` called 3000 times with a float
+after ints: 12000 exits to the interpreter, 262 now.
+
+### What a code had not seen when it was compiled
+
+```python
+def total(xs, k):
+    s = xs[0] - xs[0]
+    for x in xs:
+        s += x
+    t = s * k + k          # floats: every call left here, for good (0.7.1 too)
+    return t - s * 2
+```
+
+A function compiled at its first hot loop, in its first call, knows nothing
+of what comes after the loop; neither does a second code, made at the first
+hot loop of the call it is profiled from. Arithmetic nothing has run is
+taken for ints. With floats, every call left at the first such instruction,
+the interpreter ran the rest, and nothing asked for the code again (the
+interpreter does not profile a compiled function).
+
+`tail_left`: a code that did work and then left at an arithmetic site that
+had no profile when it was compiled (`TinyJitCode::site_kind`, a byte a pc)
+puts down the operands' types as the instruction's helper would; when the
+site would be compiled otherwise now, 16 such leaves have the code compiled
+again (three times a function at most). In that compilation the arithmetic
+after the site that still has no profile and no quickened form calls its
+helper (`tinyjit_tail_from`), whose profile then types it: taken for ints
+again, each would be the next place to leave at for good. Only sites unseen
+at compile time: a site that had a profile and leaves is other types coming,
+which is a second code's business (the first version of this fired after an
+`append` before the typed instruction, and made helper calls of a loop).
+
+Exits to the interpreter in 3300 calls of 100 items with floats: 3300 to
+17 (after a phase of ints, 559 to 59). In time some 7 ns of 92 a call (the
+interpreter ran five instructions); a longer tail, more.
+
+### A range bounded from zero that is entered from below it
+
+A RANGE_BOUND that takes the values for none below zero (the iterator seen
+at compile time counted up from zero or above) and fails used to cost the
+code all its range bounds. It asks for the bound on both sides first
+(`TINYJIT_SMALL_NONNEG`, `JitRegion::range_nonneg_off`); the checks of that
+bound that fail for values too large whatever their sign go through a stub
+of their own that asks for none, as before (one recompilation, not two).
+`for x in range(a, n): s ^= x * k + (x >> 1)`, from -50 after from 0: 0.66
+ns a trip to 0.40 (0.36 from zero before; 0.7.1 gave the loop up: 11.6).
+
+### bytes and bytearray repetition
+
+`bytes * int`, `int * bytes`, `bytearray * int`, `int * bytearray` and
+`bytearray *= int` (in place), as CPython; a bool counts as 0 or 1, for str,
+list and tuple too. `tests/462_bytes_repeat.py`.
+
+### Measured
+
+The suite against 9a6c313 (9 alternating runs): geometric mean of the 66
+rows 1.0005. The rows over 1% (sum 5.9%, ldtk_json 3.3, descriptors 2.8, fib
+2.4, gen_light_plain 2.1, function_0, loop_0, try_raise_all, gc_live_heap,
+loop_1 between 1.1 and 1.5) read one by one: the same instructions retired
+(sum 22.83 and 22.82 M, descriptors 103.10 and 103.12, fib 21.31 and 21.25,
+gen_light_plain 157.64 and 157.66, function_0 102.93 and 103.01, loop_0
+102.13 and 102.16, loop_1 112.25 and 112.24, gc_live_heap 1408.9 and 1408.2,
+try_raise_all 3360 and 3366; ldtk_json compiles nothing and moves between
+649 and 654 M on both) and level in time when run alone (sum 2.70 and 2.68 to
+2.74 ms; an empty program 2.51 on both). gen_hot_loop 19.66 and 19.62 ms.
+nbody 28.0 and 28.1 ms, spectral-norm 37.6 and 37.7, merkletrees 398.2 and
+395.6, primes 206.5 and 204.8, binarytrees 25.7 and 25.8. The phases of the
+section below (ints, floats, ints again, 4 to 2000 items, one loop and two)
+and loop_types (20.6 ms) are as they were. primes' `step1` is no longer among
+the entries given up (a function's entry that leaves at the header of a loop
+its own entry there runs is given up quietly, and no second code asked for).
+
+Calls neither code is for, from machine code (five kinds in turn, 200000
+calls of 40 trips): 2130 M instructions to 2153 (a call that leaves is
+offered to the other code's entry, which is paused); 0.40 s on both.
+
+The binary without the JIT is not the same file this time (the repetition of
+bytes); the interpreter's only change is in the handler that profiles a
+subscript. `native_enter_at`'s frame in the debug build: 816 bytes, as it was.
+
+### Tests
+
+`tests/jit/second_code_types.py`: 36 programs (24), the new ones called from
+machine code: a call of each kind in turn (loops of 60 items, of 8), eight
+functions that do something before their first typed instruction (a list
+append, a counter, a field write, a `__getitem__` and an `__add__` that
+count their calls, an argument rebound, a list store, swapped arguments:
+what the other code must not do twice), an effect before the typed
+instruction, a function without loops, floats after the last loop (first
+code, second code, through C, after two loops), a recursion with a list,
+other types before the loop, and the inlined callee's case four times over
+(what its second code is shows with time). Two bounds of the round before
+are tighter (1400 and 1650 exits to the interpreter: 650 and 500; the second
+keeps 1650 for a run that makes calls without a frame leave,
+TINYPY_JIT_FAST_STRESS, which the runner now tells by a probe of its own)
+and one is wider: "many kinds in turn", 215 entries to 275 (185 measured
+then, 251 now: a direct call that leaves is tried in the other code 32 times
+before both are known not to be for it; the count does not grow with the
+calls, which is what the case is about). `tests/jit/fast_body_pending_writes.py`. One more case in
+`tests/jit/loop_bound_failures.py`. `tests/462_bytes_repeat.py`.
+`benchmarks/call_types.py` (new: the shapes above, each kind for a while and
+a call of each in turn, 8 and 100 items): 49.5 ms on 4ba36ba, 52.4 on
+9a6c313, 34.7 now; five entries given up, two, none; 230000 exits to the
+interpreter, 334000, 1800.
+
+A second fuzz (`fuzz2.py`, not in the tree): generated programs, a function
+of sixteen shapes (effects before the typed instruction, typed work before,
+in and after the loops, a recursion, stores) called from a compiled loop
+with two to four kinds of arguments in phases, in turn and at random,
+against CPython. It found the lost write in its first run.
+
+Validation, on the final source: release, release without the JIT, debug,
+debug without the JIT, switch dispatch with asserts (all built with Clank);
+the test suite on the five; the MIR verifier on tests/jit; TINYPY_JIT_FUEL 1,
+3 and 5; NOFUSE, NOFAST, FAST_STRESS, FAST_LEAVE; GC stress with
+verification and full evacuation on eleven tests (debug and switch); the
+bound and type tests under six fuels; the 422 sequences of types of the
+round before and 580 programs of the new fuzz (release, switch, debug, fuel,
+the fast-body knobs, NOFAST, GC stress) against CPython; the shape tools;
+the C runners; every benchmark, with the entries given up it has
+(string_index's two, try_raise_all's).
+
+Mutants (the source changed in one place, built whole, a test has to fail):
+32 for this round's changes, of which 25 fail a test. The seven that pass:
+
+* A helper call before the place the code left no longer forbids running
+  the other code from the start, or: the items loaded before it may be of
+  any object. Each alone changes nothing, the other check refuses the same
+  calls (a `__getitem__` of a class is a helper call, and its object no
+  list); the two together run a `__getitem__` twice, and fail.
+* Every call from machine code runs in the old code while the function is
+  profiled again, also the ones the profile is for: they leave it at once
+  and the interpreter profiles them from there, which comes to the same.
+* An entry from the interpreter that left before doing any work counts for
+  the tail: the interpreter stops trying such an entry long before 16.
+* The younger code compiled again with its helpers' profile at whatever call
+  comes: half the time that call is of its own kind.
+* The bound from zero placed again after it failed, and the chain of bounds
+  not closed: the code is compiled again where the bound failed, with the
+  iterator that failed it at hand, which already says "not from zero".
+
+The 41 of the round before, on this source: the nine that passed then pass
+now, and one more: the code that went on where the one in use left is no
+longer made the one in use (the arguments' types do that at the next call
+from C, and the count of rescued calls for machine code's). The one that
+rejected no second code for inlining fewer callees passed until the case
+above ran four times over.
+
+### Tried and dropped
+
+* Loops of a function that is profiled again asking for their code after
+  three trips instead of ten, so that the profile was of one call: the
+  instructions before the loop had been seen once, the second code called
+  helpers for them, and was compiled again from both kinds.
+* A function with two codes called through C whenever a direct call left it
+  (no rescue): 64 ns a call for the two kinds in turn at 8 items, 49 before.
+* Any leave without a trip of a loop counted as no work: narrowed to the
+  instructions types make a code leave at (arithmetic, comparisons, calls).
+* Trying a paused entry from a direct call (as an entry from C does): with
+  calls neither code is for, one in three was tried, 8% more instructions
+  than leaving at once. A direct call tries only an entry that is open, and
+  when the function's start is paused its entries for machine code come
+  back.
+* Putting off the compile request a recursion makes inside the call it is
+  profiled from: nothing changes with or without it since subscripts take
+  their storage from the profile.
+* Running the other code from the start after arithmetic too: a region runs
+  an operator method of a class in line, with its writes.
+
+### Found, not changed
+
+* A function called from the interpreter with a call of each kind in turn
+  and loops of fewer than ten trips still gets both kinds in one profile
+  (the calls that are kept out of the profile are machine code's).
+* A first code compiled with helper calls (a subscript nothing had run) and
+  frozen by a second code before their profile compiled it again keeps
+  them: some 20 ns a call.
+* An INT_BOUND that takes an int for one not below zero and fails drops the
+  code's int bounds, as the range's did.
+* `tail_left` knows arithmetic and comparisons; a branch on a comparison
+  (`if s > k` after the loop, fused) and a unary minus leave as before.
+* A recursion called with ints and with floats (fibc above): the calls
+  without a frame resume in the interpreter some thousand times in a run of
+  six calls, and the run enters native code 1766 times where it takes 774
+  with TINYPY_JIT_NOFAST.
+
 ## A second code for other types; an int at a float site stays an int; an empty range passes its index check (2026-12-31)
 
 The two things the section below left "found, not changed", and two more

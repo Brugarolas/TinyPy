@@ -241,6 +241,12 @@ static TINYPY_INLINE int reg_list_iter_storage(py_Ref it) {
     return item == tp_bool ? 1 : item == tp_int ? 2 : item == tp_float ? 3 : 0;
 }
 
+/* A list as the profile knows it: its storage (the items' type when it is
+ * compact), bit 16 set. */
+static TINYPY_INLINE uintptr_t reg_list_identity(py_Ref list) {
+    return (uintptr_t)(uint16_t)((const List*)py_touserdata(list))->item_type | 0x10000u;
+}
+
 static TINYPY_INLINE uintptr_t reg_iter_identity(py_Ref it) {
     if(it->type == tp_list_iterator && it->is_ptr && it->_obj->slots == 1) {
         py_TValue* list = PyObject__slots(it->_obj);

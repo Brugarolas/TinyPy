@@ -1305,6 +1305,7 @@ bool jit_opt_integer_ranges(JitRegion* region) {
         RangeFacts facts;
         bool hint;
         const bool range_loop = ranges_range_loop(region, &facts, &hint);
+        if(region->range_nonneg_off) hint = false;
         /* Bounds an earlier run placed: a marker left unplaced (none should be)
          * is bounded like them, as the intervals below take it to be. */
         if(range_loop && facts.k >= 0 && ranges_convert_markers(region, facts)) changed = true;

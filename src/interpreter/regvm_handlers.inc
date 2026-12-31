@@ -259,8 +259,14 @@ REG_HANDLES(RBC_LOAD_SUBSCR)                                                    
 REG_HANDLES(RBC_LOAD_SUBSCR_OP)                                                             \
 REG_HANDLES(RBC_LOAD_SUBSCR_BRANCH)                                                         \
 REG_HANDLER_BODY                                                                            \
-    /* Container and key types: native regions index lists and tuples inline. */            \
-    if(REG_PROFILING) RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);         \
+    /* Container and key types: native regions index lists and tuples inline              \
+     * (a list by its storage, which a code compiled without a frame in this             \
+     * function has from here only). */                                                    \
+    if(REG_PROFILING) {                                                                     \
+        RegProfile__record_type_pair(rc, here, R[B].type, R[C].type);                       \
+        if(R[B].type == tp_list)                                                            \
+            RegProfile__record_shape(rc, here, tp_list, reg_list_identity(&R[B]));          \
+    }                                                                                       \
     if(R[B].type == tp_dict) REG_GOTO(subscr_dict);                                         \
     if(reg_fast_getitem(self, &R[B], &R[C], &R[A])) REG_DISPATCH_NEXT();                    \
     REG_GOTO(subscr_slow);                                                                  \

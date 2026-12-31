@@ -568,8 +568,8 @@ static bool list__mul__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
     py_Ref _0 = py_arg(0);
     py_Ref _1 = py_arg(1);
-    if(py_istype(_1, tp_int)) {
-        py_i64 n = py_toint(_1);
+    if(py_istype(_1, tp_int) || py_istype(_1, tp_bool)) { /* (a bool: an int in Python) */
+        py_i64 n = py_istype(_1, tp_bool) ? (py_tobool(_1) ? 1 : 0) : py_toint(_1);
         List* list_0 = py_touserdata(_0);
         const size_t total = n > 0 ? (size_t)n * (size_t)list_0->length * (size_t)list_0->elem_size : 0;
         List* list = list_alloc(py_retval(), n > 0 && n <= TINYPY_LIST_INLINE_MAX ? list_inline_bytes(total) : 0);

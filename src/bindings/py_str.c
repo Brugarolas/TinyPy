@@ -414,13 +414,22 @@ static bool str_repeat_into(py_Ref self_ref, py_i64 n) {
     return true;
 }
 
+/* The count a str or bytes is repeated by: an int, or a bool (an int in Python). */
+static bool repeat_count(py_Ref value, py_i64* n) {
+    if(value->type == tp_int) *n = py_toint(value);
+    else if(value->type == tp_bool) *n = py_tobool(value) ? 1 : 0;
+    else return false;
+    return true;
+}
+
 static bool str__mul__(int argc, py_Ref argv) {
     PY_CHECK_ARGC(2);
-    if(py_arg(1)->type != tp_int) {
+    py_i64 n;
+    if(!repeat_count(py_arg(1), &n)) {
         py_newnotimplemented(py_retval());
         return true;
     }
-    return str_repeat_into(&argv[0], py_toint(py_arg(1)));
+    return str_repeat_into(&argv[0], n);
 }
 
 static bool str__rmul__(int argc, py_Ref argv) { return str__mul__(argc, argv); }
@@ -1893,6 +1902,34 @@ static bool bytes__add__(int argc, py_Ref argv) {
     return true;
 }
 
+/* bytes * n, n * bytes: the bytes n times over (n <= 0: none). */
+static bool bytes__mul__(int argc, py_Ref argv) {
+    PY_CHECK_ARGC(2);
+    py_i64 n;
+    if(!repeat_count(py_arg(1), &n)) {
+        py_newnotimplemented(py_retval());
+        return true;
+    }
+    c11_bytes* self = py_touserdata(&argv[0]);
+    const int size = self->size;
+    if(n <= 0 || size == 0) {
+        (void)py_newbytes(py_retval(), 0);
+        return true;
+    }
+    if(n > INT_MAX / size) return ValueError("repeated bytes are too long");
+    const int total = (int)n * size;
+    unsigned char* p = py_newbytes(py_retval(), total);
+    self = py_touserdata(&argv[0]);
+    memcpy(p, self->data, (size_t)size);
+    int copied = size;
+    while(copied < total) {
+        const int chunk = copied < total - copied ? copied : total - copied;
+        memcpy(p + copied, p, (size_t)chunk);
+        copied += chunk;
+    }
+    return true;
+}
+
 static bool bytes_decode(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     int size;
@@ -2113,6 +2150,8 @@ py_Type tinypy_bytes__register() {
     py_bindmagic(tp_bytes, __eq__, bytes__eq__);
     py_bindmagic(tp_bytes, __ne__, bytes__ne__);
     py_bindmagic(tp_bytes, __add__, bytes__add__);
+    py_bindmagic(tp_bytes, __mul__, bytes__mul__);
+    py_bindmagic(tp_bytes, __rmul__, bytes__mul__);
     py_bindmagic(tp_bytes, __hash__, bytes__hash__);
     py_bindmagic(tp_bytes, __len__, bytes__len__);
     py_bindmagic(tp_bytes, __iter__, bytes__iter__);
