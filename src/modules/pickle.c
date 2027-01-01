@@ -48,6 +48,10 @@ typedef struct {
     int used_types_length;
     pkl_memo memo;
     c11_vector /*T=char*/ codes;
+    /* A slot of the value stack: nil, or the list of every memoized object
+     * (see pkl__keep_memoized). */
+    py_StackRef keep;
+    int reduces; /* calls of `__reduce__` so far: the Python code a dump runs */
 } PickleObject;
 
 static void PickleObject__ctor(PickleObject* self) {
@@ -56,6 +60,8 @@ static void PickleObject__ctor(PickleObject* self) {
     memset(self->used_types, 0, self->used_types_length);
     pkl_memo_init(&self->memo);
     c11_vector__ctor(&self->codes, sizeof(char));
+    self->keep = NULL;
+    self->reduces = 0;
 }
 
 static void PickleObject__dtor(PickleObject* self) {
@@ -178,15 +184,25 @@ void tinypy__add_module_pickle() {
 
 static bool pkl__write_object(PickleObject* buf, py_TValue* obj);
 
+/*
+ * Writing a value may run Python (`__reduce__`), and Python code collects:
+ * what is written next has to be where the collector looks by then. A copy of
+ * a value in memory of our own is not traced (the object is freed under it)
+ * nor updated (the object is moved from under it); a pointer into an object
+ * that only C code refers to is a pointer into freed memory. So a snapshot of
+ * values goes on the value stack, like the list's item, and so does what
+ * `__reduce__` returned.
+ */
 typedef struct pkl__fields {
     c11_vector /*T=py_Name*/ names;
-    c11_vector /*T=py_TValue*/ values;
 } pkl__fields;
 
 static bool pkl__collect_field(py_Name name, py_Ref value, void* ctx) {
     pkl__fields* fields = ctx;
+    VM* vm = tinypy_current_vm;
+    if(vm->stack.end - vm->stack.sp < TINYPY_MAX_CO_VARNAMES) return false;
     c11_vector__push(py_Name, &fields->names, name);
-    c11_vector__push(py_TValue, &fields->values, *value);
+    py_push(value); /* the values: on the stack, in the names' order */
     return true;
 }
 
@@ -202,13 +218,30 @@ static bool pkl__write_array(PickleObject* buf, PickleOp op, py_TValue* arr, int
 
 typedef struct {
     PickleObject* buf;
+    py_Ref dict;
     int length;
+    int dict_length;
 } pkl__DictCtx;
 
 static bool pkl__write_dict_kv(py_Ref k, py_Ref v, void* ctx) {
     pkl__DictCtx* self = (pkl__DictCtx*)ctx;
-    if(!pkl__write_object(self->buf, k)) return false;
-    if(!pkl__write_object(self->buf, v)) return false;
+    PickleObject* buf = self->buf;
+    /* `k` and `v` point into the dict's entries. A `__reduce__` somewhere
+     * inside either may add to the dict (the entries are reallocated) or
+     * take the pair out of it (nothing else refers to the value): written
+     * from copies on the stack. A dict of another size by then is an error,
+     * as it is to whoever iterates it. */
+    VM* vm = tinypy_current_vm;
+    py_TValue* const pair = vm->stack.sp;
+    pair[0] = *k;
+    pair[1] = *v;
+    vm->stack.sp = pair + 2;
+    const int reduces = buf->reduces;
+    bool ok = pkl__write_object(buf, pair) && pkl__write_object(buf, pair + 1);
+    vm->stack.sp = pair;
+    if(!ok) return false;
+    if(buf->reduces != reduces && py_dict_len(self->dict) != self->dict_length)
+        return RuntimeError("dictionary changed size during iteration");
     self->length++;
     return true;
 }
@@ -223,13 +256,38 @@ static bool pkl__try_memo(PickleObject* buf, PyObject* memo_key) {
     return false;
 }
 
+static void pkl__keep(PickleObject* buf, PyObject* obj) {
+    py_TValue value = {.type = obj->type, .is_ptr = true, ._obj = obj};
+    py_list_append(buf->keep, &value);
+}
+
 static void pkl__store_memo(PickleObject* buf, PyObject* memo_key) {
     /* The memo is keyed by address, and pickling may run Python (and collect). */
     PyObject__pin(memo_key);
     const int index = (int)pkl_memo_len(&buf->memo);
     if(pkl_memo_insert(&buf->memo, memo_key, index, NULL) == SMALL_MAP_OOM) c11__abort("pickle: out of memory");
+    if(!py_isnil(buf->keep)) pkl__keep(buf, memo_key);
     pkl__emit_op(buf, PKL_MEMO_SET);
     pkl__emit_int(buf, index);
+}
+
+/*
+ * An address in the memo stands for the object that was there when it was
+ * stored. Should that object die before the dump ends (what `__reduce__`
+ * returned and nothing else refers to; what a `__reduce__` took out of the
+ * data), a collection frees it, the next object allocated there is taken for
+ * it, and the pickle refers to the wrong value. Collections start in Python
+ * code, so from the first `__reduce__` on the dump keeps every memoized
+ * object alive, in a list on the stack; a dump that calls none pays nothing.
+ */
+static void pkl__keep_memoized(PickleObject* buf) {
+    if(!py_isnil(buf->keep)) return;
+    py_newlist(buf->keep);
+    size_t cursor = 0;
+    const pkl_memo_key* key;
+    const pkl_memo_value* value;
+    while(pkl_memo_next(&buf->memo, &cursor, &key, &value))
+        pkl__keep(buf, *key);
 }
 
 static bool _check_function(Function* f) {
@@ -239,6 +297,22 @@ static bool _check_function(Function* f) {
     c11_string* name = f->decl->code.name;
     if(name->size == 0) return ValueError("cannot pickle function with empty name");
     if(name->data[0] == '<') return ValueError("cannot pickle anonymous function");
+    return true;
+}
+
+/* `reduced`: what `__reduce__` returned, in a slot of the stack. Expected: (callable, args) */
+static bool pkl__write_reduced(PickleObject* buf, py_StackRef reduced) {
+    if(!py_istuple(reduced)) return TypeError("__reduce__ must return a tuple");
+    if(py_tuple_len(reduced) != 2) return TypeError("__reduce__ must return a tuple of length 2");
+    if(!pkl__write_object(buf, py_tuple_getitem(reduced, 0))) return false;
+    pkl__emit_op(buf, PKL_NIL);
+    if(!py_istuple(py_tuple_getitem(reduced, 1))) return TypeError("__reduce__ args must be a tuple");
+    const int args_length = py_tuple_len(py_tuple_getitem(reduced, 1));
+    for(int i = 0; i < args_length; i++) {
+        if(!pkl__write_object(buf, py_tuple_getitem(py_tuple_getitem(reduced, 1), i))) return false;
+    }
+    pkl__emit_op(buf, PKL_CALL);
+    pkl__emit_int(buf, args_length);
     return true;
 }
 
@@ -338,7 +412,7 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
             if(pkl__try_memo(buf, obj->_obj)) return true;
             pkl__emit_op(buf, PKL_NEW_DICT);
             pkl__store_memo(buf, obj->_obj);
-            pkl__DictCtx ctx = {buf, 0};
+            pkl__DictCtx ctx = {buf, obj, 0, py_dict_len(obj)};
             if(!py_dict_apply(obj, pkl__write_dict_kv, &ctx)) return false;
             pkl__emit_op(buf, PKL_FILL_DICT);
             pkl__emit_int(buf, ctx.length);
@@ -443,23 +517,15 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
             py_TypeInfo* ti = tinypy_typeinfo(obj->type);
             py_Ref f_reduce = py_tpfindmagic(obj->type, __reduce__);
             if(f_reduce != NULL) {
+                pkl__keep_memoized(buf);
+                buf->reduces++;
                 if(!py_call(f_reduce, 1, obj)) return false;
-                // expected: (callable, args)
-                py_Ref reduced = py_retval();
-                if(!py_istuple(reduced)) return TypeError("__reduce__ must return a tuple");
-                if(py_tuple_len(reduced) != 2) {
-                    return TypeError("__reduce__ must return a tuple of length 2");
-                }
-                if(!pkl__write_object(buf, py_tuple_getitem(reduced, 0))) return false;
-                pkl__emit_op(buf, PKL_NIL);
-                py_Ref args_tuple = py_tuple_getitem(reduced, 1);
-                if(!py_istuple(args_tuple)) return TypeError("__reduce__ args must be a tuple");
-                int args_length = py_tuple_len(args_tuple);
-                for(int i = 0; i < args_length; i++) {
-                    if(!pkl__write_object(buf, py_tuple_getitem(args_tuple, i))) return false;
-                }
-                pkl__emit_op(buf, PKL_CALL);
-                pkl__emit_int(buf, args_length);
+                /* What it returned is in the return slot, which the next
+                 * `__reduce__` (of an argument) overwrites: on the stack. */
+                py_push(py_retval());
+                bool ok = pkl__write_reduced(buf, py_peek(-1));
+                py_pop();
+                if(!ok) return false;
                 // store memo
                 pkl__store_memo(buf, obj->_obj);
                 return true;
@@ -476,13 +542,14 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
                 // arbitrary code, and names must pair up positionally with the values.
                 pkl__fields fields;
                 c11_vector__ctor(&fields.names, sizeof(py_Name));
-                c11_vector__ctor(&fields.values, sizeof(py_TValue));
-                py_applydict(obj, pkl__collect_field, &fields);
-                bool ok = true;
+                py_StackRef values = py_peek(0);
+                bool ok = py_applydict(obj, pkl__collect_field, &fields);
+                if(!ok) py_exception(tp_RecursionError, "maximum stack depth exceeded");
                 // values first; `PKL_FILL_OBJECT` reads the names in the same order
-                for(int i = 0; ok && i < fields.values.length; i++) {
-                    ok = pkl__write_object(buf, c11__at(py_TValue, &fields.values, i));
+                for(int i = 0; ok && i < fields.names.length; i++) {
+                    ok = pkl__write_object(buf, values + i);
                 }
+                tinypy_current_vm->stack.sp = values;
                 if(ok) {
                     pkl__emit_op(buf, PKL_FILL_OBJECT);
                     pkl__emit_int(buf, fields.names.length);
@@ -493,7 +560,6 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
                     }
                 }
                 c11_vector__dtor(&fields.names);
-                c11_vector__dtor(&fields.values);
                 return ok;
             }
             return TypeError("'%t' object is not picklable", obj->type);
@@ -505,7 +571,11 @@ static bool pkl__write_object(PickleObject* buf, py_TValue* obj) {
 bool py_pickle_dumps(py_Ref val) {
     PickleObject buf;
     PickleObject__ctor(&buf);
-    bool ok = pkl__write_object(&buf, val);
+    py_StackRef const base = py_peek(0);
+    py_push(val); /* `val` may be the return slot */
+    buf.keep = py_pushtmp();
+    bool ok = pkl__write_object(&buf, base);
+    tinypy_current_vm->stack.sp = base;
     if(!ok) {
         PickleObject__dtor(&buf);
         return false;

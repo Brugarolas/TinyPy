@@ -188,5 +188,10 @@ bool tinypy__gc_parallel_ready(const PkGcMarker* marker);
 void tinypy__gc_go_parallel(PkGcMarker* marker);
 /* TINYPY_GC_PARALLEL=eager (testing): every pass with work goes parallel. */
 extern bool tinypy__gc_parallel_eager;
+/* TINYPY_GC_STACK=poison (testing): every collection fills the value stack
+ * above what it clears with a mark that is no value, and stops the program
+ * when it finds one below the stack pointer: a slot the stack pointer rose
+ * over without anything being written there (VM__clear_dead_stack). */
+extern bool tinypy__gc_stack_poison;
 /* Mark the audited core types as barriered (VM__ctor, before Python classes). */
 void ManagedHeap__init_barriered_types(void);

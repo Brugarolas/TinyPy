@@ -1263,6 +1263,74 @@ void tinypy__gc_drain(PkGcMarker* marker) {
 
 /* Trace every object reachable from the roots, with the heap's current mark
  * state and line epoch (set by the caller). */
+/*
+ * The collector traces the value stack up to the stack pointer, and what lies
+ * above it is nobody's: values some call left behind, which nothing traces and
+ * nothing updates when their objects are freed or moved. They must not come
+ * back below the stack pointer as they are. A call pushes its window and sets
+ * its frame's other registers to nil, so the stack pointer only ever rises
+ * over what was just written - except where it comes back to a frame's limit
+ * that it had been below: a frame of the interpreter lends its call window to
+ * the callee (reg_call_simple_prepare), whose registers then begin inside the
+ * caller's, and a callee with fewer of them runs with the stack pointer below
+ * the caller's limit. What the callee calls in turn (a generator it resumes,
+ * a call whose window is copied to its own limit, the operands an operator
+ * pushes) writes on the caller's dead registers above; a collection meanwhile
+ * does not see them, and the return gives them back to the caller as roots.
+ *
+ * So every collection sets to nil what lies between the stack pointer and
+ * the highest limit of a live frame: the only slots that can be roots again
+ * without having been written first. Whatever is written there afterwards
+ * refers to objects that exist, and still does at the next collection unless
+ * it is above the stack pointer again, where this runs again.
+ */
+/*
+ * TINYPY_GC_STACK=poison: what the rule above takes for granted, checked.
+ * Every collection leaves a mark that is no value in the slots above the ones
+ * it clears; a mark found below the stack pointer by a later one is a slot
+ * that became a root without having been written (a frame that does not set
+ * all of its registers, a stack pointer raised over a gap), and code that
+ * reads a mark took a slot above the stack pointer to survive a collection.
+ */
+#define VM_STACK_POISON_TYPE ((py_Type)0x7ADE)
+#define VM_STACK_POISON_WORD ((int64_t)0x5EAD5107DEAD5107)
+#define VM_STACK_POISON_SLOTS 4096
+
+static TINYPY_REGVM_COLD void VM__poison_dead_stack(VM* vm, py_TValue* from, py_TValue* mapped) {
+    for(const py_TValue* p = vm->stack.begin; p < vm->stack.sp; p++) {
+        if(p->type != VM_STACK_POISON_TYPE || p->_i64 != VM_STACK_POISON_WORD) continue;
+        fprintf(stderr, "TINYPY_GC_STACK=poison: slot %ld of the value stack is below the stack pointer (%ld) and was never written\n",
+                (long)(p - vm->stack.begin), (long)(vm->stack.sp - vm->stack.begin));
+        for(const py_Frame* frame = vm->top_frame; frame; frame = frame->f_back) {
+            const py_TValue* end = RegVM__frame_limit(frame);
+            fprintf(stderr, "  frame %s: registers from slot %ld to %ld\n", frame->co->name->data,
+                    frame->p0 != NULL ? (long)((frame->is_locals_special ? frame->p0 : frame->locals) - vm->stack.begin) : -1L,
+                    end != NULL ? (long)(end - vm->stack.begin) : -1L);
+        }
+        abort();
+    }
+    py_TValue* to = from + VM_STACK_POISON_SLOTS;
+    if(to > mapped) to = mapped;
+    for(py_TValue* p = from; p < to; p++) {
+        p->type = VM_STACK_POISON_TYPE;
+        p->is_ptr = false;
+        p->extra = 0;
+        p->_i64 = VM_STACK_POISON_WORD;
+    }
+}
+
+static void VM__clear_dead_stack(VM* vm) {
+    py_TValue* const sp = vm->stack.sp;
+    py_TValue* const mapped = vm->stack.begin + TINYPY_VM_STACK_SIZE + TINYPY_MAX_CO_VARNAMES;
+    py_TValue* limit = sp;
+    for(const py_Frame* frame = vm->top_frame; frame; frame = frame->f_back) {
+        py_TValue* const end = RegVM__frame_limit(frame);
+        if(end > limit && end <= mapped) limit = end;
+    }
+    if(limit > sp) memset(sp, 0, (size_t)((char*)limit - (char*)sp));
+    if(TINYPY_REGVM_UNLIKELY(tinypy__gc_stack_poison)) VM__poison_dead_stack(vm, limit, mapped);
+}
+
 void ManagedHeap__mark(ManagedHeap* self) {
     VM* vm = tinypy_current_vm;
     c11_vector* p_stack = &self->marker.stack;
@@ -1270,6 +1338,7 @@ void ManagedHeap__mark(ManagedHeap* self) {
     self->marker.scanning = NULL;
     self->marker.work = 0;
 
+    VM__clear_dead_stack(vm);
     // mark value stack
     for(py_TValue* p = vm->stack.begin; p < vm->stack.sp; p++) {
         // assert(p->type != tp_nil);

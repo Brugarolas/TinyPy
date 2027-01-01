@@ -1334,11 +1334,12 @@ static TINYPY_INLINE bool reg_call_simple_prepare(VM* self,
     }
 
     self->stack.sp = argv + frame_slots;
-    /* The caller roots its entire window again on return. Clear its dead tail
-     * as well, so collecting in a smaller callee cannot leave dangling roots. */
-    py_StackRef clear_end = lend_window && frame_limit > self->stack.sp
-                               ? frame_limit : self->stack.sp;
-    if(p1 < clear_end) memset(p1, 0, (size_t)(clear_end - p1) * sizeof(py_TValue));
+    /* A callee with fewer registers than the caller has above its window (a
+     * lent one) runs with the stack pointer below the caller's limit, to
+     * which the return brings it back. What lies between is the collector's
+     * to clear when it runs (VM__clear_dead_stack): clearing it here was not
+     * enough, since whatever the callee calls writes there again. */
+    if(p1 < self->stack.sp) memset(p1, 0, (size_t)(self->stack.sp - p1) * sizeof(py_TValue));
 
     if(fn->cfunc != NULL) {
         bool ok = py_callcfunc(fn->cfunc, co->nlocals, argv);
@@ -1647,6 +1648,20 @@ bool RegVM__can_run_frame(py_Frame* frame, RegCode** out_code) {
     if(code == NULL) return false;
     if(out_code) *out_code = code;
     return true;
+}
+
+py_TValue* RegVM__frame_limit(const py_Frame* frame) {
+    if(frame->p0 == NULL || frame->storage_kind == (uint8_t)FRAME_STORAGE_DETACHED) return NULL;
+    if(frame->is_locals_special) {
+        const RegCode* code = frame->co->exec_regcode;
+        return code != NULL ? frame->p0 + code->nregs : NULL;
+    }
+    if(frame->p0->type != tp_function || frame->locals == NULL) return NULL;
+    const Function* fn = (const Function*)PyObject__userdata(frame->p0->_obj);
+    if(fn->cfunc != NULL || fn->decl == NULL || &fn->decl->code != frame->co ||
+       fn->decl->regcode_state != REGCODE_READY)
+        return NULL;
+    return frame->locals + fn->decl->regcode->nregs;
 }
 
 /*

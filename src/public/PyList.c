@@ -857,6 +857,36 @@ typedef struct {
     py_Ref key;
 } CompactSort;
 
+/* The merge buffer of a list this long or shorter is cells of the value stack. */
+#define LIST_SORT_STACK_CELLS 128
+
+/*
+ * c11__stable_sort() for general values: the same merges in the same order,
+ * through a buffer of the caller's (`n` cells, see tinypy_list_sort), with
+ * the items moved as the values they are. An item is in `items`, in the
+ * buffer or in both whenever a comparison runs, and the buffer holds nothing
+ * but copies of items and what it held at the start.
+ */
+static bool list_merge_sort(py_TValue* items, py_TValue* buffer, int n, py_Ref key) {
+    for(int seg = 1; seg < n; seg *= 2) {
+        for(int at = 0; at < n - seg; at += 2 * seg) {
+            py_TValue *a = items + at, *b = a + seg;
+            py_TValue *const a_end = b, *const b_end = at + 2 * seg < n ? b + seg : items + n;
+            py_TValue* r = buffer;
+            while(a < a_end && b < b_end) {
+                const int res = lt_with_key(b, a, key);
+                if(res == -1) return false;
+                if(res == 0) *r++ = *a++; /* !(b < a): a first, and equal items keep their order */
+                else *r++ = *b++;
+            }
+            while(a < a_end) *r++ = *a++;
+            while(b < b_end) *r++ = *b++;
+            memcpy(items + at, buffer, (size_t)(b_end - (items + at)) * sizeof(py_TValue));
+        }
+    }
+    return true;
+}
+
 static int lt_compact(const void* a, const void* b, void* extra) {
     CompactSort* sort = extra;
     List view = {.data = (void*)a, .item_type = sort->type};
@@ -888,11 +918,47 @@ bool tinypy_list_sort(int argc, py_Ref argv) {
         for(int i = 0, n = working->length; i < n / 2; i++) py_list_swap(work, i, n - i - 1);
     }
     CompactSort sort = {working->item_type, key};
-    bool ok = c11__stable_sort(working->data,
-                               working->length,
-                               working->elem_size,
-                               working->item_type ? lt_compact : lt_with_key,
-                               working->item_type ? (void*)&sort : (void*)key);
+    bool ok = true;
+    if(working->item_type) {
+        /* Numbers and bools as they are: nothing in them for the collector. */
+        ok = c11__stable_sort(working->data, working->length, working->elem_size, lt_compact, &sort);
+    } else if(working->length > 1) {
+        /* The merge keeps copies of the items in its buffer from one
+         * comparison to the next, and a comparison or a key is Python code:
+         * a collection there moves objects and updates the references it
+         * can find. So the buffer is where the collector looks, every cell
+         * of it a value from the start (it is traced whole), and not memory
+         * of the sort's own, whose copies would be written back as they
+         * were: to objects that are somewhere else by then. A short list's
+         * is on the value stack. A long one's is a rooted list's storage:
+         * malloc'd here and freed below, as the buffer always was, and with
+         * no capacity to its name (the collector adds a list's capacity to
+         * what the heap holds outside itself, which sets its pace). */
+        VM* vm = tinypy_current_vm;
+        const int n = working->length;
+        py_StackRef scratch = vm->stack.sp;
+        py_TValue* cells;
+        if(n <= LIST_SORT_STACK_CELLS && vm->stack.end - scratch >= n + TINYPY_MAX_CO_VARNAMES) {
+            cells = scratch;
+            memset(cells, 0, (size_t)n * sizeof(py_TValue));
+            vm->stack.sp = scratch + n;
+            ok = list_merge_sort(working->data, cells, n, key);
+        } else {
+            scratch = py_pushtmp();
+            List* buffer = list_alloc(scratch, 0);
+            cells = py_malloc((size_t)n * sizeof(py_TValue));
+            if(cells == NULL) c11__abort("list.sort(): out of memory");
+            memset(cells, 0, (size_t)n * sizeof(py_TValue));
+            buffer->data = cells;
+            buffer->length = n;
+            buffer->exposed = true;
+            scratch->_obj->gc_marked |= TINYPY_GC_RESCAN; /* written to without a barrier */
+            working = py_touserdata(work);
+            ok = list_merge_sort(working->data, cells, n, key);
+            List__release(py_touserdata(scratch));
+        }
+        vm->stack.sp = scratch; /* the buffer, and what a failed comparison left above it */
+    }
 
     self = py_touserdata(py_arg(0));
     working = py_touserdata(work);

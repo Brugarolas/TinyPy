@@ -1,5 +1,350 @@
 # TinyPy lightweight tracing-region JIT
 
+## Roots the collector had stopped following: a caller's registers above a smaller callee, the buffer of list.sort(), what pickle.dumps() held across `__reduce__` (2026-12-31)
+
+A program that crashed the collector under `TINYPY_GC_STRESS=1
+TINYPY_GC_EVACUATE=all` (with and without the JIT; 0.7.1, 0.8.0 and since;
+`Assertion failed: (obj->type < vm->types.length)` in `tinypy__gc_drain` in a
+debug build). The stress modes are not what it takes: looking for the same
+shape elsewhere gave three programs that crash every build since 0.7.1
+with the collector as it comes, and the second and the third are other
+bugs.
+
+All are references the collector does not trace for a while and that are
+used again as they were: to objects that were freed meanwhile, or moved (a
+minor collection copies the young objects that survive it, while few do; a
+major one empties sparse blocks).
+
+### A caller's registers above a callee with fewer
+
+The reported program, less what does not matter:
+
+```python
+def rng(n):
+    for i in range(n): yield i
+def t18(n):
+    big = 0
+    for v in rng(n): big += v << 55
+    return big
+for f in (t9, ..., t18):            # a module-level loop: 14 registers
+    for n in (40, 1000, 33000):
+        r = f(n)
+        print(f.__name__, n, r)
+```
+
+A frame of the interpreter lends its call window to the function it calls
+(`RegCode::inplace_calls`, `reg_call_simple_prepare`): the callee's
+registers begin at the caller's window, inside the caller's own. A callee
+with fewer registers than the caller has from there on runs with the stack
+pointer below the caller's limit, and the return sets it back to that
+limit. The collector traces the value stack up to the stack pointer.
+
+The call cleared the caller's registers above the callee's ("so collecting
+in a smaller callee cannot leave dangling roots"), which is half of it:
+whatever the callee calls in turn writes there again. Here `t18`'s
+registers end one slot short of the module loop's, and the slot is where
+`big += v << 55` lays the operands of an addition of big integers: after
+the last trip it holds the sum before the last. A collection in `t18` does
+not see the slot and frees the integer; `t18` returns; the slot is the
+module loop's register 13 again, and the next collection marks what is
+there. With `TINYPY_GC_EVACUATE=all` every collection frees and overwrites
+everything it moves, so the header read there is whatever came next (a
+`range`'s bound as a type: `1000`).
+
+What writes above a callee's registers, each a case of
+`tests/722_gc_stack_roots.py`: a function it calls that has more registers
+(lent in turn: its registers run on into the first caller's), a generator
+it resumes (its calls go above whoever resumed it), a call with keywords or
+of a class (the window is copied to the callee's limit), an operator's
+method, an exception passing through (the handler's frame gets its limit
+back as well). The callers: functions, the module's own frame, a class
+body, `exec`.
+
+Without the stress modes it takes a third function between the two, so that
+the freed memory is another object's by the time the caller collects:
+
+```python
+def deep(n):                    # many registers
+    a0 = Box(n); a1 = Box(a0); ...; b7 = Box(b6)
+    return ...
+def small_call(n):
+    r = deep(n)                 # deep's registers run on above small_call's...
+    gc.collect()                # ...where this collection does not look
+    return r
+def small_generator(n): ...     # allocates: the freed memory is something else now
+def smaller(n):
+    return small_call(n) + small_generator(n)
+def wide(n):
+    t = [n, n, n, ... 32 of them]
+    r = smaller(n)              # back here, deep's registers are wide's own again
+    gc.collect()                # and are marked
+    return r + len(t)
+```
+
+`wide` called eight times from the interpreter: a segmentation fault on
+every build from 0.7.1 to 1c7fd59, with the JIT and without.
+
+**The fix** is the collector's (`VM__clear_dead_stack`, vm.c, at the start
+of every traversal of the roots): what lies between the stack pointer and
+the highest limit of a live frame (`RegVM__frame_limit`) is set to nil.
+Those are the only slots that can be below the stack pointer again without
+having been written first: a call pushes its window and sets the rest of
+its frame's registers to nil, `py_pushtmp()` gives a nil, the other places
+that raise the stack pointer write what they raise it over. What is
+written there after a collection refers to objects that exist, and still
+does at the next one unless it is above the stack pointer again, where it
+is cleared again. The mutator pays nothing, and less than it did: the call
+no longer clears the caller's registers above the callee, which was a
+`memset` of the caller's dead registers at every lent call (a caller with
+32 registers to spare calling a one-line function, no JIT: 24.5 -> 19.5 ns
+a call; the same caller with none to spare: 19.5 both).
+
+The frame chain is walked once per traversal: 900 frames deep with a
+collection every 33 000 allocations, 3.59 G instructions before and after.
+
+### list.sort() merged through a buffer of its own
+
+```python
+class Key:
+    def __init__(self, v): self.v = v
+def keyf(k): return churn(k.v) % 53        # calls and allocates
+for r in range(300):
+    xs = [Key((i * 7919 + r) % 211) for i in range(40)]
+    xs.sort(key=keyf)
+```
+
+A segmentation fault within 20 ms on every build since 0.7.1, the collector
+as it comes (or `TypeError: unsupported operand type(s) for '%': 'Box' and
+'int'`: the list has another object's contents for an item).
+
+`c11__stable_sort` merges two runs into a malloc'd buffer and copies the
+buffer back. The comparison, or the key, is Python code: a collection that
+starts there moves the items it can (the list was made just before: they
+are young) and updates the references it finds, which are the list's. The
+buffer's copies stay as they were and are copied back over the list's.
+The list being sorted is kept in a rooted list for the duration (so that a
+key that touches the list finds it empty); the buffer was the one thing
+left outside.
+
+**The fix**: for general values the buffer is where the collector looks, and
+every cell of it a value from the start (it is traced whole). A list of up
+to 128 items merges through cells of the value stack; a longer one through
+the storage of a second rooted list, malloc'd and freed by the sort as the
+buffer always was (and with no capacity to its name: the collector adds a
+list's capacity to what the heap holds outside itself, which sets its
+pace). Lists of numbers and bools are sorted as before: there is nothing in
+their items for the collector.
+
+The merge for general values is the list's own now (`list_merge_sort`: the
+same merges in the same order, the items moved as the values they are
+rather than through `memcpy` with a size it is told at run time, the
+comparison called by name). ms, minimum of 15, median of six link orders
+(`altbuild_pad.py --shuffle`), no JIT:
+
+| | before | now |
+|---|---|---|
+| `sorted()` of 200 000 strings | 58.5 | 48.5 |
+| of 200 000 ints | 45.3 | 43.3 |
+| of 200 000 floats | 48.5 | 46.7 |
+
+(Giving `c11__stable_sort` the buffer as a parameter, which was the first
+version, cost the strings 1.2 % at equal instruction counts in every link
+order, and nothing when the cells were left unset: a second copy of the
+merge loop, placed worse. Hence the list's own.)
+
+### pickle.dumps() across `__reduce__`
+
+```python
+class Leaf:
+    def __init__(self, v): self.v = v
+    def __reduce__(self): return (Leaf, (churn(self.v),))   # calls and allocates
+class Holder:
+    def __init__(self, n): self.a = Leaf(n); self.b = Leaf(n + 1); self.c = Leaf(n + 2); self.d = Leaf(n + 3)
+for r in range(3000):
+    data = [Holder(r + k) for k in range(8)]
+    back = pickle.loads(pickle.dumps(data))
+```
+
+A segmentation fault on every build since 0.7.1, the collector as it comes.
+Found by reading: the callback cases below had a pickle among them and it
+passed. A value with `__reduce__` is written by calling it, and that is
+Python code run between one value of the dump and the next. What the dump
+held across it:
+
+* **The fields of the instance being written**, as copies in a vector of
+  its own: the sort's buffer again (neither traced nor updated). The crash
+  above.
+* **What `__reduce__` returned**, in the return slot. The `__reduce__` of
+  an argument overwrites the slot, and the tuple, which nothing else refers
+  to, is freed by a collection in there while the dump goes on reading its
+  arguments (through a pointer into it: C frames pin what they point into,
+  they do not keep it alive).
+* **Its memo, by address.** The dump pins what it memoizes so that the
+  address stays the object's, which is right while the object lives. An
+  object that only the dump knew of (an argument made by `__reduce__`) or
+  that a `__reduce__` took out of the data dies, a collection frees it, and
+  the next object allocated at that address is taken for it: the pickle
+  says one value where it means another, with no error. A dump with two
+  `__reduce__` that return fresh strings and call `gc.collect()` gave the
+  second the first's strings, on every build.
+* **Pointers into a dict's entries**, for the key and the value being
+  written and, through them, for a list or an instance written inside: a
+  `__reduce__` that adds to the dict reallocates the entries, and one that
+  takes the pair out leaves the value to the collector.
+
+**The fix** (pickle.c): everything the dump is in the middle of is on the
+value stack. The fields are pushed there (their names stay in the vector);
+the tuple from `__reduce__` is copied there before anything is read from
+it; a dict's key and value are written from two slots of it (the list's
+item already was). From the first `__reduce__` on, every memoized object
+is also in a list on the stack (`pkl__keep_memoized`): those memoized
+before it, which no collection can have freed yet since collections start
+in Python code, are added then, so a dump that calls no `__reduce__` keeps
+no list. A dict whose size changed while a pair of it was being written is
+`RuntimeError: dictionary changed size during iteration`, as it is for
+whoever iterates it (and for CPython's pickle); the check is made when a
+`__reduce__` ran meanwhile.
+
+`benchmarks/dumps_loads_pkl.py` (no `__reduce__` in it): 126 ms before and
+after without the JIT; 262.0 -> 262.3 thousand instructions a dump (+0.1 %:
+a pair's two copies, the look at the list at each memo).
+
+### The suite
+
+68 benchmarks, 9 runs, new / old: geomean 0.9987 with the JIT, 0.9996
+without. The rows that moved up by 1 % or more (`float_arithmetic`,
+`negation_float`, `call_kinds`, `loop_4`, `primes` with the JIT; `dict_0`,
+`ldtk_json`, `leaf_calls`, `call_types`, `gen_sum_plain` without) retire
+as many instructions as before or fewer (`leaf_calls` 0.4 % fewer,
+`ldtk_json` 0.6 %); `dumps_loads_pkl` is the one that retires more, the
+0.1 % above. merkletrees, whose counts vary by 1 % from run to run (the
+markers' threads): medians of 16 runs, 8823 M before and 8813 M now, 410 ms
+both. Sorts of few items, which the first version of the sort's fix had
+made slower: 20 000 lists of 8 strings 8.55 -> 6.95 ms, of one and two
+4.15 -> 4.05.
+
+### What looks for the next one
+
+* `TINYPY_GC_VERIFY=1` checks that what a reference points to is an object
+  (`tinypy__gc_visit_special`: a type the VM has). A stale reference into
+  memory that `TINYPY_GC_EVACUATE=all` has overwritten was marked like any
+  other and went unnoticed, the bytes there passing for mark bits: the
+  reported program needed its memory to be an integer's digits to crash.
+* `TINYPY_GC_STACK=poison`: every collection fills the 4096 slots above the
+  ones it clears with a mark that is no value, and stops the program when a
+  later one finds a mark below the stack pointer (the slot, and the frames
+  with their registers' bounds). It checks what the fix takes for granted,
+  both ways: a slot the stack pointer rose over that nothing wrote, and
+  code that takes a slot above the stack pointer to survive a collection
+  (it reads a mark). Every test but the collector's own, with
+  `STRESS=1 EVACUATE=all YOUNG_COPY=all VERIFY=1 STACK=poison`, on the
+  release builds with and without the JIT, and `tests/jit` again on
+  switch+asserts with `TINYPY_JIT_FAST_STRESS=1`: no mark found.
+  `EVACUATE=all` makes every collection a major one, so the tests were run
+  again with `STRESS=1 YOUNG_COPY=all VERIFY=1 STACK=poison` (minor
+  collections, every young object copied): nothing either. Two tests are
+  not what they are elsewhere under these modes, 0.7.1 the same:
+  `537_generator_chains` has a case that recurses to the limit, with a
+  collection at every call it does not end in 25 minutes (without that
+  case: 9 s); `717_python_finalizers` asserts the order of five finalizers,
+  which under minor collections at every safepoint is 20, 22, 21, 23, 24
+  (each runs once).
+* A collection at every entry into Python code from C (scratch: three
+  lines, in `VM__run_top_frame` and `generator_resume`, under an
+  environment variable). A callback with neither a call nor a loop in it
+  (`key=lambda k: k.v`) has no safepoint, so the stress modes never
+  collect inside one, and that is what most callbacks in the tests are;
+  with this every one of them is a collection while the C code that called
+  it holds what it holds. Every test but the collector's own, with major
+  collections and with minor ones, with and without the JIT: nothing. Not
+  in the tree: it is a load and a branch for each call from C.
+* `gcfuzz.py` (scratch): programs made of a random choice and order of 35
+  workloads (the reported program's eighteen; sort keys and comparisons,
+  hashes, reprs, keywords, constructions, operators, context managers,
+  closures, exceptions through small callees; pickles), three shapes of
+  driver (a module-level loop, straight-line module code with a wide
+  expression before each call, a function with registers to spare),
+  against CPython under the modes above. Before: 7 of 24 programs fail without the JIT, 4
+  with it. With the first fix alone: 3 and 2, every one of them a sort.
+  Now: 322 programs over the five builds (major collections, minor
+  ones, one every third safepoint, with fast-body stress, with no mode at
+  all), none.
+* `tests/723_gc_callbacks.py`: 30 cases of C code calling back into Python
+  while it holds values (sorts, `min`/`max`, dicts and sets with `__eq__`
+  and `__hash__` in Python, `map`/`filter`/`zip`/`reversed`, unpacking,
+  `str.join`, formatting, `pickle` with `__reduce__`, `reduce`,
+  descriptors, `__getattr__`, `__missing__`, iterators, `__del__`), every
+  callback calling and allocating, results against CPython through a
+  checksum; then sort after sort of a few fresh objects, and the sort at
+  every length up to 70 and around 128 and 256 (stable, keyed, reversed,
+  the list intact when a key fails). Only the sorts failed: the pickle
+  among the cases had one `__reduce__` in a list, which is the one shape
+  that was right. What found the pickle's was listing where C code keeps
+  values outside the heap and the stack (a vector, a map by address, the
+  return slot) and reading what runs between a store there and its use.
+
+### Tests
+
+* `tests/722_gc_stack_roots.py`: the shapes above, each caller made anew
+  with `exec` for its callee and called eight times (compiled code does not
+  lend its windows, and a call site lends once it has settled on its
+  callee). Run as it is, then in a child under `EVACUATE=all VERIFY=1
+  STACK=poison`, then with `STRESS=1` on top. As it is it crashes 1c7fd59
+  (the `smaller` case).
+* `tests/723_gc_callbacks.py`: as above, and the pickles: instances whose
+  fields have `__reduce__`, a `__reduce__` whose arguments have one, the
+  same string in three places with such values between them (one string
+  again when loaded), a dict that a `__reduce__` adds to (the error), a
+  list emptied after it was written and a value taken out of its dict while
+  it is being written (written as they were), strings that only a
+  `__reduce__`'s tuple referred to (not taken for the next ones). The child
+  runs under `STRESS=1 EVACUATE=all VERIFY=1 STACK=poison`. As it is it
+  crashes 1c7fd59 (the short sorts; with the sort fixed, the pickles fail).
+
+Mutants, each built with the JIT and without and run against the two
+tests. Caught: the clearing removed; only the top frame's limit taken; one
+slot short at the bottom; a frame's limit from its locals instead of its
+registers, or from its window instead of its registers (the poison mode
+names the slot); no limit for module, class-body and exec frames; the
+buffer's cells not traced (the list's length left at 0), not set (on the
+stack, in the list), not covered by the stack pointer; a merge that
+takes the second run's item when the two are equal; the last run of an odd
+length merged one item short; in the dump, the tuple read from the return
+slot, no list of memoized objects, a list without those memoized before
+the first `__reduce__`, or without those after it, the fields above the
+stack pointer, a dict's pair written from the entries, its size not
+checked, or checked against a count of `__reduce__` that never moves.
+Surviving: the second list not marked as rescanned (nothing young can enter
+a list while it is being sorted, so a minor collection has nothing to miss
+there; kept, as the first list has it), the
+stack cells for no length, or for every length (the two buffers are each
+enough for any list: the choice is speed).
+
+### Found, not changed
+
+* `5 + d`, `5 * d`, `-3 + d` in a function, with `d` an instance of a class
+  that defines both `__add__` and `__radd__` (or `__mul__` and `__rmul__`):
+  `__add__(5)` is called, not `__radd__(5)`. An int that fits a byte on the
+  left is lowered to the immediate form (`ADD_I8 d, 5`), which no longer
+  knows the order. With only the reflected method the result is right (the
+  fallback finds it); subtraction, bit operations, floats and larger ints
+  are right. Since 0.7.1 at least.
+* CPython parity, met while writing the callback cases: `__index__` is only
+  honoured by `range()` (not by subscripts, `[1] * d`, `bytes(d)`,
+  `hex(d)`); `int(d)` and `'%d' % d` do not call `__int__`/`__index__`;
+  there is no `dict.fromkeys`; an object with `__getitem__` and no
+  `__iter__` is not iterable (nor `in`); `ZeroDivisionError`'s message for
+  `//` is 3.11's.
+* `sorted(objects, key=lambda p: p.v)` of 200 000: 254 ms with the JIT,
+  202 without (before and after this section).
+* `pickle.dumps()` of data nested some 60 000 deep (dicts; 200 000 for
+  lists and tuples) overflows the native stack: a crash where CPython's
+  raises `RecursionError` (before and after; `json` has a depth limit).
+* The call cache for a C function bound with a plain signature
+  (`REG_CALL_CACHE_DECL_CFUNC_SIMPLE`) lends its window as well and has no
+  frame of its own; no binding in the tree has such a signature, so no test
+  reaches it (the top frame's limit covers it).
+
 ## A profile of one kind of call; no code compiled again from another kind's call; the codes a function was left with (2026-12-31)
 
 What the section below left "found, not changed". Two of its five points

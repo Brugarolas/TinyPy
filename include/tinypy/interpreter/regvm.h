@@ -46,6 +46,16 @@ RegCode* RegVM__ensure_exec_code(CodeObject* co);
 int RegVM__frame_slots(FuncDecl* decl);
 
 /*
+ * Where a frame's registers end on the value stack: the stack pointer while
+ * the frame runs its own code (what it calls goes above that), and where the
+ * stack pointer comes back to when a callee it lent its call window to
+ * returns. NULL for a frame whose registers are not on the value stack (a
+ * generator's) or whose code is not lowered. Looks up nothing that is not
+ * there: the collector asks.
+ */
+py_TValue* RegVM__frame_limit(const py_Frame* frame);
+
+/*
  * The register body for a frame: a Python function frame, or a module /
  * exec / eval frame (is_locals_special). False if it cannot be lowered.
  */

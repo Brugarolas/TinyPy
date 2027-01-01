@@ -640,6 +640,19 @@ static TINYPY_REGVM_COLD void register_python_finalizer(ManagedHeap* self, PyObj
 }
 
 bool tinypy__gc_visit_special(PyObject* obj, PkGcMarker* marker) {
+    if(marker->special == TINYPY_GC_SPECIAL_VERIFY &&
+       (obj->type <= 0 || obj->type >= tinypy_current_vm->types.length)) {
+        /* Not an object: one that was freed, its memory used again or
+         * overwritten since (TINYPY_GC_EVACUATE=all). Almost always a
+         * reference nothing traced for a while: marking took it for an
+         * object all the same, and what it wrote there is anyone's guess. */
+        const PyObject* parent = marker->scanning;
+        fprintf(stderr,
+                "[TinyPy GC] verification failed: a reference to %p, which is not an object "
+                "(type %d; referenced from %s %p)\n",
+                (void*)obj, (int)obj->type, parent ? py_tpname(parent->type) : "a root", (void*)parent);
+        c11__abort("GC verification failed");
+    }
     if(!gc_visited_insert(marker->visited, (uintptr_t)obj)) return false;
     if(marker->special == TINYPY_GC_SPECIAL_FINALIZERS) {
         if(tinypy_typeinfo(obj->type)->has_del) {
@@ -781,6 +794,7 @@ void ManagedHeap__finalize_python(ManagedHeap* self) {
 /* Parallel marking                                                           */
 
 bool tinypy__gc_parallel_eager;
+bool tinypy__gc_stack_poison;
 
 /* Values traced by the previous pass of a kind (minor, major) above which the
  * next one starts parallel. */
@@ -1184,6 +1198,8 @@ static void gc_debug_read_env(void) {
     if(gc_stress_threshold < 0) gc_stress_threshold = 0;
     const char* parallel = getenv("TINYPY_GC_PARALLEL");
     tinypy__gc_parallel_eager = parallel != NULL && strcmp(parallel, "eager") == 0;
+    const char* stack = getenv("TINYPY_GC_STACK");
+    tinypy__gc_stack_poison = stack != NULL && strcmp(stack, "poison") == 0;
 }
 
 /* ------------------------------------------------------------------------- */
