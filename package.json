@@ -1,6 +1,6 @@
 {
   "name": "tinypy",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Tiny Python VM with a register-based interpreter, a parallel generational StickyImmix garbage collector, three optimizing IRs and an optimizing JIT. All in less than 3MB! Small, embeddable, and fast!",
   "main": "build/tinypy.build.ts",
   "scripts": {
