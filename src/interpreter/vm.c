@@ -180,6 +180,7 @@ void VM__ctor(VM* self) {
     TypePointer* placeholder = c11_vector__emplace(&self->types);
     placeholder->ti = NULL;
     placeholder->dtor = NULL;
+    placeholder->lazy_dtor = false;
 
 #define validate(t, expr)                                                                          \
     if(t != (expr)) abort()
@@ -1062,7 +1063,7 @@ void tinypy__gc_scan_range(PkGcMarker* marker, const PkGcRange* range) {
         }
         case TINYPY_GC_RANGE_DICT: {
             Dict* dict = PyObject__userdata(obj);
-            marker->work += scan_dict_entries(marker, dict->entries.data, range->start, range->end);
+            marker->work += scan_dict_entries(marker, dict->entries, range->start, range->end);
             break;
         }
         default: c11__unreachable();
@@ -1180,16 +1181,18 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                 case tp_frozenset: /* the keys of the same payload */
                 case tp_dict: {
                     Dict* self = ud;
-                    const int n = self->entries.length;
+                    const int n = self->used;
                     if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
-                    /* An entries buffer for one key goes with a shared index table (PyDict.c). */
-                    if(!seed && self->entries.capacity != 0)
-                        external += (size_t)self->entries.capacity * sizeof(DictEntry) +
-                                    (self->entries.capacity > 1
-                                         ? (size_t)self->capacity * (self->index_is_short ? 2u : 4u)
+                    /* The entries (and the hashes some dicts keep after them),
+                     * and the index unless it is a shared table, which goes
+                     * with an entries buffer for one key (PyDict.c). */
+                    if(!seed && self->room != 0)
+                        external += (size_t)self->room * (sizeof(DictEntry) + (self->hashed ? sizeof(uint32_t) : 0u)) +
+                                    (self->room > 1
+                                         ? (self->index_bits < 16 ? sizeof(uint16_t) : sizeof(uint32_t)) << self->index_bits
                                          : 0u);
                     const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_DICT, n);
-                    work += scan_dict_entries(marker, self->entries.data, 0, m);
+                    work += scan_dict_entries(marker, self->entries, 0, m);
                     break;
                 }
                 case tp_generator:

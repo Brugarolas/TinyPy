@@ -1,5 +1,267 @@
 # TinyPy lightweight tracing-region JIT
 
+## Memory, second round: the payload and the entries of a dict, finalizers on demand (2027-01-01)
+
+The dicts of `tarea-memoria.md`, phase 2. On top of the first round
+(below):
+
+| | before | after |
+|---|---|---|
+| `primes` | 134.8 MB | 123.0 MB |
+| `ldtk_json` | 64.6 MB | 60.8 MB |
+| `loop_4` (a dict of two million ints) | 102.3 MB | 87.0 MB |
+| a dict object, empty (with its place in a list) | 85.5 B | 59.1 B |
+| a dict of one int key, kept | 136 B | 103 B |
+| a dict of three keys built by stores | 279 B | 262 B |
+| a dict literal of five pairs | 348 B | 299 B |
+| a dict literal of ten pairs | 607 B | 527 B |
+| `set()`, a set of three ints | 88.5 B, 279 B | 62.0 B, 231 B |
+| `[]` | 68.9 B | 59.0 B |
+
+A single big dict moves by where its size falls: the peak is reached when
+the entries buffer grows (by a quarter; the old entry was a quarter bigger
+than the new one, so the steps of one land on the steps of the other), and
+the index is as big as the entries. Dicts of ints of 33 sizes between
+100,000 and 3.8 million keys: 10 % less on average, from nothing to 20 %
+(the million of `medir-memoria.py`: 57.4 to 56.3 bytes a key; two million:
+78.6 MB to 61.8).
+
+The suite (75 programs, against the first round): time 0.994 with the JIT
+and 0.993 without, instructions 0.993 and 0.991. No program retires 0.5 %
+more (`sort`, whose data is random, moves 25 % between two runs of one
+build). `dict_lookup` 21.9 % fewer instructions with the JIT, `dict_1`
+11.0 %, `ldtk_json` 4.3 %, `dict_0` 3.2 %, `loop_4` 2.5 %, `primes` 2.3 %;
+without it `comprehension_build` 13.5 % and `loop_4` 11.1 % too.
+
+Rows that retire the same instructions and took more time (`with_body`
+5 % without the JIT, `vec` 2.6 %, `gc_live_heap` 1.9 % with it): none of
+them runs the code that changed. Each tree built four times with inert
+padding before `heap.c`'s code (64, 192 and 448 bytes, and none): the
+bands of cycles overlap (`with_body` 688 to 717 million against 691 to
+724), means within 0.8 % but `descriptors` without the JIT (2.1 %) and
+`gc_live_heap` (1.6 %), whose code `heap.c` holds after what was added to
+it: where a loop falls in its 64 bytes, which padding by 64 does not move.
+
+### The payload: 48 bytes to 32
+
+`Dict` carried a whole `c11_vector` (with its `elem_size`), the index
+capacity, `null_index_value` and `index_is_short`. Now: the two pointers,
+`length`, `used`, `room`, and `index_bits`, the logarithm of the index
+slots, from which the mask, the width of a slot and its sentinels come (a
+shift and a compare where a load was). With the object header, 40 bytes for
+a dict where there were 56: 9.7 MB of `primes`.
+
+### An entry: 40 bytes to 32, or 36
+
+An entry was a 64-bit hash, a key and a value. The hash of an int is its
+value: a dict whose keys are all ints stores none, and a rebuild reads them
+off the keys. From its first key of another kind a dict keeps 32 bits of
+each key's hash in an array after the entries (`entries + room`,
+`Dict::hashed`): one buffer, two arrays, so that a probe compares hashes in
+memory denser than the entries were, and a rebuild reads nothing else. A
+key is never touched: nothing of the dict's is kept inside a value it hands
+out.
+
+What was tried for the hash of the other keys and did not go in:
+
+- In the key's `extra` (the proposal). Every way a key leaves a dict would
+  have to clear it: `keys()`, `items()`, `popitem`, every callback that gets
+  a pointer to the entry, and the loops the JIT compiles over entries, which
+  copy 16 bytes. A value with `extra` set is a direct await to the
+  interpreter (`tinypy_direct_begin`).
+- No hash at all for a string kept inside its value (seven bytes at most),
+  computed again when the index is rebuilt. With XXH3, which `hash()`
+  promises for strings (`tests/084_xxhash.py`), that is some 35 instructions
+  a key at each rebuild; with a cheaper hash of its own for them, an object
+  whose `__hash__` is `hash(its_name)` would no longer find the entry of the
+  string it is equal to.
+- Slots of one byte for an index of 128 slots or fewer (and so a block of
+  160 bytes for two to four keys of any kind, and 8 to 64 bytes less of
+  index for every dict up to 51 keys). A third kind of slot is one more
+  decision in every probe and every store: 7 to 10 instructions an
+  operation with the probe compiled once for each kind (`int_miss` +8.5 %,
+  inserting and deleting +6.1 %), against 2 % to 5 % of the memory of dicts
+  that size.
+- An index of eight slots in the block of two to four keys (160 bytes with
+  hashes, not 176). The fifth key then has to slot the four again, some
+  hundred instructions, once, for every dict that grows past four.
+
+So: a single key takes 32 bytes (an int) or 36; two to four, a block of 160
+or 176; beyond that, 32 or 36 an entry.
+
+A literal says how many pairs it has before its first key
+(`tinypy_dict_reserve`): an empty dict only takes note (`Dict::planned`) and
+the first store allocates, with hashes or without by that key. Reserving at
+once and adding the hashes at the first string cost a literal of three
+pairs 11.6 % (a reallocation across size classes).
+
+### Where the instructions went
+
+The code around the layout was rewritten for it, and measured operation by
+operation through the C API (scratch `dbench`, instructions an operation,
+against the first round):
+
+| | before | after |
+|---|---|---|
+| lookup, int key, 4 / 100 / 100,000 keys | 132 / 134 / 135 | 92 / 93 / 91 |
+| lookup of an int that is not there | 105 | 79 |
+| store over an existing int key | 159 | 95 |
+| lookup, short string | 266 | 240 |
+| lookup, a string of 15 bytes, the same object | 303 | 245 |
+| store over an existing string key | 292 | 245 |
+| insert and delete an int | 385 | 286 |
+| build and drop a dict of 1 / 4 / 16 / 64 ints | 542 / 1258 / 4775 / 16845 | 475 / 1047 / 3893 / 13029 |
+| build and drop a dict of 1 / 2 / 4 / 16 / 64 strings | 633 / 1103 / 1640 / 6319 / 22875 | 597 / 1063 / 1586 / 6117 / 22152 |
+
+The same in loops of Python (a function that builds a dict of n keys by
+stores and returns it, dropped at once): 3.0 % to 9.1 % fewer instructions
+for one to nine int keys, 1.9 % to 2.7 % for string keys, 7.9 % for `{}`;
+`**kwargs` of one and three 1.2 % and 1.5 %, a set literal of three 8.1 %,
+a literal of three pairs 3.4 %. Dicts that are kept (each one more in a
+list of 100,000 to 300,000): 3 % to 18 % fewer, the collector having less
+to look at. One loop got slower: `d.copy()` of a dict of one key, 0.6 %.
+
+What it took:
+
+- An int key has a probe of its own, and a leaf: it calls nothing (an entry
+  with its hash that is not an int sends it to the careful probe by a tail
+  call), so it saves no registers. The probe for every kind of key saved
+  twelve, for the calls a string needs (its hash, `memcmp`), and an int paid
+  for them at every lookup and every store: 64 instructions for a probe
+  that is now 33. `tinypy_dict_lookup_primitive`, which compiled code
+  calls, is split the same way.
+- The probe is compiled once for each width of slot, for ints and strings
+  only, with everything it reads of the dict in registers. Anything that
+  needs Python to compare (a float that may equal the int, an object with
+  its own `__eq__`) goes to another function, which reads the dict again at
+  every step.
+- `Dict__store` saves no registers either: the write barrier's call is in a
+  copy of the function for the dict that needs it (old, and not yet
+  remembered), and every other call is the last thing done. The first key
+  of a dict, the second, and the rest (a full buffer, the first key that is
+  not an int, a literal's first key) are three functions, each with the
+  registers of its own calls.
+- A buffer of entries up to 2 KB grows into a new block (`malloc`, two
+  copies, `free`): `realloc` copies it too, the new size being of another
+  size class, after some 130 instructions finding that out.
+- Two strings inside their values are compared as two words; a string on
+  the heap that is the very object of the entry is not compared at all.
+- The hash kept for an entry is read only when comparing the keys would
+  cost more than comparing hashes (a string on the heap that is another
+  object, a key only Python can compare). An int, or a string inside its
+  value, is compared with the entry's key at once: the key has to be read
+  anyway, and the hash is elsewhere in the buffer. With the hash compared
+  first, as the entry with its hash beside the key asked for, `primes`
+  retired 1.2 % fewer instructions than the first round and took 1.5 %
+  more cycles: its 180,000 dicts of one key are looked up when they are not
+  in the cache, and the key and the hash of a block of 40 bytes are in two
+  lines half of the time. Now: 2.3 % fewer instructions, 1.3 % fewer
+  cycles. (Lookups scattered over 300,000 dicts of one, three and eight
+  short strings: 22 %, 15 % and 9 % fewer cycles than with the hash first.)
+- The first block of a dict is told to the collector in one call that also
+  registers it (below).
+
+Before the first three, with the layout as it is now: lookups 8 % to 19 %
+faster than the first round, builds through the C API within 2 %, and the
+Python loops of int keys 1.6 % to 3.9 % slower (50 to 100 instructions a
+dict), which the C harness did not show: it never collects, and it had no
+loop of few keys. Found by stepping one store, one creation and one death
+of a dict instruction by instruction in lldb and counting them by function
+(scratch `trace.py`: 260 against 235 for a first key, with the allocator's
+share smaller than before; 210 now): prologues. Counting by function is what says
+where; sampling says where the time is, and call counts were equal.
+
+A bug that went with the old probe: a key whose `__eq__` stores into the
+dict it is being looked up in (the index is rebuilt under the probe) was
+inserted at a slot of the index that was no longer its own: the key could
+not be found again, or the next probe never ended (0.8.1 hangs on
+`d[g] = 1` with such a `g` and five colliding keys). The probe that runs
+Python starts over when the index is another one. `tests/086_dict_storage.py`
+has it.
+
+### Finalizers on demand
+
+A dict, a set or a list was registered for finalization when it was
+created: a word in the finalizer tables and a look from every collection it
+lived through, for something that owns nothing outside the heap until it
+stores its first key, or outgrows the items it holds inside the object. Half
+the dicts of `primes` never do. `TypePointer::lazy_dtor`: an instance of
+such a type without slots is not registered by `ManagedHeap__gcnew`; its own
+code does it when it takes its first block (`ManagedHeap__first_block`,
+which also counts the bytes toward the next collection: one call, one read
+of the current VM, where the growth hook was another).
+
+Every way to a first block has to say so, or the block leaks: for a dict or
+a set, the first store, a literal, a copy, a payload taken from another set
+(`set_take`); for a list, growing out of the object, `List__move` in both
+directions, a change of item kind, the buffer of a sort. Builds with asserts
+count the blocks of dicts and of lists (`gc.stats()['dict_blocks']`,
+`['list_blocks']`) at the allocation and at the free themselves;
+`tests/087_container_blocks.py` goes through every operation that allocates
+and checks that all of them come back, and that what was never given a
+block is not in the tables.
+
+What it costs a list that does take a buffer: the decision, some 15 to 30
+instructions (a flag when it is created, a call when the buffer comes):
+0.1 % to 0.9 % of loops that append one to sixteen items to a new list and
+drop it or keep it, 1.1 % of a literal of three objects. `[]` built and
+dropped: 7.2 % fewer.
+
+### Not done
+
+- No index up to four entries (the fourth item of the phase): the block of
+  two to four keys keeps its index, which is what every lookup and the
+  compiled insertion read; see the eight-slot variant above for what
+  shrinking it costs.
+- The value a set never uses (16 bytes an element): the payload and the code
+  are the dict's, and an entry of another size there is a stride that is no
+  longer a constant in every loop over entries, the JIT's included.
+
+### Tests
+
+`tests/086_dict_storage.py` grew with the layout: keys of every kind in
+dicts that keep hashes and dicts that do not, numbers that are equal,
+strings inside their values and on the heap, objects equal to an int or to a
+string on either side of the lookup, ints and short strings that must not be
+taken for each other, a key whose `__eq__` changes the dict, an index of
+more than 65536 slots, compiled insertions, and the bytes of each shape.
+`tests/087_container_blocks.py` is the leak test of the finalizers on
+demand. `tools/dictfuzz.py` (new) generates programs of operations on small
+dicts and sets and compares every engine and mode with CPython; it takes a
+seed and prints it with the program of any failure.
+
+Mutants of these changes: 47, three of them alive. Two cannot be told
+apart by a program (`List__move` of inline items into a list that is always
+moved back; the identity shortcut of heap strings without asking whether
+the entry's key is a pointer, which needs an int key equal to the address of
+the string that is looked up, on its probe path); the third only makes int
+keys slower (they take the probe of the other keys). Six leaks are seen
+only by builds with asserts, which have the counters.
+
+### Found on the way
+
+- `0.0 == False` and `1.0 == True` are `False` (CPython: `True`), so
+  `d[False]` does not find the key `0.0`. Since before 0.8.1; not changed.
+- `str` cannot be subclassed.
+- Creating an empty dict is 181 instructions, 106 of them in
+  `ManagedHeap__gcnew` and two reads of the current VM.
+- The index of a big dict: at most half full, and between 2^18 and 2^21
+  slots it grows by four: up to 32 bytes of index an entry right after it
+  grows, as much as the entry. (That is the jump of a dict of ints from 22 MB at 488,000 keys
+  to 40 MB at 547,000.)
+- On macOS the footprint of a big buffer that grew by `mach_vm_remap`
+  (`build/large_blocks.c`) counts only the pages touched since: a dict of
+  1.3 million ints shows 34 MB with 42 MB of entries and 16 MB of index
+  alive. Peaks of single big containers there are lower bounds (and a
+  dict of a million strings went from 50.8 to 60.3 bytes a key when its
+  probes began to read keys where they read hashes: the same memory).
+- Instruction counts of a loop that allocates and frees one block of a size
+  class at each turn depend on the state the start of the program left
+  that class in: if the page in use has a single free block, every
+  allocation takes mimalloc's generic path (+60 instructions). A longer
+  script path was enough to move a benchmark by 2 %. Measure such loops
+  under two paths, or through the C API.
+
 ## Memory, first round: how far the major budget bets, the storage of a dict with few keys (2027-01-01)
 
 Measured with `scripts/medir-memoria.py` (peak memory footprint on macOS,

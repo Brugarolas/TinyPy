@@ -29,6 +29,48 @@ void List__ctor(List* self, int inline_bytes) {
     self->item_type = 0;
     self->exposed = false;
     self->inline_bytes = (uint8_t)inline_bytes;
+    self->lazy = false;
+}
+
+/* Blocks the lists of the process hold, counted where asserts are compiled
+ * in: gc.stats()['list_blocks'], for tests that look for leaks. Every buffer
+ * of a list is allocated and freed through these. */
+#ifndef NDEBUG
+long tinypy__list_blocks;
+#define List__COUNT_BLOCKS(n) (tinypy__list_blocks += (n))
+#else
+#define List__COUNT_BLOCKS(n) ((void)0)
+#endif
+
+static TINYPY_INLINE void* List__malloc(size_t bytes) {
+    void* p = py_malloc(bytes);
+    if(p != NULL) List__COUNT_BLOCKS(1);
+    return p;
+}
+
+static TINYPY_INLINE void List__free(void* p) {
+    if(p == NULL) return;
+    List__COUNT_BLOCKS(-1);
+    py_free(p);
+}
+
+/*
+ * The list takes a buffer outside its object, of `bytes`: they count toward
+ * the next collection, and from here on the list has something to free when
+ * it dies. A list made by list_alloc() is not registered for finalization
+ * when it is created (TypePointer::lazy_dtor): most short lists keep their
+ * items inside the object for as long as they live. Its payload starts the
+ * object's flex (no slots), which is how the object is found.
+ */
+static void List__owns(List* self, size_t bytes) {
+    if(!self->lazy) {
+        if(bytes != 0 && c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
+        return;
+    }
+    self->lazy = false;
+    PyObject* owner = (PyObject*)((char*)self - offsetof(PyObject, flex));
+    assert(owner->type == tp_list && owner->slots == 0);
+    ManagedHeap__first_block(owner, bytes);
 }
 
 /* The inline buffer for `bytes` of items: none when they do not fit. */
@@ -42,6 +84,7 @@ static int list_inline_bytes(size_t bytes) {
 static List* list_alloc(py_OutRef out, int inline_bytes) {
     List* ud = py_newobject(out, tp_list, 0, (int)sizeof(List) + inline_bytes);
     List__ctor(ud, inline_bytes);
+    ud->lazy = !(out->_obj->gc_marked & (TINYPY_GC_FINALIZE | TINYPY_GC_LARGE));
     return ud;
 }
 
@@ -50,7 +93,7 @@ void tinypy_newlist_sized(py_OutRef out, int count, int elem_size) {
 }
 
 void List__dtor(List* self) {
-    if(!List__is_inline(self) && self->data != NULL) py_free(self->data);
+    if(!List__is_inline(self)) List__free(self->data);
     self->data = self->inline_buf;
     self->length = 0;
     self->capacity = 0;
@@ -70,11 +113,11 @@ void List__reserve(List* self, int capacity) {
     if(capacity < 4) capacity = 4; /* the heap minimum, kept for speed */
     const size_t bytes = (size_t)capacity * (size_t)self->elem_size;
     if(List__is_inline(self)) {
-        void* data = py_malloc(bytes);
+        void* data = List__malloc(bytes);
         if(data == NULL) c11__abort("List__reserve(): out of memory");
         memcpy(data, self->inline_buf, (size_t)self->length * (size_t)self->elem_size);
         self->data = data;
-        if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
+        List__owns(self, bytes);
     } else {
         self->data = py_realloc(self->data, bytes);
         if(self->data == NULL) c11__abort("List__reserve(): out of memory");
@@ -119,16 +162,19 @@ void List__move(List* dst, List* src) {
         } else {
             int capacity = src->length < 4 ? 4 : src->length;
             const size_t bytes = (size_t)capacity * (size_t)dst->elem_size;
-            dst->data = py_malloc(bytes);
+            dst->data = List__malloc(bytes);
             if(dst->data == NULL) c11__abort("List__move(): out of memory");
             memcpy(dst->data, src->inline_buf, used);
             dst->capacity = capacity;
-            if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
+            List__owns(dst, bytes);
         }
     } else {
+        List__owns(dst, 0);
         dst->data = src->data;
     }
+    const bool lazy = src->lazy;
     List__ctor(src, src->inline_bytes);
+    src->lazy = lazy;
 }
 
 void tinypy_list_generalize(List* self) {
@@ -140,7 +186,7 @@ void tinypy_list_generalize(List* self) {
         for(int i = 0; i < n; i++)
             List__load(self, i, &tmp[i]);
         if(!List__is_inline(self)) {
-            py_free(self->data);
+            List__free(self->data);
             self->data = self->inline_buf;
         }
         memcpy(self->inline_buf, tmp, (size_t)n * sizeof(py_TValue));
@@ -150,13 +196,14 @@ void tinypy_list_generalize(List* self) {
     }
     if(self->capacity < 4) self->capacity = 4;
     const size_t bytes = (size_t)self->capacity * sizeof(py_TValue);
-    py_TValue* data = py_malloc(bytes);
+    List__owns(self, 0);
+    py_TValue* data = List__malloc(bytes);
     if(data == NULL) c11__abort("list generalization: out of memory");
     for(int i = 0; i < n; i++)
         List__load(self, i, &data[i]);
     const size_t before = List__is_inline(self) ? 0 : (size_t)self->capacity * (size_t)self->elem_size;
     if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes - before);
-    if(!List__is_inline(self)) py_free(self->data);
+    if(!List__is_inline(self)) List__free(self->data);
     self->data = data;
     list_select_type(self, 0);
 }
@@ -946,7 +993,8 @@ bool tinypy_list_sort(int argc, py_Ref argv) {
         } else {
             scratch = py_pushtmp();
             List* buffer = list_alloc(scratch, 0);
-            cells = py_malloc((size_t)n * sizeof(py_TValue));
+            List__owns(buffer, 0);
+            cells = List__malloc((size_t)n * sizeof(py_TValue));
             if(cells == NULL) c11__abort("list.sort(): out of memory");
             memset(cells, 0, (size_t)n * sizeof(py_TValue));
             buffer->data = cells;

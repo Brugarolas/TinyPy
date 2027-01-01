@@ -1652,6 +1652,13 @@ void ManagedHeap__init_barriered_types(void) {
     for(size_t i = 0; i < sizeof(movable) / sizeof(movable[0]); i++) {
         if(movable[i] < all->length) c11__at(TypePointer, all, movable[i])->gc_movable = true;
     }
+    /* Types whose code registers an instance for finalization when it takes
+     * its first block (PyList.c, PyDict.c; set and frozenset say so where
+     * they are registered). */
+    static const py_Type lazy[] = {tp_list, tp_dict};
+    for(size_t i = 0; i < sizeof(lazy) / sizeof(lazy[0]); i++) {
+        if(lazy[i] < all->length) c11__at(TypePointer, all, lazy[i])->lazy_dtor = true;
+    }
 }
 
 static void register_finalizer(ManagedHeap* self, PyObject* obj) {
@@ -1677,6 +1684,12 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback) {
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj) {
     if(obj->gc_marked & (TINYPY_GC_FINALIZE | TINYPY_GC_LARGE)) return;
     register_finalizer(self, obj);
+}
+
+void ManagedHeap__first_block(PyObject* owner, size_t bytes) {
+    ManagedHeap* self = &tinypy_current_vm->heap;
+    if(!self->gc_collecting) self->gc_counter += bytes;
+    if(!(owner->gc_marked & (TINYPY_GC_FINALIZE | TINYPY_GC_LARGE))) register_finalizer(self, owner);
 }
 
 PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int udsize) {
@@ -1753,8 +1766,12 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
     /* Namespace dicts are written everywhere without barriers: rescanned. */
     if(slots == TINYPY_OBJ_DICT_SLOTS || tp == NULL || !tp->gc_barriered) obj->gc_marked |= TINYPY_GC_RESCAN;
     /* Native resources: run PyObject__dtor when it dies. Large objects are
-     * finalized by their own sweep. */
-    if(!(obj->gc_marked & TINYPY_GC_LARGE) && (slots == TINYPY_OBJ_DICT_SLOTS || (tp != NULL && tp->dtor != NULL)))
+     * finalized by their own sweep. An instance of a type with lazy_dtor
+     * registers itself when it comes to own something: half the dicts of a
+     * program that has many never do, and each would take a place in the
+     * finalizer tables and a look from every collection it lives through. */
+    if(!(obj->gc_marked & TINYPY_GC_LARGE) &&
+       (slots == TINYPY_OBJ_DICT_SLOTS || (tp != NULL && tp->dtor != NULL && !(tp->lazy_dtor && slots == 0))))
         register_finalizer(self, obj);
 
     if(tp != NULL && tp->has_del) register_python_finalizer(self, obj);

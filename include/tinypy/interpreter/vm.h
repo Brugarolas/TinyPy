@@ -44,6 +44,11 @@ typedef struct TypePointer {
     /* A pure Python class (py_TypeInfo::is_python): its instances are
      * shape-backed, which compiled code relies on (py_TypeInfo::unshaped_instance). */
     bool python_layout;
+    /* An instance created without slots owns no memory outside the heap
+     * until its own code says so (ManagedHeap__register_finalizer): it is not
+     * registered for finalization when it is created. An empty dict, a list
+     * whose items are inside the object. Not inherited. */
+    bool lazy_dtor;
 } TypePointer;
 
 struct RegJitHooks;

@@ -187,6 +187,40 @@ def fill(n):
 FILLS = 300 if STRESS else 20000
 assert fill(FILLS) == FILLS * (5 + 2 + 1 + 5 + 6 + 8)
 
+# A comprehension's inserts are compiled in line for int keys, into a dict
+# that keeps no hashes: one that does (a key of another kind came first) is
+# left to the runtime, and the slot is the runtime's for any int.
+WIDE = [0, -1, -2, -17, 2 ** 31, 2 ** 32, 2 ** 32 + 1, 2 ** 40 + 5, -(2 ** 33), 2 ** 62, -(2 ** 62)] + list(range(3, 90, 7))
+MIXED = ['a', 'bb'] + list(range(60)) + ['a longer string than seven'] + list(range(100, 130))
+
+def comprehend(n):
+    total = 0
+    for i in range(n):
+        wide = {k: i for k in WIDE}
+        mixed = {k: i for k in MIXED}
+        late = {k: i for k in WIDE}
+        late['text'] = i             # hashes from here on
+        for k in WIDE:
+            assert wide[k] == i and late[k] == i
+        for k in MIXED:
+            assert mixed[k] == i
+        total += len(wide) + len(mixed) + len(late)
+        assert 1 not in wide and 61 not in mixed and 'b' not in mixed and late['text'] == i
+    return total
+
+COMPREHENSIONS = 40 if STRESS else 600
+assert comprehend(COMPREHENSIONS) == COMPREHENSIONS * (len(WIDE) + len(MIXED) + len(WIDE) + 1)
+
+# ... in an index of more than 65536 slots too, where the high half of a key
+# reaches the slot.
+def high(n):
+    return {(i << 33) + i: i for i in range(n)}
+
+for n in (12, 70000, 70001):
+    d = high(n)
+    assert len(d) == n and all(d[(i << 33) + i] == i for i in range(0, n, 7))
+    assert d[((n - 1) << 33) + n - 1] == n - 1 and (n << 33) + n not in d and n - 1 not in d or n == 1
+
 # --- keys whose hash and equality run Python ------------------------------------
 class Key:
     def __init__(self, v):
@@ -225,6 +259,190 @@ try:
     assert False
 except RuntimeError:
     pass
+
+# --- hashes: a dict of ints keeps none, any other key brings them ------------------
+# (An entry has no hash beside it: a dict whose keys are all ints reads it off
+# the key; from its first key of another kind it keeps 32 bits of each.)
+for n in range(0, 12):                   # ints first, in every shape, then a key of another kind
+    for late in ('s', 'a longer string than seven bytes', 2.5, (1, 2), None, Key(3)):
+        d = {}
+        for i in range(n):
+            d[i * 8] = i
+        d[late] = 'late'
+        assert len(d) == n + 1 and d[late] == 'late'
+        assert all(d[i * 8] == i for i in range(n)), (n, late)
+        assert list(d)[:n] == [i * 8 for i in range(n)] and (n * 8) not in d and 'absent' not in d
+        for i in range(0, n, 2):
+            del d[i * 8]
+        for i in range(n, n + 30):       # growth and rebuilds with the hashes beside
+            d[i * 8] = i
+            d['k%d' % i] = i
+        assert all(d[i * 8] == i for i in range(1, n, 2)) and all(d['k%d' % i] == i for i in range(n, n + 30))
+        assert d[late] == 'late' and len(d) == n - (n + 1) // 2 + 61
+        c = d.copy()
+        del d[late]
+        assert late not in d and c[late] == 'late' and len(c) == len(d) + 1
+
+for n in range(1, 10):                   # and the other way: strings first, then ints
+    d = {}
+    for i in range(n):
+        d['s%d' % i] = i
+    for i in range(n):
+        d[i] = -i
+    assert [d['s%d' % i] for i in range(n)] == list(range(n)) and [d[i] for i in range(n)] == [-i for i in range(n)]
+    assert len(d) == 2 * n and n not in d and 's' not in d
+
+# numbers that are equal are one key, whatever they are and whatever the dict keeps
+for build in (lambda: {}, lambda: {'s': 0}):
+    d = build()
+    d[1] = 'int'
+    assert d[1.0] == 'int' and d[True] == 'int' and 1.5 not in d and 2 not in d
+    d[1.0] = 'float'                     # the same key: its value changes, the key stays
+    d[True] = 'bool'
+    assert d[1] == 'bool' and [k for k in d if k != 's'] == [1] and type([k for k in d if k != 's'][0]) is int
+    d[2.0] = 'two'
+    assert d[2] == 'two' and 2 in d
+    d[0.0] = 'zero'
+    assert d[0] == 'zero' and 0.0 in d
+    del d[0], d[1], d[2]
+    assert len(d) == (0 if 's' not in d else 1)
+for n in (1, 3, 6, 20):
+    d = {float(i): i for i in range(n)}
+    assert all(d[i] == i for i in range(n)) and n not in d
+    d = {i: i for i in range(n)}
+    assert all(d[float(i)] == i for i in range(n)) and float(n) not in d and 0.5 not in d
+
+# strings: inside the value or on the heap, the same string is the same key
+short, long = 'abc', 'a string that does not fit in a value'
+for n in (1, 2, 5, 9):
+    d = {}
+    for i in range(n):
+        d[short + str(i)] = i
+        d[long + str(i)] = -i
+    assert all(d['ab' + 'c' + str(i)] == i for i in range(n))            # built again: other objects
+    assert all(d[''.join([long, str(i)])] == -i for i in range(n))
+    assert (short + str(n)) not in d and (long + str(n)) not in d and '' not in d
+d = {'': 0, 'a': 1, 'ab': 2, 'abcdefg': 7, 'abcdefgh': 8}
+assert [d[''.join(list(k))] for k in d] == [0, 1, 2, 7, 8] and 'abcdef' not in d and 'abcdefghi' not in d
+
+
+# Keys are compared without their kept hashes where that is as cheap: an int
+# with an int, a short string with a short string. Never one kind with the
+# other: the empty string has the payload of no int, 'a' is not 97.
+def kinds(base):
+    d = {}
+    for j in range(6):
+        d[base + j] = j
+    d['k'] = -1                           # from here on the dict keeps hashes
+    found = 0
+    for probe in ('', 'a', 'k', 'kk', 'a string that is not inside its value'):
+        if probe in d:
+            found += 1
+            assert d[probe] == -1 and probe == 'k', (base, probe)
+        assert d.get(probe, None) == (-1 if probe == 'k' else None), (base, probe)
+    for j in range(6):
+        assert d[base + j] == j and (base + j) in d
+    assert (base + 6) not in d and (base - 1) not in d
+    e = {'': 1, 'a': 2}                   # short strings first, ints after
+    for j in range(5):
+        e[base + j] = j
+    assert e[''] == 1 and e['a'] == 2 and len(e) == 7 and 0.5 not in e
+    for j in range(5):
+        assert e[base + j] == j
+    return found
+for base in range(-40, 300 if not STRESS else 40):
+    assert kinds(base) == 1
+assert kinds(97) == 1 and kinds(0) == 1 and kinds(1 << 40) == 1
+
+class SameText:                          # equal to a string, with its hash
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return hash(self.v)
+    def __eq__(self, other):
+        return self.v == other
+
+
+d = {'abc': 1, 'a key of more than seven bytes': 2, 5: 3}
+assert d[SameText('abc')] == 1 and d[SameText('a key of more than seven bytes')] == 2 and SameText('x') not in d
+d[SameText('abc')] = 10                  # equal to a key that is there: that key stays
+assert d['abc'] == 10 and len(d) == 3 and type(list(d)[0]) is str
+d = {'only': 1}
+assert d[SameText('only')] == 1 and SameText('other') not in d
+# ... and the other way: the object is the key, a string asks for it
+d = {SameText('abc'): 1, SameText('a key of more than seven bytes'): 2}
+assert d['abc'] == 1 and d[''.join(['a key of more ', 'than seven bytes'])] == 2
+assert 'abd' not in d and 'a key of more than seven byteS' not in d and '' not in d
+d['abc'] = 10                            # equal to a key that is there: that key stays
+assert len(d) == 2 and d['ab' + 'c'] == 10 and all(type(k) is SameText for k in d)
+d['abd'] = 3
+assert len(d) == 3 and d['abd'] == 3 and d['abc'] == 10
+def asked(d, keys, n):                   # the same from a compiled loop
+    found = 0
+    for i in range(n):
+        for k in keys:
+            if k in d:
+                found += d[k]
+    return found
+assert asked(d, ['abc', 'abd', 'abe', 'a key of more than seven bytes'], 300) == 300 * (10 + 3 + 2)
+
+
+class Same:                              # equal to an int, with its hash
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return hash(self.v)
+    def __eq__(self, other):
+        return self.v == other
+
+
+for n in (1, 2, 4, 5, 30):
+    d = {i: i for i in range(n)}         # a dict of ints is asked about a key that is not one
+    assert all(d[Same(i)] == i for i in range(n)) and Same(n) not in d and Same('s') not in d
+    d[Same(0)] = 'same'                  # the key there stays
+    assert d[0] == 'same' and len(d) == n and all(type(k) is int for k in d)
+    d[Same(n)] = 'new'                   # one that is not there: the dict keeps hashes from here
+    assert d[n] == 'new' and len(d) == n + 1 and all(d[i] == i for i in range(1, n))
+
+# a key whose __eq__ changes the dict it is looked up in
+class Grower:
+    def __init__(self, d, count):
+        self.d = d
+        self.count = count
+        self.asked = 0
+    def __hash__(self):
+        return 7
+    def __eq__(self, other):
+        self.asked += 1
+        if self.asked == 1:
+            for i in range(self.count):
+                self.d[1000 + i] = i     # other buffers, another index
+        return self is other
+
+
+for n in (1, 2, 3, 4, 5, 12):
+    for count in (1, 3, 4, 40):
+        d = {}
+        for i in range(n):
+            d[7 + 16 * i * 1024] = i     # keys in the slot of the Grower's hash
+        g = Grower(d, count)
+        d[g] = 'grower'
+        assert d[g] == 'grower' and len(d) == n + count + 1, (n, count, len(d))
+        assert all(d[7 + 16 * i * 1024] == i for i in range(n)) and all(d[1000 + i] == i for i in range(count))
+        assert g in d and Grower(d, 0) not in d
+
+# a wide index (65536 slots and more) and the way back to few keys
+d = {}
+for i in range(40000):
+    d[i * 3] = i
+assert len(d) == 40000 and d[39999 * 3] == 39999 and 1 not in d
+d['text'] = 'late'
+assert d['text'] == 'late' and d[3] == 1 and d[119997] == 39999
+for i in range(39990):
+    del d[i * 3]
+assert len(d) == 11 and d['text'] == 'late' and sorted(k for k in d if k != 'text') == [i * 3 for i in range(39990, 40000)]
+d = {'k%d' % i: i for i in range(40000)}
+assert d['k0'] == 0 and d['k39999'] == 39999 and 'k40000' not in d and len(d) == 40000
 
 # --- the small shapes stay small ---------------------------------------------------
 # What a major collection finds alive counts the buffers of dicts: a list of n
@@ -271,8 +489,31 @@ def sizes():
     assert each(gone) < empty + 48
     assert each(lambda i: {'id': i}) < empty + 48
     assert each(lambda i: {i}) < empty + 48           # a set of one
-    assert each(two) < empty + 200, each(two)         # the block: 192 bytes
-    assert each(four) < empty + 200
+    assert each(two) < empty + 168, each(two)         # the block: 160 bytes
+    assert each(four) < empty + 168
+    text = each(lambda i: {'id': i})                  # one entry and its hash
+    assert empty + 34 < text < empty + 44, (empty, text)
+
+    def seven(i):
+        d = {}
+        for j in range(7):
+            d[i + j] = j
+        return d
+
+    # eight entries and an index of 32 slots: sixteen hold six keys
+    assert empty + 310 < each(seven) < empty + 330, each(seven)
+    assert each(lambda i: {'id': i, 'x': 1}) < empty + 96           # a literal: two entries, hashes, an index
+    assert each(lambda i: {'id': i, 'x': 1, 'y': 2}) < empty + 132
+    assert each(lambda i: {i: 1, i + 1: 2, i + 2: 3}) < empty + 120  # ints: no hashes
+
+    def texts(i):
+        d = {}
+        d['a'] = i
+        d['b'] = i
+        return d
+
+    assert each(texts) < empty + 184, each(texts)     # the block with hashes: 176 bytes
+    assert 52 < empty < 64, empty                     # the object: 40 bytes, and its place in a list
 
 # --- nothing is left behind ----------------------------------------------------------
 # Builds with asserts count the blocks dicts and sets hold (gc.stats()): every

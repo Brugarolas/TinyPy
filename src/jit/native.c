@@ -16172,7 +16172,7 @@ static bool emit_region_item_data(TinyJitEmitter* out, const JitLirFunction* lir
     } else if(type == tp_dict) {
         /* An exact dict (no slots): its entries (DictEntry*), tombstones included. */
         sljit_emit_op1(c, SLJIT_MOV, dst, 0, SLJIT_MEM1(obj),
-                       ud + (sljit_sw)offsetof(Dict, entries) + (sljit_sw)offsetof(c11_vector, data));
+                       ud + (sljit_sw)offsetof(Dict, entries));
     } else {
         sljit_emit_op2(c, SLJIT_ADD, dst, 0, obj, 0, SLJIT_IMM, ud);
     }
@@ -16240,8 +16240,7 @@ static bool emit_region_item_length(TinyJitEmitter* out, const JitLirFunction* l
         sljit_emit_op1(c, SLJIT_MOV_S32, dst, 0, SLJIT_MEM1(obj), (sljit_sw)offsetof(PyObject, slots));
     else if(type == tp_dict) /* the entries' count, tombstones included */
         sljit_emit_op1(c, SLJIT_MOV_S32, dst, 0, SLJIT_MEM1(obj),
-                       (sljit_sw)offsetof(PyObject, flex) + (sljit_sw)offsetof(Dict, entries) +
-                           (sljit_sw)offsetof(c11_vector, length));
+                       (sljit_sw)offsetof(PyObject, flex) + (sljit_sw)offsetof(Dict, used));
     else
         sljit_emit_op1(c, SLJIT_MOV_S32, dst, 0, SLJIT_MEM1(obj),
                        (sljit_sw)offsetof(PyObject, flex) + (sljit_sw)offsetof(List, length));
@@ -24732,8 +24731,8 @@ static sljit_sw SLJIT_FUNC tinyjit_materialize_iter(TinyJitRun* run, sljit_sw re
         ud->dict = dict;
         ud->dict_backup = *dict;
         ud->curr = (DictEntry*)index;
-        ud->end = dict->entries.data;
-        if(dict->entries.length != 0) ud->end += dict->entries.length;
+        ud->end = dict->entries;
+        if(dict->used != 0) ud->end += dict->used;
         ud->mode = mode;
         py_TValue dictv;
         dictv.type = tp_dict;
@@ -25966,17 +25965,21 @@ static bool emit_inline_list_append(TinyJitEmitter* out, RegBytecode inst, int p
     return true;
 }
 
-/* Integer keys use their exact payload as hash. All probes and capacity
- * checks precede mutation. Tombstones, growth and equal-hash non-int keys go
- * through Dict__set, which owns compaction and Python equality callbacks. */
-static void emit_dict_add_width(TinyJitEmitter* out, RegBytecode inst, int pc, bool narrow) {
+/* Integer keys use their exact payload as hash, and an entry keeps no hash
+ * beside its key (PyDict.c). Only a dict whose keys are all ints is written
+ * here (Dict::hashed is false): an entry is the key or it is not. A dict
+ * with any other key (which Python may compare equal to an int, and whose
+ * entries go with their hashes) leaves the store to Dict__set, as tombstones
+ * and growth do. All probes and capacity checks precede mutation. */
+static void emit_dict_add_width(TinyJitEmitter* out, RegBytecode inst, int pc, int width) {
     struct sljit_compiler* c = out->compiler;
+    /* `width`: the bytes of an index slot, as a shift (1 or 2). */
+    const bool narrow = width < 2;
     const sljit_s32 index_mov = narrow ? SLJIT_MOV_U16 : SLJIT_MOV_U32;
     const sljit_sw empty = narrow ? UINT16_MAX : (sljit_sw)UINT32_MAX;
-    const sljit_sw entries = offsetof(Dict, entries);
-    /* R6=dict, R1=hash, R2=mask, R3=probe, R4=index address, R5=entry. */
+    /* R6=dict, R1=key, R2=mask, R3=probe, R4=index address, R5=entry. */
     struct sljit_label* probe = sljit_emit_label(c);
-    sljit_emit_op2(c, SLJIT_SHL, SLJIT_R4, 0, SLJIT_R3, 0, SLJIT_IMM, narrow ? 1 : 2);
+    sljit_emit_op2(c, SLJIT_SHL, SLJIT_R4, 0, SLJIT_R3, 0, SLJIT_IMM, width);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R4, 0, SLJIT_R4, 0,
                    SLJIT_MEM1(SLJIT_R6), offsetof(Dict, indices));
     sljit_emit_op1(c, index_mov, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R4), 0);
@@ -25984,12 +25987,10 @@ static void emit_dict_add_width(TinyJitEmitter* out, RegBytecode inst, int pc, b
     ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R7, 0, SLJIT_IMM, empty - 1), pc);
     sljit_emit_op2(c, SLJIT_MUL, SLJIT_R5, 0, SLJIT_R7, 0, SLJIT_IMM, sizeof(DictEntry));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R5, 0,
-                   SLJIT_MEM1(SLJIT_R6), entries + offsetof(c11_vector, data));
+                   SLJIT_MEM1(SLJIT_R6), offsetof(Dict, entries));
     struct sljit_jump* collision = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0,
-                                                  SLJIT_MEM1(SLJIT_R5), offsetof(DictEntry, hash));
-    sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R5),
-                   offsetof(DictEntry, key) + offsetof(py_TValue, type));
-    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, tp_int), pc);
+                                                  SLJIT_MEM1(SLJIT_R5),
+                                                  offsetof(DictEntry, key) + offsetof(py_TValue, _i64));
     emit_store_value(c, SLJIT_R5, offsetof(DictEntry, val), RBC_C(inst));
     struct sljit_jump* updated = sljit_emit_jump(c, SLJIT_JUMP);
     bind_local(out, collision, sljit_emit_label(c));
@@ -25997,10 +25998,8 @@ static void emit_dict_add_width(TinyJitEmitter* out, RegBytecode inst, int pc, b
     sljit_emit_op2(c, SLJIT_AND, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_R2, 0);
     bind_local(out, sljit_emit_jump(c, SLJIT_JUMP), probe);
     bind_local(out, insert, sljit_emit_label(c));
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R6),
-                   entries + offsetof(c11_vector, length));
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6),
-                   entries + offsetof(c11_vector, capacity));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, used));
+    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, room));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R7, 0, SLJIT_R0, 0), pc);
     /* Conservative integer equivalents of the runtime's 0.4/0.5 load limits. */
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R7, 0, SLJIT_IMM, 1);
@@ -26010,13 +26009,12 @@ static void emit_dict_add_width(TinyJitEmitter* out, RegBytecode inst, int pc, b
     ic_miss(out, sljit_emit_cmp(c, SLJIT_GREATER, SLJIT_R0, 0, SLJIT_R3, 0), pc);
     sljit_emit_op2(c, SLJIT_MUL, SLJIT_R5, 0, SLJIT_R7, 0, SLJIT_IMM, sizeof(DictEntry));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R5, 0,
-                   SLJIT_MEM1(SLJIT_R6), entries + offsetof(c11_vector, data));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R5), offsetof(DictEntry, hash), SLJIT_R1, 0);
+                   SLJIT_MEM1(SLJIT_R6), offsetof(Dict, entries));
     emit_store_value(c, SLJIT_R5, offsetof(DictEntry, key), RBC_B(inst));
     emit_store_value(c, SLJIT_R5, offsetof(DictEntry, val), RBC_C(inst));
     sljit_emit_op1(c, index_mov, SLJIT_MEM1(SLJIT_R4), 0, SLJIT_R7, 0);
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R7, 0, SLJIT_R7, 0, SLJIT_IMM, 1);
-    sljit_emit_op1(c, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R6), entries + offsetof(c11_vector, length), SLJIT_R7, 0);
+    sljit_emit_op1(c, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, used), SLJIT_R7, 0);
     sljit_emit_op2(c, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, length),
                    SLJIT_MEM1(SLJIT_R6), offsetof(Dict, length), SLJIT_IMM, 1);
     bind_local(out, updated, sljit_emit_label(c));
@@ -26035,20 +26033,29 @@ static void emit_dict_add(TinyJitEmitter* out, RegBytecode inst, int pc) {
     emit_write_barrier_for(c, SLJIT_R6, SLJIT_R0, RBC_C(inst)); /* the key is an int */
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R6, 0, SLJIT_R6, 0, SLJIT_IMM, offsetof(PyObject, flex));
     emit_load_int(c, RBC_B(inst), SLJIT_R1);
-    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, capacity));
-    sljit_emit_op1(c, SLJIT_CTZ, SLJIT_R7, 0, SLJIT_R2, 0);
+    /* R7 = the bits of the index, R2 = its mask. */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R7, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, index_bits));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, 1);
+    sljit_emit_op2(c, SLJIT_SHL, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_R7, 0);
     sljit_emit_op2(c, SLJIT_SUB, SLJIT_R2, 0, SLJIT_R2, 0, SLJIT_IMM, 1);
+    /* A dict that keeps hashes (it has keys that are not ints) wants the
+     * new entry's too: Dict__set. */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, hashed));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), pc);
+    /* The slot: the 64 bits of the key folded into 32 (Dict__slot). */
     sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R3, 0, SLJIT_R1, 0, SLJIT_IMM, 32);
     sljit_emit_op2(c, SLJIT_XOR, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_R1, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, SLJIT_R3, 0, SLJIT_R3, 0);
     sljit_emit_op2(c, SLJIT_LSHR, SLJIT_R0, 0, SLJIT_R3, 0, SLJIT_R7, 0);
     sljit_emit_op2(c, SLJIT_XOR, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_R0, 0);
     sljit_emit_op2(c, SLJIT_AND, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_R2, 0);
-    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R6), offsetof(Dict, index_is_short));
-    struct sljit_jump* wide = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
-    emit_dict_add_width(out, inst, pc, true);
+    /* Slots of two bytes under sixteen bits of index, of four from there on
+     * (PyDict.c). */
+    struct sljit_jump* wide = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, SLJIT_R7, 0, SLJIT_IMM, 16);
+    emit_dict_add_width(out, inst, pc, 1);
     struct sljit_jump* done = sljit_emit_jump(c, SLJIT_JUMP);
     bind_local(out, wide, sljit_emit_label(c));
-    emit_dict_add_width(out, inst, pc, false);
+    emit_dict_add_width(out, inst, pc, 2);
     bind_local(out, done, sljit_emit_label(c));
 }
 

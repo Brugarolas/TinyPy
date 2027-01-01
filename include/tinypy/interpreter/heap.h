@@ -148,6 +148,11 @@ void ManagedHeap__set_debug_callback(ManagedHeap* self, py_Ref callback);
 /* `obj` acquired a native resource after allocation (a shape storage moved out
  * of its inline block): run PyObject__dtor when it dies. */
 void ManagedHeap__register_finalizer(ManagedHeap* self, PyObject* obj);
+/* `owner`, an object of the current VM, took its first block outside the
+ * heap, of `bytes`: they count toward the next collection (what
+ * c11__vector_growth_hook does for the later ones) and the object is
+ * registered for finalization. */
+void ManagedHeap__first_block(PyObject* owner, size_t bytes);
 void ManagedHeap__refresh_python_finalizers(ManagedHeap* self);
 /* `obj` has Python code to run when it is found unreachable: __del__, or a
  * generator to close (generator.h). It is pinned, kept through the collection

@@ -84,6 +84,9 @@ static bool gc_stats(int argc, py_Ref argv) {
     /* Blocks held by dicts and sets (PyDict.c): only where asserts are compiled in. */
     extern long tinypy__dict_blocks;
     GC_STAT("dict_blocks", tinypy__dict_blocks);
+    /* And by lists (PyList.c). */
+    extern long tinypy__list_blocks;
+    GC_STAT("list_blocks", tinypy__list_blocks);
 #endif
     /* Allocations that surely trigger a collection (the threshold is in bytes). */
     GC_STAT("threshold", ManagedHeap__threshold_allocations(heap));

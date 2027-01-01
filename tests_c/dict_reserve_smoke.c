@@ -39,29 +39,47 @@ int main(void) {
 
     /* A literal has the entries of its pair count, and an index of its own
      * from two pairs on. */
-    assert(dict("one")->entries.capacity == 1);
-    assert(dict("two")->entries.capacity == 2 && !dict("two")->joined);
-    assert(dict("three")->entries.capacity == 3);
-    assert(dict("four")->entries.capacity == 4 && !dict("four")->joined);
-    assert(dict("duplicate")->length == 1 && dict("duplicate")->entries.capacity == 2);
-    assert(dict("empty")->entries.capacity == 0);
+    assert(dict("one")->room == 1);
+    assert(dict("two")->room == 2 && !dict("two")->joined);
+    assert(dict("three")->room == 3);
+    assert(dict("four")->room == 4 && !dict("four")->joined);
+    assert(dict("duplicate")->length == 1 && dict("duplicate")->room == 2);
+    assert(dict("empty")->room == 0);
     /* A dict filled by stores: one entry for its first key (it had four
      * until the storage of small dicts was given its shapes), a block with
      * its index and four entries from the second, buffers of its own from
      * the fifth. */
-    assert(dict("dynamic")->entries.capacity == 1 && !dict("dynamic")->joined);
-    assert(dict("comprehension")->entries.capacity == 1);
-    assert(dict("pair")->entries.capacity == 4 && dict("pair")->joined && dict("pair")->capacity == 16);
-    assert(dict("quad")->entries.capacity == 4 && dict("quad")->joined);
-    assert(dict("five")->entries.capacity == 8 && !dict("five")->joined && dict("five")->capacity == 16);
+    assert(dict("dynamic")->room == 1 && !dict("dynamic")->joined);
+    assert(dict("comprehension")->room == 1);
+    assert(dict("pair")->room == 4 && dict("pair")->joined && dict("pair")->index_bits == 4);
+    assert(dict("quad")->room == 4 && dict("quad")->joined);
+    assert(dict("five")->room == 8 && !dict("five")->joined && dict("five")->index_bits == 4);
     /* Its only key deleted: the entry stays, deleted, and the buffer full. */
-    assert(dict("gone")->length == 0 && dict("gone")->entries.capacity == 1 && dict("gone")->entries.length == 1);
+    assert(dict("gone")->length == 0 && dict("gone")->room == 1 && dict("gone")->used == 1);
 
-    /* Repeated reservation neither shrinks nor rounds a small known size. */
+    /* A reservation on a dict that owns nothing is a note: the first key
+     * takes the buffer, with hashes or without by what it is. A smaller one
+     * after it changes nothing; a dict of ints keeps no hashes, one with any
+     * other key does. */
+    assert(!dict("one")->hashed && !dict("two")->hashed && !dict("pair")->hashed && !dict("five")->hashed);
     py_Ref empty = py_getglobal(py_name("empty"));
     tinypy_dict_reserve(empty, 2);
+    assert(dict("empty")->room == 0 && dict("empty")->planned == 2);
     tinypy_dict_reserve(empty, 1);
-    assert(dict("empty")->entries.capacity == 2);
+    assert(dict("empty")->room == 0 && dict("empty")->planned == 2);
+    exec("empty['k'] = []\n"
+         "texts = {'a': 1, 'b': 2, 'c': 3}\n"
+         "mixed = {1: 1, 2: 2, 3: 3}\n"
+         "mixed['late'] = 4\n"
+         "word = {}\n"
+         "word['w'] = 1\n");
+    assert(dict("empty")->room == 2 && dict("empty")->planned == 0 && dict("empty")->hashed && dict("empty")->length == 1);
+    assert(dict("texts")->room == 3 && dict("texts")->hashed && !dict("texts")->joined);
+    assert(dict("mixed")->hashed && dict("mixed")->length == 4);
+    assert(dict("word")->room == 1 && dict("word")->hashed);
+    exec("assert list(empty) == ['k'] and texts == {'a': 1, 'b': 2, 'c': 3} and mixed == {1: 1, 2: 2, 3: 3, 'late': 4}\n"
+         "assert mixed[2] == 2 and mixed['late'] == 4 and 'a' not in mixed and 4 not in mixed\n"
+         "del empty['k']\n");
 
     /* Small reserved buffers must grow safely, preserving order and GC edges. */
     py_gc_collect();

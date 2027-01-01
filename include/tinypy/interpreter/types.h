@@ -4,22 +4,33 @@
 #include "tinypy/objects/base.h"
 #include <stdio.h>
 
+/* No hash beside them: PyDict.c reads it off the key, or keeps 32 bits of it
+ * after the entries (Dict::hashed). */
 typedef struct {
-    uint64_t hash;
     py_TValue key;
     py_TValue val;
 } DictEntry;
 
+/* The payload of a dict, a set or a frozenset (PyDict.c): 32 bytes. */
 typedef struct {
-    int length;
-    uint32_t capacity;
-    uint32_t null_index_value;
-    bool index_is_short;
-    /* `indices` is the start of one block that also holds the entries: the
-     * storage of a dict with two to four keys (PyDict.c). */
-    bool joined;
+    /* 2^index_bits slots of two bytes (index_bits < 16) or four, each the
+     * number of an entry, or one of two sentinels. */
     void* indices;
-    c11_vector /*T=DictEntry*/ entries;
+    /* `used` entries, in insertion order, deleted ones (nil key) included;
+     * room for `room`. */
+    DictEntry* entries;
+    int length; /* keys */
+    int used;
+    int room;
+    uint8_t index_bits;
+    /* `indices` is the start of one block that also holds the entries: the
+     * storage of a dict with two to four keys. */
+    bool joined;
+    /* A uint32_t for each entry follows the room for entries: the hash of a
+     * key that cannot be read off the key itself. */
+    bool hashed;
+    /* Pairs a literal said it will have, in a dict that owns nothing yet. */
+    uint8_t planned;
 } Dict;
 
 /* Internal layout used by dict iteration and the native JIT fast step. */
@@ -60,6 +71,9 @@ typedef struct List {
     py_Type item_type; /* 0: general, otherwise tp_bool/tp_int/tp_float */
     bool exposed;
     uint8_t inline_bytes; /* size of inline_buf: 0, 16 or 32 */
+    /* The payload of an exact list object that is not registered for
+     * finalization yet: it will be when its items leave the object (PyList.c). */
+    bool lazy;
     _Alignas(8) char inline_buf[];
 } List;
 

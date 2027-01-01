@@ -9,31 +9,36 @@
 #include "tinypy/interpreter/bindings.h"
 
 /*
- * The index table has a power-of-two capacity and stores raw hashes (an int's
- * hash is its value, as in CPython). The slot folds the bits above the table
- * size into the index: keys below the capacity keep their natural order, so
- * consecutive ints fill consecutive slots and entries (no cache misses while
- * building or probing such dicts), while strided or pointer-like hashes still
- * spread through their high bits. No 64-bit division is needed.
+ * The index table has a power-of-two number of slots (Dict::index_bits is
+ * its logarithm) and is probed with raw hashes (an int's hash is its value,
+ * as in CPython). The slot folds the bits above the table size into the
+ * index: keys below the capacity keep their natural order, so consecutive
+ * ints fill consecutive slots and entries (no cache misses while building or
+ * probing such dicts), while strided or pointer-like hashes still spread
+ * through their high bits. No 64-bit division is needed.
  */
 #define Dict__step(x) (((x) + 1) & mask)
 /* Eight index slots hold up to three entries (the 2/5 load limit of short
  * indices): most small dicts (records, trie nodes, kwargs) never rebuild. */
-#define Dict__INITIAL_CAPACITY 8
+#define Dict__INITIAL_BITS 3
+#define Dict__INITIAL_CAPACITY (1 << Dict__INITIAL_BITS)
 /*
  * The storage of a dict, by the keys it has held at once:
  *
  *   none   nothing: the index is a shared read-only table, all empty.
- *   one    a block with that entry (40 bytes). The index is still a shared
- *          read-only table: one of the eight that hold entry 0 in one slot.
- *   2-4    one block with an index of 16 slots and four entries (192 bytes).
+ *   one    a block with that entry (32 bytes, 36 with its hash). The index
+ *          is still a shared read-only table: one of the eight that hold
+ *          entry 0 in one slot.
+ *   2-4    one block with an index of sixteen slots and four entries (160
+ *          bytes, 176 with their hashes).
  *   more   an index and an entries buffer of their own, each growing by
- *          doubling; so is a literal, which knows how many pairs it has.
+ *          doubling (the entries by a quarter from 1024 on); so is a
+ *          literal, which knows how many pairs it has.
  *
  * A program with many dicts has most of them empty or with one key (the
  * children of a trie node, a sparse record): primes keeps 607,000, of which
  * 319,000 are empty and 180,000 hold one key. Four entries for the first key
- * (160 bytes, and 16 of index) left it 29 MB of entries never used. Fewer
+ * (and 16 bytes of index) left it 29 MB of entries never used. Fewer
  * entries in the first buffer would be paid by every dict that goes on
  * growing, with a reallocation a step (a dict of three keys built by stores:
  * 22 % more instructions with buffers of 1, 2 and 4 entries); these shapes
@@ -43,8 +48,20 @@
  * The shared tables keep the usual capacity and sentinels, so every lookup
  * works on them without a branch. Nothing may write one: a dict has a shared
  * table exactly when its entries buffer has room for at most one entry, and
- * then that buffer is full (entries.length == entries.capacity), which is
- * what sends native code's inline insertion to Dict__store.
+ * then that buffer is full (used == room), which is what sends native code's
+ * inline insertion to Dict__store.
+ *
+ * An entry is a key and a value, with no hash beside them. The hash of an
+ * int is its value, so a dict whose keys are all ints stores none: a rebuild
+ * of the index reads them off the keys. From its first key of another kind
+ * (a string, a tuple, an object) a dict keeps 32 bits of every key's hash in
+ * an array after the entries, at `entries + room` (Dict::hashed): 32 bytes
+ * an entry for a dict of ints, 36 for the others, where both took 40. The
+ * keys stay as they came: nothing of a dict's own is kept inside a value it
+ * hands out. (A
+ * string's hash is XXH3 of its bytes, which is part of the language here and
+ * too much to compute again at every rebuild: that is why a string kept
+ * inside its value has its hash stored like any other.)
  */
 #define DictE UINT16_MAX
 static const uint16_t Dict__shared_indices[1 + Dict__INITIAL_CAPACITY][Dict__INITIAL_CAPACITY] = {
@@ -62,22 +79,32 @@ static const uint16_t Dict__shared_indices[1 + Dict__INITIAL_CAPACITY][Dict__INI
 #define Dict__empty_indices ((void*)Dict__shared_indices[0])
 /* The table whose slot `slot` holds entry 0. */
 #define Dict__single_indices(slot) ((void*)Dict__shared_indices[1 + (slot)])
-/* The joined block: an index of Dict__JOINED_SLOTS slots, then its entries.
- * Sixteen slots hold up to six entries under the 2/5 load limit, so the
- * entries fill up first and the block is left before its index is rebuilt. */
-#define Dict__JOINED_SLOTS 16u
+/* The joined block: an index of sixteen slots, then four entries (and their
+ * hashes, in a dict that keeps them). Sixteen slots hold up to six entries
+ * under the 2/5 load limit, so the entries fill up first and the block is
+ * left before its index is rebuilt. */
+#define Dict__JOINED_BITS 4
 #define Dict__JOINED_ENTRIES 4
-#define Dict__JOINED_INDEX_BYTES (Dict__JOINED_SLOTS * sizeof(uint16_t))
-#define Dict__JOINED_BYTES (Dict__JOINED_INDEX_BYTES + Dict__JOINED_ENTRIES * sizeof(DictEntry))
+#define Dict__JOINED_INDEX_BYTES (sizeof(uint16_t) << Dict__JOINED_BITS)
+#define Dict__JOINED_BYTES(hashed) \
+    (Dict__JOINED_INDEX_BYTES + Dict__JOINED_ENTRIES * (sizeof(DictEntry) + ((hashed) ? sizeof(uint32_t) : 0u)))
 
 /* The index is one of the shared read-only tables. */
 static TINYPY_INLINE bool Dict__index_is_shared(const Dict* self) {
-    const bool shared = self->entries.capacity <= 1;
+    const bool shared = self->room <= 1;
     assert(shared == ((const char*)self->indices >= (const char*)Dict__shared_indices &&
                       (const char*)self->indices < (const char*)Dict__shared_indices + sizeof(Dict__shared_indices)));
-    assert(!shared || self->entries.length == self->entries.capacity);
+    assert(!shared || (self->used == self->room && self->index_bits == Dict__INITIAL_BITS));
     return shared;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define Dict__NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define Dict__NOINLINE __declspec(noinline)
+#else
+#define Dict__NOINLINE
+#endif
 
 /* Every block of a dict or a set is allocated and freed here. Where asserts
  * are compiled in they are counted: gc.stats()['dict_blocks'], for tests that
@@ -91,7 +118,8 @@ long tinypy__dict_blocks;
 
 static TINYPY_INLINE void* Dict__malloc(size_t bytes) {
     void* p = py_malloc(bytes);
-    if(p != NULL) Dict__COUNT_BLOCKS(1);
+    if(p == NULL) c11__abort("dict allocation failed");
+    Dict__COUNT_BLOCKS(1);
     return p;
 }
 
@@ -100,91 +128,190 @@ static TINYPY_INLINE void Dict__free(void* p) {
     Dict__COUNT_BLOCKS(-1);
     py_free(p);
 }
-#define Dict__LARGE_CAPACITY (UINT32_C(1) << 18)
-#define Dict__MAX_RESERVE_CAPACITY (UINT32_C(1) << 21)
 
-static TINYPY_INLINE unsigned Dict__log2(uint32_t pow2) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (unsigned)__builtin_ctz(pow2);
-#else
-    unsigned n = 0;
-    while((pow2 >>= 1) != 0) n++;
-    return n;
-#endif
+/* Bytes by which a block of a dict grew, for the collector's pace. */
+static TINYPY_INLINE void Dict__grew(size_t bytes) {
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(bytes);
 }
 
-static TINYPY_INLINE uint32_t Dict__slot(uint64_t hash, uint32_t mask) {
-    hash ^= hash >> 32;
-    hash ^= hash >> Dict__log2(mask + 1);
-    return (uint32_t)hash & mask;
+#define Dict__LARGE_BITS 18
+/* Up to here a buffer of entries grows into a new block (Dict__reserve_entries). */
+#define Dict__COPY_BYTES 2048
+#define Dict__MAX_RESERVE_BITS 21
+
+static TINYPY_INLINE uint32_t Dict__mask(const Dict* self) { return (UINT32_C(1) << self->index_bits) - 1u; }
+/* Slots of two bytes while entry numbers fit under the two sentinels, of
+ * four from there on. The short kind is rebuilt at 2/5 of its slots. */
+#define Dict__SHORT_BITS 16
+static TINYPY_INLINE bool Dict__bits_are_short(unsigned bits) { return bits < Dict__SHORT_BITS; }
+static TINYPY_INLINE size_t Dict__index_bytes(unsigned bits) {
+    return (bits < Dict__SHORT_BITS ? sizeof(uint16_t) : sizeof(uint32_t)) << bits;
+}
+static TINYPY_INLINE uint32_t Dict__null_index(const Dict* self) {
+    return self->index_bits < Dict__SHORT_BITS ? UINT16_MAX : UINT32_MAX;
 }
 
-static uint32_t Dict__next_cap(uint32_t cap) {
-    if(cap >= UINT32_C(0x80000000)) c11__abort("dict is too large");
-    return cap * 2;
+/*
+ * What the slot of a key is computed from, and what a dict keeps of a hash:
+ * its 64 bits folded into 32 (for an int, of its value).
+ */
+static TINYPY_INLINE uint32_t Dict__fold(uint64_t hash) { return (uint32_t)(hash ^ (hash >> 32)); }
+static TINYPY_INLINE uint32_t Dict__int_x(int64_t value) { return Dict__fold((uint64_t)value); }
+
+static TINYPY_INLINE uint32_t Dict__slot(uint32_t x, unsigned bits) {
+    x ^= x >> bits;
+    return x & ((UINT32_C(1) << bits) - 1u);
 }
 
-// Allocate an empty index array for the given capacity. `entries` is not touched.
-static bool Dict__try_alloc_indices(Dict* self, uint32_t capacity) {
-    bool is_short = capacity < UINT16_MAX;
-    size_t indices_size = (size_t)capacity * (is_short ? sizeof(uint16_t) : sizeof(uint32_t));
-    void* indices = Dict__malloc(indices_size);
+/* A string kept inside its value: its bytes are the value's payload (the
+ * ones after its end may hold anything). Two of them are compared at once. */
+static TINYPY_INLINE uint64_t Dict__inline_str_word(const py_TValue* v) {
+    const int size = v->extra;
+    return size == 0 ? 0 : (uint64_t)v->_i64 & (~UINT64_C(0) >> (64 - 8 * size));
+}
+
+static TINYPY_INLINE bool Dict__inline_str_equal(const py_TValue* a, const py_TValue* b) {
+    return a->extra == b->extra && Dict__inline_str_word(a) == Dict__inline_str_word(b);
+}
+
+/* A key whose hash is not kept: it is read off the key. */
+static TINYPY_INLINE bool Dict__key_is_plain(const py_TValue* key) { return key->type == tp_int; }
+
+static TINYPY_INLINE size_t Dict__entries_bytes(int room, bool hashed) {
+    return (size_t)room * (sizeof(DictEntry) + (hashed ? sizeof(uint32_t) : 0u));
+}
+
+/* The hashes of a dict that keeps them: one for each entry, after the room
+ * for entries. */
+static TINYPY_INLINE uint32_t* Dict__hashes(const Dict* self) {
+    return (uint32_t*)(self->entries + self->room);
+}
+
+/* What the slot of entry `i` is computed from. A dict that keeps no hashes
+ * has int keys only (and deleted entries, which nobody asks about). */
+static TINYPY_INLINE uint32_t Dict__entry_x(const Dict* self, int i) {
+    return self->hashed ? Dict__hashes(self)[i] : Dict__int_x(self->entries[i].key._i64);
+}
+
+// Allocate an empty index array of 2^bits slots. `entries` is not touched.
+static bool Dict__try_alloc_indices(Dict* self, unsigned bits) {
+    const size_t indices_size = Dict__index_bytes(bits);
+    void* indices = py_malloc(indices_size);
     if(indices == NULL) return false;
-    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
-    self->capacity = capacity;
-    self->index_is_short = is_short;
-    self->null_index_value = is_short ? UINT16_MAX : UINT32_MAX;
+    Dict__COUNT_BLOCKS(1);
+    Dict__grew(indices_size);
+    self->index_bits = (uint8_t)bits;
     self->indices = indices;
     memset(self->indices, -1, indices_size);
     return true;
 }
 
-static void Dict__alloc_indices(Dict* self, uint32_t capacity) {
-    if(!Dict__try_alloc_indices(self, capacity)) c11__abort("dict index allocation failed");
+static void Dict__alloc_indices(Dict* self, unsigned bits) {
+    if(!Dict__try_alloc_indices(self, bits)) c11__abort("dict index allocation failed");
 }
 
 static void Dict__ctor(Dict* self) {
-    self->length = 0;
-    self->capacity = Dict__INITIAL_CAPACITY;
-    self->index_is_short = true;
-    self->joined = false;
-    self->null_index_value = UINT16_MAX;
     self->indices = Dict__empty_indices;
-    c11_vector__ctor(&self->entries, sizeof(DictEntry));
+    self->entries = NULL;
+    self->length = 0;
+    self->used = 0;
+    self->room = 0;
+    self->index_bits = Dict__INITIAL_BITS;
+    self->joined = false;
+    self->hashed = false;
+    self->planned = 0;
 }
 
 static void Dict__dtor(Dict* self) {
-    self->length = 0;
-    self->capacity = 0;
     if(self->joined) {
         Dict__free(self->indices); /* the entries are in the same block */
-        self->joined = false;
     } else {
         if(!Dict__index_is_shared(self)) Dict__free(self->indices);
-        Dict__free(self->entries.data);
+        Dict__free(self->entries);
     }
-    c11_vector__ctor(&self->entries, sizeof(DictEntry));
+    Dict__ctor(self);
 }
 
-/* Exactly `capacity` entries of room, in a buffer of the entries' own.
- * c11_vector__reserve() never gives fewer than four. */
-static void Dict__reserve_entries(Dict* self, int capacity) {
+/*
+ * The dict or set object `owner` takes its first block or blocks, `bytes` in
+ * all: they count toward the next collection, and from here on the object
+ * has something to free when it dies. (It is not registered for finalization
+ * when it is created: TypePointer::lazy_dtor.) Every way to a first block
+ * passes here: the first store, a literal's reservation, a copy, a payload
+ * taken from another set.
+ */
+static TINYPY_INLINE void Dict__owns(PyObject* owner, size_t bytes) {
+    ManagedHeap__first_block(owner, bytes);
+}
+
+/* From here on the dict keeps hashes: room for them after its entries, and
+ * those of the keys it has, all ints. */
+static void Dict__add_hashes(Dict* self) {
+    assert(!self->hashed && self->room != 0);
+    if(self->joined) {
+        char* block = py_realloc(self->indices, Dict__JOINED_BYTES(true));
+        if(block == NULL) c11__abort("dict allocation failed");
+        self->indices = block;
+        self->entries = (DictEntry*)(block + Dict__JOINED_INDEX_BYTES);
+    } else {
+        self->entries = py_realloc(self->entries, Dict__entries_bytes(self->room, true));
+        if(self->entries == NULL) c11__abort("dict allocation failed");
+    }
+    Dict__grew((size_t)self->room * sizeof(uint32_t));
+    uint32_t* hashes = Dict__hashes(self);
+    for(int i = 0; i < self->used; i++)
+        hashes[i] = Dict__int_x(self->entries[i].key._i64); /* (whatever, for a deleted one) */
+    self->hashed = true;
+}
+
+/* Exactly `room` entries of room, in a buffer of the entries' own. */
+static void Dict__reserve_entries(Dict* self, int room) {
     assert(!self->joined);
-    if(capacity <= self->entries.capacity) return;
-    if(self->entries.data == NULL) Dict__COUNT_BLOCKS(1);
-    self->entries.data = py_realloc(self->entries.data, (size_t)capacity * sizeof(DictEntry));
-    if(self->entries.data == NULL) c11__abort("dict entries allocation failed");
-    if(c11__vector_growth_hook != NULL) /* GC pacing */
-        c11__vector_growth_hook((size_t)(capacity - self->entries.capacity) * sizeof(DictEntry));
-    self->entries.capacity = capacity;
+    if(room <= self->room) return;
+    const size_t bytes = Dict__entries_bytes(room, self->hashed);
+    DictEntry* old = self->entries;
+    if(old != NULL && bytes <= Dict__COPY_BYTES) {
+        /* A small buffer: realloc() would copy it too (the new size is of
+         * another size class), after finding out what this code knows. */
+        DictEntry* entries = Dict__malloc(bytes);
+        memcpy(entries, old, (size_t)self->used * sizeof(DictEntry));
+        if(self->hashed) memcpy(entries + room, old + self->room, (size_t)self->used * sizeof(uint32_t));
+        self->entries = entries;
+        Dict__grew(Dict__entries_bytes(room - self->room, self->hashed));
+        self->room = room;
+        Dict__free(old);
+        return;
+    }
+    if(old == NULL) Dict__COUNT_BLOCKS(1);
+    self->entries = py_realloc(old, bytes);
+    if(self->entries == NULL) c11__abort("dict entries allocation failed");
+    /* The hashes follow the room for entries: they move with its end. */
+    if(self->hashed)
+        memmove(self->entries + room, self->entries + self->room, (size_t)self->used * sizeof(uint32_t));
+    Dict__grew(Dict__entries_bytes(room - self->room, self->hashed));
+    self->room = room;
 }
 
-static uint32_t Dict__get_index(Dict* self, uint32_t index) {
-    if(self->index_is_short) {
-        uint16_t* indices = self->indices;
+/* The slots of an index whose kind is known where this is compiled: the
+ * loops that probe are compiled once for each (Dict__WIDTH), so that the
+ * kind is asked about once a probe and not once a slot. */
+#define Dict__WIDTH(bits) ((bits) < Dict__SHORT_BITS ? 1 : 2)
+#define Dict__NULL_OF(width) ((width) == 1 ? (uint32_t)UINT16_MAX : UINT32_MAX)
+static TINYPY_ALWAYS_INLINE uint32_t Dict__load_slot(const void* indices, uint32_t index, const int width) {
+    if(width == 1) return ((const uint16_t*)indices)[index];
+    return ((const uint32_t*)indices)[index];
+}
+static TINYPY_ALWAYS_INLINE void Dict__store_slot(void* indices, uint32_t index, uint32_t value, const int width) {
+    if(width == 1) ((uint16_t*)indices)[index] = (uint16_t)value;
+    else ((uint32_t*)indices)[index] = value;
+}
+
+static TINYPY_INLINE uint32_t Dict__get_index(const Dict* self, uint32_t index) {
+    if(self->index_bits < Dict__SHORT_BITS) {
+        const uint16_t* indices = self->indices;
         return indices[index];
     } else {
-        uint32_t* indices = self->indices;
+        const uint32_t* indices = self->indices;
         return indices[index];
     }
 }
@@ -195,9 +322,9 @@ static uint32_t Dict__get_index(Dict* self, uint32_t index) {
  * tombstones, insertions reuse the first one they pass, and every rebuild
  * (growth or compaction) drops them. Entry indices always stay below it.
  */
-#define Dict__dummy_index(self) ((self)->null_index_value - 1u)
-static void Dict__set_index(Dict* self, uint32_t index, uint32_t value) {
-    if(self->index_is_short) {
+#define Dict__dummy_index(self) (Dict__null_index(self) - 1u)
+static TINYPY_INLINE void Dict__set_index(Dict* self, uint32_t index, uint32_t value) {
+    if(self->index_bits < Dict__SHORT_BITS) {
         uint16_t* indices = self->indices;
         indices[index] = (uint16_t)value;
     } else {
@@ -211,41 +338,35 @@ static void Dict__set_index(Dict* self, uint32_t index, uint32_t value) {
 static TINYPY_INLINE bool Dict__str_equal(const c11_string* entry, const char* data, int size) {
     return entry->size == size && memcmp(entry->data, data, (size_t)size) == 0;
 }
-// Dict__probe won't raise exception for string keys
-static bool Dict__probe(Dict* self,
-                        py_TValue* key,
-                        uint64_t* p_hash,
-                        uint32_t* p_idx,
-                        DictEntry** p_entry,
-                        bool primitive_only) {
-    const bool key_str = py_isstr(key);
-    const c11_string* key_text = key_str ? tinypy_tostr(key) : NULL;
-    if(key->type == tp_int) {
-        // fast path: `int.__hash__` is the identity, so skip the generic dispatch
-        *p_hash = (uint64_t)key->_i64;
-    } else if(key_str) {
-        *p_hash = c11__hash_bytes(key_text->data, key_text->size);
-    } else {
-        if(primitive_only) return false;
-        py_i64 h_user;
-        if(!py_hash(key, &h_user)) return false;
-        *p_hash = (uint64_t)h_user;
-    }
-    uint32_t mask = self->capacity - 1;
-    uint32_t idx = Dict__slot(*p_hash, mask);
-    const uint32_t dummy = Dict__dummy_index(self);
+/*
+ * The probe for any key and any dict, one careful step at a time: a key's
+ * __eq__ is Python code, which may change the dict under the probe, so
+ * everything is read from the dict again at each step.
+ */
+static bool Dict__probe_generic(Dict* self,
+                                py_TValue* key,
+                                const c11_string* key_text,
+                                const uint32_t x,
+                                uint32_t* p_idx,
+                                DictEntry** p_entry,
+                                bool primitive_only) {
+    const bool key_int = key->type == tp_int;
+    const bool key_str = key_text != NULL;
+    uint32_t mask = Dict__mask(self);
+    uint32_t idx = Dict__slot(x, self->index_bits);
     uint32_t first_dummy = UINT32_MAX;
     while(true) {
+        const uint32_t null_index = Dict__null_index(self);
         uint32_t idx2 = Dict__get_index(self, idx);
-        if(idx2 == self->null_index_value) break;
-        if(idx2 == dummy) {
+        if(idx2 == null_index) break;
+        if(idx2 == null_index - 1u) {
             if(first_dummy == UINT32_MAX) first_dummy = idx;
             idx = Dict__step(idx);
             continue;
         }
-        DictEntry* entry = c11__at(DictEntry, &self->entries, idx2);
-        if(entry->hash == (*p_hash)) {
-            if(key->type == tp_int && entry->key.type == tp_int) {
+        if(Dict__entry_x(self, (int)idx2) == x) {
+            DictEntry* entry = self->entries + idx2;
+            if(key_int && entry->key.type == tp_int) {
                 /* int == int never dispatches; distinct ints may share a hash */
                 if(entry->key._i64 == key->_i64) {
                     *p_idx = idx;
@@ -260,13 +381,22 @@ static bool Dict__probe(Dict* self,
                 }
             } else {
                 if(primitive_only) return false;
+                const void* indices = self->indices;
+                const unsigned bits = self->index_bits;
                 int res = py_equal(&entry->key, key);
+                if(res == -1) return false;  // error
+                if(self->indices != indices || self->index_bits != bits) {
+                    /* another index by now: the probe starts over on it */
+                    mask = Dict__mask(self);
+                    idx = Dict__slot(x, self->index_bits);
+                    first_dummy = UINT32_MAX;
+                    continue;
+                }
                 if(res == 1) {
                     *p_idx = idx;
-                    *p_entry = entry;
+                    *p_entry = self->entries + idx2;
                     return true;
                 }
-                if(res == -1) return false;  // error
             }
         }
         // try next index
@@ -278,41 +408,225 @@ static bool Dict__probe(Dict* self,
     return true;
 }
 
+/*
+ * The probe for an int or a string, in an index of slots of one kind
+ * (compiled once for each): nothing here runs Python. An entry that only
+ * Python can compare with the key (a float that may equal the int, an object
+ * with its own __eq__) sends the whole probe to Dict__probe_generic.
+ */
+static TINYPY_ALWAYS_INLINE bool Dict__probe_slots(Dict* self,
+                                                   py_TValue* key,
+                                                   const c11_string* key_text,
+                                                   const uint32_t x,
+                                                   uint32_t* p_idx,
+                                                   DictEntry** p_entry,
+                                                   bool primitive_only,
+                                                   const int width) {
+    const void* indices = self->indices;
+    DictEntry* entries = self->entries;
+    const uint32_t mask = Dict__mask(self);
+    uint32_t idx = Dict__slot(x, self->index_bits);
+    const uint32_t null_index = Dict__NULL_OF(width);
+    const uint32_t dummy = null_index - 1u;
+    uint32_t first_dummy = UINT32_MAX;
+    if(!self->hashed) {
+        /* A dict of ints: an entry is the key or it is not, and a string is
+         * not among them. */
+        if(key_text != NULL) {
+            while(true) {
+                uint32_t idx2 = Dict__load_slot(indices, idx, width);
+                if(idx2 == null_index) break;
+                if(idx2 == dummy && first_dummy == UINT32_MAX) first_dummy = idx;
+                idx = Dict__step(idx);
+            }
+        } else {
+            const int64_t value = key->_i64;
+            while(true) {
+                uint32_t idx2 = Dict__load_slot(indices, idx, width);
+                if(idx2 == null_index) break;
+                if(idx2 == dummy) {
+                    if(first_dummy == UINT32_MAX) first_dummy = idx;
+                } else if(entries[idx2].key._i64 == value) {
+                    *p_idx = idx;
+                    *p_entry = entries + idx2;
+                    return true;
+                }
+                idx = Dict__step(idx);
+            }
+        }
+    } else {
+        /*
+         * The hash kept for an entry is read only when comparing the keys
+         * would cost more than comparing hashes: an int, or a string inside
+         * its value, is compared with the entry's key at once (the key has
+         * to be read anyway, and the hash is elsewhere in the buffer: for a
+         * dict that is not in the cache, one line fewer).
+         */
+        const uint32_t* hashes = Dict__hashes(self);
+        while(true) {
+            uint32_t idx2 = Dict__load_slot(indices, idx, width);
+            if(idx2 == null_index) break;
+            if(idx2 == dummy) {
+                if(first_dummy == UINT32_MAX) first_dummy = idx;
+            } else {
+                DictEntry* entry = entries + idx2;
+                bool equal;
+                if(key_text == NULL) {
+                    if(entry->key.type == tp_int) {
+                        equal = entry->key._i64 == key->_i64;
+                    } else {
+                        if(hashes[idx2] == x) return Dict__probe_generic(self, key, key_text, x, p_idx, p_entry, primitive_only);
+                        equal = false;
+                    }
+                } else if(!key->is_ptr && entry->key.type == tp_str && !entry->key.is_ptr) {
+                    /* two strings inside their values: their bytes, at once */
+                    equal = Dict__inline_str_equal(&entry->key, key);
+                } else if(key->is_ptr && entry->key.is_ptr && entry->key._obj == key->_obj) {
+                    equal = true; /* the same string object */
+                } else if(hashes[idx2] != x) {
+                    equal = false;
+                } else {
+                    if(!py_isstr(&entry->key)) return Dict__probe_generic(self, key, key_text, x, p_idx, p_entry, primitive_only);
+                    equal = Dict__str_equal(tinypy_tostr(&entry->key), key_text->data, key_text->size);
+                }
+                if(equal) {
+                    *p_idx = idx;
+                    *p_entry = entry;
+                    return true;
+                }
+            }
+            idx = Dict__step(idx);
+        }
+    }
+    // not found: an insertion reuses the first tombstone on the probe path
+    *p_idx = first_dummy != UINT32_MAX ? first_dummy : idx;
+    *p_entry = NULL;
+    return true;
+}
+
+/*
+ * The probe for an int key. A leaf: it calls nothing (it leaves for
+ * Dict__probe_generic when an entry with the key's hash is not an int), so it
+ * saves no registers, where the probe for every kind of key saved twelve for
+ * the calls a string needs.
+ */
+static Dict__NOINLINE bool Dict__probe_int(Dict* self,
+                                           py_TValue* key,
+                                           uint32_t* p_x,
+                                           uint32_t* p_idx,
+                                           DictEntry** p_entry,
+                                           bool primitive_only) {
+    const uint32_t x = Dict__int_x(key->_i64); /* `int.__hash__` is the identity */
+    *p_x = x;
+    if(Dict__WIDTH(self->index_bits) == 1) return Dict__probe_slots(self, key, NULL, x, p_idx, p_entry, primitive_only, 1);
+    return Dict__probe_slots(self, key, NULL, x, p_idx, p_entry, primitive_only, 2);
+}
+
+/* The probe for a key that is not an int: a string (no exception is raised
+ * for one), or anything else, whose hash and comparisons are Python's. */
+static Dict__NOINLINE bool Dict__probe_other(Dict* self,
+                                             py_TValue* key,
+                                             uint32_t* p_x,
+                                             uint32_t* p_idx,
+                                             DictEntry** p_entry,
+                                             bool primitive_only) {
+    if(!py_isstr(key)) {
+        if(primitive_only) return false;
+        py_i64 h_user;
+        if(!py_hash(key, &h_user)) return false;
+        const uint32_t x = Dict__fold((uint64_t)h_user);
+        *p_x = x;
+        return Dict__probe_generic(self, key, NULL, x, p_idx, p_entry, false);
+    }
+    const c11_string* key_text = tinypy_tostr(key);
+    const uint32_t x = Dict__fold(c11__hash_bytes(key_text->data, key_text->size));
+    *p_x = x;
+    if(Dict__WIDTH(self->index_bits) == 1) return Dict__probe_slots(self, key, key_text, x, p_idx, p_entry, primitive_only, 1);
+    return Dict__probe_slots(self, key, key_text, x, p_idx, p_entry, primitive_only, 2);
+}
+
+// *p_x: what the key's slot is computed from (Dict__fold of its hash).
+static TINYPY_INLINE bool Dict__probe(Dict* self,
+                                      py_TValue* key,
+                                      uint32_t* p_x,
+                                      uint32_t* p_idx,
+                                      DictEntry** p_entry,
+                                      bool primitive_only) {
+    if(key->type == tp_int) return Dict__probe_int(self, key, p_x, p_idx, p_entry, primitive_only);
+    return Dict__probe_other(self, key, p_x, p_idx, p_entry, primitive_only);
+}
+
 static bool Dict__try_get(Dict* self, py_TValue* key, DictEntry** out) {
-    uint64_t hash;
+    uint32_t x;
     uint32_t idx;
-    return Dict__probe(self, key, &hash, &idx, out, false);
+    return Dict__probe(self, key, &x, &idx, out, false);
 }
 
 
-bool tinypy_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
-    uint64_t hash;
-    const char* data = NULL;
-    int size = 0;
-    if(key->type == tp_int) hash = (uint64_t)key->_i64;
-    else if(key->type == tp_str) {
-        const c11_string* str = tinypy_tostr(key);
-        data = str->data;
-        size = str->size;
-        hash = c11__hash_bytes(data, size);
-    } else return false;
-    Dict* self = py_touserdata(object);
-    const uint32_t mask = self->capacity - 1;
-    const uint32_t dummy = Dict__dummy_index(self);
-    uint32_t index = Dict__slot(hash, mask);
+static TINYPY_ALWAYS_INLINE bool Dict__lookup_slots(Dict* self, py_Ref key, const bool key_int, const char* data, int size,
+                                                   uint32_t x, DictEntry** out, const int width) {
+    const void* indices = self->indices;
+    const uint32_t mask = Dict__mask(self);
+    const uint32_t null_index = Dict__NULL_OF(width);
+    const uint32_t dummy = null_index - 1u;
+    uint32_t index = Dict__slot(x, self->index_bits);
+    if(!self->hashed) {
+        /* int keys only: a string is not among them */
+        for(;; index = Dict__step(index)) {
+            const uint32_t slot = Dict__load_slot(indices, index, width);
+            if(slot == null_index) { *out = NULL; return true; }
+            if(slot == dummy) continue;
+            if(key_int && self->entries[slot].key._i64 == key->_i64) { *out = self->entries + slot; return true; }
+        }
+    }
+    /* (The kept hash is read only when the keys are not compared at once:
+     * see Dict__probe_slots.) */
+    const uint32_t* hashes = Dict__hashes(self);
     for(;; index = Dict__step(index)) {
-        const uint32_t slot = Dict__get_index(self, index);
-        if(slot == self->null_index_value) { *out = NULL; return true; }
+        const uint32_t slot = Dict__load_slot(indices, index, width);
+        if(slot == null_index) { *out = NULL; return true; }
         if(slot == dummy) continue;
-        DictEntry* entry = c11__at(DictEntry, &self->entries, slot);
-        if(entry->hash != hash) continue;
+        DictEntry* entry = self->entries + slot;
+        if(entry->key.type == key->type) {
+            bool equal;
+            if(key_int) {
+                equal = entry->key._i64 == key->_i64;
+            } else if(!key->is_ptr && !entry->key.is_ptr) {
+                equal = Dict__inline_str_equal(&entry->key, key);
+            } else if(key->is_ptr && entry->key.is_ptr && entry->key._obj == key->_obj) {
+                equal = true;
+            } else {
+                equal = hashes[slot] == x && Dict__str_equal(tinypy_tostr(&entry->key), data, size);
+            }
+            if(equal) { *out = entry; return true; }
+            continue;
+        }
         /* Even a primitive query can collide with a user-defined stored key.
          * Do not call __eq__ here: the ordinary lookup owns all Python effects. */
-        if(entry->key.type != key->type) return false;
-        const bool equal = key->type == tp_int ? entry->key._i64 == key->_i64
-                                               : Dict__str_equal(tinypy_tostr(&entry->key), data, size);
-        if(equal) { *out = entry; return true; }
+        if(hashes[slot] == x) return false;
     }
+}
+
+/* (A leaf, as Dict__probe_int is.) */
+static Dict__NOINLINE bool Dict__lookup_int(Dict* self, py_Ref key, DictEntry** out) {
+    const uint32_t x = Dict__int_x(key->_i64);
+    if(Dict__WIDTH(self->index_bits) == 1) return Dict__lookup_slots(self, key, true, NULL, 0, x, out, 1);
+    return Dict__lookup_slots(self, key, true, NULL, 0, x, out, 2);
+}
+
+static Dict__NOINLINE bool Dict__lookup_str(Dict* self, py_Ref key, DictEntry** out) {
+    const c11_string* str = tinypy_tostr(key);
+    const char* data = str->data;
+    const int size = str->size;
+    const uint32_t x = Dict__fold(c11__hash_bytes(data, size));
+    if(Dict__WIDTH(self->index_bits) == 1) return Dict__lookup_slots(self, key, false, data, size, x, out, 1);
+    return Dict__lookup_slots(self, key, false, data, size, x, out, 2);
+}
+
+bool tinypy_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
+    if(key->type == tp_int) return Dict__lookup_int(py_touserdata(object), key, out);
+    if(key->type == tp_str) return Dict__lookup_str(py_touserdata(object), key, out);
+    return false;
 }
 
 /* A dict with a shared index loses its only key: the index is the empty table
@@ -320,8 +634,8 @@ bool tinypy_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
  * buffer is still full, and the next key takes its place (Dict__store). */
 static void Dict__drop_single(Dict* self) {
     assert(Dict__index_is_shared(self));
-    if(self->entries.length != 0) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, 0);
+    if(self->used != 0) {
+        DictEntry* entry = self->entries;
         py_newnil(&entry->key);
         py_newnil(&entry->val);
     }
@@ -334,169 +648,308 @@ static void Dict__clear(Dict* self) {
         Dict__drop_single(self);
         return;
     }
-    size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
-                                               : self->capacity * sizeof(uint32_t);
-    memset(self->indices, -1, indices_size);
-    c11_vector__clear(&self->entries);
+    memset(self->indices, -1, Dict__index_bytes(self->index_bits));
+    self->used = 0;
     self->length = 0;
 }
 
-/* Squeeze deleted entries out (keeping order) and rebuild the index at `new_capacity`. */
-static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) {
+/* Every entry of a dict without deleted ones into its index, empty, of 2^bits
+ * slots of one kind. */
+static TINYPY_ALWAYS_INLINE void Dict__index_entries(Dict* self, unsigned bits, const int width) {
+    void* indices = self->indices;
+    const uint32_t mask = (UINT32_C(1) << bits) - 1u;
+    const uint32_t null_index = Dict__NULL_OF(width);
+    const int used = self->used;
+    if(self->hashed) {
+        const uint32_t* hashes = Dict__hashes(self);
+        for(int i = 0; i < used; i++) {
+            uint32_t idx = Dict__slot(hashes[i], bits);
+            while(Dict__load_slot(indices, idx, width) != null_index) idx = Dict__step(idx);
+            Dict__store_slot(indices, idx, (uint32_t)i, width);
+        }
+    } else {
+        const DictEntry* entries = self->entries;
+        for(int i = 0; i < used; i++) {
+            uint32_t idx = Dict__slot(Dict__int_x(entries[i].key._i64), bits);
+            while(Dict__load_slot(indices, idx, width) != null_index) idx = Dict__step(idx);
+            Dict__store_slot(indices, idx, (uint32_t)i, width);
+        }
+    }
+}
+
+/* Squeeze deleted entries out (keeping order) and rebuild the index with 2^bits slots. */
+static void Dict__rebuild(Dict* self, unsigned bits, bool reserve_more) {
     /* Only a dict with an index of its own: the smaller shapes never reach
      * the load limit, and they hold too few entries to be compacted. */
     assert(!self->joined && !Dict__index_is_shared(self));
     // squeeze out deleted entries in place; the old indices are discarded anyway
-    if(self->length != self->entries.length) {
+    if(self->length != self->used) {
+        uint32_t* hashes = self->hashed ? Dict__hashes(self) : NULL;
         int n = 0;
-        for(int i = 0; i < self->entries.length; i++) {
-            DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        for(int i = 0; i < self->used; i++) {
+            DictEntry* entry = self->entries + i;
             if(py_isnil(&entry->key)) continue;  // skip deleted
-            if(i != n) *c11__at(DictEntry, &self->entries, n) = *entry;
+            if(i != n) {
+                self->entries[n] = *entry;
+                if(hashes != NULL) hashes[n] = hashes[i];
+            }
             n++;
         }
         assert(n == self->length);
-        self->entries.length = n;
+        self->used = n;
     }
 
     // `entries` is already dense, so it keeps its buffer and its layout;
     // only the index array has to be rebuilt for the new capacity
-    if(new_capacity == self->capacity && !reserve_more) {
+    if(bits == self->index_bits && !reserve_more) {
         /* Compaction keeps the index width and capacity. Reuse its buffer. */
-        memset(self->indices, -1, (size_t)new_capacity *
-               (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t)));
+        memset(self->indices, -1, Dict__index_bytes(bits));
     } else {
         Dict__free(self->indices);
-        if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
-            new_capacity *= 2;
+        if(reserve_more && Dict__try_alloc_indices(self, bits + 1)) {
+            bits++;
         } else {
-            Dict__alloc_indices(self, new_capacity);
+            Dict__alloc_indices(self, bits);
         }
     }
-    uint32_t mask = new_capacity - 1;
-    for(int i = 0; i < self->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
-        uint32_t idx = Dict__slot(entry->hash, mask);
-        while(Dict__get_index(self, idx) != self->null_index_value) {
-            idx = Dict__step(idx);  // try next index
-        }
-        Dict__set_index(self, idx, i);
-    }
+    if(Dict__WIDTH(bits) == 1) Dict__index_entries(self, bits, 1);
+    else Dict__index_entries(self, bits, 2);
 }
-/* The first key of a dict without storage, or of one that lost its only key:
- * entry 0, and the shared table that has it in the key's slot. */
-static void Dict__store_single(Dict* self, py_TValue* key, py_TValue* val, uint64_t hash) {
-    assert(self->capacity == Dict__INITIAL_CAPACITY && self->length == 0);
-    if(self->entries.capacity == 0) Dict__reserve_entries(self, 1);
-    DictEntry* entry = c11__at(DictEntry, &self->entries, 0);
-    entry->hash = hash;
+
+/* The first key of a dict with room for one and no key (it never had one, or
+ * it lost it): entry 0, and the shared table that has it in the key's slot. */
+static void Dict__store_single(Dict* self, py_TValue* key, py_TValue* val, uint32_t x) {
+    assert(self->index_bits == Dict__INITIAL_BITS && self->length == 0 && self->room == 1);
+    if(!self->hashed && !Dict__key_is_plain(key)) {
+        self->used = 0; /* the deleted entry, if there is one, needs no hash */
+        Dict__add_hashes(self);
+    }
+    if(self->hashed) Dict__hashes(self)[0] = x;
+    DictEntry* entry = self->entries;
     entry->key = *key;
     entry->val = *val;
-    self->entries.length = 1;
-    self->indices = Dict__single_indices(Dict__slot(hash, Dict__INITIAL_CAPACITY - 1));
+    self->used = 1;
+    self->indices = Dict__single_indices(Dict__slot(x, Dict__INITIAL_BITS));
     self->length = 1;
 }
 
-/* The second key of a dict: its entry moves to a joined block, where the new
- * one follows it. Returns the index slot for the new key, whose hash is `hash`. */
-static uint32_t Dict__join(Dict* self, uint64_t hash) {
-    assert(self->length == 1 && self->entries.length == 1 && self->entries.capacity == 1);
-    char* block = Dict__malloc(Dict__JOINED_BYTES);
-    if(block == NULL) c11__abort("dict allocation failed");
+/* The second key of a dict: its entry moves to a joined block, and the new
+ * one follows it; with hashes if the dict keeps them already or the new key
+ * is not an int. `x` is what the new key's slot is computed from. On its
+ * own, and not a case of Dict__store_slow, so that it saves the registers of
+ * its own calls and no more (as Dict__store_first). */
+static Dict__NOINLINE void Dict__store_second(Dict* self, py_TValue* key, py_TValue* val, uint32_t x) {
+    assert(self->length == 1 && self->used == 1 && self->room == 1);
+    const bool hashed = self->hashed || !Dict__key_is_plain(key);
+    char* block = Dict__malloc(Dict__JOINED_BYTES(hashed));
+    DictEntry* single = self->entries;
     DictEntry* entries = (DictEntry*)(block + Dict__JOINED_INDEX_BYTES);
-    entries[0] = *c11__at(DictEntry, &self->entries, 0);
-    Dict__free(self->entries.data);
-    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(Dict__JOINED_BYTES - sizeof(DictEntry)); /* GC pacing */
+    const uint32_t mask = (1u << Dict__JOINED_BITS) - 1u;
+    const uint32_t first_x = Dict__entry_x(self, 0);
+    const uint32_t first = Dict__slot(first_x, Dict__JOINED_BITS);
+    entries[0] = single[0];
+    entries[1].key = *key;
+    entries[1].val = *val;
+    if(hashed) {
+        uint32_t* hashes = (uint32_t*)(entries + Dict__JOINED_ENTRIES);
+        hashes[0] = first_x;
+        hashes[1] = x;
+    }
     uint16_t* indices = (uint16_t*)block;
     memset(indices, -1, Dict__JOINED_INDEX_BYTES);
-    const uint32_t mask = Dict__JOINED_SLOTS - 1;
-    const uint32_t first = Dict__slot(entries[0].hash, mask);
     indices[first] = 0;
-    uint32_t idx = Dict__slot(hash, mask);
+    uint32_t idx = Dict__slot(x, Dict__JOINED_BITS);
     if(idx == first) idx = Dict__step(idx);
-    self->capacity = Dict__JOINED_SLOTS;
+    indices[idx] = 1;
+    const size_t grown = Dict__JOINED_BYTES(hashed) - Dict__entries_bytes(1, self->hashed);
     self->indices = indices;
-    self->entries.data = entries;
-    self->entries.capacity = Dict__JOINED_ENTRIES;
+    self->entries = entries;
+    self->length = 2;
+    self->used = 2;
+    self->room = Dict__JOINED_ENTRIES;
+    self->index_bits = Dict__JOINED_BITS;
     self->joined = true;
-    return idx;
+    self->hashed = hashed;
+    /* (Last, so that little is alive across them.) */
+    Dict__grew(grown);
+    Dict__free(single);
 }
 
 /* Room for one more entry in a dict with an index that is not shared. A
- * joined block is left for an index and an entries buffer of their own. */
+ * joined block is left for an index (the same one) and an entries buffer of
+ * their own. */
 static void Dict__grow_entries(Dict* self) {
-    const int capacity = c11_vector__nextcap(&self->entries);
+    const int room = self->room < 1024 ? self->room * 2 : self->room + (self->room >> 2);
     if(!self->joined) {
-        Dict__reserve_entries(self, capacity);
+        Dict__reserve_entries(self, room);
         return;
     }
     char* block = self->indices;
-    DictEntry* entries = Dict__malloc((size_t)capacity * sizeof(DictEntry));
+    const size_t entries_size = Dict__entries_bytes(room, self->hashed);
+    DictEntry* entries = Dict__malloc(entries_size);
     void* indices = Dict__malloc(Dict__JOINED_INDEX_BYTES);
-    if(entries == NULL || indices == NULL) c11__abort("dict allocation failed");
-    memcpy(entries, self->entries.data, (size_t)self->entries.length * sizeof(DictEntry));
+    /* (All four entries, used or not: copies of a size the compiler knows.) */
+    memcpy(entries, self->entries, Dict__JOINED_ENTRIES * sizeof(DictEntry));
+    if(self->hashed) memcpy(entries + room, Dict__hashes(self), Dict__JOINED_ENTRIES * sizeof(uint32_t));
     memcpy(indices, block, Dict__JOINED_INDEX_BYTES);
     Dict__free(block);
-    if(c11__vector_growth_hook != NULL) /* GC pacing */
-        c11__vector_growth_hook((size_t)(capacity - Dict__JOINED_ENTRIES) * sizeof(DictEntry));
+    Dict__grew(entries_size + Dict__JOINED_INDEX_BYTES - Dict__JOINED_BYTES(self->hashed));
     self->indices = indices;
-    self->entries.data = entries;
-    self->entries.capacity = capacity;
+    self->entries = entries;
+    self->room = room;
     self->joined = false;
 }
 
-/* owner is the dict object: probing may run Python (__hash__/__eq__) and a
- * collection, so the write barrier comes after it, right before the store. */
-static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
-                        uint64_t hash, uint32_t idx, DictEntry* entry) {
-    if(key->is_ptr || val->is_ptr) PyObject__write_barrier(owner);
+/*
+ * The first key of a literal, which said how many pairs it has
+ * (tinypy_dict_reserve): exactly that many entries, with room for hashes or
+ * without by what this first key is, and an index of its own: the dict's
+ * first blocks, both in a single word to the collector. Returns the index
+ * slot of the key.
+ */
+static uint32_t Dict__store_planned(PyObject* owner, Dict* self, bool hashed, uint32_t x) {
+    const int count = self->planned;
+    /* Index slots for `count` keys under the short load limit (2/5). */
+    unsigned bits = Dict__INITIAL_BITS;
+    while((uint32_t)count > (UINT32_C(1) << bits) * 2 / 5) bits++;
+    const size_t entries_size = Dict__entries_bytes(count, hashed);
+    const size_t indices_size = Dict__index_bytes(bits);
+    self->entries = Dict__malloc(entries_size);
+    self->room = count;
+    self->hashed = hashed;
+    self->indices = Dict__malloc(indices_size);
+    memset(self->indices, -1, indices_size);
+    self->index_bits = (uint8_t)bits;
+    self->planned = 0;
+    Dict__owns(owner, entries_size + indices_size);
+    return Dict__slot(x, bits);
+}
+
+/* The index is over its load limit: more slots if the keys need them, or
+ * the same ones without the deleted entries. */
+static Dict__NOINLINE void Dict__index_full(Dict* self) {
+    const uint32_t capacity = UINT32_C(1) << self->index_bits;
+    const bool narrow = Dict__bits_are_short(self->index_bits);
+    bool grow = (uint32_t)self->length > (narrow ? capacity / 5 : capacity / 4);
+    /* Bound speculative memory and avoid it for tombstone-heavy dicts. */
+    bool reserve_more = grow && self->length == self->used &&
+                        self->index_bits >= Dict__LARGE_BITS &&
+                        self->index_bits <= Dict__MAX_RESERVE_BITS;
+    if(grow && self->index_bits >= 31) c11__abort("dict is too large");
+    Dict__rebuild(self, self->index_bits + (grow ? 1u : 0u), reserve_more);
+}
+
+/* A new entry for `key` in a buffer that has room for it (and hashes, if the
+ * key needs its own), at slot `idx` of the index. */
+static TINYPY_ALWAYS_INLINE void Dict__append(Dict* self, py_TValue* key, py_TValue* val, uint32_t x, uint32_t idx) {
+    const int used = self->used;
+    if(self->hashed) Dict__hashes(self)[used] = x;
+    DictEntry* new_entry = self->entries + used;
+    new_entry->key = *key;
+    new_entry->val = *val;
+    Dict__set_index(self, idx, (uint32_t)used);
+    self->used = used + 1;
+    self->length++;
+    /*
+     * Occupied index slots are at most `used` (live entries plus the
+     * tombstones of deleted ones still in `entries`), so bounding it keeps an
+     * empty slot on every probe path. Grow only if live entries need it.
+     */
+    /* Compare the 2/5 (short) or 1/2 load limits with integer arithmetic;
+     * a floating-point division on every insertion is unnecessary. */
+    const uint32_t capacity = UINT32_C(1) << self->index_bits;
+    const uint32_t max_entries = Dict__bits_are_short(self->index_bits) ? capacity * 2 / 5 : capacity / 2;
+    if((uint32_t)used >= max_entries) Dict__index_full(self);
+}
+
+/*
+ * The first key of a dict without a block (or of one that lost its only
+ * key and still has the entry's): the dict's first block, told to the
+ * collector, and the entry.
+ */
+static Dict__NOINLINE void Dict__store_first(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val, uint32_t x) {
+    if(self->room == 0) {
+        const bool hashed = !Dict__key_is_plain(key);
+        const size_t bytes = Dict__entries_bytes(1, hashed);
+        Dict__owns(owner, bytes);
+        self->entries = Dict__malloc(bytes);
+        self->room = 1;
+        self->hashed = hashed;
+    }
+    Dict__store_single(self, key, val, x);
+}
+
+/*
+ * A new key whose entry has no room in a buffer of more than one entry, or
+ * no hashes there when it needs its own; or the first key of a literal.
+ * Apart from Dict__store, whose own path (room, and nothing to decide) stays
+ * short.
+ */
+static Dict__NOINLINE void Dict__store_slow(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
+                                            uint32_t x, uint32_t idx) {
+    const bool plain = Dict__key_is_plain(key);
+    if(Dict__index_is_shared(self)) {
+        assert(self->length == 0 && self->room == 0 && self->planned);
+        idx = Dict__store_planned(owner, self, !plain, x);
+    } else {
+        if(self->used == self->room) Dict__grow_entries(self);
+        if(!plain && !self->hashed) Dict__add_hashes(self);
+    }
+    Dict__append(self, key, val, x, idx);
+}
+
+/* The store itself, after the write barrier. Every call here is the last
+ * thing done, so that the function that holds it saves no registers. */
+static TINYPY_ALWAYS_INLINE void Dict__store_entry(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
+                                                   uint32_t x, uint32_t idx, DictEntry* entry) {
     if(entry) {
         // update existing entry
         entry->val = *val;
         return;
     }
     // insert new entry
-    if(Dict__index_is_shared(self)) {
-        if(self->length == 0) {
-            Dict__store_single(self, key, val, hash);
-            return;
+    /* (A dict with a shared index has a full buffer, whatever it holds.) */
+    if(self->used == self->room || (!self->hashed && !Dict__key_is_plain(key))) {
+        if(self->room <= 1) {
+            if(self->length != 0) {
+                Dict__store_second(self, key, val, x);
+                return;
+            }
+            if(self->room != 0 || !self->planned) {
+                Dict__store_first(owner, self, key, val, x);
+                return;
+            }
         }
-        idx = Dict__join(self, hash);
-    } else if(self->entries.length == self->entries.capacity) {
-        Dict__grow_entries(self);
+        Dict__store_slow(owner, self, key, val, x, idx);
+        return;
     }
-    DictEntry* new_entry = c11__at(DictEntry, &self->entries, self->entries.length++);
-    new_entry->hash = hash;
-    new_entry->key = *key;
-    new_entry->val = *val;
-    Dict__set_index(self, idx, self->entries.length - 1);
-    self->length++;
-    /*
-     * Occupied index slots are at most entries.length (live entries plus the
-     * tombstones of deleted ones still in `entries`), so bounding it keeps an
-     * empty slot on every probe path. Grow only if live entries need it.
-     */
-    /* Compare the 2/5 (short) or 1/2 load limits with integer arithmetic;
-     * a floating-point division on every insertion is unnecessary. */
-    const uint32_t max_entries = self->index_is_short ? self->capacity * 2 / 5 : self->capacity / 2;
-    if((uint32_t)self->entries.length > max_entries) {
-        bool grow = (uint32_t)self->length >
-                    (self->index_is_short ? self->capacity / 5 : self->capacity / 4);
-        /* Bound speculative memory and avoid it for tombstone-heavy dicts. */
-        bool reserve_more = grow && self->length == self->entries.length &&
-                            self->capacity >= Dict__LARGE_CAPACITY &&
-                            self->capacity <= Dict__MAX_RESERVE_CAPACITY;
-        uint32_t capacity = grow ? Dict__next_cap(self->capacity) : self->capacity;
-        Dict__rebuild(self, capacity, reserve_more);
+    Dict__append(self, key, val, x, idx);
+}
+
+/* The dict is old and not yet in the remembered set, and a reference goes in. */
+static Dict__NOINLINE void Dict__store_logged(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
+                                              uint32_t x, uint32_t idx, DictEntry* entry) {
+    PyObject__write_barrier(owner);
+    Dict__store_entry(owner, self, key, val, x, idx, entry);
+}
+
+/* owner is the dict object: probing may run Python (__hash__/__eq__) and a
+ * collection, so the write barrier comes after it, right before the store. */
+static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
+                        uint32_t x, uint32_t idx, DictEntry* entry) {
+    if((key->is_ptr || val->is_ptr) && (owner->gc_marked & TINYPY_GC_UNLOGGED)) {
+        Dict__store_logged(owner, self, key, val, x, idx, entry);
+        return;
     }
+    Dict__store_entry(owner, self, key, val, x, idx, entry);
 }
 
 static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val) {
-    uint64_t hash;
+    uint32_t x;
     uint32_t idx;
     DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry, false)) return false;
-    Dict__store(owner, self, key, val, hash, idx, entry);
+    if(!Dict__probe(self, key, &x, &idx, &entry, false)) return false;
+    Dict__store(owner, self, key, val, x, idx, entry);
     return true;
 }
 
@@ -510,16 +963,18 @@ static void Dict__erase(Dict* self, uint32_t idx, DictEntry* entry) {
     /* A tombstone is needed only if a later probe may cross this slot. At
      * the end of a cluster, empty it and any preceding tombstones instead.
      * Each tombstone is cleared at most once, without shifting live entries. */
-    const uint32_t mask = self->capacity - 1;
-    if(Dict__get_index(self, Dict__step(idx)) == self->null_index_value) {
-        Dict__set_index(self, idx, self->null_index_value);
+    const uint32_t mask = Dict__mask(self);
+    const uint32_t null_index = Dict__null_index(self);
+    const uint32_t dummy = null_index - 1u;
+    if(Dict__get_index(self, Dict__step(idx)) == null_index) {
+        Dict__set_index(self, idx, null_index);
         idx = (idx - 1) & mask;
-        while(Dict__get_index(self, idx) == Dict__dummy_index(self)) {
-            Dict__set_index(self, idx, self->null_index_value);
+        while(Dict__get_index(self, idx) == dummy) {
+            Dict__set_index(self, idx, null_index);
             idx = (idx - 1) & mask;
         }
     } else {
-        Dict__set_index(self, idx, Dict__dummy_index(self));
+        Dict__set_index(self, idx, dummy);
     }
     py_newnil(&entry->key);
     py_newnil(&entry->val);
@@ -529,45 +984,47 @@ static void Dict__erase(Dict* self, uint32_t idx, DictEntry* entry) {
     if(self->length == 0) {
         /* Cluster-tail cleanup has removed every index tombstone. Retain the
          * buffers without scanning a potentially large, already empty table. */
-        c11_vector__clear(&self->entries);
-    } else if(self->entries.length > 16 && (self->length < self->entries.length >> 1)) {
-        Dict__rebuild(self, self->capacity, false);
+        self->used = 0;
+    } else if(self->used > 16 && (self->length < self->used >> 1)) {
+        Dict__rebuild(self, self->index_bits, false);
     }
 }
 
-/* dst (raw memory) becomes a copy of src, which is not empty: the same
- * entries, deleted ones included, in storage of the same shape. */
-static void Dict__copy(Dict* dst, const Dict* src) {
+/* dst (raw memory, the payload of `owner`) becomes a copy of src, which is
+ * not empty: the same entries, deleted ones included, in storage of the same
+ * shape. */
+static void Dict__copy(PyObject* owner, Dict* dst, const Dict* src) {
     assert(src->length != 0);
     *dst = *src;
+    size_t bytes;
     if(src->joined) {
-        char* block = Dict__malloc(Dict__JOINED_BYTES);
-        if(block == NULL) c11__abort("dict allocation failed");
-        if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(Dict__JOINED_BYTES); /* GC pacing */
-        memcpy(block, src->indices, Dict__JOINED_INDEX_BYTES + (size_t)src->entries.length * sizeof(DictEntry));
+        bytes = Dict__JOINED_BYTES(src->hashed);
+        char* block = Dict__malloc(bytes);
+        memcpy(block, src->indices, bytes);
         dst->indices = block;
-        dst->entries.data = block + Dict__JOINED_INDEX_BYTES;
-        return;
+        dst->entries = (DictEntry*)(block + Dict__JOINED_INDEX_BYTES);
+    } else {
+        bytes = Dict__entries_bytes(src->room, src->hashed);
+        dst->entries = Dict__malloc(bytes);
+        memcpy(dst->entries, src->entries, (size_t)src->used * sizeof(DictEntry));
+        if(src->hashed) memcpy(dst->entries + dst->room, Dict__hashes(src), (size_t)src->used * sizeof(uint32_t));
+        if(!Dict__index_is_shared(src)) { /* else the same read-only table */
+            const size_t indices_size = Dict__index_bytes(src->index_bits);
+            dst->indices = Dict__malloc(indices_size);
+            memcpy(dst->indices, src->indices, indices_size);
+            bytes += indices_size;
+        }
     }
-    c11_vector__ctor(&dst->entries, sizeof(DictEntry));
-    Dict__reserve_entries(dst, src->entries.capacity);
-    memcpy(dst->entries.data, src->entries.data, (size_t)src->entries.length * sizeof(DictEntry));
-    dst->entries.length = src->entries.length;
-    if(Dict__index_is_shared(src)) return; /* the same read-only table */
-    const size_t indices_size = (size_t)src->capacity * (src->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t));
-    dst->indices = Dict__malloc(indices_size);
-    if(dst->indices == NULL) c11__abort("dict index allocation failed");
-    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
-    memcpy(dst->indices, src->indices, indices_size);
+    Dict__owns(owner, bytes);
 }
 
 /// Delete an entry from the dict.
 /// -1: error, 0: not found, 1: found and deleted
 static int Dict__pop(Dict* self, py_Ref key) {
-    uint64_t hash;
+    uint32_t x;
     uint32_t idx;
     DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry, false)) return -1;
+    if(!Dict__probe(self, key, &x, &idx, &entry, false)) return -1;
     if(!entry) return 0;
     Dict__erase(self, idx, entry);
     return 1;
@@ -575,20 +1032,20 @@ static int Dict__pop(Dict* self, py_Ref key) {
 
 bool tinypy_dict_setitem_primitive(py_Ref object, py_Ref key, py_Ref value) {
     Dict* self = py_touserdata(object);
-    uint64_t hash;
+    uint32_t x;
     uint32_t idx;
     DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry, true)) return false;
-    Dict__store(object->_obj, self, key, value, hash, idx, entry);
+    if(!Dict__probe(self, key, &x, &idx, &entry, true)) return false;
+    Dict__store(object->_obj, self, key, value, x, idx, entry);
     return true;
 }
 
 bool tinypy_dict_delitem_primitive(py_Ref object, py_Ref key) {
     Dict* self = py_touserdata(object);
-    uint64_t hash;
+    uint32_t x;
     uint32_t idx;
     DictEntry* entry;
-    if(!Dict__probe(self, key, &hash, &idx, &entry, true) || entry == NULL) return false;
+    if(!Dict__probe(self, key, &x, &idx, &entry, true) || entry == NULL) return false;
     Dict__erase(self, idx, entry);
     return true;
 }
@@ -597,9 +1054,9 @@ static void DictIterator__ctor(DictIterator* self, Dict* dict, int mode) {
     assert(mode >= 0 && mode <= 2);
     self->dict = dict;
     self->dict_backup = *dict;  // backup the dict
-    self->curr = dict->entries.data;
+    self->curr = dict->entries;
     self->end = self->curr;
-    if(dict->entries.length != 0) self->end += dict->entries.length;
+    if(dict->used != 0) self->end += dict->used;
     self->mode = mode;
 }
 
@@ -628,18 +1085,23 @@ static bool dict__new__(int argc, py_Ref argv) {
 void tinypy_dict_reserve(py_Ref object, int count) {
     Dict* self = py_touserdata(object);
     /* One pair: the first store gives it the storage of a single key. */
-    if(count <= 1 || self->length != 0 || self->entries.length != 0 || self->joined) return;
-    /* A literal already knows its pair count. Reserve exactly that many, and
-     * an index of its own (the entries buffer has room, so the index must be
-     * one that can be written). */
+    if(count <= 1 || self->length != 0 || self->used != 0 || self->joined) return;
+    /* A literal already knows its pair count: exactly that many entries, and
+     * an index of its own. A dict that owns nothing yet only takes note
+     * (Dict::planned): its first key says whether the entries go with
+     * hashes, and until then it is an empty dict like any other. */
+    if(self->room == 0) {
+        self->planned = count > UINT8_MAX ? UINT8_MAX : (uint8_t)count;
+        return;
+    }
+    /* Index slots for `count` keys under the short load limit (2/5). */
+    unsigned bits = Dict__INITIAL_BITS;
+    while((uint32_t)count > (UINT32_C(1) << bits) * 2 / 5 && bits < 15) bits++;
     const bool shared = Dict__index_is_shared(self);
     Dict__reserve_entries(self, count);
-    /* Index slots for `count` keys under the short load limit (2/5). */
-    uint32_t capacity = Dict__INITIAL_CAPACITY;
-    while((uint32_t)count > capacity * 2 / 5 && capacity < (UINT32_C(1) << 15)) capacity *= 2;
-    if(shared || capacity != self->capacity) {
+    if(shared || bits != self->index_bits) {
         if(!shared) Dict__free(self->indices);
-        Dict__alloc_indices(self, capacity);
+        Dict__alloc_indices(self, bits);
     }
 }
 
@@ -680,8 +1142,8 @@ bool tinypy_dict_merge(py_Ref self, py_Ref source, bool mapping_only) {
     if(py_isinstance(source, tp_dict)) {
         if(self->_obj == source->_obj) return true;
         Dict* other = py_touserdata(source);
-        for(int i = 0; i < other->entries.length; i++) {
-            DictEntry* entry = c11__at(DictEntry, &other->entries, i);
+        for(int i = 0; i < other->used; i++) {
+            DictEntry* entry = (other->entries + i);
             if(py_isnil(&entry->key)) continue;
             /* Copies: a key's __eq__ may run code that resizes `source`. */
             py_TValue key = entry->key, val = entry->val;
@@ -805,8 +1267,8 @@ static bool dict__repr__(int argc, py_Ref argv) {
     c11_sbuf__ctor(&buf);
     c11_sbuf__write_char(&buf, '{');
     bool is_first = true;
-    for(int i = 0; i < self->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+    for(int i = 0; i < self->used; i++) {
+        DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         if(!is_first) c11_sbuf__write_cstr(&buf, ", ");
         if(!py_repr(&entry->key)) return false;
@@ -842,10 +1304,6 @@ static bool dict__eq__(int argc, py_Ref argv) {
         DictEntry* other_entry;
         if(!Dict__try_get(other, &entry->key, &other_entry)) return false;
         if(!other_entry) {
-            py_newbool(py_retval(), false);
-            return true;
-        }
-        if(entry->hash != other_entry->hash) {
             py_newbool(py_retval(), false);
             return true;
         }
@@ -907,7 +1365,7 @@ static bool dict_copy(int argc, py_Ref argv) {
         Dict__ctor(new_dict);
         return true;
     }
-    Dict__copy(new_dict, self);
+    Dict__copy(py_retval()->_obj, new_dict, self);
     return true;
 }
 
@@ -960,8 +1418,8 @@ static bool dict_setdefault(int argc, py_Ref argv) {
 static bool dict_popitem(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
-    for(int i = self->entries.length - 1; i >= 0; i--) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+    for(int i = self->used - 1; i >= 0; i--) {
+        DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         py_Ref p = py_newtuple(py_pushtmp(), 2);
         p[0] = entry->key;
@@ -1162,8 +1620,8 @@ static bool dict_view__contains__(int argc, py_Ref argv) {
     }
     /* values: a scan of the dict as it is now */
     Dict* self = py_touserdata(dict);
-    for(int i = 0; i < self->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+    for(int i = 0; i < self->used; i++) {
+        DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         py_TValue value = entry->val;
         int equal = py_equal(&value, py_arg(1));
@@ -1273,8 +1731,8 @@ int py_dict_len(py_Ref self) {
 
 bool py_dict_apply(py_Ref self, bool (*f)(py_Ref, py_Ref, void*), void* ctx) {
     Dict* ud = py_touserdata(self);
-    for(int i = 0; i < ud->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &ud->entries, i);
+    for(int i = 0; i < ud->used; i++) {
+        DictEntry* entry = (ud->entries + i);
         if(py_isnil(&entry->key)) continue;
         if(!f(&entry->key, &entry->val, ctx)) return false;
     }
@@ -1329,8 +1787,8 @@ static bool set_add_keys(py_Ref set, py_Ref source) {
     py_StackRef key = py_pushtmp();
     for(int i = 0;; i++) {
         Dict* from = py_touserdata(source);
-        if(i >= from->entries.length) break;
-        const DictEntry* entry = c11__at(DictEntry, &from->entries, i);
+        if(i >= from->used) break;
+        const DictEntry* entry = (from->entries + i);
         if(py_isnil(&entry->key)) continue;
         *key = entry->key;
         if(!tinypy_set_add(set, key)) {
@@ -1391,7 +1849,7 @@ static bool set_build(py_Ref out, py_Type cls, py_Ref iterable) {
     if(iterable != NULL && set_is(iterable)) {
         /* a copy of the whole table: no hashing, no comparisons */
         Dict* self = py_touserdata(iterable);
-        if(self->length == self->entries.length) {
+        if(self->length == self->used) {
             const int slots = cls == tp_set || cls == tp_frozenset ? 0 : -1;
             Dict* copy = py_newobject(out, cls, slots, sizeof(Dict));
             self = py_touserdata(iterable);
@@ -1399,7 +1857,7 @@ static bool set_build(py_Ref out, py_Type cls, py_Ref iterable) {
                 Dict__ctor(copy);
                 return true;
             }
-            Dict__copy(copy, self);
+            Dict__copy(out->_obj, copy, self);
             return true;
         }
     }
@@ -1488,8 +1946,8 @@ static bool set__repr__(int argc, py_Ref argv) {
     bool first = true;
     for(int i = 0;; i++) {
         Dict* self = py_touserdata(argv);
-        if(i >= self->entries.length) break;
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(i >= self->used) break;
+        DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         if(!first) c11_sbuf__write_cstr(&buf, ", ");
         first = false;
@@ -1510,8 +1968,8 @@ static int set_subset(py_Ref a, py_Ref b) {
     py_StackRef key = py_pushtmp();
     for(int i = 0;; i++) {
         Dict* self = py_touserdata(a);
-        if(i >= self->entries.length) break;
-        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(i >= self->used) break;
+        const DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         *key = entry->key;
         const int found = set_has(b, key);
@@ -1561,8 +2019,8 @@ static bool set_select(py_Ref out, py_Ref a, py_Ref b, bool keep) {
     py_StackRef key = py_pushtmp();
     for(int i = 0;; i++) {
         Dict* self = py_touserdata(a);
-        if(i >= self->entries.length) break;
-        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(i >= self->used) break;
+        const DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         *key = entry->key;
         const int found = set_has(b, key);
@@ -1613,6 +2071,9 @@ static void set_take(py_Ref self, py_Ref result) {
     const Dict saved = *a;
     *a = *b;
     *b = saved;
+    /* Each object answers for the blocks it holds now. */
+    if(a->room != 0) Dict__owns(self->_obj, 0);
+    if(b->room != 0) Dict__owns(result->_obj, 0);
     PyObject__write_barrier(self->_obj);
     PyObject__write_barrier(result->_obj);
 }
@@ -1713,8 +2174,8 @@ static bool set_isdisjoint(int argc, py_Ref argv) {
     /* stop at the first common element */
     for(int i = 0; found == 0; i++) {
         Dict* self = py_touserdata(other);
-        if(i >= self->entries.length) break;
-        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(i >= self->used) break;
+        const DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         *key = entry->key;
         found = set_has(argv, key);
@@ -1771,8 +2232,8 @@ static bool set_remove(int argc, py_Ref argv) {
 static bool set_pop(int argc, py_Ref argv) {
     PY_CHECK_ARGC(1);
     Dict* self = py_touserdata(argv);
-    for(int i = 0; i < self->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+    for(int i = 0; i < self->used; i++) {
+        DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         py_StackRef key = py_pushtmp();
         *key = entry->key;
@@ -1797,8 +2258,8 @@ static bool set__reduce__(int argc, py_Ref argv) {
     py_StackRef list = py_pushtmp();
     py_newlist(list);
     Dict* self = py_touserdata(argv);
-    for(int i = 0; i < self->entries.length; i++) {
-        DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+    for(int i = 0; i < self->used; i++) {
+        DictEntry* entry = (self->entries + i);
         if(!py_isnil(&entry->key)) py_list_append(list, &entry->key);
         self = py_touserdata(argv);
     }
@@ -1819,8 +2280,8 @@ static bool frozenset__hash__(int argc, py_Ref argv) {
     py_StackRef key = py_pushtmp();
     for(int i = 0;; i++) {
         Dict* self = py_touserdata(argv);
-        if(i >= self->entries.length) break;
-        const DictEntry* entry = c11__at(DictEntry, &self->entries, i);
+        if(i >= self->used) break;
+        const DictEntry* entry = (self->entries + i);
         if(py_isnil(&entry->key)) continue;
         *key = entry->key;
         py_i64 item;
@@ -1863,6 +2324,8 @@ static void set_bind_shared(py_Type type) {
     py_bindmethod(type, "issuperset", set_issuperset);
     /* Every store into the payload goes through Dict__store or set_take. */
     c11__at(TypePointer, &tinypy_current_vm->types, type)->gc_barriered = true;
+    /* A set registers for finalization with its first block (Dict__owns). */
+    c11__at(TypePointer, &tinypy_current_vm->types, type)->lazy_dtor = true;
 }
 
 py_Type tinypy_set__register() {

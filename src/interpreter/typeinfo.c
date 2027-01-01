@@ -333,6 +333,7 @@ py_Type tinypy_newtype(const char* name,
     TypePointer* pointer = c11_vector__emplace(&tinypy_current_vm->types);
     pointer->ti = self;
     pointer->dtor = self->dtor;
+    pointer->lazy_dtor = false;
     tinypy_type_update_hooks(index);
     /* Native types are rescanned unless audited (VM__ctor); Python classes add
      * only shape-backed attributes, which are barriered. */
@@ -373,6 +374,7 @@ py_Type tinypy_newtypewithmode(py_Name name,
             TypePointer* pointer = c11__at(TypePointer, &tinypy_current_vm->types, index);
             pointer->ti = self;
             pointer->dtor = self->dtor;
+            pointer->lazy_dtor = false;
             tinypy_type_update_hooks(index);
             pointer->python_layout = is_python;
             pointer->gc_barriered = is_python && base != 0 &&
