@@ -109,7 +109,14 @@ void* ImmixOs__map(size_t bytes) {
     return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #elif defined(IMMIX_MMAP)
     void* memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return memory == MAP_FAILED ? NULL : memory;
+    if(memory == MAP_FAILED) return NULL;
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+    /* Only the pages a program reaches should be resident (the value stack:
+     * 4 MB of which a program uses the first kilobytes): where the system
+     * gives huge pages to every mapping, the first one touched would be 2 MB. */
+    madvise(memory, bytes, MADV_NOHUGEPAGE);
+#endif
+    return memory;
 #else
     return py_malloc(bytes);
 #endif

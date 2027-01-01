@@ -27,17 +27,35 @@ int main(void) {
          "empty = {}\n"
          "dynamic = {}\n"
          "dynamic[0] = []\n"
-         "comprehension = {i: [] for i in range(1)}\n");
+         "comprehension = {i: [] for i in range(1)}\n"
+         "pair = {}\n"
+         "pair[0] = []\n"
+         "pair[1] = []\n"
+         "quad = {i: [] for i in range(4)}\n"
+         "five = {i: [] for i in range(5)}\n"
+         "gone = {}\n"
+         "gone[0] = []\n"
+         "del gone[0]\n");
 
-    /* Only literals with a known pair count bypass the four-entry minimum. */
+    /* A literal has the entries of its pair count, and an index of its own
+     * from two pairs on. */
     assert(dict("one")->entries.capacity == 1);
-    assert(dict("two")->entries.capacity == 2);
+    assert(dict("two")->entries.capacity == 2 && !dict("two")->joined);
     assert(dict("three")->entries.capacity == 3);
-    assert(dict("four")->entries.capacity == 4);
+    assert(dict("four")->entries.capacity == 4 && !dict("four")->joined);
     assert(dict("duplicate")->length == 1 && dict("duplicate")->entries.capacity == 2);
     assert(dict("empty")->entries.capacity == 0);
-    assert(dict("dynamic")->entries.capacity == 4);
-    assert(dict("comprehension")->entries.capacity == 4);
+    /* A dict filled by stores: one entry for its first key (it had four
+     * until the storage of small dicts was given its shapes), a block with
+     * its index and four entries from the second, buffers of its own from
+     * the fifth. */
+    assert(dict("dynamic")->entries.capacity == 1 && !dict("dynamic")->joined);
+    assert(dict("comprehension")->entries.capacity == 1);
+    assert(dict("pair")->entries.capacity == 4 && dict("pair")->joined && dict("pair")->capacity == 16);
+    assert(dict("quad")->entries.capacity == 4 && dict("quad")->joined);
+    assert(dict("five")->entries.capacity == 8 && !dict("five")->joined && dict("five")->capacity == 16);
+    /* Its only key deleted: the entry stays, deleted, and the buffer full. */
+    assert(dict("gone")->length == 0 && dict("gone")->entries.capacity == 1 && dict("gone")->entries.length == 1);
 
     /* Repeated reservation neither shrinks nor rounds a small known size. */
     py_Ref empty = py_getglobal(py_name("empty"));
@@ -48,7 +66,7 @@ int main(void) {
     /* Small reserved buffers must grow safely, preserving order and GC edges. */
     py_gc_collect();
     exec("import gc\n"
-         "for d in [one, two, three, four, duplicate, empty, dynamic, comprehension]:\n"
+         "for d in [one, two, three, four, duplicate, empty, dynamic, comprehension, pair, quad, five, gone]:\n"
          "    for i in range(64):\n"
          "        d[i] = [i]\n"
          "    gc.collect()\n"

@@ -76,6 +76,15 @@ static bool gc_stats(int argc, py_Ref argv) {
     GC_STAT("python_finalizers", heap->python_finalizers.length);
     GC_STAT("finalizable_objects", heap->young_finalizers.length + heap->old_finalizers.length);
     GC_STAT("large_objects", heap->large_objects.length);
+    /* What the last major collection left alive, and what minors have promoted
+     * since: heap objects and the buffers of containers, in bytes. */
+    GC_STAT("live_bytes", heap->live_bytes_at_last_major);
+    GC_STAT("promoted_bytes", heap->promoted_bytes_since_major);
+#ifndef NDEBUG
+    /* Blocks held by dicts and sets (PyDict.c): only where asserts are compiled in. */
+    extern long tinypy__dict_blocks;
+    GC_STAT("dict_blocks", tinypy__dict_blocks);
+#endif
     /* Allocations that surely trigger a collection (the threshold is in bytes). */
     GC_STAT("threshold", ManagedHeap__threshold_allocations(heap));
     GC_STAT("evacuated_objects", heap->total_evacuated_objects);

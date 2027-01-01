@@ -20,13 +20,86 @@
 /* Eight index slots hold up to three entries (the 2/5 load limit of short
  * indices): most small dicts (records, trie nodes, kwargs) never rebuild. */
 #define Dict__INITIAL_CAPACITY 8
-/* Empty dictionaries share a read-only index table and allocate entries only
- * on insertion. Keep the usual capacity/sentinels so all lookup paths work
- * without an extra empty-dictionary branch. */
-static const uint16_t Dict__empty_indices[Dict__INITIAL_CAPACITY] = {
-    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
-    UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX,
+/*
+ * The storage of a dict, by the keys it has held at once:
+ *
+ *   none   nothing: the index is a shared read-only table, all empty.
+ *   one    a block with that entry (40 bytes). The index is still a shared
+ *          read-only table: one of the eight that hold entry 0 in one slot.
+ *   2-4    one block with an index of 16 slots and four entries (192 bytes).
+ *   more   an index and an entries buffer of their own, each growing by
+ *          doubling; so is a literal, which knows how many pairs it has.
+ *
+ * A program with many dicts has most of them empty or with one key (the
+ * children of a trie node, a sparse record): primes keeps 607,000, of which
+ * 319,000 are empty and 180,000 hold one key. Four entries for the first key
+ * (160 bytes, and 16 of index) left it 29 MB of entries never used. Fewer
+ * entries in the first buffer would be paid by every dict that goes on
+ * growing, with a reallocation a step (a dict of three keys built by stores:
+ * 22 % more instructions with buffers of 1, 2 and 4 entries); these shapes
+ * ask the allocator for no more blocks than an index and a buffer of four did
+ * (one fewer for a single key).
+ *
+ * The shared tables keep the usual capacity and sentinels, so every lookup
+ * works on them without a branch. Nothing may write one: a dict has a shared
+ * table exactly when its entries buffer has room for at most one entry, and
+ * then that buffer is full (entries.length == entries.capacity), which is
+ * what sends native code's inline insertion to Dict__store.
+ */
+#define DictE UINT16_MAX
+static const uint16_t Dict__shared_indices[1 + Dict__INITIAL_CAPACITY][Dict__INITIAL_CAPACITY] = {
+    {DictE, DictE, DictE, DictE, DictE, DictE, DictE, DictE},
+    {0, DictE, DictE, DictE, DictE, DictE, DictE, DictE},
+    {DictE, 0, DictE, DictE, DictE, DictE, DictE, DictE},
+    {DictE, DictE, 0, DictE, DictE, DictE, DictE, DictE},
+    {DictE, DictE, DictE, 0, DictE, DictE, DictE, DictE},
+    {DictE, DictE, DictE, DictE, 0, DictE, DictE, DictE},
+    {DictE, DictE, DictE, DictE, DictE, 0, DictE, DictE},
+    {DictE, DictE, DictE, DictE, DictE, DictE, 0, DictE},
+    {DictE, DictE, DictE, DictE, DictE, DictE, DictE, 0},
 };
+#undef DictE
+#define Dict__empty_indices ((void*)Dict__shared_indices[0])
+/* The table whose slot `slot` holds entry 0. */
+#define Dict__single_indices(slot) ((void*)Dict__shared_indices[1 + (slot)])
+/* The joined block: an index of Dict__JOINED_SLOTS slots, then its entries.
+ * Sixteen slots hold up to six entries under the 2/5 load limit, so the
+ * entries fill up first and the block is left before its index is rebuilt. */
+#define Dict__JOINED_SLOTS 16u
+#define Dict__JOINED_ENTRIES 4
+#define Dict__JOINED_INDEX_BYTES (Dict__JOINED_SLOTS * sizeof(uint16_t))
+#define Dict__JOINED_BYTES (Dict__JOINED_INDEX_BYTES + Dict__JOINED_ENTRIES * sizeof(DictEntry))
+
+/* The index is one of the shared read-only tables. */
+static TINYPY_INLINE bool Dict__index_is_shared(const Dict* self) {
+    const bool shared = self->entries.capacity <= 1;
+    assert(shared == ((const char*)self->indices >= (const char*)Dict__shared_indices &&
+                      (const char*)self->indices < (const char*)Dict__shared_indices + sizeof(Dict__shared_indices)));
+    assert(!shared || self->entries.length == self->entries.capacity);
+    return shared;
+}
+
+/* Every block of a dict or a set is allocated and freed here. Where asserts
+ * are compiled in they are counted: gc.stats()['dict_blocks'], for tests that
+ * look for leaks (a block no change of shape and no destructor frees). */
+#ifndef NDEBUG
+long tinypy__dict_blocks;
+#define Dict__COUNT_BLOCKS(n) (tinypy__dict_blocks += (n))
+#else
+#define Dict__COUNT_BLOCKS(n) ((void)0)
+#endif
+
+static TINYPY_INLINE void* Dict__malloc(size_t bytes) {
+    void* p = py_malloc(bytes);
+    if(p != NULL) Dict__COUNT_BLOCKS(1);
+    return p;
+}
+
+static TINYPY_INLINE void Dict__free(void* p) {
+    if(p == NULL) return;
+    Dict__COUNT_BLOCKS(-1);
+    py_free(p);
+}
 #define Dict__LARGE_CAPACITY (UINT32_C(1) << 18)
 #define Dict__MAX_RESERVE_CAPACITY (UINT32_C(1) << 21)
 
@@ -55,7 +128,7 @@ static uint32_t Dict__next_cap(uint32_t cap) {
 static bool Dict__try_alloc_indices(Dict* self, uint32_t capacity) {
     bool is_short = capacity < UINT16_MAX;
     size_t indices_size = (size_t)capacity * (is_short ? sizeof(uint16_t) : sizeof(uint32_t));
-    void* indices = py_malloc(indices_size);
+    void* indices = Dict__malloc(indices_size);
     if(indices == NULL) return false;
     if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
     self->capacity = capacity;
@@ -74,16 +147,36 @@ static void Dict__ctor(Dict* self) {
     self->length = 0;
     self->capacity = Dict__INITIAL_CAPACITY;
     self->index_is_short = true;
+    self->joined = false;
     self->null_index_value = UINT16_MAX;
-    self->indices = (void*)Dict__empty_indices;
+    self->indices = Dict__empty_indices;
     c11_vector__ctor(&self->entries, sizeof(DictEntry));
 }
 
 static void Dict__dtor(Dict* self) {
     self->length = 0;
     self->capacity = 0;
-    if(self->indices != Dict__empty_indices) py_free(self->indices);
-    c11_vector__dtor(&self->entries);
+    if(self->joined) {
+        Dict__free(self->indices); /* the entries are in the same block */
+        self->joined = false;
+    } else {
+        if(!Dict__index_is_shared(self)) Dict__free(self->indices);
+        Dict__free(self->entries.data);
+    }
+    c11_vector__ctor(&self->entries, sizeof(DictEntry));
+}
+
+/* Exactly `capacity` entries of room, in a buffer of the entries' own.
+ * c11_vector__reserve() never gives fewer than four. */
+static void Dict__reserve_entries(Dict* self, int capacity) {
+    assert(!self->joined);
+    if(capacity <= self->entries.capacity) return;
+    if(self->entries.data == NULL) Dict__COUNT_BLOCKS(1);
+    self->entries.data = py_realloc(self->entries.data, (size_t)capacity * sizeof(DictEntry));
+    if(self->entries.data == NULL) c11__abort("dict entries allocation failed");
+    if(c11__vector_growth_hook != NULL) /* GC pacing */
+        c11__vector_growth_hook((size_t)(capacity - self->entries.capacity) * sizeof(DictEntry));
+    self->entries.capacity = capacity;
 }
 
 static uint32_t Dict__get_index(Dict* self, uint32_t index) {
@@ -222,16 +315,37 @@ bool tinypy_dict_lookup_primitive(py_Ref object, py_Ref key, DictEntry** out) {
     }
 }
 
+/* A dict with a shared index loses its only key: the index is the empty table
+ * again. The entry stays in `entries` as a deleted one (nil key), so the
+ * buffer is still full, and the next key takes its place (Dict__store). */
+static void Dict__drop_single(Dict* self) {
+    assert(Dict__index_is_shared(self));
+    if(self->entries.length != 0) {
+        DictEntry* entry = c11__at(DictEntry, &self->entries, 0);
+        py_newnil(&entry->key);
+        py_newnil(&entry->val);
+    }
+    self->indices = Dict__empty_indices;
+    self->length = 0;
+}
+
 static void Dict__clear(Dict* self) {
+    if(Dict__index_is_shared(self)) {
+        Dict__drop_single(self);
+        return;
+    }
     size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
                                                : self->capacity * sizeof(uint32_t);
-    if(self->indices != Dict__empty_indices) memset(self->indices, -1, indices_size);
+    memset(self->indices, -1, indices_size);
     c11_vector__clear(&self->entries);
     self->length = 0;
 }
 
 /* Squeeze deleted entries out (keeping order) and rebuild the index at `new_capacity`. */
 static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) {
+    /* Only a dict with an index of its own: the smaller shapes never reach
+     * the load limit, and they hold too few entries to be compacted. */
+    assert(!self->joined && !Dict__index_is_shared(self));
     // squeeze out deleted entries in place; the old indices are discarded anyway
     if(self->length != self->entries.length) {
         int n = 0;
@@ -252,7 +366,7 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
         memset(self->indices, -1, (size_t)new_capacity *
                (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t)));
     } else {
-        if(self->indices != Dict__empty_indices) py_free(self->indices);
+        Dict__free(self->indices);
         if(reserve_more && Dict__try_alloc_indices(self, new_capacity * 2)) {
             new_capacity *= 2;
         } else {
@@ -269,6 +383,68 @@ static void Dict__rebuild(Dict* self, uint32_t new_capacity, bool reserve_more) 
         Dict__set_index(self, idx, i);
     }
 }
+/* The first key of a dict without storage, or of one that lost its only key:
+ * entry 0, and the shared table that has it in the key's slot. */
+static void Dict__store_single(Dict* self, py_TValue* key, py_TValue* val, uint64_t hash) {
+    assert(self->capacity == Dict__INITIAL_CAPACITY && self->length == 0);
+    if(self->entries.capacity == 0) Dict__reserve_entries(self, 1);
+    DictEntry* entry = c11__at(DictEntry, &self->entries, 0);
+    entry->hash = hash;
+    entry->key = *key;
+    entry->val = *val;
+    self->entries.length = 1;
+    self->indices = Dict__single_indices(Dict__slot(hash, Dict__INITIAL_CAPACITY - 1));
+    self->length = 1;
+}
+
+/* The second key of a dict: its entry moves to a joined block, where the new
+ * one follows it. Returns the index slot for the new key, whose hash is `hash`. */
+static uint32_t Dict__join(Dict* self, uint64_t hash) {
+    assert(self->length == 1 && self->entries.length == 1 && self->entries.capacity == 1);
+    char* block = Dict__malloc(Dict__JOINED_BYTES);
+    if(block == NULL) c11__abort("dict allocation failed");
+    DictEntry* entries = (DictEntry*)(block + Dict__JOINED_INDEX_BYTES);
+    entries[0] = *c11__at(DictEntry, &self->entries, 0);
+    Dict__free(self->entries.data);
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(Dict__JOINED_BYTES - sizeof(DictEntry)); /* GC pacing */
+    uint16_t* indices = (uint16_t*)block;
+    memset(indices, -1, Dict__JOINED_INDEX_BYTES);
+    const uint32_t mask = Dict__JOINED_SLOTS - 1;
+    const uint32_t first = Dict__slot(entries[0].hash, mask);
+    indices[first] = 0;
+    uint32_t idx = Dict__slot(hash, mask);
+    if(idx == first) idx = Dict__step(idx);
+    self->capacity = Dict__JOINED_SLOTS;
+    self->indices = indices;
+    self->entries.data = entries;
+    self->entries.capacity = Dict__JOINED_ENTRIES;
+    self->joined = true;
+    return idx;
+}
+
+/* Room for one more entry in a dict with an index that is not shared. A
+ * joined block is left for an index and an entries buffer of their own. */
+static void Dict__grow_entries(Dict* self) {
+    const int capacity = c11_vector__nextcap(&self->entries);
+    if(!self->joined) {
+        Dict__reserve_entries(self, capacity);
+        return;
+    }
+    char* block = self->indices;
+    DictEntry* entries = Dict__malloc((size_t)capacity * sizeof(DictEntry));
+    void* indices = Dict__malloc(Dict__JOINED_INDEX_BYTES);
+    if(entries == NULL || indices == NULL) c11__abort("dict allocation failed");
+    memcpy(entries, self->entries.data, (size_t)self->entries.length * sizeof(DictEntry));
+    memcpy(indices, block, Dict__JOINED_INDEX_BYTES);
+    Dict__free(block);
+    if(c11__vector_growth_hook != NULL) /* GC pacing */
+        c11__vector_growth_hook((size_t)(capacity - Dict__JOINED_ENTRIES) * sizeof(DictEntry));
+    self->indices = indices;
+    self->entries.data = entries;
+    self->entries.capacity = capacity;
+    self->joined = false;
+}
+
 /* owner is the dict object: probing may run Python (__hash__/__eq__) and a
  * collection, so the write barrier comes after it, right before the store. */
 static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* val,
@@ -280,8 +456,16 @@ static void Dict__store(PyObject* owner, Dict* self, py_TValue* key, py_TValue* 
         return;
     }
     // insert new entry
-    if(self->indices == Dict__empty_indices) Dict__alloc_indices(self, Dict__INITIAL_CAPACITY);
-    DictEntry* new_entry = c11_vector__emplace(&self->entries);
+    if(Dict__index_is_shared(self)) {
+        if(self->length == 0) {
+            Dict__store_single(self, key, val, hash);
+            return;
+        }
+        idx = Dict__join(self, hash);
+    } else if(self->entries.length == self->entries.capacity) {
+        Dict__grow_entries(self);
+    }
+    DictEntry* new_entry = c11__at(DictEntry, &self->entries, self->entries.length++);
     new_entry->hash = hash;
     new_entry->key = *key;
     new_entry->val = *val;
@@ -319,6 +503,10 @@ static bool Dict__set(PyObject* owner, Dict* self, py_TValue* key, py_TValue* va
 static void Dict__erase(Dict* self, uint32_t idx, DictEntry* entry) {
     // found the entry, delete and return it
     py_assign(py_retval(), &entry->val);
+    if(Dict__index_is_shared(self)) {
+        Dict__drop_single(self);
+        return;
+    }
     /* A tombstone is needed only if a later probe may cross this slot. At
      * the end of a cluster, empty it and any preceding tombstones instead.
      * Each tombstone is cleared at most once, without shifting live entries. */
@@ -345,6 +533,32 @@ static void Dict__erase(Dict* self, uint32_t idx, DictEntry* entry) {
     } else if(self->entries.length > 16 && (self->length < self->entries.length >> 1)) {
         Dict__rebuild(self, self->capacity, false);
     }
+}
+
+/* dst (raw memory) becomes a copy of src, which is not empty: the same
+ * entries, deleted ones included, in storage of the same shape. */
+static void Dict__copy(Dict* dst, const Dict* src) {
+    assert(src->length != 0);
+    *dst = *src;
+    if(src->joined) {
+        char* block = Dict__malloc(Dict__JOINED_BYTES);
+        if(block == NULL) c11__abort("dict allocation failed");
+        if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(Dict__JOINED_BYTES); /* GC pacing */
+        memcpy(block, src->indices, Dict__JOINED_INDEX_BYTES + (size_t)src->entries.length * sizeof(DictEntry));
+        dst->indices = block;
+        dst->entries.data = block + Dict__JOINED_INDEX_BYTES;
+        return;
+    }
+    c11_vector__ctor(&dst->entries, sizeof(DictEntry));
+    Dict__reserve_entries(dst, src->entries.capacity);
+    memcpy(dst->entries.data, src->entries.data, (size_t)src->entries.length * sizeof(DictEntry));
+    dst->entries.length = src->entries.length;
+    if(Dict__index_is_shared(src)) return; /* the same read-only table */
+    const size_t indices_size = (size_t)src->capacity * (src->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t));
+    dst->indices = Dict__malloc(indices_size);
+    if(dst->indices == NULL) c11__abort("dict index allocation failed");
+    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
+    memcpy(dst->indices, src->indices, indices_size);
 }
 
 /// Delete an entry from the dict.
@@ -413,21 +627,18 @@ static bool dict__new__(int argc, py_Ref argv) {
 
 void tinypy_dict_reserve(py_Ref object, int count) {
     Dict* self = py_touserdata(object);
-    if(count <= 0 || self->length != 0 || self->entries.length != 0) return;
-    /* A literal already knows its pair count. Reserve exactly that many;
-     * insertion into a dict of unknown size still starts with four entries. */
-    if(count > self->entries.capacity) {
-        self->entries.data = py_realloc(self->entries.data, (size_t)count * sizeof(DictEntry));
-        if(self->entries.data == NULL) c11__abort("dict entries allocation failed");
-        if(c11__vector_growth_hook != NULL)
-            c11__vector_growth_hook((size_t)(count - self->entries.capacity) * sizeof(DictEntry));
-        self->entries.capacity = count;
-    }
+    /* One pair: the first store gives it the storage of a single key. */
+    if(count <= 1 || self->length != 0 || self->entries.length != 0 || self->joined) return;
+    /* A literal already knows its pair count. Reserve exactly that many, and
+     * an index of its own (the entries buffer has room, so the index must be
+     * one that can be written). */
+    const bool shared = Dict__index_is_shared(self);
+    Dict__reserve_entries(self, count);
     /* Index slots for `count` keys under the short load limit (2/5). */
     uint32_t capacity = Dict__INITIAL_CAPACITY;
     while((uint32_t)count > capacity * 2 / 5 && capacity < (UINT32_C(1) << 15)) capacity *= 2;
-    if(capacity != self->capacity) {
-        if(self->indices != Dict__empty_indices) py_free(self->indices);
+    if(shared || capacity != self->capacity) {
+        if(!shared) Dict__free(self->indices);
         Dict__alloc_indices(self, capacity);
     }
 }
@@ -696,19 +907,7 @@ static bool dict_copy(int argc, py_Ref argv) {
         Dict__ctor(new_dict);
         return true;
     }
-    new_dict->length = self->length;
-    new_dict->capacity = self->capacity;
-    new_dict->null_index_value = self->null_index_value;
-    new_dict->index_is_short = self->index_is_short;
-    // copy entries
-    new_dict->entries = c11_vector__copy(&self->entries);
-    // copy indices
-    size_t indices_size = self->index_is_short ? self->capacity * sizeof(uint16_t)
-                                               : self->capacity * sizeof(uint32_t);
-    new_dict->indices = py_malloc(indices_size);
-    if(new_dict->indices == NULL) c11__abort("dict index allocation failed");
-    if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
-    memcpy(new_dict->indices, self->indices, indices_size);
+    Dict__copy(new_dict, self);
     return true;
 }
 
@@ -1200,16 +1399,7 @@ static bool set_build(py_Ref out, py_Type cls, py_Ref iterable) {
                 Dict__ctor(copy);
                 return true;
             }
-            const size_t indices_size = (size_t)self->capacity * (self->index_is_short ? sizeof(uint16_t) : sizeof(uint32_t));
-            copy->length = self->length;
-            copy->capacity = self->capacity;
-            copy->null_index_value = self->null_index_value;
-            copy->index_is_short = self->index_is_short;
-            copy->entries = c11_vector__copy(&self->entries);
-            copy->indices = py_malloc(indices_size);
-            if(copy->indices == NULL) c11__abort("set index allocation failed");
-            if(c11__vector_growth_hook != NULL) c11__vector_growth_hook(indices_size); /* GC pacing */
-            memcpy(copy->indices, self->indices, indices_size);
+            Dict__copy(copy, self);
             return true;
         }
     }

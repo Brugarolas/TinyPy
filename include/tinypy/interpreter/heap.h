@@ -51,7 +51,8 @@ typedef struct ManagedHeap {
     size_t promoted_bytes_since_major;
     size_t large_bytes_at_last_gc; /* large_total_size after the last collection */
     /* The next major waits for live_bytes_at_last_major * major_growth promoted
-     * bytes (1..4): it doubles while majors find little old garbage. */
+     * bytes (1..4): it doubles while majors find little old garbage. The
+     * product stops at TINYPY_GC_MAJOR_GROWTH_LIMIT (heap.c). */
     unsigned major_growth;
     size_t last_minor_work;
     size_t last_major_work;

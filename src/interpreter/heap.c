@@ -52,6 +52,9 @@ ShapeArena* tinypy_type_shape_arena(py_Type type) {
 }
 
 static void gc_debug_read_env(void);
+#if TINYPY_USE_MIMALLOC && defined(__linux__)
+void tinypy_mimalloc_heap_size(size_t bytes); /* build/large_blocks.c */
+#endif
 static size_t next_threshold(const ManagedHeap* self);
 static int gc_parallel_workers(void);
 /* TINYPY_GC_STRESS=N: collect every N * 64 bytes (about N typical allocations). */
@@ -63,6 +66,23 @@ static int gc_evacuate_mode = 1;
 /* TINYPY_GC_YOUNG_COPY: 0 never, 1 while few young objects survive (default),
  * all: every collection copies every movable young survivor (stress). */
 static int gc_young_copy_mode = 1;
+/*
+ * major_growth is a bet that what gets promoted stays alive, won by the last
+ * majors. A program that changes what it does loses it whole: merkletrees
+ * builds two trees that stay (two majors find nothing dead, 37 MB alive,
+ * growth 4) and then trees that die right after being promoted, 148 MB of
+ * them before the next major looked. So the bet is only made up to this many
+ * bytes: above them the budget is what the last major left alive, and the
+ * heap a program can reach is twice its live data or this much over it.
+ * What it costs is a major that finds nothing dead, in a heap that only
+ * grows: DEVLOG.md ("The bet of the major budget") has the sizes where one
+ * appears. TINYPY_GC_MAJOR_GROWTH_LIMIT=<megabytes> in the environment
+ * replaces it (tests, measurements).
+ */
+#ifndef TINYPY_GC_MAJOR_GROWTH_LIMIT
+#define TINYPY_GC_MAJOR_GROWTH_LIMIT ((size_t)64 << 20) /* bytes */
+#endif
+static size_t gc_major_growth_limit = TINYPY_GC_MAJOR_GROWTH_LIMIT;
 
 /*
  * External accounting: containers (lists, dicts, native vectors) keep their
@@ -1198,6 +1218,8 @@ static void gc_debug_read_env(void) {
     if(gc_stress_threshold < 0) gc_stress_threshold = 0;
     const char* parallel = getenv("TINYPY_GC_PARALLEL");
     tinypy__gc_parallel_eager = parallel != NULL && strcmp(parallel, "eager") == 0;
+    const char* limit = getenv("TINYPY_GC_MAJOR_GROWTH_LIMIT");
+    if(limit != NULL && limit[0] != '\0') gc_major_growth_limit = (size_t)strtoull(limit, NULL, 10) << 20;
     const char* stack = getenv("TINYPY_GC_STACK");
     tinypy__gc_stack_poison = stack != NULL && strcmp(stack, "poison") == 0;
 }
@@ -1551,6 +1573,10 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
         ManagedHeap__fire_debug_callback_stop(self, out_info);
         ManagedHeapSwpetInfo__delete(out_info);
     }
+#if TINYPY_USE_MIMALLOC && defined(__linux__)
+    /* Huge pages for the allocator's arena once the heap is big (build/large_blocks.c). */
+    tinypy_mimalloc_heap_size(self->live_bytes_at_last_major + self->promoted_bytes_since_major);
+#endif
     call_python_finalizers(&pending_python);
     c11_vector__dtor(&pending_python);
     self->gc_collecting = false;
@@ -1559,6 +1585,7 @@ static int ManagedHeap__run_collection(ManagedHeap* self, bool major, bool autom
 
 int ManagedHeap__collect_hint(ManagedHeap* self) {
     if(!self->gc_enabled || self->gc_counter < self->gc_threshold) return 0;
+    gc_debug_read_env();
     /*
      * A major collection once the bytes promoted since the last one reach
      * what it left alive (old garbage is only reclaimed by majors), so
@@ -1569,6 +1596,10 @@ int ManagedHeap__collect_hint(ManagedHeap* self) {
      * the heap): pace by the values traced too. */
     const size_t traced = self->last_major_work * sizeof(py_TValue) * self->major_growth;
     if(budget < traced) budget = traced;
+    const size_t limit = self->live_bytes_at_last_major > gc_major_growth_limit
+                             ? self->live_bytes_at_last_major
+                             : gc_major_growth_limit;
+    if(budget > limit) budget = limit;
     if(budget < (size_t)TINYPY_GC_YOUNG_BYTES * 4) budget = (size_t)TINYPY_GC_YOUNG_BYTES * 4;
     const bool major = self->promoted_bytes_since_major >= budget || gc_evacuate_mode == 2;
     return ManagedHeap__run_collection(self, major, true);

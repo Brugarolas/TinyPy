@@ -1182,9 +1182,12 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                     Dict* self = ud;
                     const int n = self->entries.length;
                     if(!parallel && n > TINYPY_GC_PARALLEL_BIG && tinypy__gc_parallel_ready(marker)) goto requeue;
-                    if(!seed)
+                    /* An entries buffer for one key goes with a shared index table (PyDict.c). */
+                    if(!seed && self->entries.capacity != 0)
                         external += (size_t)self->entries.capacity * sizeof(DictEntry) +
-                                    (size_t)self->capacity * (self->index_is_short ? 2u : 4u);
+                                    (self->entries.capacity > 1
+                                         ? (size_t)self->capacity * (self->index_is_short ? 2u : 4u)
+                                         : 0u);
                     const int m = split_container(marker, parallel, obj, TINYPY_GC_RANGE_DICT, n);
                     work += scan_dict_entries(marker, self->entries.data, 0, m);
                     break;

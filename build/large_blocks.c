@@ -68,6 +68,44 @@ void* tinypy_mimalloc_realloc(void* ptr, size_t size);
 #include <mach/mach_vm.h>
 #endif
 
+/*
+ * Transparent huge pages (Linux). A huge page is 2 MB that become resident at
+ * the first byte touched: 512 times fewer page faults for memory that gets
+ * filled, and up to 2 MB that nobody uses for memory that does not. mimalloc
+ * asks for them for its whole arena (MADV_HUGEPAGE), and where the system
+ * gives them to every mapping (transparent_hugepage/enabled = always) they
+ * need not be asked for: an empty program is resident in 10 MB instead of 5,
+ * and any small one pays those megabytes. Turning them off for the process
+ * (MIMALLOC_ALLOW_THP=0, which is prctl(PR_SET_THP_DISABLE)) gives them back
+ * and takes 0.2 ms from every megabyte a big program touches (loop_4, 118 MB:
+ * 49 -> 70 ms); and the process may not be ours to configure: TinyPy is a
+ * library too. So the advice is given per mapping, and only for what TinyPy
+ * itself maps:
+ *
+ *   - A large block of TP_LARGE_HUGE_MIN bytes or more gets huge pages; a
+ *     smaller one, none. A block is filled from its start (container buffers
+ *     grow by appending), so what a huge page can waste is the end of the
+ *     last one: under a quarter of a block that big.
+ *   - mimalloc's arena (everything below TP_LARGE_MIN: small buffers, with
+ *     holes between them) gets none until the heap the collector sees reaches
+ *     TP_ARENA_HUGE_AFTER bytes; from then on, all of it. The pages touched
+ *     before that stay small.
+ *
+ * (The value stack is mapped by the interpreter: ImmixOs__map, no huge pages.
+ * Immix chunks are 512 KB mappings, which never hold a huge page.)
+ *
+ * TINYPY_HUGE_PAGES_AFTER_MB in the environment replaces TP_ARENA_HUGE_AFTER,
+ * to measure: 0 is the arena as mimalloc would have it.
+ */
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+#define TP_THP 1
+#include <fcntl.h>
+#else
+#define TP_THP 0
+#endif
+#define TP_LARGE_HUGE_MIN ((size_t)8 << 20)
+#define TP_ARENA_HUGE_AFTER ((size_t)32 << 20)
+
 /* Smallest request served here; smaller ones stay in mimalloc. */
 #define TP_LARGE_MIN ((size_t)512 << 10)
 /* A reservation holds this many times its first request (at least
@@ -184,6 +222,15 @@ static void os_decommit(char* base, size_t bytes) {
 #endif
 }
 
+#if TP_THP
+/* Huge pages, or none, for a whole reservation: the advice is the mapping's,
+ * and stays with the pages committed later. Given again each time a
+ * reservation is taken: os_decommit() leaves a mapping without advice. */
+static void os_huge_pages(char* base, size_t bytes, bool on) {
+    madvise(base, bytes, on ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+}
+#endif
+
 /* Move the first `bytes` (page multiple) of `from` to `to`, whose range is
  * committed. True when the pages were remapped instead of copied. */
 static bool os_move(char* to, char* from, size_t bytes) {
@@ -240,6 +287,10 @@ static LargeHeader* reservation_take(int k, size_t need) {
         large_next += reserved;
     }
     large_warm -= committed;
+#if TP_THP
+    /* Before the header, below, touches the first page. */
+    os_huge_pages(base, reserved, need >= TP_LARGE_HUGE_MIN);
+#endif
     if(committed < need) {
         /* Commit geometrically: a growing block crosses few boundaries. */
         size_t target = committed * 2 > need ? committed * 2 : need;
@@ -326,6 +377,10 @@ static void* large_resize(void* p, size_t size) {
             if(!os_commit((char*)header, header->committed, target)) return NULL;
             header->committed = target;
         }
+#if TP_THP
+        if((need >= TP_LARGE_HUGE_MIN) != (commit_for(header->size) >= TP_LARGE_HUGE_MIN))
+            os_huge_pages((char*)header, header->reserved, need >= TP_LARGE_HUGE_MIN);
+#endif
         header->size = size;
         return p;
     }
@@ -441,6 +496,68 @@ void* tinypy_realloc(void* p, size_t size) {
  */
 #define TINYPY_MI_PURGE_DELAY_MS 100
 
+#if TP_THP
+/* mimalloc's first arena, reserved here so that its address is known. */
+static char* arena_base;
+static size_t arena_bytes;
+static size_t arena_huge_after = TP_ARENA_HUGE_AFTER;
+static bool arena_is_huge;
+static bool arena_tried;
+
+/* Whether the system gives out memory it has not committed (mimalloc's own
+ * test): only then does mimalloc map an arena readable and writable at once,
+ * which is what makes it ask for huge pages. */
+static bool os_overcommits(void) {
+    char mode = '0';
+    const int fd = open("/proc/sys/vm/overcommit_memory", O_RDONLY | O_CLOEXEC);
+    if(fd >= 0) {
+        if(read(fd, &mode, 1) != 1) mode = '0';
+        close(fd);
+    }
+    return mode == '0' || mode == '1';
+}
+
+/*
+ * The arena mimalloc would reserve at its first allocation, reserved now and
+ * without the request for huge pages (allow_large = false), then advised
+ * against them. Same size, same kind of memory; mimalloc goes on to reserve
+ * the next ones by itself, as always, when this one is full (1 GiB).
+ * py_initialize() runs before TinyPy allocates anything, so this is the first
+ * arena. If it is not (an embedder's earlier mi_malloc), this one is simply
+ * the second and the first keeps mimalloc's advice.
+ */
+static void arena_reserve(void) {
+    if(arena_tried) return;
+    arena_tried = true;
+    const char* after = getenv("TINYPY_HUGE_PAGES_AFTER_MB");
+    if(after != NULL && after[0] != '\0') arena_huge_after = (size_t)strtoull(after, NULL, 10) << 20;
+    if(getenv("MIMALLOC_ALLOW_THP") != NULL || !os_overcommits()) return; /* the user's choice; no request to undo */
+    const size_t bytes = mi_option_get_size(mi_option_arena_reserve);
+    mi_arena_id_t id;
+    if(bytes == 0 || mi_reserve_os_memory_ex(bytes, true, false, false, &id) != 0) return;
+    size_t size = 0;
+    char* start = mi_arena_area(id, &size);
+    if(start == NULL || size == 0) return;
+    if(arena_huge_after == 0) {
+        madvise(start, size, MADV_HUGEPAGE);
+        return;
+    }
+    if(madvise(start, size, MADV_NOHUGEPAGE) != 0) return;
+    arena_bytes = size;
+    __atomic_store_n(&arena_base, start, __ATOMIC_RELEASE);
+}
+
+/* Called by the collector after each collection with the bytes it knows
+ * alive (heap objects and the buffers of containers). */
+void tinypy_mimalloc_heap_size(size_t bytes) {
+    if(bytes < arena_huge_after || arena_base == NULL) return;
+    if(__atomic_exchange_n(&arena_is_huge, true, __ATOMIC_ACQ_REL)) return;
+    madvise(arena_base, arena_bytes, MADV_HUGEPAGE);
+}
+#else
+void tinypy_mimalloc_heap_size(size_t bytes) { (void)bytes; }
+#endif
+
 /* Called by py_initialize(). */
 void tinypy_mimalloc_configure(void) {
     /* mimalloc reads its options when the process loads, before main():
@@ -448,4 +565,7 @@ void tinypy_mimalloc_configure(void) {
      * the environment chose (MIMALLOC_PURGE_DELAY, or its old name). */
     if(getenv("MIMALLOC_PURGE_DELAY") == NULL && getenv("MIMALLOC_RESET_DELAY") == NULL)
         mi_option_set(mi_option_purge_delay, TINYPY_MI_PURGE_DELAY_MS);
+#if TP_THP
+    arena_reserve();
+#endif
 }

@@ -1,5 +1,176 @@
 # TinyPy lightweight tracing-region JIT
 
+## Memory, first round: how far the major budget bets, the storage of a dict with few keys (2027-01-01)
+
+Measured with `scripts/medir-memoria.py` (peak memory footprint on macOS,
+against CPython) and a census of what is alive at the largest collection.
+Two changes, and two that were measured and left out.
+
+| | before | after |
+|---|---|---|
+| `merkletrees` | 190.3 MB | 134.0 MB |
+| `primes` | 156.2 MB | 134.8 MB |
+| a dict with one key, kept (with its place in a list) | 263 B | 136 B |
+| a dict literal of one key | 152 B | 136 B |
+| a dict of three keys built by stores | 263 B | 279 B |
+
+No other program of `benchmarks/` and `competitive/` moves by 1 %.
+
+### The bet of the major budget
+
+A major collection waits until the bytes promoted since the last one reach
+`live_bytes_at_last_major * major_growth`, and the growth doubles (to 4)
+while majors find little dead: a heap that only grows is traced again each
+time it is five times bigger, not two. It is a bet that what gets promoted
+stays alive, and a program that changes what it does loses all of it.
+`merkletrees` builds two trees that stay (two majors find nothing dead: 37 MB
+alive, growth 4) and then trees of 12 MB that die as soon as they are
+checked, each promoted while it is built: 148 MB of them before a major
+looks, on 37 MB of live data.
+
+`TINYPY_GC_MAJOR_GROWTH_LIMIT` (64 MB; `TINYPY_GC_MAJOR_GROWTH_LIMIT=<MB>` in
+the environment, for tests and for measuring): the budget never goes over
+`max(live, limit)`. The bet is made up to 64 MB; beyond them the heap a
+program reaches is at most twice its live data.
+
+What it costs is a major that finds nothing dead, in a heap that only grows.
+Where one appears depends on where the majors fall, so a single size says
+nothing (the prototype had been measured on `primes` as it is, 5 M: nothing;
+with a limit of 48 MB, one more major and 14 %). `primes` at thirteen sizes,
+instructions retired against no limit (each with the dict change below):
+
+| limit | 1 M - 5 M (32 - 133 MB) | 5.7 M | 8 M | 10 M | 11.3 M | 14 M | 16 M | 20 M (500 MB) | mean |
+|---|---|---|---|---|---|---|---|---|---|
+| 64 MB | 0 | +4.8 % | +3.4 % | +2.7 % | +2.4 % | +6.9 % | +6.0 % | +6.0 % | +2.5 % |
+| 96 MB | 0 | 0 | +4.8 % | +3.5 % | +3.2 % | +2.7 % | +2.5 % | +6.7 % | +1.8 % |
+| 128 MB | 0 | 0 | 0 | +4.3 % | +4.0 % | +3.3 % | +2.9 % | +2.5 % | +1.3 % |
+| growth up to 2, no limit | 0 | +5.3 % | +4.1 % | +3.4 % | +3.3 % | +3.1 % | +2.9 % | +2.8 % | +1.9 % |
+
+(Time moves like the instructions: +3 % to +6 % where a major is added.) So
+`primes` as the suite has it stays out of it by 12 % of its size, and a
+program that builds 150 MB or more of data that stays pays 2.5 % to 7 %:
+that is the price of the bound, whatever the number. What the number buys,
+on `merkletrees`: 190 MB without a limit, 173 with 128 MB, 150 with 96, 134
+with 64, 142 with 48, 139 with 32 (below 64 the majors it adds free nothing
+more: the rest is what the young budget promotes). And it scales:
+`merkletrees` with depth 18 goes from 739 MB to 534.
+
+Synthetic heaps that grow to 50, 100, 200 and 400 MB (scratch programs; the
+limit at 64 MB against none, instructions and peak):
+
+| | 50 MB | 100 MB | 200 MB | 400 MB |
+|---|---|---|---|---|
+| a list of objects, nothing dies | 0 | 0 | +3.6 % | +1.4 % |
+| a dict of tuples, nothing dies | 0 | 0 | 0 | 0 |
+| a chain of objects, nothing dies | 0 | 0 | -13 % | +9 % |
+| grows, and as much dies old | 0 | -0.8 %, 150 -> 156 MB | +5.3 %, 332 -> 283 MB | +1.7 %, 601 -> 590 MB |
+| a fixed live set replaced three times | -14 %, 177 -> 130 MB | -1.4 %, 253 -> 250 MB | -22 %, 669 -> 471 MB | -21 %, 1381 -> 946 MB |
+| a table and batches dropped beside it | 0 | +5.2 %, 209 -> 148 MB | +5.3 %, 290 -> 307 MB | +0.9 %, 817 -> 698 MB |
+
+The chain is the worst case there is for a major that finds nothing: the
+program does nothing but allocate, and all of it is traced by following
+pointers.
+
+Both changes together against the build before them, on the same sizes of
+`primes`: 11 % to 14 % less memory at every one, and instructions between
+-5.6 % and +3.5 % (5.7 M; +2.0 % at 8 M, +1.5 % at 14 M): what the dict
+storage saves pays for most of the added major.
+
+The suite (75 programs, before against after): geometric mean of time 1.0027
+with the JIT and 1.0008 without, of instructions 1.0000 and 0.9998; the most
+instructions gained by a program, +0.46 % (`sum`, 22 M instructions) and
++0.71 % (`ldtk_json` without the JIT; -0.33 % with it). Majors: `merkletrees`
+5 -> 6, every other program the same number.
+
+Not done: a limit that is lifted again by majors that find nothing dead (no
+bound at all once a program has grown for a while: `merkletrees` at depth 18
+builds 150 MB before its trees start dying); telling promoted garbage from
+promoted data before a major (nothing a minor sees differs: both survive it).
+
+Found on the way, not changed: a minor collection traces every item of an
+old list that was written since the last one. A list of 5 million objects
+that grows by appends is traced whole by each minor: `grow_objs` at 400 MB
+spends 295 of its 380 ms there, and the program that replaces its items
+3575 of 4000. Cards for big lists would take that away.
+
+### The storage of a dict with few keys
+
+The census of `primes` at its largest collection: 607,000 dicts, 319,000 of
+them empty, 180,000 with one key, 52,000 with two; 58 MB of entries
+buffers, 29 of them never used. The first key of a dict allocated four
+entries (160 bytes) and an index (16).
+
+The prototype gave the first buffers 1, 2 and 4 entries. The suite does not
+notice (`dict_0`, `dict_1`, `dict_lookup` and `loop_4` build no small
+dicts), but each step is a reallocation, and a dict that goes on growing
+pays them all: a dict of two keys built by stores retires 12 % more
+instructions, one of three 22 %, a set literal of three 28 %, `**kwargs` of
+three 15 % (7 % to 16 % with the steps written as malloc, copy and free; 4 %
+to 7 % with buffers of 1 and 4).
+
+What went in asks the allocator for no more blocks than before, and for one
+fewer for a single key:
+
+| keys held at once | storage | blocks | bytes, before -> after |
+|---|---|---|---|
+| none | nothing; the index is a shared table, all empty | 0 | 0 |
+| one | that entry; the index is one of eight shared tables with entry 0 in one slot | 1 (was 2) | 176 -> 40 |
+| two to four | one block: an index of 16 slots and four entries | 1 (was 2, and a third at four keys) | 176 (192 with four) -> 192 |
+| more | an index and an entries buffer of their own, as before | | same |
+
+A literal keeps its exact buffer and an index of its own (one key: the single
+shape). The shared tables are read-only: a dict has one exactly when its
+buffer holds at most one entry, and that buffer is then full, which is what
+makes native code's inline insertion (it checks `length < capacity` before
+writing the index) leave the store to `Dict__store`. A dict that loses its
+only key keeps the entry as a deleted one, for that reason, and the next key
+takes its place.
+
+Instructions retired, loops that build and drop the dict (JIT):
+
+| | 1, 2, 4 entries | what went in |
+|---|---|---|
+| one key by a store | -1.4 % | -8.6 % |
+| two | +12.2 % | -0.6 % |
+| three | +22.4 % | 0.0 % |
+| four, five | +17.8 %, +14.8 % | -10.0 %, -10.7 % |
+| eight, sixteen | +10.6 %, +5.6 % | -8.6 %, -5.1 % |
+| `**kwargs` of one, of three | -0.9 %, +15.2 % | -5.7 %, -0.6 % |
+| a set of three by `add`, a set literal of three | +15.2 %, +28.1 % | -0.6 %, -1.1 % |
+| a dict comprehension of four | +14.4 % | -9.7 % |
+| `d.copy()` of one key | -0.5 % | -9.9 % |
+| a literal of three | -1.2 % | +0.6 % |
+
+(Four keys and more are faster than before because sixteen slots hold six
+entries: the index is not rebuilt at the fourth.) A dict of two or three
+keys built by stores takes 16 bytes more than it did (192 against 16 + 160).
+
+Sets are the same payload, so a set of one element takes the 40 bytes too.
+
+General lists were measured and left as they are (a first buffer of four
+items, 64 bytes): with first buffers of 1, 2 and 4 items a list of three
+appends retires 58 % more instructions and a comprehension of three 51 %;
+with 2 and 4, 30 % and 26 %.
+
+`gc.stats()` has `live_bytes` (what the last major left alive, buffers of
+containers included) and `promoted_bytes` (since then). A dict with a shared
+index no longer counts 16 bytes of index in them. Where asserts are compiled
+in it also has `dict_blocks`, the blocks dicts and sets hold: what a test
+needs to see a leak.
+
+### Tests
+
+`tests/086_dict_storage.py`: every step between the shapes (one key lost and
+taken again, keys that share a slot, deleted entries filling the block,
+copies of each shape changed on both sides, literals, keywords, keys whose
+hash runs Python, the same in compiled loops), the bytes of each shape
+from `gc.stats()`, and, in builds with asserts, that every shape built,
+changed, copied and dropped gives its blocks back.
+`tests/724_gc_major_budget.py`: two majors that find
+nothing dead, then trees that die promoted: the bytes promoted before the
+next major, with the limit as it comes and, in a child, with a limit below
+the live data.
+
 ## Roots the collector had stopped following: a caller's registers above a smaller callee, the buffer of list.sort(), what pickle.dumps() held across `__reduce__` (2026-12-31)
 
 A program that crashed the collector under `TINYPY_GC_STRESS=1

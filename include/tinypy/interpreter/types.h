@@ -15,6 +15,9 @@ typedef struct {
     uint32_t capacity;
     uint32_t null_index_value;
     bool index_is_short;
+    /* `indices` is the start of one block that also holds the entries: the
+     * storage of a dict with two to four keys (PyDict.c). */
+    bool joined;
     void* indices;
     c11_vector /*T=DictEntry*/ entries;
 } Dict;
