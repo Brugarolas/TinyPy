@@ -3,6 +3,7 @@
 
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/vm.h"
+#include "tinypy/interpreter/jitbridge.h"
 #include "tinypy/interpreter/perf.h"
 #include "tinypy/objects/object.h"
 
@@ -122,6 +123,7 @@ ShapeArena* ShapeArena__new(void) {
     if(arena == NULL) c11__abort("ShapeArena: out of memory");
     memset(arena, 0, sizeof(*arena));
     arena->next_id = 1;
+    arena->first_capacity = TINYPY_SHAPE_INLINE_CAPACITY;
     arena->root = shape_new(arena, NULL, NULL, 0);
     return arena;
 }
@@ -189,28 +191,49 @@ Shape* ShapeArena__transition(ShapeArena* self, Shape* from, py_Name name) {
     return child;
 }
 
-static size_t storage_size(uint16_t capacity) {
+_Static_assert(sizeof(ShapeStorage) == 16 && offsetof(ShapeStorage, shape) == offsetof(PyObject, flex) &&
+                   offsetof(ShapeStorage, values) == 16,
+               "a shaped object is its own storage: the shape is the first word after its header, the values follow");
+
+static size_t storage_size(uint32_t capacity) {
     return sizeof(ShapeStorage) + (size_t)capacity * sizeof(py_TValue);
 }
 
-ShapeStorage* ShapeObject__storage(PyObject* object) {
-    if(object == NULL || object->slots != TINYPY_OBJ_SHAPED_SLOTS) return NULL;
-    return *(ShapeStorage**)object->flex;
+/* The blocks that hold the fields of instances that outgrew their allocation
+ * (and the storages of their own): gc.stats()['shape_blocks'], for the tests
+ * that an instance moved its fields out, or did not, and that the block is
+ * given back when it dies. */
+long tinypy__shape_blocks;
+/* How many classes have had an instance do that (ShapeArena::moved). */
+uint32_t tinypy__shape_moved_classes;
+
+/* A block with room for `capacity` values (shape.h). */
+static ShapeStorage* block_new(uint32_t capacity) {
+    ShapeStorage* block = py_malloc(storage_size(capacity));
+    if(block == NULL) c11__abort("ShapeStorage: out of memory");
+    block->header = 0;
+    tinypy__shape_blocks++;
+    return block;
 }
 
-ShapeStorage** ShapeObject__storage_ref(PyObject* object) {
-    assert(object != NULL && object->slots == TINYPY_OBJ_SHAPED_SLOTS);
-    return (ShapeStorage**)object->flex;
+static void block_free(ShapeStorage* block) {
+    tinypy__shape_blocks--;
+    py_free(block);
+}
+
+static void block_set_capacity(ShapeStorage* block, uint32_t capacity) {
+    PyObject* header = (PyObject*)block;
+    const uint32_t room = 2u + 2u * capacity;
+    header->slots = (int)capacity;
+    header->size_8b = (uint8_t)(room < TINYPY_SHAPE_ROOM_MAX ? room : TINYPY_SHAPE_ROOM_MAX);
 }
 
 ShapeStorage* ShapeStorage__new(Shape* root) {
     assert(root != NULL && root->parent == NULL);
-    ShapeStorage* storage = py_malloc(storage_size(SHAPE_INITIAL_CAPACITY));
-    if(storage == NULL) c11__abort("ShapeStorage: out of memory");
+    ShapeStorage* storage = block_new(SHAPE_INITIAL_CAPACITY);
+    block_set_capacity(storage, SHAPE_INITIAL_CAPACITY);
     storage->shape = root;
-    storage->capacity = SHAPE_INITIAL_CAPACITY;
-    storage->is_inline = 0;
-    memset(storage->values, 0, (size_t)storage->capacity * sizeof(py_TValue));
+    memset(storage->values, 0, (size_t)SHAPE_INITIAL_CAPACITY * sizeof(py_TValue));
     return storage;
 }
 
@@ -227,18 +250,12 @@ void Shape__retype(ShapeArena* arena, Shape* node, int type) {
     if(arena != NULL) arena->field_epoch++;
 }
 
-ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root, uint16_t capacity) {
-    assert(root != NULL && root->parent == NULL);
-    ShapeStorage* storage = block;
-    storage->shape = root;
-    storage->capacity = capacity;
-    storage->is_inline = 1;
-    memset(storage->values, 0, (size_t)capacity * sizeof(py_TValue));
-    return storage;
+void ShapeStorage__delete(ShapeStorage* self) {
+    if(self != NULL && ((const PyObject*)self)->slots != TINYPY_OBJ_SHAPED_SLOTS) block_free(self);
 }
 
-void ShapeStorage__delete(ShapeStorage* self) {
-    if(self != NULL && !self->is_inline) py_free(self);
+void ShapeObject__release(PyObject* object) {
+    if(object->slots == TINYPY_OBJ_MOVED_SLOTS) block_free(*(ShapeStorage**)object->flex);
 }
 
 py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name) {
@@ -249,63 +266,102 @@ py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name) {
     return py_isnil(value) ? NULL : value;
 }
 
-static ShapeStorage* storage_reserve(ShapeStorage* self, uint16_t required) {
-    if(required <= self->capacity) return self;
-    uint32_t capacity = self->capacity != 0 ? self->capacity : SHAPE_INITIAL_CAPACITY;
+/* The capacity a storage of `capacity` values grows to for `required`. */
+static uint32_t grown_capacity(uint32_t capacity, uint32_t required) {
+    if(capacity == 0) capacity = SHAPE_INITIAL_CAPACITY;
     while(capacity < required) {
         uint32_t next = capacity * 2u;
         if(next > UINT16_MAX) next = UINT16_MAX;
         if(next == capacity) c11__abort("too many shaped attributes");
         capacity = next;
     }
-
-    uint16_t old_capacity = self->capacity;
-    ShapeStorage* resized;
-    if(self->is_inline) {
-        /* The inline block belongs to the object: copy out of it instead. */
-        resized = py_malloc(storage_size((uint16_t)capacity));
-        if(resized == NULL) c11__abort("ShapeStorage: out of memory");
-        memcpy(resized, self, storage_size(old_capacity));
-        resized->is_inline = 0;
-    } else {
-        resized = py_realloc(self, storage_size((uint16_t)capacity));
-        if(resized == NULL) c11__abort("ShapeStorage: out of memory");
-    }
-    resized->capacity = (uint16_t)capacity;
-    memset(resized->values + old_capacity,
-           0,
-           (size_t)(resized->capacity - old_capacity) * sizeof(py_TValue));
-    return resized;
+    return capacity;
 }
 
-void ShapeStorage__set(ShapeArena* arena,
-                       ShapeStorage** self,
-                       py_Name name,
-                       py_Ref value) {
-    assert(arena != NULL);
-    assert(self != NULL && *self != NULL);
-    assert(name != NULL && value != NULL);
+/* A block grown to hold `required` values (it may move). */
+static ShapeStorage* block_reserve(ShapeStorage* block, uint32_t required) {
+    const uint32_t old_capacity = ShapeStorage__capacity(block);
+    if(required <= old_capacity) return block;
+    const uint32_t capacity = grown_capacity(old_capacity, required);
+    block = py_realloc(block, storage_size(capacity));
+    if(block == NULL) c11__abort("ShapeStorage: out of memory");
+    block_set_capacity(block, capacity);
+    memset(block->values + old_capacity, 0, (size_t)(capacity - old_capacity) * sizeof(py_TValue));
+    return block;
+}
 
-    ShapeStorage* storage = *self;
-    /* self is the ShapeStorage* starting the owner's flex (ShapeObject__storage_ref). */
-    PyObject* owner = (PyObject*)((char*)self - offsetof(PyObject, flex));
-    PyObject__write_barrier_value(owner, value);
+/*
+ * The fields of `object` no longer fit in it: they move to a block with room
+ * for `required` values, which the object owns from here (it frees the block
+ * when it dies). The values left in the object are dead: nothing reads them
+ * again, and the collector traces the block's.
+ */
+TINYPY_REGVM_NOINLINE static ShapeStorage* object_move_out(ShapeArena* arena, PyObject* object, uint32_t required) {
+    assert(object->slots == TINYPY_OBJ_SHAPED_SLOTS);
+    const ShapeStorage* own = (const ShapeStorage*)object;
+    const uint32_t old_capacity = ShapeStorage__capacity(own);
+    /* Twice the room, or just what the class's instances are known to reach
+     * when that is less (and it is `required` at least: the shape asking for
+     * the room exists): a class of 40 attributes gets blocks of 40. */
+    uint32_t capacity = grown_capacity(old_capacity, required);
+    if(arena->max_slot_count < capacity) capacity = arena->max_slot_count;
+    assert(capacity >= required);
+    ShapeStorage* block = block_new(capacity);
+    block_set_capacity(block, capacity);
+    block->shape = own->shape;
+    memcpy(block->values, own->values, (size_t)old_capacity * sizeof(py_TValue));
+    memset(block->values + old_capacity, 0, (size_t)(capacity - old_capacity) * sizeof(py_TValue));
+    /* The word that held the shape is the block's address from here (written
+     * as bytes: it is read back as a pointer of another type). */
+    memcpy(object->flex, &block, sizeof(block));
+    object->slots = TINYPY_OBJ_MOVED_SLOTS;
+    if(!arena->moved) {
+        /* The first of its class: compiled code took the class for one
+         * without such instances (native.c, jit_class_moved). */
+        arena->moved = true;
+        tinypy__shape_moved_classes++;
+        RegJit__class_moved(tinypy_current_vm, arena);
+    }
+    ManagedHeap__register_finalizer(&tinypy_current_vm->heap, object);
+    return block;
+}
+
+/* Stores `value` under `name` in `storage` (of `owner`, or of nobody), which
+ * has its shape changed and is grown or moved as needed. Returns the storage. */
+static TINYPY_ALWAYS_INLINE ShapeStorage* storage_set(ShapeArena* arena, PyObject* owner, ShapeStorage* storage,
+                                                      py_Name name, py_Ref value) {
     int slot = Shape__lookup(storage->shape, name);
     if(slot < 0) {
         Shape* next = ShapeArena__transition(arena, storage->shape, name);
-        const bool was_inline = storage->is_inline;
-        storage = storage_reserve(storage, next->slot_count);
-        if(was_inline && !storage->is_inline) {
-            /* The object now owns malloc'd storage: free it when it dies. */
-            ManagedHeap__register_finalizer(&tinypy_current_vm->heap, owner);
+        if(next->slot_count > ShapeStorage__capacity(storage)) {
+            if(owner != NULL && owner->slots == TINYPY_OBJ_SHAPED_SLOTS) {
+                storage = object_move_out(arena, owner, next->slot_count);
+            } else {
+                storage = block_reserve(storage, next->slot_count);
+                if(owner != NULL) memcpy(owner->flex, &storage, sizeof(storage));
+            }
         }
         storage->shape = next;
         slot = next->added_slot;
-        *self = storage;
     }
     Shape* node = Shape__slot_node(storage->shape, (unsigned)slot);
     if(node != NULL) Shape__note_type(arena, node, value->type);
     storage->values[slot] = *value;
+    return storage;
+}
+
+void ShapeObject__set(ShapeArena* arena, PyObject* object, py_Name name, py_Ref value) {
+    assert(arena != NULL && object != NULL && PyObject__is_shaped(object));
+    assert(name != NULL && value != NULL);
+    PyObject__write_barrier_value(object, value);
+    (void)storage_set(arena, object, ShapeObject__fields(object), name, value);
+}
+
+void ShapeStorage__set(ShapeArena* arena, ShapeStorage** self, py_Name name, py_Ref value) {
+    assert(arena != NULL);
+    assert(self != NULL && *self != NULL);
+    assert(name != NULL && value != NULL);
+    *self = storage_set(arena, NULL, *self, name, value);
 }
 
 bool ShapeStorage__del(ShapeArena* arena, ShapeStorage* self, py_Name name) {
@@ -326,17 +382,17 @@ void ShapeStorage__clear(ShapeArena* arena, ShapeStorage* self) {
     for(uint16_t i = 0; i < self->shape->slot_count; i++) py_newnil(&self->values[i]);
 }
 
-bool ShapeStorage__apply(ShapeStorage* self,
-                         bool (*f)(py_Name name, py_Ref value, void* ctx),
-                         void* ctx) {
+/*
+ * A name occurs only once on a shape path, because setting an existing name
+ * reuses its slot instead of creating a transition. The path is walked oldest
+ * first: the order the attributes were first set in, which is what
+ * `obj.__dict__` shows. `f` may run code: the storage is asked for again
+ * after each call (`object` NULL: it is `fixed`), and it can change shape;
+ * the path cannot.
+ */
+static bool storage_apply(ShapeStorage* fixed, py_Ref object, bool (*f)(py_Name name, py_Ref value, void* ctx), void* ctx) {
+    ShapeStorage* self = object != NULL ? ShapeObject__storage(object->_obj) : fixed;
     if(self == NULL || self->shape == NULL) return true;
-
-    /*
-     * A name occurs only once on a shape path, because setting an existing name
-     * reuses its slot instead of creating a transition. The path is walked
-     * oldest first: the order the attributes were first set in, which is what
-     * `obj.__dict__` shows.
-     */
     Shape* small[32];
     Shape** path = small;
     int count = 0;
@@ -346,12 +402,21 @@ bool ShapeStorage__apply(ShapeStorage* self,
     for(Shape* shape = self->shape; shape != NULL && shape->parent != NULL; shape = shape->parent) path[--at] = shape;
     bool ok = true;
     for(int i = 0; ok && i < count; i++) {
-        /* `f` may run code: the object can change shape, the path cannot. */
-        if(path[i]->added_slot >= self->shape->slot_count) continue;
+        if(object != NULL) self = ShapeObject__storage(object->_obj);
+        if(self == NULL || path[i]->added_slot >= self->shape->slot_count) continue;
         py_Ref value = &self->values[path[i]->added_slot];
         if(py_isnil(value)) continue;
         ok = f(path[i]->added_name, value, ctx);
     }
     if(path != small) py_free(path);
     return ok;
+}
+
+bool ShapeStorage__apply(ShapeStorage* self, bool (*f)(py_Name name, py_Ref value, void* ctx), void* ctx) {
+    return storage_apply(self, NULL, f, ctx);
+}
+
+bool ShapeObject__apply(py_Ref self, bool (*f)(py_Name name, py_Ref value, void* ctx), void* ctx) {
+    assert(self != NULL && self->is_ptr);
+    return storage_apply(NULL, self, f, ctx);
 }

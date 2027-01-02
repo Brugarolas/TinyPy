@@ -25,7 +25,7 @@ SCALE = 10 if '--child' in sys.argv or gc.stats()['threshold'] < 20000 else 1
 def workload():
     # Fragment the heap (every block keeps a live object: only moving objects
     # gives blocks back), then let two majors notice and compact it. Instances
-    # are sized to their attributes (88 bytes here), so keeping one in eight
+    # are sized to their attributes (48 bytes here), so keeping one in eight
     # leaves most 128-byte lines empty: only blocks at least half empty move.
     keep = sparse(200000 // SCALE, 8)
     before = tinypy.memory_usage()

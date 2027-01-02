@@ -9,10 +9,13 @@
 extern "C" {
 #endif
 
-/* PyObject::slots sentinel for shape-backed dynamic attributes (also in object.h). */
+/* PyObject::slots of an instance whose attributes follow a shape: its fields
+ * are in the object itself, or were moved to a block of their own (also in
+ * object.h). */
 #ifndef TINYPY_OBJ_SHAPED_SLOTS
 #define TINYPY_OBJ_SHAPED_SLOTS (-2)
 #endif
+#define TINYPY_OBJ_MOVED_SLOTS (-3)
 
 typedef struct PyObject PyObject;
 typedef struct Shape Shape;
@@ -70,44 +73,85 @@ struct ShapeArena {
      * field's type compares on entry. Not the VM's type_version: only code
      * that reads this class's fields without checks is concerned. */
     uint32_t field_epoch;
+    /* The room the first instances get at least, while max_slot_count is
+     * still being found out: TINYPY_SHAPE_INLINE_CAPACITY, or the number of
+     * attributes the class's __init__ methods store into self (or that it
+     * declares as a dataclass) when that is more (heap.c,
+     * tinypy_type_shape_arena). */
+    uint16_t first_capacity;
+    /* Some instance outgrew its allocation and keeps its fields in a block
+     * of their own (TINYPY_OBJ_MOVED_SLOTS). Never cleared. Compiled code
+     * reads it when it is compiled (native.c, jit_class_moved): for a class
+     * without such instances it takes the fields to be in the object, and
+     * one that is not fails its shape check like an instance of another
+     * shape; the code compiled that way is told when this is set
+     * (RegJit__class_moved) and compiled again. */
+    bool moved;
 };
 
 /*
- * The PyObject itself never moves. Only this auxiliary storage may be realloc'd
- * when an instance grows. ICs guard the immutable Shape* rather than this pointer.
+ * Where the fields of an instance are: eight bytes of header, the shape, the
+ * values.
+ *
+ * Almost always that is the object itself: a PyObject whose slots is
+ * TINYPY_OBJ_SHAPED_SLOTS is a ShapeStorage (the shape is the first word
+ * after the header, the values follow), with room for as many values as its
+ * allocation has (PyObject::size_8b). One allocation per instance, 16 bytes
+ * besides the fields, and a field is read from the object with one load.
+ *
+ * An instance that is given more attributes than fit (ShapeObject__set) moves
+ * them to a block from malloc with the same layout, and stays that way: its
+ * slots becomes TINYPY_OBJ_MOVED_SLOTS, the word after its header is the
+ * address of the block, and it is registered to free the block when it dies.
+ * The block's header has the layout of a PyObject's: `slots` holds its
+ * capacity, and `size_8b` what an object of that capacity would have there
+ * (at most TINYPY_SHAPE_ROOM_MAX), so that "is there room for slot i" is one
+ * comparison of that byte in both cases (TINYPY_SHAPE_ROOM).
+ *
+ * The header is only read as a PyObject's (object.h: ShapeStorage__capacity).
+ * Inline caches and compiled code guard the immutable Shape*, never the
+ * address of a storage: an object's storage changes only when its shape does
+ * (or when the collector moves the object, as for any other).
  */
 struct ShapeStorage {
+    uint64_t header;
     Shape* shape;
-    uint16_t capacity;
-    uint16_t is_inline; /* lives inside its PyObject's allocation: never freed or realloc'd */
     py_TValue values[];
 };
 
+/* The classes some instance of which moved its fields out (ShapeArena::moved
+ * set): gc.stats()['shape_moved_classes']. */
+extern uint32_t tinypy__shape_moved_classes;
+
+/* PyObject::size_8b of a storage with room for slot `slot`, at least. */
+#define TINYPY_SHAPE_ROOM(slot) (2u * (uint32_t)(slot) + 4u)
+/* What a block says of its room at most: slots from 126 on are reached
+ * through its exact capacity (the generic store), never through this byte. */
+#define TINYPY_SHAPE_ROOM_MAX 254u
+
 /*
- * Every shaped object is allocated with room for a first ShapeStorage right
- * after its ShapeStorage* (one allocation per instance, fields next to the
- * header). Growing past it moves the values to a heap storage (and registers a
- * finalizer to free it); the inline block then stays unused.
- *
- * The inline capacity follows the type: the most attributes any of its
- * instances has had (ShapeArena::max_slot_count), so a class whose __init__
- * sets two attributes gets instances with two slots. The first
- * TINYPY_SHAPE_WARMUP_INSTANCES instances get at least TINYPY_SHAPE_INLINE_CAPACITY
- * while that maximum is still being discovered. Shaped objects have no
- * userdata (subclasses of native types use a NameDict), so the object size
- * may vary per type.
+ * The capacity of a new instance follows its type: the most attributes any of
+ * its instances has had (ShapeArena::max_slot_count), so a class whose
+ * __init__ sets two attributes gets instances of 48 bytes. The first
+ * TINYPY_SHAPE_WARMUP_INSTANCES instances get at least
+ * ShapeArena::first_capacity while that maximum is still being discovered.
+ * Shaped objects have no userdata (subclasses of native types use a
+ * NameDict), so the object size may vary per type. Never more than
+ * TINYPY_SHAPE_MAX_INLINE_CAPACITY: a shaped object is always an Immix
+ * object, whose size_8b is exact.
  */
 #define TINYPY_SHAPE_INLINE_CAPACITY 4u
 #define TINYPY_SHAPE_MAX_INLINE_CAPACITY 32u
 #define TINYPY_SHAPE_WARMUP_INSTANCES 8u
-#define TINYPY_SHAPE_INLINE_BYTES (sizeof(ShapeStorage) + TINYPY_SHAPE_INLINE_CAPACITY * sizeof(py_TValue))
+/* The bytes of a shaped object with `capacity` slots. */
+#define TINYPY_SHAPE_OBJECT_SIZE(capacity) (sizeof(ShapeStorage) + (size_t)(capacity) * sizeof(py_TValue))
 
 /* The inline capacity for a new instance of the arena's type (counts it). */
 static inline uint16_t ShapeArena__inline_capacity(ShapeArena* self) {
     uint16_t capacity = self->max_slot_count;
     if(self->instances < TINYPY_SHAPE_WARMUP_INSTANCES) {
         self->instances++;
-        if(capacity < TINYPY_SHAPE_INLINE_CAPACITY) capacity = TINYPY_SHAPE_INLINE_CAPACITY;
+        if(capacity < self->first_capacity) capacity = self->first_capacity;
     }
     return capacity < TINYPY_SHAPE_MAX_INLINE_CAPACITY ? capacity : TINYPY_SHAPE_MAX_INLINE_CAPACITY;
 }
@@ -130,13 +174,16 @@ static inline void Shape__note_type(ShapeArena* arena, Shape* node, int type) {
     if(node->field_type != (int16_t)type) Shape__retype(arena, node, type);
 }
 
+/* A storage of its own, in no object (tests): a block, as a moved instance's. */
 ShapeStorage* ShapeStorage__new(Shape* root);
-/* Initialize the inline storage block (`capacity` slots) of a freshly allocated
- * shaped object. */
-ShapeStorage* ShapeStorage__init_inline(void* block, Shape* root, uint16_t capacity);
-ShapeStorage* ShapeObject__storage(PyObject* object);
-ShapeStorage** ShapeObject__storage_ref(PyObject* object);
 void ShapeStorage__delete(ShapeStorage* self);
+/* Sets `name` in a storage of its own, which may move. */
+void ShapeStorage__set(ShapeArena* arena, ShapeStorage** self, py_Name name, py_Ref value);
+/* Sets attribute `name` of a shaped object (either kind); its fields move to
+ * a block when they no longer fit. */
+void ShapeObject__set(ShapeArena* arena, PyObject* object, py_Name name, py_Ref value);
+/* Frees the block of an instance whose fields moved out (its destructor). */
+void ShapeObject__release(PyObject* object);
 static inline Shape* ShapeStorage__shape(const ShapeStorage* self) {
     return self != NULL ? self->shape : NULL;
 }
@@ -148,12 +195,16 @@ static inline py_Ref ShapeStorage__slot(ShapeStorage* self, uint16_t slot) {
     return &self->values[slot];
 }
 py_Ref ShapeStorage__try_get(ShapeStorage* self, py_Name name);
-void ShapeStorage__set(ShapeArena* arena, ShapeStorage** self, py_Name name, py_Ref value);
 bool ShapeStorage__del(ShapeArena* arena, ShapeStorage* self, py_Name name);
 void ShapeStorage__clear(ShapeArena* arena, ShapeStorage* self);
 bool ShapeStorage__apply(ShapeStorage* self,
                          bool (*f)(py_Name name, py_Ref value, void* ctx),
                          void* ctx);
+/* The same over the attributes of the shaped object `self` refers to. `f`
+ * may run code: the object is looked at again after each call (it may have
+ * grown, its fields may have moved to a block, the collector may have moved
+ * it: `self` must be a reference the collector keeps). */
+bool ShapeObject__apply(py_Ref self, bool (*f)(py_Name name, py_Ref value, void* ctx), void* ctx);
 
 #ifdef __cplusplus
 }  // extern "C"

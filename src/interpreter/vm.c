@@ -999,10 +999,9 @@ static inline size_t mark_list_value(VM* vm, py_Ref val, c11_vector* p_stack) {
     if(!PyObject__gc_mark(obj, p_stack)) return 0;
     if((obj->gc_marked & TINYPY_GC_UNTRACKED) || !PyObject__gc_has_children(obj)) return 0;
     assert(obj->type > 0 && obj->type < vm->types.length);
-    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS &&
-       c11__getitem(TypePointer, &vm->types, obj->type).ti->is_python) {
-        ShapeStorage* storage = *(ShapeStorage**)obj->flex;
-        const uint16_t count = ShapeStorage__slot_count(storage);
+    if(PyObject__is_shaped(obj) && c11__getitem(TypePointer, &vm->types, obj->type).ti->is_python) {
+        ShapeStorage* storage = ShapeObject__fields(obj); /* the object, or the block its fields moved to */
+        const uint16_t count = storage->shape->slot_count;
         for(uint16_t i = 0; i < count; i++) {
             tinypy__mark_value(&storage->values[i]);
         }
@@ -1138,9 +1137,9 @@ void tinypy__gc_drain(PkGcMarker* marker) {
                 if(kv->key == NULL) continue;
                 tinypy__mark_value(&kv->value);
             }
-        } else if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
-            ShapeStorage* storage = *(ShapeStorage**)obj->flex;
-            uint16_t count = ShapeStorage__slot_count(storage);
+        } else if(PyObject__is_shaped(obj)) {
+            ShapeStorage* storage = ShapeObject__fields(obj); /* the object, or the block its fields moved to */
+            uint16_t count = storage->shape->slot_count;
             work += count;
             for(uint16_t i = 0; i < count; i++) {
                 py_Ref value = &storage->values[i];

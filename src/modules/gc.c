@@ -1,3 +1,4 @@
+#include "tinypy/interpreter/shape.h"
 #include "tinypy/tinypy.h"
 #include "tinypy/interpreter/vm.h"
 
@@ -88,6 +89,11 @@ static bool gc_stats(int argc, py_Ref argv) {
     extern long tinypy__list_blocks;
     GC_STAT("list_blocks", tinypy__list_blocks);
 #endif
+    /* Blocks that hold the fields of instances that outgrew their allocation (shape.c). */
+    extern long tinypy__shape_blocks;
+    GC_STAT("shape_blocks", tinypy__shape_blocks);
+    /* And the classes that have had such an instance (ShapeArena::moved). */
+    GC_STAT("shape_moved_classes", tinypy__shape_moved_classes);
     /* Allocations that surely trigger a collection (the threshold is in bytes). */
     GC_STAT("threshold", ManagedHeap__threshold_allocations(heap));
     GC_STAT("evacuated_objects", heap->total_evacuated_objects);

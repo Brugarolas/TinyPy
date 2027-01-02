@@ -67,8 +67,8 @@ void PyObject__dtor(PyObject* self) {
     if(self->slots == TINYPY_OBJ_DICT_SLOTS) {
         NameDict* dict = PyObject__dict(self);
         NameDict__dtor(dict);
-    } else if(self->slots == TINYPY_OBJ_SHAPED_SLOTS) {
-        ShapeStorage__delete(ShapeObject__storage(self));
+    } else if(self->slots == TINYPY_OBJ_MOVED_SLOTS) {
+        ShapeObject__release(self);
     }
 }
 

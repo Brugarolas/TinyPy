@@ -4,6 +4,8 @@
 #include <assert.h>
 
 _Static_assert(TINYPY_OBJ_SHAPED_SLOTS == -2, "object.h and shape.h disagree on the shaped sentinel");
+_Static_assert(TINYPY_OBJ_DICT_SLOTS == -1 && TINYPY_OBJ_MOVED_SLOTS == TINYPY_OBJ_SHAPED_SLOTS - 1,
+               "the two kinds of shaped object are the values of PyObject::slots below the dict's (PyObject__is_shaped)");
 
 static bool count_live(py_Name name, py_Ref value, void* ctx) {
     (void)name;
@@ -14,9 +16,9 @@ static bool count_live(py_Name name, py_Ref value, void* ctx) {
 
 int PyObject__namespace_length(PyObject* self) {
     if(self->slots == TINYPY_OBJ_DICT_SLOTS) return ((NameDict*)self->flex)->length;
-    if(self->slots != TINYPY_OBJ_SHAPED_SLOTS) return 0;
+    if(!PyObject__is_shaped(self)) return 0;
     int count = 0;
-    ShapeStorage__apply(ShapeObject__storage(self), count_live, &count);
+    ShapeStorage__apply(ShapeObject__fields(self), count_live, &count);
     return count;
 }
 

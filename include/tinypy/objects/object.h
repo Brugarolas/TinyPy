@@ -113,11 +113,13 @@ static inline void PyObject__write_barrier_value(PyObject* obj, const py_TValue*
 
 // slots >= 0, allocate N slots
 // slots == -1 (TINYPY_OBJ_DICT_SLOTS), allocate a dict (types, modules, ...)
-// slots == -2 (TINYPY_OBJ_SHAPED_SLOTS), a ShapeStorage* (instances of Python classes)
+// slots == -2 (TINYPY_OBJ_SHAPED_SLOTS), an instance of a Python class: its shape, then its fields
+// slots == -3 (TINYPY_OBJ_MOVED_SLOTS), the same once it outgrew its allocation: the block its fields moved to
 
 // | HEADER | <N slots>     | <userdata>
 // | HEADER | <dict>        | <userdata>
-// | HEADER | ShapeStorage* | <inline ShapeStorage> | <userdata>
+// | HEADER | Shape*        | <fields>            (shape.h: the object is its own ShapeStorage)
+// | HEADER | ShapeStorage* | <unused>
 
 #define TINYPY_OBJ_DICT_SLOTS (-1)
 #ifndef TINYPY_OBJ_SHAPED_SLOTS
@@ -128,17 +130,46 @@ py_TValue* PyObject__slots(PyObject* self);
 NameDict* PyObject__dict(PyObject* self);
 void* PyObject__userdata(PyObject* self);
 
+/* An instance whose attributes follow a shape, wherever its fields are
+ * (the two values below TINYPY_OBJ_DICT_SLOTS: one comparison). */
+static inline bool PyObject__is_shaped(const PyObject* self) { return self->slots <= TINYPY_OBJ_SHAPED_SLOTS; }
+
+/* The fields of a shaped object: the object itself, or the block they moved
+ * to. NULL for any other object. */
+static inline ShapeStorage* ShapeObject__storage(PyObject* self) {
+    if(self->slots == TINYPY_OBJ_SHAPED_SLOTS) return (ShapeStorage*)self;
+    if(self->slots == TINYPY_OBJ_MOVED_SLOTS) return *(ShapeStorage**)self->flex;
+    return NULL;
+}
+
+/* The same for an object that is shaped (PyObject__is_shaped). */
+static inline ShapeStorage* ShapeObject__fields(PyObject* self) {
+    return self->slots == TINYPY_OBJ_SHAPED_SLOTS ? (ShapeStorage*)self : *(ShapeStorage**)self->flex;
+}
+
+/* How many values fit in a storage (an object's own, or a block). */
+static inline uint32_t ShapeStorage__capacity(const ShapeStorage* self) {
+    const PyObject* header = (const PyObject*)self;
+    return header->slots == TINYPY_OBJ_SHAPED_SLOTS ? ((uint32_t)header->size_8b - 2u) >> 1 : (uint32_t)header->slots;
+}
+
+/* Is there room for slot `slot` in the storage? Never true by mistake; false
+ * for the slots from 126 on of a block (TINYPY_SHAPE_ROOM_MAX), which the
+ * generic store reaches. What a cached transition asks before it writes. */
+static inline bool ShapeStorage__has_room(const ShapeStorage* self, uint32_t slot) {
+    return (uint32_t)((const PyObject*)self)->size_8b >= TINYPY_SHAPE_ROOM(slot);
+}
+
 /* True when the object has a per-instance attribute namespace (dict or shape). */
-#define PyObject__has_namespace(self)                                                              \
-    ((self)->slots == TINYPY_OBJ_DICT_SLOTS || (self)->slots == TINYPY_OBJ_SHAPED_SLOTS)
+#define PyObject__has_namespace(self) ((self)->slots == TINYPY_OBJ_DICT_SLOTS || PyObject__is_shaped(self))
 
 /* Number of live attributes in an object's namespace (0 when it has none). */
 int PyObject__namespace_length(PyObject* self);
 
+/* Shaped objects have no userdata: what follows the header of the others. */
 #define TINYPY_OBJ_SLOTS_SIZE(slots)                                                                   \
     ((slots) >= 0 ? sizeof(py_TValue) * (slots)                                                    \
-                  : (slots) == TINYPY_OBJ_DICT_SLOTS ? sizeof(NameDict)                             \
-                                                 : sizeof(void*) + TINYPY_SHAPE_INLINE_BYTES)
+                  : (slots) == TINYPY_OBJ_DICT_SLOTS ? sizeof(NameDict) : sizeof(void*))
 
 #ifndef TINYPY_NO_INLINE_ACCESSORS
 static inline void* tinypy__inline_userdata(PyObject* self) {

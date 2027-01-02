@@ -1,5 +1,238 @@
 # TinyPy lightweight tracing-region JIT
 
+## Memory, third round: an instance is its own storage, 16 bytes besides its fields (2027-01-02)
+
+The object header of `tarea-memoria.md`, phase 3. On top of the second
+round (below):
+
+| | before | after |
+|---|---|---|
+| `primes` | 123.0 MB | 113.6 MB |
+| `merkletrees` | 134.0 MB | 112.1 MB |
+| `gc_live_heap` | 25.5 MB | 24.0 MB |
+| an instance with no attribute (with its place in a list) | 48.7 B | 32.9 B |
+| an instance with two attributes | 81.6 B | 65.3 B |
+| with four, with eight | 113.8 B, 180.4 B | 97.8 B, 165.2 B |
+
+The suite (75 programs, against the second round): time 0.999 with the JIT
+and 1.000 without, instructions 0.999 and 0.995. `merkletrees` retires 5.2 %
+fewer instructions with the JIT and takes 13 % less time (16 bytes fewer per
+node to allocate, trace and copy; five major collections where there were
+six); `polymorphic_fields` 1.7 % fewer, `primes` 0.5 %. Without the JIT every
+read and write of an attribute is shorter (the storage was asked from a
+function of `shape.c`, and loaded): `nbody` 6.2 % fewer instructions,
+`merkletrees` 5.2 %, `with_body_plain` 4.2 %, `vec` 3.8 %, `primes` 3.7 %,
+`polymorphic_fields` 3.2 %. The most gained by a program: `gc_live_heap`,
+0.46 % with the JIT and 0.22 % without. It is 40 full collections of 100,000
+instances, which were 64 bytes and are 48: an object of 64 bytes never lies
+across two of Immix's 128-byte lines, one of 48 does, and marks both. The
+same program with instances of three attributes (80 bytes before, 64 now)
+retires 0.98 % fewer; of six (128, 112), 0.76 % more.
+
+### The layout
+
+An instance was a `PyObject` (8 bytes), a pointer to its `ShapeStorage` (8),
+and that storage right behind it almost always: the shape (8), `capacity`
+and `is_inline` (8), the values. Every read of a field loaded the pointer
+first.
+
+Now the object is its storage. `struct ShapeStorage` is eight bytes of
+header, the shape and the values, and a `PyObject` whose `slots` is
+`TINYPY_OBJ_SHAPED_SLOTS` is one: the header is its own, the shape is the
+first word of `flex`. The capacity is what the allocation has
+(`(size_8b - 2) / 2`: an instance is 16 bytes and 16 per slot, 32 slots at
+most as before, so it is always an Immix object, whose `size_8b` is exact).
+"The register with the storage" that all the compiled code is written
+around is the object's address: the ten loads of it are gone, and what
+addressed `storage->shape` and `storage->values[i]` through `offsetof` did
+not change.
+
+### An instance that outgrows its allocation
+
+It moves its fields to a block from `malloc` with the same layout, as it did
+(the storage was "inline" or not): its `slots` becomes
+`TINYPY_OBJ_MOVED_SLOTS` (-3), the word that held the shape holds the
+block's address, and it is registered to free the block when it dies. The
+block's eight bytes of header are laid out as a `PyObject`'s: `slots` is its
+capacity, and `size_8b` what an object of that capacity would have there,
+254 at most. So the question of a cached store that adds an attribute, "is
+there room for slot i", is one byte compared with what the cache keeps for
+the slot (`TINYPY_SHAPE_ROOM`, in `index1`), the same instructions for both
+kinds as the old load of `capacity`. From slot 126 on a block's byte says
+no, and the generic store, which reads the exact capacity, does it.
+
+A storage still changes only when the shape does: the caches and the
+compiled code guard the `Shape*` and nothing else, as before.
+
+What reads a field when the instance may be of either kind:
+
+- The interpreter and its caches: `ShapeObject__fields(obj)`, one
+  comparison of `slots` (`PyObject__is_shaped` is one too: the two values
+  below the dict's).
+- Compiled code driven by a cache (the class is whichever the cache holds
+  when it runs): it compared `slots` with -2 already. Not -2: -3 loads the
+  block, anything else misses. One instruction and one load fewer than
+  before for an instance that has not moved.
+- Regions and fast bodies know the class, and for a pure Python class did
+  not look at `slots` at all. They are compiled for what the class's
+  instances have been so far (`ShapeArena::moved`, `jit_class_moved`). None
+  has moved: the instance is taken for its storage. Nothing is assumed by
+  that: the shape check every field access rests on compares the word after
+  the header with a `Shape*`, and a moved instance has a block's address
+  there, so it fails the check as an instance of another shape would. (An
+  instance the code builds itself has room for the deepest shape of its
+  class up to 32 slots, and a shape deeper than that was reached by an
+  instance that moved.) Some has: `slots` is compared and the block loaded,
+  two instructions more than before on the way of an instance that has not
+  moved.
+
+Code compiled for a class before its first instance moved is right and no
+longer good: it leaves at every moved instance, and a loop that always
+leaves is given up. So a code remembers the classes it took that way (eight;
+one more and it is compiled to look), `shape.c` tells the JIT when a class
+has its first moved instance (`RegJit__class_moved`), and the codes that
+remember it are stale: compiled again through the path of a moved
+`type_version`, four times a function at most. The type version itself does
+not move: nothing else is compiled again. (The first version asked "has any
+class been marked since I last looked" inside `code_is_stale`: five
+instructions at every entry from C, 0.55 % of `with_body`.)
+
+| (JIT, against the second round) | time | instructions |
+|---|---|---|
+| a loop over one object of 12 attributes set in `__init__` | -1.9 % | -0.06 % |
+| the same, 11 of them set by a method `__init__` calls (it moves) | -0.9 % | +0.24 % |
+| 40 attributes in `__init__` (more than an instance holds) | -0.4 % | +0.24 % |
+| n-body over instances that all moved | +1.5 % | +4.4 % |
+| over both kinds with one shape | +0.7 % | +3.6 % |
+| 2,000 instances; then 1,992 get a third attribute (no room) and 2,000 new ones have it | -22.3 % | -20.6 % |
+
+Without the JIT every row retires 5 to 11 % fewer instructions, moved or
+not. The last row with it is the recompilation: on the second round that
+loop was given up when the shape changed.
+
+### So that growing is rare
+
+The first eight instances of a class were given four slots while the class
+found out how many attributes its instances reach; an object that is the
+only one of its class (`self.app`) moved if it had more. Now the first
+instance makes the class count the attributes its `__init__` methods store
+into `self`, its own and its bases' along the MRO, each name once: the
+`OP_STORE_SELF_ATTR` of their source operations (an `OP_STORE_ATTR` after
+the load of the first local, when a closure holds `self`). That many slots,
+four at least and 32 at most, for the first eight; then the most any
+instance has had, as before, so an `__init__` that stores more than its
+instances keep costs eight objects.
+
+A dataclass stores its fields from a loop over their names, with no
+`self.x =` to count: `len(__dataclass_fields__)` for those. Without it the
+first instance of every dataclass of more than four fields moved, and left
+its class marked.
+
+Read from the operations when the arena of the class is made, not kept in
+the `CodeObject`: nothing new to serialize, and a name the class and its
+base both store counts once.
+
+### The collector
+
+The forwarding address of an evacuated object is written over the first
+word after its header, which was the storage pointer and is the shape: what
+read one from an old copy was already broken, and nothing does (the mover
+queues the copy; a parallel marker waits on the busy type; the sweep of
+finalizers follows the forwarding first; `TINYPY_GC_VERIFY` aborts on a
+reference to an old copy). `gc_copy` no longer follows an inline storage.
+
+`py_applydict` kept the storage across the calls of its callback. With the
+object as the storage that would read a shape from an object whose fields
+moved out meanwhile: it asks the object again after each call
+(`ShapeObject__apply`). No callback there is today runs code or adds
+attributes (`tests_c/shape_object_smoke.c` has one that does).
+
+### What was found on the way
+
+- `tinypy_type_shape_arena` is called for every instance made. Counting the
+  stores of `__init__` inside it gave its prologue a frame with room for the
+  32 names it may collect: 60 instructions where there were 10, every
+  construction 1.3 % more. Found with the single-step tracer on one
+  `reg_call_construct` (904 instructions before, 908, 860 now); the part
+  that makes the arena is a function of its own, reached by a tail call.
+- Six rows without the JIT that retire the same instructions and take 10 to
+  14 % more time: `try_loop`, `try_body`, `try_raise_1k`, `with_loop`,
+  `gen_hot_loop_plain`, `gen_heavy_plain`, all the loop
+  `total += (i * 7) % 13 + (i >> 3)`, whose `>>` goes through `reg_binary`
+  every trip. Not the data (same addresses
+  modulo the heap's base, objects before the loop added and removed), not
+  where `regvm.o` starts (padded by 64 to 3,584 bytes: the same): the
+  distance from `reg_h_ADD` to `reg_binary`, 0x6040 bytes where it was
+  0x6000. The second round's tree with 32 bytes of code that never runs
+  inside `reg_method_cache_fill`, which lies between them, has that
+  distance and the same 10 to 12 % in four of the six; this tree with 32
+  bytes there too (0x6080) is within 2.4 % of the second round in all six,
+  and its mean over the suite is 0.997 where this tree's is 1.000. The
+  padding is not in the tree: the next change to `regvm.c` throws the coin
+  again. (Padding that only moves where `regvm.o` starts says nothing here,
+  and an `__asm__` at file scope or a naked function lands at the start of
+  the object whatever its place in the source: what moves one function
+  against another is code that never runs inside a function between them.)
+- A class with instances of two shapes in one loop (an attribute added to
+  half of them after the code is hot) is twenty times slower, before and
+  after: `nb_late` 14 ms to 318 ms on the second round, 269 ms now. Not
+  touched.
+
+### Left out
+
+- The collector putting the fields of a moved instance back into a copy
+  when it evacuates it.
+- Instances of a class of more than 32 attributes without slots of their
+  own: they are made with 32 and move, which leaves 512 bytes unused in
+  each. "Some instance went past 32" does not say they all do, and a class
+  with one odd instance would pay a `malloc` per object.
+
+### Tests
+
+`tests/415_moved_fields.py` (every size around the edges, the first
+instances of classes with and without an `__init__` that says, blocks given
+back, caches that meet both kinds, `__dict__`, pickle, old moved instances
+holding young objects, what an instance costs: 48 and 16 bytes),
+`tests/jit/moved_fields.py` (loops over instances that all moved, over both
+kinds with one shape, a class whose first moved instance comes after its
+code was compiled, fast bodies, constructions, and a child process whose
+statistics say no loop was given up and the stale code was compiled again),
+`tests_c/shape_object_smoke.c`. `gc.stats()` has `shape_blocks` and
+`shape_moved_classes`. `tools/objfuzz.py` runs random programs over
+instances against CPython (seed, count, the collector's stress modes and
+JIT fuel, as `tools/dictfuzz.py`).
+
+62 mutants of the change (each built with and without asserts; 20 tests,
+the two new ones also under both stress modes of the collector and with
+fuel, and the C tests of shapes): 52 caught, 10 pass. What the first run
+taught, with 22 passing:
+
+- Eight only cost speed, six in compiled code and two in the interpreter's
+  caches: a moved instance failed a check and was served by the slow path,
+  with the right result. The child process of `tests/jit/moved_fields.py`
+  now reads its own JIT statistics: no loop given up, next to no call to the
+  helpers of attribute sites.
+- One gave a wrong result that no test saw: a fast body that no longer
+  defers its writes (a read may be of what one of them wrote) storing a
+  reference into a moved instance, written into the object where its block
+  was meant. The code was right and had no test (`relink`).
+- `__init__` with its first parameter by another name, or storing into
+  another object, and the size of the first block, had none either.
+
+The ten that pass: the slots beyond a shape's count are never read (each is
+written by the step that sets the shape that has it), so not clearing them
+in a new instance, in a block, or in a block that grew changes nothing;
+that `memset` is some 50 of the 860 instructions of a construction in the
+interpreter, and it stays as the net under a future step that would set a
+shape before its value. The shape copied into a new block is overwritten by
+the store that asked for the room. A moved instance the marker's shortcut
+for list items does not take goes to the worklist and is traced there. Two
+capacity checks of C helpers and the "any other `slots`" of the cache guard
+cannot fail (a new instance has room for a plan's fields; no object of a
+type with shape caches has a `NameDict`). Two only cost speed: the
+interpreter's store cache not applied to moved instances, and stale code
+staying stale after its fourth recompilation.
+
 ## Memory, second round: the payload and the entries of a dict, finalizers on demand (2027-01-01)
 
 The dicts of `tarea-memoria.md`, phase 2. On top of the first round

@@ -102,6 +102,71 @@ static sljit_sw jit_bake_type_version(void) {
     return (sljit_sw)tinypy_current_vm->type_version;
 }
 /*
+ * A shaped instance is its own storage (shape.h: the shape after the header,
+ * then the fields) until it is given more attributes than it has room for:
+ * then its fields move to a block, PyObject::slots says so, and the word that
+ * held the shape holds the block's address.
+ *
+ * Code that knows the class of an instance is compiled for what the class's
+ * instances have been so far (ShapeArena::moved):
+ *
+ * - none has moved: the instance is taken for its storage, with no look at
+ *   PyObject::slots. Nothing is assumed: the shape check that every use of a
+ *   field rests on compares the word after the header with a Shape*, and a
+ *   moved instance holds there the address of a block from malloc, which is
+ *   no shape. It fails that check like an instance of another shape. (An
+ *   instance this code builds, or has a helper build, with a shape that
+ *   exists now is not moved either: it is given room for the deepest shape
+ *   of its class, up to TINYPY_SHAPE_MAX_INLINE_CAPACITY slots, and a shape
+ *   with more was reached by an instance that moved.)
+ * - some has: PyObject::slots is compared and the block loaded when it says
+ *   so, two instructions more on the way of an instance that has not moved.
+ *
+ * The flag is only ever set, and code compiled later only handles more: what
+ * was compiled before stays right. An instance's storage changes with its
+ * shape and never otherwise (and when the collector moves the object, as
+ * its address does).
+ *
+ * Right, but no longer good: code compiled for a class before its first
+ * instance moved leaves at every such instance it meets from then on, and a
+ * loop that keeps leaving is given up. So a code remembers the classes it
+ * took that way (TinyJitCode::unmoved_arena); when one of them has its
+ * first moved instance the codes that remember it are told
+ * (native_class_moved), are stale from then, and are compiled again like
+ * code whose type version moved, TINYJIT_MOVED_RECOMPILES times at most
+ * (each class does this once). With no room to remember one more class, the
+ * code is compiled to look.
+ */
+#define TINYJIT_CODE_UNMOVED 8
+#define TINYJIT_MOVED_RECOMPILES 4
+static ShapeArena* tinyjit_baked_unmoved[TINYJIT_CODE_UNMOVED];
+static uint32_t tinyjit_baked_unmoved_count;
+static bool jit_class_moved(py_Type type) {
+    const py_TypeInfo* ti = type > 0 && type < tinypy_current_vm->types.length ? tinypy_typeinfo(type) : NULL;
+    ShapeArena* arena = ti != NULL ? ti->shape_arena : NULL;
+    /* (A class with no instance yet has no arena to watch: nothing to read
+     * its fields from either, and code that looks is right for any.) */
+    if(arena == NULL || arena->moved) return true;
+    for(uint32_t i = 0; i < tinyjit_baked_unmoved_count; i++)
+        if(tinyjit_baked_unmoved[i] == arena) return false;
+    if(tinyjit_baked_unmoved_count == TINYJIT_CODE_UNMOVED) return true;
+    tinyjit_baked_unmoved[tinyjit_baked_unmoved_count++] = arena;
+    return false;
+}
+
+/* The storage of the shaped instance in register `object` into `storage`
+ * (which may be the same register). `moved`: jit_class_moved of its class. */
+static void emit_instance_storage(struct sljit_compiler* c, sljit_s32 storage, sljit_s32 object, bool moved) {
+    if(storage != object) sljit_emit_op1(c, SLJIT_MOV, storage, 0, object, 0);
+    if(!moved) return;
+    struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, SLJIT_MEM1(storage),
+                                            (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+    sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(storage), (sljit_sw)offsetof(PyObject, flex));
+    struct sljit_label* done = sljit_emit_label(c);
+    if(own != NULL && done != NULL) sljit_set_label(own, done);
+}
+
+/*
  * The same for the field epochs of the classes whose fields a region reads
  * without looking at their type (region_field_typed): the region compares
  * each epoch at its entries, so once a field of such a class has held
@@ -780,6 +845,14 @@ typedef struct TinyJitCode {
      * and how often it was compiled again because one had moved. */
     uint8_t epoch_count;
     uint8_t epoch_recompiles;
+    /* The classes it was compiled for while none of their instances had
+     * moved its fields out (jit_class_moved); one of them has such an
+     * instance now (native_class_moved: stale); and how often it was
+     * compiled again for that. */
+    uint8_t unmoved_count;
+    uint8_t moved_stale;
+    uint8_t moved_recompiles;
+    ShapeArena* unmoved_arena[TINYJIT_CODE_UNMOVED];
     ShapeArena* epoch_arena[TINYJIT_CODE_EPOCHS];
     uint32_t epoch_value[TINYJIT_CODE_EPOCHS];
     /* Calls this code made through tinyjit_call, at sites compiled before
@@ -867,16 +940,48 @@ static TINYPY_INLINE bool code_epoch_stale(const TinyJitCode* compiled) {
     return false;
 }
 
+/* An instance of a class it took for "none has moved its fields out" has
+ * (jit_class_moved): the code is right, and leaves at each such instance.
+ * Stale only while it may be compiled again (stale_count): after that it is
+ * the code there is. */
+static TINYPY_INLINE bool code_moved_stale(const TinyJitCode* compiled) { return compiled->moved_stale != 0; }
+
 static TINYPY_INLINE bool code_is_stale(const TinyJitCode* compiled, const VM* vm) {
-    return code_version_stale(compiled, vm) || code_epoch_stale(compiled);
+    return code_version_stale(compiled, vm) || code_epoch_stale(compiled) || code_moved_stale(compiled);
 }
 
 /* May stale code be compiled again? The type version: a few times (a class
  * that keeps changing is not chased). A field epoch alone: until the code
- * depends on none (TINYJIT_EPOCH_RECOMPILES), one more try if that failed. */
+ * depends on none (TINYJIT_EPOCH_RECOMPILES), one more try if that failed.
+ * A class whose instances began to move their fields out: code_moved_stale
+ * has the bound. */
 static bool code_stale_recompilable(const TinyJitCode* compiled, const VM* vm) {
     if(code_version_stale(compiled, vm)) return compiled->version_recompiles < TINYJIT_STALE_RECOMPILES;
-    return compiled->epoch_recompiles <= TINYJIT_EPOCH_RECOMPILES;
+    if(code_epoch_stale(compiled)) return compiled->epoch_recompiles <= TINYJIT_EPOCH_RECOMPILES;
+    return true;
+}
+
+/* The classes this compilation took for "no instance has moved its fields
+ * out" (jit_class_moved), into the code made. */
+static void code_unmoved_store(TinyJitCode* compiled) {
+    compiled->unmoved_count = (uint8_t)tinyjit_baked_unmoved_count;
+    for(uint32_t i = 0; i < tinyjit_baked_unmoved_count; i++) compiled->unmoved_arena[i] = tinyjit_baked_unmoved[i];
+}
+
+/* Stale code is about to be compiled again (or a code made in its place):
+ * the count of whichever reason it is, also when that fails. Returns 0 for
+ * the type version, 1 for a field epoch, 2 for moved fields. */
+static int stale_count(TinyJitCode* compiled, const VM* vm) {
+    if(code_version_stale(compiled, vm)) {
+        compiled->version_recompiles++;
+        return 0;
+    }
+    if(code_epoch_stale(compiled)) {
+        compiled->epoch_recompiles++;
+        return 1;
+    }
+    if(++compiled->moved_recompiles >= TINYJIT_MOVED_RECOMPILES) compiled->moved_stale = 0;
+    return 2;
 }
 
 /* Compilation time per phase (TINYPY_JIT_STATS), nanoseconds. */
@@ -5431,7 +5536,7 @@ static py_TValue* frame_origin_value(const CodeObject* source, unsigned local, i
         value = &frame->locals[local];
     }
     if(name < 0) return value;
-    if(name >= source->names.length || !value->is_ptr || value->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return NULL;
+    if(name >= source->names.length || !value->is_ptr || !PyObject__is_shaped(value->_obj)) return NULL;
     return py_getdict(value, c11__getitem(py_Name, &source->names, name));
 }
 
@@ -7649,7 +7754,7 @@ static bool inline_shape_slot_valid(py_Type type, uintptr_t shape, py_Name name,
 static bool callee_frame_field(const RegionCallPlan* plan, int param, py_Name name, TinyRegionField* field,
                                py_TValue** value) {
     py_TValue* object = callee_param_value(plan, param);
-    if(object == NULL || !object->is_ptr || object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return false;
+    if(object == NULL || !object->is_ptr) return false;
     ShapeStorage* storage = ShapeObject__storage(object->_obj);
     if(storage == NULL) return false;
     const Shape* shape = ShapeStorage__shape(storage);
@@ -8293,7 +8398,7 @@ static bool callee_walk(RegionBuild* rb, RegionCallPlan* plan, CalleeVal* v, int
                     if(!plan->cfg || !callee_frame_field(plan, param, name, &field, &value)) return false;
                 } else if(use == 0) {
                     py_TValue* object = callee_param_value(plan, param);
-                    if(object != NULL && object->is_ptr && object->_obj->slots == TINYPY_OBJ_SHAPED_SLOTS)
+                    if(object != NULL && object->is_ptr && PyObject__is_shaped(object->_obj))
                         value = py_getdict(object, name);
                 }
                 if(use == 0 && value != NULL && (value->type == tp_int || value->type == tp_float) &&
@@ -14981,6 +15086,8 @@ static void emit_object_slots(TinyJitEmitter* out, const TinyRegionField* field,
      * pointer bit and of PyObject::slots, five instructions of fifteen, are
      * left out. The version is the one this code is baked for. */
     const bool shaped = field_plan_shaped(field);
+    /* Have instances of the class had their fields moved out of them? */
+    const bool moved = jit_class_moved(field->type);
     if(shaped) (void)jit_bake_type_version();
     if(!checked) {
         sljit_emit_op1(c, SLJIT_MOV_S16, SLJIT_R1, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, type));
@@ -14996,11 +15103,28 @@ static void emit_object_slots(TinyJitEmitter* out, const TinyRegionField* field,
             emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0), pc);
         }
     }
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _obj));
-    if(!checked && !shaped)
-        emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R0),
-                                            (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
-    sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+    /* The instance is its storage (jit_class_moved). */
+    sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(base), at + (sljit_sw)offsetof(py_TValue, _obj));
+    if(!checked && !shaped) {
+        if(!moved) {
+            emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(storage),
+                                                (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
+        } else {
+            struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, SLJIT_MEM1(storage),
+                                                    (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+            emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(storage),
+                                                (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_MOVED_SLOTS), pc);
+            sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(storage), (sljit_sw)offsetof(PyObject, flex));
+            struct sljit_label* found = sljit_emit_label(c);
+            if(own == NULL || found == NULL) {
+                out->failed = true;
+                return;
+            }
+            sljit_set_label(own, found);
+        }
+    } else {
+        emit_instance_storage(c, storage, storage, moved);
+    }
     if(!checked)
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(storage), (sljit_sw)offsetof(ShapeStorage, shape),
                                             shape, shapew), pc);
@@ -15048,7 +15172,7 @@ static bool emit_region_object_slots(TinyJitEmitter* out, const TinyJitIsland* i
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, pointer, pointerw);
             pointer = SLJIT_R0;
         }
-        sljit_emit_op1(c, SLJIT_MOV, storage, 0, SLJIT_MEM1(pointer), (sljit_sw)offsetof(PyObject, flex));
+        emit_instance_storage(c, storage, pointer, jit_class_moved(field->type));
         emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(storage), (sljit_sw)offsetof(ShapeStorage, shape),
                                             shape, shapew), pc);
     } else {
@@ -15241,7 +15365,7 @@ static void SLJIT_FUNC tinyjit_region_materialize(TinyJitRun* run, sljit_sw pack
     }
     py_newobject(&object, plan->type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     ShapeStorage* storage = ShapeObject__storage(object._obj);
-    if(storage != NULL && storage->capacity >= plan->nfields) {
+    if(storage != NULL && ShapeStorage__capacity(storage) >= (uint32_t)plan->nfields) {
         storage->shape = plan->shape;
         for(int i = 0; i < plan->nfields; i++) storage->values[plan->slots[i]] = fields[i];
         shape_note_fields(plan->type, storage);
@@ -15415,8 +15539,6 @@ static bool emit_region_check_method(TinyJitEmitter* out, const TinyJitIsland* i
     emit_receiver_load(c, SLJIT_MOV, reg, offsetof(py_TValue, _obj));
     struct sljit_jump* no_namespace = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
                                                      (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, 0);
-    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
-                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
     /* The site's cache must still describe this type and version for its shape to apply. */
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), RUN_FIELD(caches));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw)index * (sljit_sw)sizeof(RegInlineCache));
@@ -15429,7 +15551,15 @@ static bool emit_region_check_method(TinyJitEmitter* out, const TinyJitIsland* i
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(variant));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, REG_METHOD_CACHE_BIND_SELF), pc);
     emit_receiver_load(c, SLJIT_MOV, reg, offsetof(py_TValue, _obj));
+    /* A shaped instance: the shape is in it, or in the block its fields moved to (shape.h). */
+    struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
+                                            (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+    emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R1),
+                                        (sljit_sw)offsetof(PyObject, slots), SLJIT_IMM, TINYPY_OBJ_MOVED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(PyObject, flex));
+    struct sljit_label* storage = sljit_emit_label(c);
+    if(own == NULL || storage == NULL) return false;
+    sljit_set_label(own, storage);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(ShapeStorage, shape));
     emit_guard_exit(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(guard0)), pc);
     struct sljit_label* bound = sljit_emit_label(c);
@@ -18693,7 +18823,9 @@ static void emit_store_global(TinyJitEmitter* out, const CodeObject* source,
 /*
  * R0 = cache, `reg` = the instance: exit unless it is a shape-backed object of
  * the cached type at the cached type_version whose shape is cache->guard0.
- * Leaves R1 = ShapeStorage*. Uses R2.
+ * Leaves R1 = ShapeStorage*: the instance itself, or the block its fields
+ * moved to (the class is whichever the cache holds when this runs: both are
+ * handled, at no cost for the first). Uses R2.
  */
 static void emit_shape_guard(TinyJitEmitter* out, int pc, unsigned reg) {
     struct sljit_compiler* c = out->compiler;
@@ -18711,10 +18843,17 @@ static void emit_shape_guard(TinyJitEmitter* out, int pc, unsigned reg) {
                    field_offset(reg, offsetof(py_TValue, _obj)));
     sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, slots));
+    struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
-                                 SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
+                                 SLJIT_IMM, TINYPY_OBJ_MOVED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, flex));
+    struct sljit_label* storage = sljit_emit_label(c);
+    if(own == NULL || storage == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(own, storage);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(ShapeStorage, shape));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
@@ -18849,9 +18988,16 @@ static bool emit_descriptor_field(TinyJitEmitter* out, RegBytecode inst, int pc,
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, is_ptr)));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), field_offset(object, offsetof(py_TValue, _obj)));
-    sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, slots));
-    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
+    /* R1 = its storage: the instance (R2), or the block its fields moved to. */
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_R2, 0);
+    struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, slots),
+                                            SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, slots),
+                                SLJIT_IMM, TINYPY_OBJ_MOVED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R2), offsetof(PyObject, flex));
+    struct sljit_label* found = sljit_emit_label(c);
+    if(own == NULL || found == NULL) return false;
+    sljit_set_label(own, found);
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R1), offsetof(ShapeStorage, shape),
                               SLJIT_IMM, (sljit_sw)field->guard0), pc);
     const sljit_sw offset = offsetof(ShapeStorage, values) + field->index0 * sizeof(py_TValue);
@@ -18920,11 +19066,14 @@ static void emit_store_attr(TinyJitEmitter* out, RegBytecode inst, int pc) {
                                               SLJIT_IMM, REG_STORE_ATTR_CACHE_SLOT);
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
                                  SLJIT_IMM, REG_STORE_ATTR_CACHE_TRANSITION), pc);
-    /* Transition: only while the storage has room (growth reallocates). */
-    sljit_emit_op1(c, SLJIT_MOV_U16, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
-                   (sljit_sw)offsetof(ShapeStorage, capacity));
-    ic_miss(out, sljit_emit_cmp(c, SLJIT_LESS_EQUAL | SLJIT_32, SLJIT_R2, 0,
-                                 SLJIT_MEM1(SLJIT_R0), IC_FIELD(index0)), pc);
+    /* Transition: only while the storage has room (the generic path grows a
+     * block, or moves the fields out of the object). The storage starts like
+     * an object, an object being one: its size byte against what the slot
+     * needs, which the cache holds (ShapeStorage__has_room). */
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
+                   (sljit_sw)offsetof(PyObject, size_8b));
+    ic_miss(out, sljit_emit_cmp(c, SLJIT_LESS | SLJIT_32, SLJIT_R2, 0,
+                                 SLJIT_MEM1(SLJIT_R0), IC_FIELD(index1)), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), IC_FIELD(guard1));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(ShapeStorage, shape),
                    SLJIT_R2, 0);
@@ -18968,10 +19117,18 @@ static void emit_load_method(TinyJitEmitter* out, RegBytecode inst, int pc) {
                    (sljit_sw)offsetof(PyObject, slots));
     struct sljit_jump* no_namespace = sljit_emit_cmp(c, SLJIT_SIG_GREATER_EQUAL,
                                                      SLJIT_R2, 0, SLJIT_IMM, 0);
+    /* The instance, or the block its fields moved to (shape.h). */
+    struct sljit_jump* own = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
-                                SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS), pc);
+                                SLJIT_IMM, TINYPY_OBJ_MOVED_SLOTS), pc);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(PyObject, flex));
+    struct sljit_label* storage = sljit_emit_label(c);
+    if(own == NULL || storage == NULL) {
+        out->failed = true;
+        return;
+    }
+    sljit_set_label(own, storage);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                    (sljit_sw)offsetof(ShapeStorage, shape));
     ic_miss(out, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R2, 0,
@@ -19248,9 +19405,8 @@ static bool try_factory(VM* vm, Function* fn, const TinyFactoryPlan* plan, py_Re
             fields[i] = save[slot];
         } else {
             py_Ref arg = args + field->argument;
-            if(arg->type != field->type || !arg->is_ptr || arg->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
-                return false;
-            ShapeStorage* storage = *(ShapeStorage**)arg->_obj->flex;
+            if(arg->type != field->type || !arg->is_ptr) return false;
+            ShapeStorage* storage = ShapeObject__storage(arg->_obj);
             if(storage == NULL || storage->shape != field->shape ||
                field->slot >= ShapeStorage__slot_count(storage)) return false;
             fields[i] = storage->values[field->slot];
@@ -19616,6 +19772,7 @@ typedef struct TinyInlineStore {
     TinyIv index;  /* STORE_LIST: the (checked, non-negative) index */
     TinyIv value;
     uint32_t slot; /* STORE_ATTR: instance slot */
+    bool moved;    /* STORE_ATTR: jit_class_moved of the instance's class */
     py_Name name;
 } TinyInlineStore;
 
@@ -20672,15 +20829,18 @@ static bool inline_guard_shape(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
     struct sljit_compiler* c = IEMIT(x) ? x->out->compiler : NULL;
     sljit_s32 m;
     sljit_sw mw;
+    /* The instance is its storage, unless instances of the class have had
+     * their fields moved out: then this one may be such (jit_class_moved). */
+    const bool moved = jit_class_moved(type);
     if(env->shape[object->id] == shape) {
         if(c != NULL) {
             iv_mem(x, object, offsetof(py_TValue, _obj), &m, &mw);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+            emit_instance_storage(c, SLJIT_R0, SLJIT_R0, moved);
         }
         return true;
     }
-    struct sljit_jump *scalar = NULL, *slots = NULL, *mismatch = NULL;
+    struct sljit_jump *scalar = NULL, *slots = NULL, *mismatch = NULL, *own = NULL;
     if(c != NULL) {
         iv_mem(x, object, offsetof(py_TValue, is_ptr), &m, &mw);
         sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_R0, 0, m, mw);
@@ -20691,11 +20851,18 @@ static bool inline_guard_shape(TinyInlineCtx* x, TinyInlineEnv* env, const TinyI
         iv_mem(x, object, offsetof(py_TValue, _obj), &m, &mw);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
         sljit_emit_op1(c, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, slots));
-        slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+        if(moved) own = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, TINYPY_OBJ_SHAPED_SLOTS);
+        slots = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM,
+                               moved ? TINYPY_OBJ_MOVED_SLOTS : TINYPY_OBJ_SHAPED_SLOTS);
     }
     if(!inline_guard(x, env, slots)) return false;
     if(c != NULL) {
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+        if(moved) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+            struct sljit_label* storage = sljit_emit_label(c);
+            if(own == NULL || storage == NULL) return inline_emit_failed(x);
+            sljit_set_label(own, storage);
+        }
         mismatch = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape),
                                   SLJIT_IMM, (sljit_sw)shape);
     }
@@ -20885,7 +21052,7 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
             iv_mem(x, &object, offsetof(py_TValue, _obj), &m, &mw);
             sljit_emit_op1(c, SLJIT_MOV, SLJIT_R1, 0, m, mw);
             inline_write_barrier(x, env, &value, SLJIT_R1, SLJIT_R0);
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R1), (sljit_sw)offsetof(PyObject, flex));
+            emit_instance_storage(c, SLJIT_R0, SLJIT_R1, jit_class_moved(type));
         }
         if(IEMIT(x))
             inline_store_value(x, &value, SLJIT_R0,
@@ -20897,6 +21064,7 @@ static bool inline_store_attr(TinyInlineCtx* x, TinyInlineEnv* env, int pc, RegB
         store->target = object;
         store->value = value;
         store->slot = (uint32_t)slot;
+        store->moved = jit_class_moved(type);
         store->name = name;
     }
     /* Reads of the same field now see the new value; other objects' cached
@@ -22789,7 +22957,7 @@ static bool inline_commit(TinyInlineCtx* x, TinyInlineEnv* env) {
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, m, mw);
         if(iv_may_reference(&store->value)) inline_write_barrier(x, env, &store->value, SLJIT_R0, SLJIT_R1);
         if(store->kind == STORE_ATTR) {
-            sljit_emit_op1(c, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(PyObject, flex));
+            emit_instance_storage(c, SLJIT_R0, SLJIT_R0, store->moved);
             inline_store_value(x, &store->value, SLJIT_R0,
                                (sljit_sw)offsetof(ShapeStorage, values) + (sljit_sw)store->slot * (sljit_sw)sizeof(py_TValue));
             continue;
@@ -25469,7 +25637,7 @@ static bool inline_construct_plan(TinyJitEmitter* out, py_Type type, unsigned ar
     if(arena->instances < TINYPY_SHAPE_WARMUP_INSTANCES) return false; /* still sizing its instances */
     const unsigned capacity = arena->max_slot_count < TINYPY_SHAPE_MAX_INLINE_CAPACITY
                                   ? arena->max_slot_count : TINYPY_SHAPE_MAX_INLINE_CAPACITY;
-    const size_t size = sizeof(PyObject) + sizeof(void*) + sizeof(ShapeStorage) + (size_t)capacity * sizeof(py_TValue);
+    const size_t size = TINYPY_SHAPE_OBJECT_SIZE(capacity);
     if(capacity < plan->field_count || capacity > 16 || size > TINYPY_IMMIX_MAX_OBJECT) return false;
     Function* init = py_touserdata(&ti->cached_init);
     RegCode* rc = init->decl->regcode;
@@ -25493,9 +25661,8 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
     _Static_assert(offsetof(ShapeArena, instances) == offsetof(ShapeArena, max_slot_count) + 2 &&
                        sizeof(((ShapeArena*)0)->max_slot_count) == 2,
                    "the two counters of a shape arena are read as one word");
-    _Static_assert(sizeof(ShapeStorage) == 16 && offsetof(ShapeStorage, capacity) == 8 &&
-                       offsetof(ShapeStorage, is_inline) == 10,
-                   "the inline storage header is written as two words");
+    _Static_assert(offsetof(ShapeStorage, shape) == sizeof(PyObject) && offsetof(ShapeStorage, values) == 16,
+                   "a shaped object is its own storage: header, shape, fields");
     bool ok = true;
     const bool plan_checked = facts != NULL && facts->plan_by_version;
 #define SLOW(jump) (ok = jump_list_push(slow, (jump)) && ok)
@@ -25591,13 +25758,10 @@ static bool emit_inline_construct_body(TinyJitEmitter* out, const InlineConstruc
      * plan's checks, when there were any, left the shape in R3.) */
     if(call_allocator || plan_checked)
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic->shape);
-    /* The object (R0): the pointer to its storage, the storage's header, the fields, nils. */
-    const sljit_sw storage = (sljit_sw)(sizeof(PyObject) + sizeof(void*));
-    const sljit_sw values = storage + (sljit_sw)sizeof(ShapeStorage);
-    sljit_emit_op2(c, SLJIT_ADD, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, storage);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)sizeof(PyObject), SLJIT_R1, 0);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage, SLJIT_R3, 0); /* the shape */
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), storage + 8, SLJIT_IMM, (sljit_sw)(ic->capacity | (1u << 16)));
+    /* The object (R0) is its own storage (shape.h): the shape after the
+     * header (which says how many fields fit), the fields, nils. */
+    const sljit_sw values = (sljit_sw)offsetof(ShapeStorage, values);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), (sljit_sw)offsetof(ShapeStorage, shape), SLJIT_R3, 0);
     /* The words that are known go in after the copies, each value loaded
      * once (a None is two words, which a row of Nones and the nil padding
      * repeat): nothing sees the object before the last store. */
@@ -27726,8 +27890,18 @@ static void fast_body_on_demand(FuncDecl* decl, RegCode* rc) {
     const uint64_t outer_builtins = tinyjit_baked_builtins;
     tinyjit_baked_version = false;
     tinyjit_baked_builtins = 0;
+    /* The classes the body takes for unmoved join the code's own: the
+     * compilation that asked for this body has its list put aside. */
+    ShapeArena* outer_unmoved[TINYJIT_CODE_UNMOVED];
+    const uint32_t outer_unmoved_count = tinyjit_baked_unmoved_count;
+    memcpy(outer_unmoved, tinyjit_baked_unmoved, sizeof(outer_unmoved));
+    tinyjit_baked_unmoved_count = compiled->unmoved_count;
+    for(uint32_t i = 0; i < tinyjit_baked_unmoved_count; i++) tinyjit_baked_unmoved[i] = compiled->unmoved_arena[i];
     const size_t bytes_before = compiled->executable_bytes;
     compile_fast_body(compiled, decl, rc);
+    code_unmoved_store(compiled);
+    tinyjit_baked_unmoved_count = outer_unmoved_count;
+    memcpy(tinyjit_baked_unmoved, outer_unmoved, sizeof(outer_unmoved));
     /* (The code is installed: its bytes were counted when it was.) */
     if(vm->regjit_userdata != NULL)
         ((TinyJitContext*)vm->regjit_userdata)->generated_bytes += compiled->executable_bytes - bytes_before;
@@ -27746,6 +27920,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
     FrontendArena arena = {0};
     tinyjit_baked_version = false;
     tinyjit_baked_builtins = 0;
+    tinyjit_baked_unmoved_count = 0;
     tinyjit_baked_epoch_count = 0;
     tinyjit_code_shape = 0;
     tinyjit_nofloat_count = 0;
@@ -27783,6 +27958,7 @@ static TinyJitCode* compile_function(const FuncDecl* decl, const RegCode* code) 
             result->epoch_arena[i] = tinyjit_baked_arena[i];
             result->epoch_value[i] = tinyjit_baked_epoch[i];
         }
+        code_unmoved_store(result);
     }
     while(tinyjit_fast_pending_count != 0) {
         const uint32_t i = --tinyjit_fast_pending_count;
@@ -28154,12 +28330,11 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     const uint8_t small = old->small_due;
     old->small_due = 0;
     old->small_off = small_without(old->small_off, small);
-    const bool epoch_only = stale && !code_version_stale(old, tinypy_current_vm);
+    /* Also when it fails: bounded either way. */
+    const int why = stale ? stale_count(old, tinypy_current_vm) : -1;
+    const bool epoch_only = why == 1;
     if(stale) {
         old->stale_entries = 0;
-        /* Also when it fails: bounded either way. */
-        if(epoch_only) old->epoch_recompiles++;
-        else old->version_recompiles++;
     } else if(!relink && !tail && !bounds && small == 0 && typed_site_count(code) <= old->typed_sites) {
         old->reprofiled = 1; /* the helpers are not about types: never again */
         return old;
@@ -28224,6 +28399,8 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
                                                       : "an int and a range's values were");
     else if(epoch_only)
         jit_trace(decl, "recompiled: a field of a class it reads has held another type (%u)", old->epoch_recompiles);
+    else if(why == 2)
+        jit_trace(decl, "recompiled: an instance of a class it reads moved its fields out (%u)", old->moved_recompiles);
     else if(stale) jit_trace(decl, "recompiled: a version its guards carry moved (%u)", old->version_recompiles);
     else jit_trace(decl, "recompiled with the profile of %u helper steps", old->helper_steps);
     fresh->signature = old->signature;
@@ -28237,6 +28414,7 @@ static TinyJitCode* reprofile_code(TinyJitContext* context, py_Frame* frame, Reg
     fresh->made_kind = old->made_kind;
     fresh->version_recompiles = old->version_recompiles;
     fresh->epoch_recompiles = old->epoch_recompiles;
+    fresh->moved_recompiles = old->moved_recompiles;
     code_replace(context, code, old, fresh);
     context->compiled++;
     if(stale) context->version_recompiled++;
@@ -28639,6 +28817,7 @@ static TinyJitCode* compile_like(TinyJitContext* context, VM* vm, const RegJitCo
     fresh->version_recompiles = like->version_recompiles;
     fresh->made_kind = like->made_kind;
     fresh->epoch_recompiles = like->epoch_recompiles;
+    fresh->moved_recompiles = like->moved_recompiles;
     return fresh;
 }
 
@@ -28677,8 +28856,7 @@ static bool retype_finish(TinyJitContext* context, VM* vm, const RegJitCompileRe
     if(why == TINYJIT_REWARM_STALE) {
         /* In the place of the stale one (retype_stale): bounded as every
          * such recompilation, also when it fails. */
-        if(code_version_stale(head, tinypy_current_vm)) head->version_recompiles++;
-        else head->epoch_recompiles++;
+        (void)stale_count(head, tinypy_current_vm);
         TinyJitCode* fresh = compile_like(context, vm, request, head, signature);
         if(fresh == NULL) return true;
         fresh->reprofiled = head->reprofiled;
@@ -30017,7 +30195,7 @@ static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
     const JitEaVirtual* plan = code->constructor;
     py_newobject(&vm->last_retval, type, TINYPY_OBJ_SHAPED_SLOTS, 0);
     ShapeStorage* storage = ShapeObject__storage(vm->last_retval._obj);
-    if(storage->capacity >= plan->field_count) {
+    if(ShapeStorage__capacity(storage) >= (uint32_t)plan->field_count) {
         storage->shape = code->constructor_shape;
         for(int i = 0; i < plan->field_count; i++) {
             const JitEaField* field = &plan->fields[i];
@@ -30036,6 +30214,19 @@ static bool native_construct(VM* vm, py_Type type, int argc, py_Ref argv) {
     return true;
 }
 
+/* The class of `arena` has its first instance whose fields moved out: the
+ * codes compiled for it while it had none are stale (jit_class_moved). */
+static void native_class_moved(VM* vm, const ShapeArena* arena, void* userdata) {
+    (void)vm;
+    TinyJitContext* context = userdata;
+    if(context == NULL) return;
+    for(TinyJitCode* code = context->code; code != NULL; code = code->next) {
+        if(code->moved_recompiles >= TINYJIT_MOVED_RECOMPILES) continue;
+        for(uint32_t i = 0; i < code->unmoved_count; i++)
+            if(code->unmoved_arena[i] == arena) code->moved_stale = 1;
+    }
+}
+
 static const RegJitHooks kTinyJitHooks = {
     .compile = native_compile,
     .enter_function = native_enter_function,
@@ -30045,6 +30236,7 @@ static const RegJitHooks kTinyJitHooks = {
     .construct = native_construct,
     .call = native_call,
     .profiled_call = native_profiled_call,
+    .class_moved = native_class_moved,
 };
 
 void TinyJit__attach(VM* vm) {

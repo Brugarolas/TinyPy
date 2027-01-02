@@ -2,6 +2,8 @@
 #include "tinypy/interpreter/heap.h"
 #include "tinypy/config.h"
 #include "tinypy/interpreter/shape.h"
+#include "tinypy/compiler/hir_source.h"
+#include "tinypy/objects/codeobject.h"
 #include "tinypy/interpreter/typeinfo.h"
 #include "tinypy/interpreter/vm.h"
 #include "tinypy/interpreter/types.h"
@@ -38,17 +40,79 @@ static int decode_size_8b(uint8_t byte) {
 }
 
 /*
+ * How many attributes the __init__ methods of a class, its own and those of
+ * its bases, store into self: every `self.x = ...` the compiler saw there
+ * (OP_STORE_SELF_ATTR; an OP_STORE_ATTR right after the load of the first
+ * local, which is what a first parameter of another name gives), each name
+ * once. Read from the methods' source operations, at most as many as an
+ * instance keeps in itself.
+ */
+TINYPY_REGVM_NOINLINE static unsigned type_init_fields(const py_TypeInfo* ti) {
+    py_Name names[TINYPY_SHAPE_MAX_INLINE_CAPACITY];
+    unsigned count = 0;
+    const TypePointer* types = (const TypePointer*)tinypy_current_vm->types.data;
+    for(int i = 0; i < ti->mro_count; i++) {
+        py_TypeInfo* cls = types[ti->mro[i]].ti;
+        if(!cls->is_python || !cls->self.is_ptr) continue;
+        py_Ref init = py_getdict(&cls->self, __init__);
+        if(init == NULL || init->type != tp_function) continue;
+        const Function* fn = py_touserdata(init);
+        if(fn->cfunc != NULL || fn->decl == NULL) continue;
+        const CodeObject* co = &fn->decl->code;
+        if(!co->source_packed) continue;
+        const int32_t n = PyHirSource__count(co);
+        bool self_loaded = false; /* the operation before pushed the first local */
+        for(int32_t ip = 0; ip < n; ip++) {
+            const PyHirSourceHeader h = PyHirSource__header(co, ip);
+            const bool store = h.opcode == OP_STORE_SELF_ATTR || (h.opcode == OP_STORE_ATTR && self_loaded);
+            self_loaded = h.opcode == OP_LOAD_FAST && h.immediate == 0;
+            if(!store || h.immediate >= co->names.length) continue;
+            const py_Name name = c11__getitem(py_Name, &co->names, h.immediate);
+            unsigned k = 0;
+            while(k < count && names[k] != name) k++;
+            if(k < count) continue;
+            if(count == TINYPY_SHAPE_MAX_INLINE_CAPACITY) return count;
+            names[count++] = name;
+        }
+    }
+    return count;
+}
+
+/*
  * Return the lazily created shape arena owned by the given Python type.
  * VM__dtor() releases these arenas after all heap objects are destroyed.
+ *
+ * It is made for the type's first instance, when its class statement is long
+ * done: what its __init__ stores into self (or the fields it declares as a
+ * dataclass) sizes the first instances (ShapeArena::first_capacity), so an
+ * object that is the only one of its class, made before the class has seen
+ * how many attributes its instances reach, has room for them from the start.
  */
+/* A dataclass stores its fields from a loop over their names (dataclasses.py),
+ * where no `self.x = ...` shows them: how many it declares. */
+static unsigned type_dataclass_fields(py_TypeInfo* ti) {
+    py_Ref fields = tinypy_tpfindname(ti, py_name("__dataclass_fields__"));
+    if(fields == NULL || fields->type != tp_dict) return 0;
+    const int count = py_dict_len(fields);
+    return count < (int)TINYPY_SHAPE_MAX_INLINE_CAPACITY ? (unsigned)count : TINYPY_SHAPE_MAX_INLINE_CAPACITY;
+}
+
+TINYPY_REGVM_NOINLINE static ShapeArena* type_shape_arena_new(py_TypeInfo* typeinfo) {
+    ShapeArena* arena = ShapeArena__new();
+    unsigned fields = type_init_fields(typeinfo);
+    const unsigned declared = type_dataclass_fields(typeinfo);
+    if(declared > fields) fields = declared;
+    if(fields > arena->first_capacity) arena->first_capacity = (uint16_t)fields;
+    typeinfo->shape_arena = arena;
+    return arena;
+}
+
+/* (Called for every instance made: the arena that is there, with no frame.) */
 ShapeArena* tinypy_type_shape_arena(py_Type type) {
     py_TypeInfo* typeinfo = tinypy_typeinfo(type);
     ShapeArena* arena = typeinfo->shape_arena;
-    if(arena == NULL) {
-        arena = ShapeArena__new();
-        typeinfo->shape_arena = arena;
-    }
-    return arena;
+    if(arena != NULL) return arena;
+    return type_shape_arena_new(typeinfo);
 }
 
 static void gc_debug_read_env(void);
@@ -490,12 +554,9 @@ static PyObject* gc_copy(PyObject* obj, py_Type type, uint8_t bits, PkGcMarker* 
     PyObject* copy = ImmixSpace__alloc_evac(immix, evac, medium, size);
     memcpy(copy, obj, size);
     copy->type = type;
-    if(copy->slots == TINYPY_OBJ_SHAPED_SLOTS) {
-        /* An inline shape storage lives inside the object: follow it. */
-        ShapeStorage* storage = *(ShapeStorage**)obj->flex;
-        if((char*)storage == obj->flex + sizeof(void*))
-            *(ShapeStorage**)copy->flex = (ShapeStorage*)(copy->flex + sizeof(void*));
-    } else if(type == tp_list) {
+    /* (A shaped object's fields are in it, or in a block the copy now owns:
+     * nothing to follow.) */
+    if(type == tp_list) {
         /* A small list keeps its items inside the object (types.h): follow them. */
         const List* list = (const List*)obj->flex;
         if(List__is_inline(list)) ((List*)copy->flex)->data = ((List*)copy->flex)->inline_buf;
@@ -1703,8 +1764,7 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
         assert(udsize == 0);
         arena = tinypy_type_shape_arena(type);
         inline_capacity = ShapeArena__inline_capacity(arena);
-        size = sizeof(PyObject) + sizeof(void*) + sizeof(ShapeStorage) +
-               (size_t)inline_capacity * sizeof(py_TValue);
+        size = TINYPY_SHAPE_OBJECT_SIZE(inline_capacity);
     } else {
         size = sizeof(PyObject) + TINYPY_OBJ_SLOTS_SIZE(slots) + (size_t)udsize;
     }
@@ -1740,8 +1800,10 @@ PyObject* ManagedHeap__gcnew(ManagedHeap* self, py_Type type, int slots, int uds
                                                                    : TINYPY_INST_ATTR_LOAD_FACTOR;
         NameDict__ctor((void*)obj->flex, load_factor);
     } else {
-        *(ShapeStorage**)obj->flex = ShapeStorage__init_inline(
-            obj->flex + sizeof(void*), ShapeArena__root(arena), inline_capacity);
+        /* The object is its own storage: the root shape, no value yet. */
+        ShapeStorage* storage = (ShapeStorage*)obj;
+        storage->shape = ShapeArena__root(arena);
+        memset(storage->values, 0, (size_t)inline_capacity * sizeof(py_TValue));
     }
 
     /*

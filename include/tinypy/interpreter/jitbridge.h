@@ -96,6 +96,10 @@ typedef struct RegJitHooks {
     RegJitConstructFn construct;
     RegJitCallFn call;
     RegJitProfiledCallFn profiled_call;
+    /* A class has its first instance whose fields moved out of it
+     * (ShapeArena::moved, shape.h): code compiled for the class while it had
+     * none is to be compiled again. */
+    void (*class_moved)(VM* vm, const struct ShapeArena* arena, void* userdata);
 } RegJitHooks;
 
 /* Calls of other kinds in a row before a profile begins again with theirs,
@@ -120,6 +124,7 @@ uint64_t RegJit__args_kind(const py_TValue* args, unsigned argc);
 void RegJit__resumed(VM* vm, RegCode* code);
 
 bool RegJit__construct(VM* vm, py_Type type, int argc, py_Ref argv);
+void RegJit__class_moved(VM* vm, const struct ShapeArena* arena);
 
 /* VM owns neither hooks nor userdata. They must outlive their registration. */
 void RegJit__set_hooks(VM* vm, const RegJitHooks* hooks, void* userdata);

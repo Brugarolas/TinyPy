@@ -198,11 +198,9 @@ static TINYPY_INLINE py_f64 reg_tof64(const py_TValue* v) {
 }
 
 static TINYPY_INLINE uintptr_t reg_shape_identity(py_Ref value) {
-    if(value == NULL || !value->is_ptr || value->_obj == NULL ||
-       value->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
-        return (uintptr_t)0;
+    if(value == NULL || !value->is_ptr || value->_obj == NULL) return (uintptr_t)0;
     ShapeStorage* storage = ShapeObject__storage(value->_obj);
-    return storage == NULL ? (uintptr_t)0 : (uintptr_t)ShapeStorage__shape(storage);
+    return storage == NULL ? (uintptr_t)0 : (uintptr_t)storage->shape;
 }
 
 static TINYPY_INLINE uintptr_t reg_call_identity(py_Ref callable) {
@@ -905,7 +903,7 @@ static bool reg_attr_cache_fill(VM* self,
               (dt->descr_set != NULL || dt->descr_delete != NULL)) {
         variant = REG_ATTR_CACHE_DATA_DESCRIPTOR;
     } else {
-        if(object->is_ptr && object->_obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
+        if(object->is_ptr) {
             shaped = ShapeObject__storage(object->_obj);
             if(shaped != NULL) shaped_slot = Shape__lookup(ShapeStorage__shape(shaped), name);
             if(shaped_slot >= 0 && !py_isnil(ShapeStorage__slot(shaped, (uint16_t)shaped_slot))) {
@@ -968,11 +966,13 @@ static TINYPY_INLINE int reg_attr_cache_apply(VM* self,
         return 1;
     }
     if(cache->variant == REG_ATTR_CACHE_SHAPE_SLOT) {
-        if(!object->is_ptr || object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return 0;
-        ShapeStorage* shaped = ShapeObject__storage(object->_obj);
-        if(shaped == NULL || (uintptr_t)ShapeStorage__shape(shaped) != cache->guard0) return 0;
-        py_Ref value = ShapeStorage__slot(shaped, (uint16_t)cache->index0);
-        if(value == NULL || py_isnil(value)) return 0;
+        if(!object->is_ptr || !PyObject__is_shaped(object->_obj)) return 0;
+        /* The object itself, or the block its fields moved to (shape.h). The
+         * slot is one of the shape's: the fill looked it up there. */
+        ShapeStorage* shaped = ShapeObject__fields(object->_obj);
+        if((uintptr_t)shaped->shape != cache->guard0) return 0;
+        py_Ref value = &shaped->values[cache->index0];
+        if(py_isnil(value)) return 0;
         *out = *value;
         return 1;
     }
@@ -983,7 +983,7 @@ static TINYPY_INLINE int reg_attr_cache_apply(VM* self,
         return 1;
     }
 
-    if(object->is_ptr && (object->_obj->slots == -1 || object->_obj->slots == TINYPY_OBJ_SHAPED_SLOTS)) {
+    if(object->is_ptr && PyObject__has_namespace(object->_obj)) {
         py_Ref value = py_getdict(object, name);
         if(value != NULL) {
             *out = *value;
@@ -1044,9 +1044,9 @@ static bool reg_store_attr_cache_fill(VM* self,
         cache->guard1 = (uintptr_t)setter;
         return true;
     }
-    if(before == NULL || !object->is_ptr || object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS) return false;
+    if(before == NULL || !object->is_ptr || !PyObject__is_shaped(object->_obj)) return false;
 
-    Shape* after = ShapeStorage__shape(ShapeObject__storage(object->_obj));
+    Shape* after = ShapeObject__fields(object->_obj)->shape;
     uint8_t variant;
     int slot;
     if(after == before) {
@@ -1068,6 +1068,9 @@ static bool reg_store_attr_cache_fill(VM* self,
     cache->guard0 = (uintptr_t)before;
     cache->guard1 = (uintptr_t)after;
     cache->index0 = (uint32_t)slot;
+    /* A transition writes a slot the storage may not have room for: what its
+     * size byte must be at least (ShapeStorage__has_room). */
+    if(variant == REG_STORE_ATTR_CACHE_TRANSITION) cache->index1 = TINYPY_SHAPE_ROOM(slot);
     /* The node whose type every store into the slot keeps (Shape::field_type). */
     Shape* node = Shape__slot_node(after, (unsigned)slot);
     if(node == NULL) return false;
@@ -1080,13 +1083,13 @@ static TINYPY_INLINE bool reg_store_attr_cache_apply(VM* self,
                                        py_Ref value,
                                        const RegInlineCache* cache) {
     if(cache == NULL || cache->kind != REG_IC_KIND_STORE_ATTR || object->type != cache->type ||
-       self->type_version != cache->version0 || !object->is_ptr ||
-       object->_obj->slots != TINYPY_OBJ_SHAPED_SLOTS)
+       self->type_version != cache->version0 || !object->is_ptr || !PyObject__is_shaped(object->_obj))
         return false;
-    ShapeStorage* storage = ShapeObject__storage(object->_obj);
+    ShapeStorage* storage = ShapeObject__fields(object->_obj);
     if((uintptr_t)storage->shape != cache->guard0) return false;
     if(cache->variant == REG_STORE_ATTR_CACHE_TRANSITION) {
-        if(cache->index0 >= storage->capacity) return false; /* growth: generic path */
+        /* No room: the generic path grows the storage (or moves the fields out). */
+        if((uint32_t)((const PyObject*)storage)->size_8b < cache->index1) return false;
         storage->shape = (Shape*)cache->guard1;
     } else if(cache->variant != REG_STORE_ATTR_CACHE_SLOT) {
         return false;
@@ -1161,8 +1164,8 @@ static bool reg_method_cache_fill(VM* self,
 static TINYPY_INLINE bool reg_method_not_shadowed(py_Ref object, py_Name name, RegInlineCache* cache) {
     if(!object->is_ptr || object->type == tp_type) return true;
     PyObject* obj = object->_obj;
-    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
-        Shape* shape = ShapeStorage__shape(ShapeObject__storage(obj));
+    if(PyObject__is_shaped(obj)) {
+        Shape* shape = ShapeObject__fields(obj)->shape;
         if((uintptr_t)shape == cache->guard0) return true;
         if(Shape__lookup(shape, name) >= 0) return false;
         cache->guard0 = (uintptr_t)shape;
@@ -3012,9 +3015,7 @@ static TINYPY_INLINE bool reg_exec_store_attr(VM* self, py_Frame* frame, RegCode
         (void)reg_specialization_miss(rc, here, RBC_STORE_ATTR);
     }
     frame->ip = source_ip;
-    Shape* before = reg_shape_identity(object) != 0
-                        ? ShapeStorage__shape(ShapeObject__storage(object->_obj))
-                        : NULL;
+    Shape* before = (Shape*)reg_shape_identity(object);
     if(!py_setattr(object, name, &R[A])) return false;
     if(reg_observe(site, (uint32_t)(uint16_t)object->type)) {
         RegInlineCache* cache = reg_cache_alloc(rc, site, REG_IC_KIND_STORE_ATTR);

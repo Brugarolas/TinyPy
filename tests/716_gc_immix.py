@@ -82,7 +82,7 @@ assert make_junk(5000) == 5000
 assert gc.collect() >= 5000
 
 # Memory of a large dead heap is returned. Instances are sized to their
-# attributes: eight of them make 160-byte objects, whose 48 MB outgrow
+# attributes: eight of them make 144-byte objects, whose 43 MB outgrow
 # whatever free blocks the heap already has (also under GC stress).
 class Wide:
     def __init__(self, v):

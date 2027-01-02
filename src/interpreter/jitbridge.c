@@ -9,6 +9,11 @@ bool RegJit__construct(VM* vm, py_Type type, int argc, py_Ref argv) {
            vm->regjit_hooks->construct(vm, type, argc, argv);
 }
 
+void RegJit__class_moved(VM* vm, const struct ShapeArena* arena) {
+    if(vm != NULL && vm->regjit_hooks != NULL && vm->regjit_hooks->class_moved != NULL)
+        vm->regjit_hooks->class_moved(vm, arena, vm->regjit_userdata);
+}
+
 void RegJit__set_hooks(VM* vm, const RegJitHooks* hooks, void* userdata) {
     if(vm == NULL) return;
     vm->regjit_hooks = hooks;

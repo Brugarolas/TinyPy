@@ -661,9 +661,9 @@ static bool memo_receiver_ok(MemoTable* t, const py_TValue* recv) {
     if(recv->type != t->owner) return false;
     if(t->self_name_count == 0 || !recv->is_ptr) return true;
     PyObject* obj = recv->_obj;
-    if(obj->slots == TINYPY_OBJ_SHAPED_SLOTS) {
+    if(PyObject__is_shaped(obj)) {
         /* Shapes are immutable: one without the names stays without them. */
-        const Shape* shape = ShapeStorage__shape(ShapeObject__storage(obj));
+        const Shape* shape = ShapeObject__fields(obj)->shape;
         if(shape == t->clean_shape) return true;
         for(int i = 0; shape != NULL && i < t->self_name_count; i++)
             if(Shape__lookup(shape, t->self_names[i]) >= 0) return false;
